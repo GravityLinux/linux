@@ -3,6 +3,7 @@
 #
 # Apple ISP (camera image signal processor)
 #
+obj-y += isp/
 
 #
 # Apple AVD (video decoder)
