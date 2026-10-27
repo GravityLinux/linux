@@ -325,7 +325,11 @@ unsafe impl Sync for SepData {}
 
 struct SepDriver(Arc<SepData>);
 
-kernel::of_device_table!(OF_TABLE, (), [(of::DeviceId::new(c"apple,sep"), ())]);
+kernel::of_device_table!(
+    OF_TABLE,
+    <SepDriver as platform::Driver>::IdInfo,
+    [(of::DeviceId::new(c"apple,sep"), ())]
+);
 
 impl platform::Driver for SepDriver {
     type IdInfo = ();
