@@ -54,3 +54,4 @@ hci_uart-objs				:= $(hci_uart-y)
 btusb-y				:= btusb_main.o
 
 CONTEXT_ANALYSIS := y
+obj-$(CONFIG_BT_HCIMT793B) += hci_mt793b.o
