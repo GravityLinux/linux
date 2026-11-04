@@ -213,6 +213,10 @@ struct apple_dcp_afkep {
 	u32 retained_control_reply;
 	u8 retained_control_expected;
 	struct mutex compact_tx_lock;
+	struct mutex control_lock;
+	struct completion control_done;
+	bool control_pending;
+	u32 control_reply;
 	struct afk_fragment_state compact_rx;
 	void *compact_rx_data;
 
@@ -230,6 +234,7 @@ struct apple_dcp_afkep *afk_init(struct apple_dcp *dcp, u32 endpoint,
 int afk_start(struct apple_dcp_afkep *ep);
 int afk_retained_idle(struct apple_dcp_afkep *ep);
 int afk_retained_resume(struct apple_dcp_afkep *ep);
+int afk_set_idle(struct apple_dcp_afkep *ep, bool idle);
 int afk_start_service(struct apple_epic_service *service);
 void afk_cancel_commands(struct apple_dcp_afkep *ep);
 void afk_shutdown(struct apple_dcp_afkep *ep);
