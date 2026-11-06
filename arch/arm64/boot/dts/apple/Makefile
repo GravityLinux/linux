@@ -111,6 +111,8 @@ dtb-$(CONFIG_ARCH_APPLE) += t8132-j715.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t8132-j773g.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t8140-j700.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t6041-j616c.dtb
+
+
 dtb-$(CONFIG_ARCH_APPLE) += t6041-j616c-dp-alt.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t6041-j616c-tb5.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t6041-j616c-usb.dtb
