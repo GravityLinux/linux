@@ -2,6 +2,11 @@
 
 #include <linux/pci.h>
 
+__rust_helper int rust_helper_pcibios_err_to_errno(int error)
+{
+	return pcibios_err_to_errno(error);
+}
+
 __rust_helper u16 rust_helper_pci_dev_id(struct pci_dev *dev)
 {
 	return PCI_DEVID(dev->bus->number, dev->devfn);
