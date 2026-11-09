@@ -76,6 +76,7 @@
 #include "mm.c"
 #include "mutex.c"
 #include "net/genetlink.c"
+#include "net/netdevice.c"
 #include "net/skbuff.c"
 #include "of.c"
 #include "page.c"
