@@ -97,6 +97,7 @@
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <net/genetlink.h>
+#include <net/cfg80211.h>
 #include <net/netlink.h>
 #include <trace/events/rust_sample.h>
 
