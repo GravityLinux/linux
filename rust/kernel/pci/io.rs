@@ -114,6 +114,39 @@ impl IoBackend for ConfigSpaceBackend {
 /// Implements [`IoCapable`] on [`ConfigSpace`] for `$ty` using `$read_fn` and `$write_fn`.
 macro_rules! impl_config_space_io_capable {
     ($ty:ty, $read_fn:ident, $write_fn:ident) => {
+        impl ConfigSpace<'_, $ty> {
+            /// Reads this register, propagating PCI configuration access errors.
+            ///
+            /// Unlike the infallible I/O backend, this reports a failed bus
+            /// transaction rather than returning its fallback register value.
+            /// Projection into this typed view already checks range and alignment.
+            pub fn read_config(self) -> Result<$ty> {
+                let mut value: $ty = 0;
+                // SAFETY: The view bounds an aligned register inside this
+                // bound device's configuration space; `value` is writable.
+                let status = unsafe {
+                    bindings::$read_fn(self.pdev.as_raw(), self.ptr.addr() as i32, &mut value)
+                };
+                // SAFETY: This helper only translates an integer error code.
+                crate::error::to_result(unsafe { bindings::pcibios_err_to_errno(status) })?;
+                Ok(value)
+            }
+
+            /// Writes this register, propagating PCI configuration access errors.
+            ///
+            /// This does not serialize read-modify-write operations or authorize
+            /// resetting a device with outstanding DMA or interrupt handlers.
+            pub fn write_config(self, value: $ty) -> Result {
+                // SAFETY: The view bounds an aligned register inside this
+                // bound device's configuration space.
+                let status = unsafe {
+                    bindings::$write_fn(self.pdev.as_raw(), self.ptr.addr() as i32, value)
+                };
+                // SAFETY: This helper only translates an integer error code.
+                crate::error::to_result(unsafe { bindings::pcibios_err_to_errno(status) })
+            }
+        }
+
         impl IoCapable<$ty> for ConfigSpaceBackend {
             fn io_read(view: ConfigSpace<'_, $ty>) -> $ty {
                 // CAST: The offset is cast to `i32` because the C functions expect a 32-bit
