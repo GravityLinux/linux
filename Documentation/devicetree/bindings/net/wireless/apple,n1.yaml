@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/wireless/apple,n1.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple N1 multifunction PCIe wireless controller
+
+maintainers:
+  - Cody Ho <codyho@stanford.edu>
+
+description: |
+  Function zero loads common firmware for the Wi-Fi and Bluetooth PCI
+  functions. Its PCI device ID changes from 1900 to 1901 after the first
+  firmware stage. Both IDs describe the same physical function and wiring.
+  Shared chip power is described by the PCIe port power supply. The
+  firmware-loader function does not own a separate device-enable GPIO.
+
+allOf:
+  - $ref: /schemas/pci/pci-device.yaml#
+
+properties:
+  compatible:
+    items:
+      - const: pci106b,1900
+      - const: pci106b,1901
+
+  reg:
+    maxItems: 1
+
+  firmware-name:
+    description: Firmware container installed for this controller and board.
+    maxItems: 1
+
+  apple,host-platform-id:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Firmware platform identifier, combining board and SoC identity.
+
+required:
+  - compatible
+  - reg
+  - firmware-name
+  - apple,host-platform-id
+
+unevaluatedProperties: false
