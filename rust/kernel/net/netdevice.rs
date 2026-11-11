@@ -74,11 +74,11 @@ impl Device {
         unsafe { bindings::netif_wake_queue(self.as_raw()) };
     }
 
-    /// Classifies Ethernet and transfers the packet to the receive backlog.
+    /// Checks and classifies an owned Ethernet packet before enqueueing it.
     ///
-    /// The linear header is checked before classification. This method consumes
-    /// the packet exactly once, including on error.
-    pub fn receive_ethernet(&self, packet: SkBuff) -> Result<ReceiveResult> {
+    /// On success the caller retains packet ownership. On error this consumes
+    /// and drops the packet.
+    pub(crate) fn prepare_ethernet(&self, packet: SkBuff) -> Result<SkBuff> {
         let skb = packet.skb_header();
         // SAFETY: The exclusively owned header is stable; Linux guarantees
         // data_len <= len, irrespective of payload sharing.
@@ -95,13 +95,20 @@ impl Device {
             packet.drop_with_reason(DropReason::NOT_SPECIFIED);
             return Err(EINVAL);
         }
-        // SAFETY: The linear Ethernet header is present. The device remains
-        // registered here; unregister synchronizes backlog after handoff.
-        let result = unsafe {
+        // SAFETY: The packet has a complete, aligned Ethernet header.
+        unsafe {
             let protocol = bindings::eth_type_trans(skb, self.as_raw());
             bindings::skb_set_protocol(skb, protocol);
-            bindings::netif_rx(packet.into_raw())
-        };
+        }
+        Ok(packet)
+    }
+
+    /// Classifies Ethernet and transfers the packet to the receive backlog.
+    /// This consumes the packet, including on error.
+    pub fn receive_ethernet(&self, packet: SkBuff) -> Result<ReceiveResult> {
+        let packet = self.prepare_ethernet(packet)?;
+        // SAFETY: The packet is classified and the device remains registered.
+        let result = unsafe { bindings::netif_rx(packet.into_raw()) };
         Ok(if result == bindings::NET_RX_SUCCESS as i32 {
             ReceiveResult::Accepted
         } else {
