@@ -225,7 +225,7 @@ static inline bool is_mt7932(struct mt76_dev *dev)
 static inline bool is_connac2(struct mt76_dev *dev)
 {
 	return mt76_chip(dev) == 0x7961 || is_mt7922(dev) || is_mt7920(dev) ||
-				is_mt7902(dev);
+				is_mt7902(dev) || is_mt7932(dev);
 }
 
 static inline bool is_mt7663(struct mt76_dev *dev)
@@ -309,6 +309,7 @@ static inline bool is_mt76_fw_txp(struct mt76_dev *dev)
 	case 0x7920:
 	case 0x7922:
 	case 0x7902:
+	case 0x7932:
 	case 0x7925:
 	case 0x7927:
 	case 0x7928:
@@ -320,7 +321,7 @@ static inline bool is_mt76_fw_txp(struct mt76_dev *dev)
 	}
 }
 
-static inline u8 mt76_connac_chan_bw(struct cfg80211_chan_def *chandef)
+static inline u8 mt76_connac_chan_bw(const struct cfg80211_chan_def *chandef)
 {
 	static const u8 width_to_bw[] = {
 		[NL80211_CHAN_WIDTH_40] = CMD_CBW_40MHZ,
