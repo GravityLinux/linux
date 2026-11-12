@@ -9,3 +9,13 @@ config CENTAURI
 	  PCIe devices. Uses ordinary cfg80211/nl80211 configuration and Ethernet
 	  packet queues; no prior macOS initialization or retained DMA is used.
 	  Requires external firmware and per-device calibration data.
+
+config CENTAURI_BT
+	bool "Apple N1 Bluetooth HCI frontend"
+	depends on CENTAURI
+	depends on BT=y || (BT=m && CENTAURI=m)
+	help
+	  Register the N1 Bluetooth PCI function with the Linux HCI subsystem.
+	  Firmware and whole-device lifecycle are shared with the N1 controller.
+	  This frontend uses the standard Linux Bluetooth userspace interfaces.
+	  Disable it for a Wi-Fi-only build of the controller.
