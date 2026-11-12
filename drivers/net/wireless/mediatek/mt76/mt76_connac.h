@@ -217,6 +217,11 @@ static inline bool is_mt7922(struct mt76_dev *dev)
 	return mt76_chip(dev) == 0x7922;
 }
 
+static inline bool is_mt7932(struct mt76_dev *dev)
+{
+	return mt76_chip(dev) == 0x7932;
+}
+
 static inline bool is_connac2(struct mt76_dev *dev)
 {
 	return mt76_chip(dev) == 0x7961 || is_mt7922(dev) || is_mt7920(dev) ||
@@ -363,6 +368,18 @@ static inline u8 mt76_connac_spe_idx(u8 antenna_mask)
 		return 0;
 
 	return ant_to_spe[antenna_mask];
+}
+
+/* Connac2 zero is the single WF0 path, not an automatic two-chain choice. */
+#define MT76_CONNAC2_SPE_DUP_BASE 24
+static inline u8 mt76_connac2_spe_idx(struct mt76_phy *phy, u8 phy_idx)
+{
+	u8 spe_idx = mt76_connac_spe_idx(phy->antenna_mask);
+
+	if (!spe_idx && (!is_connac2(phy->dev) ||
+			 hweight8(phy->antenna_mask) > 1))
+		spe_idx = MT76_CONNAC2_SPE_DUP_BASE + phy_idx;
+	return spe_idx;
 }
 
 static inline void mt76_connac_irq_enable(struct mt76_dev *dev, u32 mask)

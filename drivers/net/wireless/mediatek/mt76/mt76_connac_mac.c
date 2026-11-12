@@ -608,11 +608,13 @@ void mt76_connac2_mac_write_txwi(struct mt76_dev *dev, __le32 *txwi,
 		txwi[6] |= cpu_to_le32(val);
 		txwi[3] |= cpu_to_le32(MT_TXD3_BA_DISABLE);
 
-		if (!is_connac2(dev)) {
-			u8 spe_idx = mt76_connac_spe_idx(mphy->antenna_mask);
+		if (!is_connac2(dev) || is_mt7932(dev)) {
+			u8 spe_idx = mt76_connac2_spe_idx(mphy, phy_idx);
 
-			if (!spe_idx)
-				spe_idx = 24 + phy_idx;
+			/* MT7932 needs explicit paths for fixed-rate frames.
+			 * Keep other Connac2 chips' original descriptor policy.
+			 * Do not set SPE_ID_IDX: that selects the WTBL instead.
+			 */
 			txwi[7] |= cpu_to_le32(FIELD_PREP(MT_TXD7_SPE_IDX, spe_idx));
 		}
 
