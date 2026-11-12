@@ -10,7 +10,7 @@
 #include "../sdio.h"
 #include "../mt76_connac2_mac.h"
 #include "mcu.h"
-#include "regs.h"
+#include "../mt792x_connac2_regs.h"
 
 static int
 mt7921s_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb,
