@@ -10,6 +10,15 @@
 #define MT_WTBL_TXRX_RATE_G2 12
 #define MT_WTBL_AC0_CTT_OFFSET 20
 
+enum mt792x_rxd_words {
+	MT792x_RXD_BASE_WORDS = 6,
+	MT792x_RXD_GROUP1_WORDS = 4,
+	MT792x_RXD_GROUP2_WORDS = 2,
+	MT792x_RXD_GROUP3_WORDS = 2,
+	MT792x_RXD_GROUP4_WORDS = 4,
+	MT792x_RXD_GROUP5_WORDS = 18,
+};
+
 bool mt792x_connac2_mac_wtbl_update(struct mt792x_dev *dev, int idx, u32 mask)
 {
 	mt76_rmw(dev, MT_WTBL_UPDATE, MT_WTBL_UPDATE_WLAN_IDX,
@@ -47,6 +56,7 @@ void mt792x_connac2_mac_sta_poll(struct mt792x_dev *dev)
 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
 
 	while (true) {
+		struct mt76_wcid *wcid;
 		bool clear = false;
 		u32 addr, val;
 		u16 idx;
@@ -57,12 +67,15 @@ void mt792x_connac2_mac_sta_poll(struct mt792x_dev *dev)
 			spin_unlock_bh(&dev->mt76.sta_poll_lock);
 			break;
 		}
-		mlink = list_first_entry(&sta_poll_list,
-					 struct mt792x_link_sta,
-					 wcid.poll_list);
-		msta = container_of(mlink, struct mt792x_sta, deflink);
-		list_del_init(&mlink->wcid.poll_list);
+		wcid = list_first_entry(
+			&sta_poll_list, struct mt76_wcid, poll_list);
+
+		list_del_init(&wcid->poll_list);
 		spin_unlock_bh(&dev->mt76.sta_poll_lock);
+		if (wcid == &dev->mt76.global_wcid)
+			continue;
+		mlink = container_of(wcid, struct mt792x_link_sta, wcid);
+		msta = container_of(mlink, struct mt792x_sta, deflink);
 
 		idx = mlink->wcid.idx;
 		addr = mt792x_connac2_mac_wtbl_lmac_addr(idx, MT_WTBL_AC0_CTT_OFFSET);
@@ -169,22 +182,64 @@ mt792x_connac2_mac_fill_rx(struct mt792x_dev *dev, struct sk_buff *skb)
 	bool hdr_trans, unicast, insert_ccmp_hdr = false;
 	u8 chfreq, qos_ctl = 0, remove_pad, amsdu_info;
 	u16 hdr_gap;
-	__le32 *rxv = NULL, *rxd = (__le32 *)skb->data;
+	__le32 *rxv = NULL, *rxd;
+	__le32 he_rxv[MT792x_RXD_GROUP3_WORDS + MT792x_RXD_GROUP5_WORDS];
+	bool he_rxv_valid = false;
+	unsigned int words = MT792x_RXD_BASE_WORDS, frame_len;
 	struct mt76_phy *mphy = &dev->mt76.phy;
 	struct mt792x_phy *phy = &dev->phy;
 	struct ieee80211_supported_band *sband;
 	u32 csum_status = *(u32 *)skb->cb;
-	u32 rxd0 = le32_to_cpu(rxd[0]);
-	u32 rxd1 = le32_to_cpu(rxd[1]);
-	u32 rxd2 = le32_to_cpu(rxd[2]);
-	u32 rxd3 = le32_to_cpu(rxd[3]);
-	u32 rxd4 = le32_to_cpu(rxd[4]);
+	u32 rxd0, rxd1, rxd2, rxd3, rxd4;
 	struct mt792x_sta *msta = NULL;
 	struct mt792x_link_sta *mlink;
 	u16 seq_ctrl = 0;
 	__le16 fc = 0;
 	u8 mode = 0;
 	int i, idx;
+
+	/* DMA/USB skbs may carry a non-linear tail. Complete every required
+	 * descriptor and frame-header pull before caching RXD/RXV pointers.
+	 */
+	if (!pskb_may_pull(skb, words * sizeof(*rxd)))
+		return -EINVAL;
+
+	rxd = (__le32 *)skb->data;
+	rxd1 = le32_to_cpu(rxd[1]);
+	rxd2 = le32_to_cpu(rxd[2]);
+	if (rxd1 & MT_RXD1_NORMAL_GROUP_4)
+		words += MT792x_RXD_GROUP4_WORDS;
+	if (rxd1 & MT_RXD1_NORMAL_GROUP_1)
+		words += MT792x_RXD_GROUP1_WORDS;
+	if (rxd1 & MT_RXD1_NORMAL_GROUP_2)
+		words += MT792x_RXD_GROUP2_WORDS;
+	if (rxd1 & MT_RXD1_NORMAL_GROUP_3) {
+		words += MT792x_RXD_GROUP3_WORDS;
+		if (rxd1 & MT_RXD1_NORMAL_GROUP_5)
+			words += MT792x_RXD_GROUP5_WORDS;
+	}
+	hdr_gap = words * sizeof(*rxd) +
+		  2 * FIELD_GET(MT_RXD2_NORMAL_HDR_OFFSET, rxd2);
+	if (rxd2 & MT_RXD2_NORMAL_HDR_TRANS) {
+		frame_len = ETH_HLEN;
+	} else {
+		__le16 frame_control;
+
+		if (!pskb_may_pull(skb, hdr_gap + sizeof(frame_control)))
+			return -EINVAL;
+		frame_control = *(__le16 *)(skb->data + hdr_gap);
+		frame_len = ieee80211_hdrlen(frame_control);
+		if (FIELD_GET(MT_RXD4_NORMAL_PAYLOAD_FORMAT,
+			      le32_to_cpu(((__le32 *)skb->data)[4])))
+			frame_len += 2;
+	}
+	if (!pskb_may_pull(skb, hdr_gap + frame_len))
+		return -EINVAL;
+
+	rxd = (__le32 *)skb->data;
+	rxd0 = le32_to_cpu(rxd[0]);
+	rxd3 = le32_to_cpu(rxd[3]);
+	rxd4 = le32_to_cpu(rxd[4]);
 
 	memset(status, 0, sizeof(*status));
 
@@ -210,7 +265,7 @@ mt792x_connac2_mac_fill_rx(struct mt792x_dev *dev, struct sk_buff *skb)
 	idx = FIELD_GET(MT_RXD1_NORMAL_WLAN_IDX, rxd1);
 	status->wcid = mt792x_rx_get_wcid(dev, idx, unicast);
 
-	if (status->wcid) {
+	if (status->wcid && status->wcid != &dev->mt76.global_wcid) {
 		mlink = container_of(status->wcid, struct mt792x_link_sta, wcid);
 		msta = container_of(mlink, struct mt792x_sta, deflink);
 		mt76_wcid_add_poll(&dev->mt76, &mlink->wcid);
@@ -348,15 +403,25 @@ mt792x_connac2_mac_fill_rx(struct mt792x_dev *dev, struct sk_buff *skb)
 			if ((u8 *)rxd - skb->data >= skb->len)
 				return -EINVAL;
 
-			rxv = rxd;
 			/* Monitor mode would use RCPI described in GROUP 5
 			 * instead.
 			 */
-			v1 = le32_to_cpu(rxv[0]);
+			v1 = le32_to_cpu(rxd[0]);
 
 			rxd += 12;
 			if ((u8 *)rxd - skb->data >= skb->len)
 				return -EINVAL;
+		}
+
+		/* The HE decoder needs the full P-RXV + C-RXV, not the RCPI
+		 * suffix or bytes from the following frame. Header reconstruction
+		 * may also overwrite or move the descriptor backing store.
+		 */
+		if ((rxd1 & MT_RXD1_NORMAL_GROUP_5) &&
+		    mode >= MT_PHY_TYPE_HE_SU &&
+		    (!hdr_trans || ieee80211_has_morefrags(fc))) {
+			memcpy(he_rxv, rxv, sizeof(he_rxv));
+			he_rxv_valid = true;
 		}
 
 		status->chains = mphy->antenna_mask;
@@ -427,8 +492,9 @@ mt792x_connac2_mac_fill_rx(struct mt792x_dev *dev, struct sk_buff *skb)
 
 	mt792x_mac_assoc_rssi(dev, skb);
 
-	if (rxv && mode >= MT_PHY_TYPE_HE_SU && !(status->flag & RX_FLAG_8023))
-		mt76_connac2_mac_decode_he_radiotap(&dev->mt76, skb, rxv, mode);
+	if (he_rxv_valid && !(status->flag & RX_FLAG_8023))
+		mt76_connac2_mac_decode_he_radiotap(&dev->mt76, skb, he_rxv,
+						    mode);
 
 	if (!status->wcid || !ieee80211_is_data_qos(fc))
 		return 0;
@@ -489,10 +555,14 @@ void mt792x_connac2_mac_tx_free(struct mt792x_dev *dev, void *data, int len)
 	struct ieee80211_sta *sta = NULL;
 	struct mt76_wcid *wcid = NULL;
 	struct sk_buff *skb, *tmp;
-	void *end = data + len;
+	void *end;
 	LIST_HEAD(free_list);
 	bool wake = false;
-	u8 i, count;
+	unsigned int i, count;
+
+	if (WARN_ON_ONCE(len < (int)sizeof(*free)))
+		return;
+	end = data + len;
 
 	/* clean DMA queues and unmap buffers first */
 	mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[MT_TXQ_PSD], false);
@@ -503,8 +573,13 @@ void mt792x_connac2_mac_tx_free(struct mt792x_dev *dev, void *data, int len)
 		return;
 
 	for (i = 0; i < count; i++) {
-		u32 msdu, info = le32_to_cpu(tx_info[i]);
+		u32 msdu, info;
 		u8 stat;
+
+		/* WCID pair words extend count beyond the header's MSDU count. */
+		if (WARN_ON_ONCE((void *)&tx_info[i + 1] > end))
+			break;
+		info = le32_to_cpu(tx_info[i]);
 
 		/* 1'b1: new wcid pair.
 		 * 1'b0: msdu_id with the same 'wcid pair' as above.

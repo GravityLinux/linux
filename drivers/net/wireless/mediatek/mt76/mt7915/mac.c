@@ -269,6 +269,8 @@ mt7915_mac_fill_rx(struct mt7915_dev *dev, struct sk_buff *skb,
 	struct ieee80211_supported_band *sband;
 	__le32 *rxd = (__le32 *)skb->data;
 	__le32 *rxv = NULL;
+	__le32 he_rxv[20];
+	bool he_rxv_valid = false;
 	u32 rxd0 = le32_to_cpu(rxd[0]);
 	u32 rxd1 = le32_to_cpu(rxd[1]);
 	u32 rxd2 = le32_to_cpu(rxd[2]);
@@ -465,6 +467,19 @@ mt7915_mac_fill_rx(struct mt7915_dev *dev, struct sk_buff *skb,
 		status->last_amsdu = amsdu_info == MT_RXD4_LAST_AMSDU_FRAME;
 	}
 
+	/* Preserve the complete GROUP3 + GROUP5 before header reconstruction:
+	 * the shared fragment helper may pull and relocate a non-linear head.
+	 * Without GROUP5, the optional HE decoder has no complete RX vector.
+	 */
+	if (rxv && (rxd1 & MT_RXD1_NORMAL_GROUP_5) &&
+	    mode >= MT_PHY_TYPE_HE_SU &&
+	    (!hdr_trans || ieee80211_has_morefrags(fc))) {
+		if (skb_copy_bits(skb, (u8 *)rxv - skb->data,
+				  he_rxv, sizeof(he_rxv)))
+			return -EINVAL;
+		he_rxv_valid = true;
+	}
+
 	hdr_gap = (u8 *)rxd - skb->data + 2 * remove_pad;
 	if (hdr_trans && ieee80211_has_morefrags(fc)) {
 		struct ieee80211_vif *vif;
@@ -529,8 +544,9 @@ mt7915_mac_fill_rx(struct mt7915_dev *dev, struct sk_buff *skb,
 				     *info);
 	}
 
-	if (rxv && mode >= MT_PHY_TYPE_HE_SU && !(status->flag & RX_FLAG_8023))
-		mt76_connac2_mac_decode_he_radiotap(&dev->mt76, skb, rxv, mode);
+	if (he_rxv_valid && !(status->flag & RX_FLAG_8023))
+		mt76_connac2_mac_decode_he_radiotap(&dev->mt76, skb, he_rxv,
+						 mode);
 
 	if (!status->wcid || !ieee80211_is_data_qos(fc))
 		return 0;
