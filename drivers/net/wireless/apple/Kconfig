@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config CENTAURI
+	tristate "Apple N1 PCIe wireless controller"
+	depends on RUST && OF && PCI && PCI_MSI && PCI_PWRCTRL && CFG80211=y
+	select RUST_CFG80211_ABSTRACTIONS
+	select FW_LOADER
+	help
+	  Cold firmware loading and station networking for Apple N1 multifunction
+	  PCIe devices. Uses ordinary cfg80211/nl80211 configuration and Ethernet
+	  packet queues; no prior macOS initialization or retained DMA is used.
+	  Requires external firmware and per-device calibration data.
