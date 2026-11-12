@@ -14,8 +14,12 @@ bool mt7921_rx_check(struct mt76_dev *mdev, void *data, int len)
 {
 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
 	__le32 *rxd = (__le32 *)data;
-	__le32 *end = (__le32 *)&rxd[len / 4];
+	__le32 *end;
 	enum rx_pkt_type type;
+
+	if (len < sizeof(*rxd))
+		return false;
+	end = rxd + len / sizeof(*rxd);
 
 	type = le32_get_bits(rxd[0], MT_RXD0_PKT_TYPE);
 
@@ -39,10 +43,16 @@ void mt7921_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 			 struct sk_buff *skb, u32 *info)
 {
 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
-	__le32 *rxd = (__le32 *)skb->data;
-	__le32 *end = (__le32 *)&skb->data[skb->len];
+	__le32 *rxd, *end;
 	enum rx_pkt_type type;
 	u16 flag;
+
+	if (!pskb_may_pull(skb, sizeof(*rxd))) {
+		dev_kfree_skb(skb);
+		return;
+	}
+	rxd = (__le32 *)skb->data;
+	end = (__le32 *)skb_tail_pointer(skb);
 
 	type = le32_get_bits(rxd[0], MT_RXD0_PKT_TYPE);
 	flag = le32_get_bits(rxd[0], MT_RXD0_PKT_FLAG);
@@ -63,6 +73,12 @@ void mt7921_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 		mt7921_mcu_rx_event(dev, skb);
 		break;
 	case PKT_TYPE_TXS:
+		if (!pskb_may_pull(skb, skb->len)) {
+			dev_kfree_skb(skb);
+			break;
+		}
+		rxd = (__le32 *)skb->data;
+		end = (__le32 *)skb_tail_pointer(skb);
 		for (rxd += 2; rxd + 8 <= end; rxd += 8)
 			mt792x_connac2_mac_add_txs(dev, rxd, MT792x_WTBL_SIZE);
 		dev_kfree_skb(skb);

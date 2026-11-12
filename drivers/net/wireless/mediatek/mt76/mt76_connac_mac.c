@@ -965,11 +965,21 @@ int mt76_connac2_reverse_frag0_hdr_trans(struct ieee80211_vif *vif,
 					 struct sk_buff *skb, u16 hdr_offset)
 {
 	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
-	struct ethhdr *eth_hdr = (struct ethhdr *)(skb->data + hdr_offset);
-	__le32 *rxd = (__le32 *)skb->data;
+	struct ethhdr *eth_hdr;
+	__le32 *rxd;
 	struct ieee80211_sta *sta;
 	struct ieee80211_hdr hdr;
 	u16 frame_control;
+
+	/* Fixed RXD plus GROUP4, followed by the complete Ethernet header.
+	 * Pull before caching either pointer: the skb head may be relocated.
+	 */
+	if (hdr_offset < 10 * sizeof(*rxd) ||
+	    !pskb_may_pull(skb, hdr_offset + sizeof(*eth_hdr)))
+		return -EINVAL;
+
+	rxd = (__le32 *)skb->data;
+	eth_hdr = (struct ethhdr *)(skb->data + hdr_offset);
 
 	if (le32_get_bits(rxd[3], MT_RXD3_NORMAL_ADDR_TYPE) !=
 	    MT_RXD3_NORMAL_U2M)
@@ -1047,7 +1057,6 @@ int mt76_connac2_mac_fill_rx_rate(struct mt76_dev *dev,
 	bool cck = false;
 
 	v0 = le32_to_cpu(rxv[0]);
-	v2 = le32_to_cpu(rxv[2]);
 
 	idx = i = FIELD_GET(MT_PRXV_TX_RATE, v0);
 	nss = FIELD_GET(MT_PRXV_NSTS, v0) + 1;
@@ -1062,6 +1071,7 @@ int mt76_connac2_mac_fill_rx_rate(struct mt76_dev *dev,
 			dcm = FIELD_GET(MT_PRXV_DCM, v0);
 		bw = FIELD_GET(MT_PRXV_FRAME_MODE, v0);
 	} else {
+		v2 = le32_to_cpu(rxv[2]);
 		stbc = FIELD_GET(MT_CRXV_HT_STBC, v2);
 		gi = FIELD_GET(MT_CRXV_HT_SHORT_GI, v2);
 		*mode = FIELD_GET(MT_CRXV_TX_MODE, v2);
