@@ -162,6 +162,7 @@ struct apple_dcp {
 
 	/* firmware version and compatible firmware version */
 	enum dcp_firmware_version fw_compat;
+	bool hdr_active;
 
 	/* Coprocessor control register */
 	void __iomem *coproc_reg;

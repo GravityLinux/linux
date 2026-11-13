@@ -46,6 +46,7 @@
 #include <drm/drm_fixed.h>
 
 #include "dcp.h"
+#include "color.h"
 #include "retirement.h"
 #include "plane.h"
 
@@ -447,6 +448,7 @@ static const struct drm_mode_config_helper_funcs apple_mode_config_helpers = {
 
 static void appledrm_connector_cleanup(struct drm_connector *connector)
 {
+	drm_edid_free(to_apple_connector(connector)->drm_edid);
 	drm_connector_cleanup(connector);
 	kfree(to_apple_connector(connector));
 }
@@ -463,6 +465,7 @@ static const struct drm_connector_funcs apple_connector_funcs = {
 };
 
 static const struct drm_connector_helper_funcs apple_connector_helper_funcs = {
+	.atomic_check		= apple_color_connector_check,
 	.get_modes		= dcp_get_modes,
 	.mode_valid		= dcp_mode_valid,
 };
@@ -596,6 +599,9 @@ static int apple_probe_per_dcp(struct device *dev,
 	connector->base.polled = DRM_CONNECTOR_POLL_HPD;
 	connector->connected = false;
 	connector->dcp = dcp;
+	ret = apple_color_connector_init(&connector->base);
+	if (ret)
+		return ret;
 
 	INIT_WORK(&connector->hotplug_wq, dcp_hotplug);
 

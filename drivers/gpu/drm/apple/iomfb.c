@@ -24,6 +24,7 @@
 #include <drm/drm_vblank.h>
 
 #include "dcp.h"
+#include "color.h"
 #include "dcp-internal.h"
 #include "iomfb.h"
 #include "iomfb_internal.h"
@@ -469,6 +470,13 @@ int dcp_get_modes(struct drm_connector *connector)
 			drm_edid_free(apple_connector->drm_edid);
 			apple_connector->drm_edid = edid;
 		}
+	}
+	if (dcp->nr_modes && !apple_connector->drm_edid &&
+	    apple_color_hdr_supported(pdev)) {
+		const struct drm_edid *edid = apple_color_panel_edid(dcp);
+
+		if (!IS_ERR(edid))
+			apple_connector->drm_edid = edid;
 	}
 	if (dcp->nr_modes && apple_connector->drm_edid)
 		drm_edid_connector_update(connector, apple_connector->drm_edid);
