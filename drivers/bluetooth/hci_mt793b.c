@@ -468,6 +468,13 @@ static int mt_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = pcim_enable_device(pdev);
 	if (ret)
 		return ret;
+	/* Both functions share this link. Bluetooth can probe before mt7932e;
+	 * keep link power saving off before either firmware boots.
+	 */
+	ret = pci_disable_link_state(pdev, PCIE_LINK_STATE_ASPM_ALL);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret,
+				     "cannot disable ASPM before radio bootstrap\n");
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
