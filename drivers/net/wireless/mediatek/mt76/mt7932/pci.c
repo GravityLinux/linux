@@ -20,7 +20,10 @@ static const struct pci_device_id mt7932_pci_device_table[] = {
 	{},
 };
 
-static bool mt7932_disable_aspm;
+/* Link power saving is not qualified yet: enabling it on J700 makes
+ * authentication time out. Keep the parameter for controlled qualification.
+ */
+static bool mt7932_disable_aspm = true;
 module_param_named(disable_aspm, mt7932_disable_aspm, bool, 0644);
 MODULE_PARM_DESC(disable_aspm, "disable PCI ASPM support");
 
