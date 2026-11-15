@@ -265,6 +265,9 @@ static int dptxport_call_get_max_link_rate(struct apple_epic_service *service,
 					   void *reply_, size_t reply_size)
 {
 	struct dptxport_apcall_link_rate *reply = reply_;
+	struct apple_dcp *dcp = service->ep->dcp;
+	union phy_configure_opts limits = { .dp = { .set_rate = 1 } };
+	int ret;
 
 	if (reply_size < sizeof(*reply))
 		return -EINVAL;
@@ -276,6 +279,15 @@ static int dptxport_call_get_max_link_rate(struct apple_epic_service *service,
 		reply->link_rate = cpu_to_le32(neo_max_link_rate);
 	} else {
 		reply->link_rate = cpu_to_le32(LINK_RATE_HBR3);
+	}
+
+	/* A PHY may support less than DCP itself (e.g. CIO4 Type-C bring-up). */
+	if (dcp->phy) {
+		limits.dp.link_rate = le32_to_cpu(reply->link_rate) * 270;
+		ret = phy_validate(dcp->phy, PHY_MODE_DP, 0, &limits);
+		if (ret)
+			return ret;
+		reply->link_rate = cpu_to_le32(limits.dp.link_rate / 270);
 	}
 
 	return 0;
@@ -793,8 +805,8 @@ int dptxep_init(struct apple_dcp *dcp)
 	init_completion(&dcp->dptxport[1].linkcfg_completion);
 
 	dcp->dptxep = afk_init(dcp,
-			dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140 ?
-			EPIC2C_ENDPOINT : DPTX_ENDPOINT, dptxep_ops);
+			dcp->hw.dptx_endpoint ?: (dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140 ?
+			EPIC2C_ENDPOINT : DPTX_ENDPOINT), dptxep_ops);
 	if (IS_ERR(dcp->dptxep))
 		return PTR_ERR(dcp->dptxep);
 
