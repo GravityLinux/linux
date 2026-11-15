@@ -454,14 +454,6 @@ int apple_isp_alloc_firmware_surface(struct apple_isp *isp)
 	dev_info(isp->dev, "Data surface iova: 0x%llx\n",
 		 (long long)isp->data_surf->iova);
 
-	if (isp->hw->gen == ISP_GEN_T8140) {
-		isp->boot_log_surf = isp_alloc_surface_vmap(isp, 0x48000);
-		if (!isp->boot_log_surf) {
-			isp_free_surface(isp, isp->data_surf);
-			isp_free_surface(isp, isp->ipc_surf);
-			return -ENOMEM;
-		}
-	}
 	return 0;
 }
 
@@ -530,6 +522,12 @@ static int isp_firmware_boot_stage2(struct apple_isp *isp)
 	args.unk9 = 0x3;
 	if (isp->hw->gen == ISP_GEN_T8140) {
 		u32 enable = 1;
+
+		isp->boot_log_surf = isp_alloc_surface_vmap(isp, 0x48000);
+		if (!isp->boot_log_surf) {
+			err = -ENOMEM;
+			goto free_extra;
+		}
 		args.pad_0[0] = lower_32_bits(isp->fw.image_phys);
 		args.pad_0[1] = upper_32_bits(isp->fw.image_phys);
 		args.logbuf_addr = isp->boot_log_surf->iova;
