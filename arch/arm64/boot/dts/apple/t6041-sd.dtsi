@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* J616c GL9755 reader on the second internal PCIe port. */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/apple.h>
+
+&pinctrl_ap {
+	pcie1_pins: pcie1-pins {
+		pinmux = <APPLE_PINMUX(1, 2)>;
+	};
+};
+
+&{/soc} {
+	pcie0_dart_1: iommu@411000000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <4 0x11000000 0 0x20000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1733 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+	};
+};
+
+&pcie0 {
+	reg = <0x1c 0xb0000000 0 0x1000000>,
+	      <4 0x14000000 0 0x4000>,
+	      <4 0x10028000 0 0x8000>, <4 0x17020000 0 0x4000>,
+	      <4 0x11028000 0 0x8000>, <4 0x17024000 0 0x4000>;
+	reg-names = "config", "rc", "port0", "phy0", "port1", "phy1";
+	interrupts = <AIC_IRQ 1723 IRQ_TYPE_LEVEL_HIGH>,
+		     <AIC_IRQ 1732 IRQ_TYPE_LEVEL_HIGH>;
+	iommu-map = <0x100 &pcie0_dart 0 1>, <0x101 &pcie0_dart 1 1>,
+		    <0x200 &pcie0_dart_1 0 1>;
+	pinctrl-0 = <&pcie0_pins &pcie1_pins>;
+
+	port01: pci@1,0 {
+		compatible = "pciclass,0604";
+		device_type = "pci";
+		reg = <0x800 0 0 0 0>;
+		reset-gpios = <&pinctrl_ap 5 GPIO_ACTIVE_LOW>;
+		/* ADT function-sd_pwr_en: SMC key gP19 (hexadecimal). */
+		pwren-gpios = <&smc_gpio 25 GPIO_ACTIVE_HIGH>;
+		bus-range = <2 2>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &port01 0 0 0 0>,
+				<0 0 0 2 &port01 0 0 0 1>,
+				<0 0 0 3 &port01 0 0 0 2>,
+				<0 0 0 4 &port01 0 0 0 3>;
+
+		sdhci0: mmc@0,0 {
+			compatible = "pci17a0,9755";
+			reg = <0x20000 0 0 0 0>;
+			cd-inverted;
+			wp-inverted;
+		};
+	};
+};
