@@ -221,6 +221,8 @@ static int mt7932_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 		ret = mt7932_host_scan_switch(dev);
 		if (ret)
 			return ret;
+		ieee80211_queue_delayed_work(hw, &dev->mphy.mac_work,
+					     MT792x_WATCHDOG_TIME);
 	}
 
 	mt792x_mutex_acquire(dev);

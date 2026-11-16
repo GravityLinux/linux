@@ -482,6 +482,9 @@ done:
 	if (wake_ref)
 		mt76_connac_pm_unref(&dev->mphy, &dev->pm);
 	host->result = ret;
+	if (!ret)
+		ieee80211_queue_delayed_work(mt76_hw(dev), &dev->mphy.mac_work,
+					     MT792x_WATCHDOG_TIME);
 	complete(&host->calibrated);
 }
 
@@ -838,6 +841,7 @@ void mt7932_host_stop(struct mt792x_dev *dev)
 
 	mt7932_host_invalidate(dev);
 	mt7932_host_cancel_calibration(dev);
+	cancel_delayed_work_sync(&dev->mphy.mac_work);
 	host->scan_vif = NULL;
 	mt792x_mutex_acquire(dev);
 	mt7932_roc_abort_sync(dev);
