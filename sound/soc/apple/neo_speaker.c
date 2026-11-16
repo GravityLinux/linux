@@ -477,8 +477,11 @@ static void neo_play_queue(struct neo_speaker *p)
 	unsigned int count = 0;
 	/* Never let a forged appl_ptr or a fast-draining ring spin unbounded. */
 	ready = min_t(u64, ready, p->size / p->frame_bytes);
+	/* ALSA permits START with less than one period queued. Prime that
+	 * fragment too; audio servers can start at their smaller quantum.
+	 */
 	while (count++ < 4 && ready &&
-	       (ready >= p->period_bytes / p->frame_bytes ||
+	       (ready >= p->period_bytes / p->frame_bytes || !p->running ||
 		READ_ONCE(rt->state) == SNDRV_PCM_STATE_DRAINING) &&
 	       !(readl(p->regs + CH + 0x70) & BIT(9))) {
 		u32 bytes = min_t(u64, ready * p->frame_bytes, p->period_bytes);
@@ -840,6 +843,11 @@ static int neo_play_trigger(struct snd_pcm_substream *stream, int command)
 	spin_unlock_irqrestore(&p->dma_lock, flags);
 	if (!error) { mutex_unlock(&p->lock); return 0; }
 abort:
+	dev_err(p->dev,
+		"Playback START failed: error=%d powered=%u disabled=%u cutoff=%u submitted=%llu appl=%lu period=%u\n",
+		error, p->powered, p->disabled, p->cutoff_verified,
+		p->submitted, (unsigned long)READ_ONCE(stream->runtime->control->appl_ptr),
+		p->period_bytes);
 	neo_codecs_reset(p);
 	if (!error) error = -EPERM;
 	spin_lock_irqsave(&p->dma_lock, flags);
