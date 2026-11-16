@@ -2045,7 +2045,7 @@ void dcp_poweroff(struct platform_device *pdev)
 
 	_dcp_poweroff(dcp);
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140 && dcp_has_panel(dcp) &&
-	    !dcp->diag_idle_done) {
+	    !dcp->diag_idle_done && !dcp->unbinding) {
 		int idle_result = neo_diag_idle_secondary();
 
 		if (!idle_result)
@@ -2383,6 +2383,8 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 	u32 cpu_ctrl;
 	int ret;
 
+	dcp->unbinding = false;
+
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(42));
 	if (ret)
 		return ret;
@@ -2509,6 +2511,23 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 	}
 
 	return dcp_retirement_init(dcp);
+}
+
+int dcp_prepare_unbind(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+	int ret;
+
+	if (!dcp)
+		return 0;
+
+	ret = neo_diag_resume_one(dcp);
+	if (ret)
+		return ret;
+
+	/* Final blanking must leave the transport available for shutdown. */
+	dcp->unbinding = true;
+	return 0;
 }
 
 /*

@@ -35,6 +35,7 @@ int neo_diag_pmgr_order_init(struct apple_dcp *dcp);
 int neo_diag_pmgr_order_status(struct apple_dcp *dcp);
 void dcp_poweroff(struct platform_device *pdev);
 void dcp_poweron(struct platform_device *pdev);
+int dcp_prepare_unbind(struct platform_device *pdev);
 int dcp_set_crc(struct drm_crtc *crtc, bool enabled);
 int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commit);
 int dcp_get_connector_type(struct platform_device *pdev);

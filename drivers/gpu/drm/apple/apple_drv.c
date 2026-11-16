@@ -899,10 +899,19 @@ err_release_rmem:
 static void apple_drm_uninit(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
+	struct drm_crtc *crtc;
+	int ret;
+
+	/* Mark final teardown before blanking can enter retained display sleep. */
+	drm_for_each_crtc(crtc, &apple->drm) {
+		ret = dcp_prepare_unbind(to_apple_crtc(crtc)->dcp);
+		if (ret)
+			dev_err(dev, "Failed to prepare DCP %u for unbind: %d\n",
+				crtc->index, ret);
+	}
 
 	drm_dev_unregister(&apple->drm);
 	drm_atomic_helper_shutdown(&apple->drm);
-
 	component_unbind_all(dev, NULL);
 	if (apple->scanout_pool_attached) {
 		of_reserved_mem_device_release(dev);
