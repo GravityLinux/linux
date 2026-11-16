@@ -84,6 +84,8 @@ struct neo_speaker {
 	void *silence;
 	dma_addr_t iova;
 	bool powered, cutoff_verified;
+	/* Warm opens the register aperture; pwrd separately activates audio. */
+	bool firmware_active;
 	bool mute_unavailable;
 	u32 descriptor;
 	spinlock_t dma_lock;
@@ -191,12 +193,14 @@ static int neo_speaker_off(struct neo_speaker *p)
 {
 	int first, second;
 	neo_speaker_cutoff(p);
-	first = neo_speaker_mute(p);
+	first = p->firmware_active ? neo_speaker_mute(p) : 0;
 	second = neo_audio_power(p->aop, NEO_SPEAKER_DEVICE, NEO_MIC_WARM, 2);
 	neo_speaker_cutoff(p);
 	if (!first) first = second;
 	p->powered = false; /* idle closes the MMIO aperture before it replies */
 	second = neo_audio_power(p->aop, NEO_SPEAKER_DEVICE, NEO_MIC_OFF, 0);
+	if (!second)
+		p->firmware_active = false;
 	/* Firmware power transitions may also program the pin. Assert it last. */
 	neo_speaker_cutoff(p);
 	if (!first) first = second;
@@ -264,6 +268,8 @@ static int neo_zero_prepare(struct neo_speaker *p)
 	if (p->layout->start_before_power)
 		writel(1, p->regs);
 	error = neo_audio_power(p->aop, NEO_SPEAKER_DEVICE, NEO_MIC_ON, 2);
+	if (!error)
+		p->firmware_active = true;
 	neo_amp_off(p);
 	if (error) return error;
 	{
@@ -351,6 +357,8 @@ static int neo_dma_zero_test(struct neo_speaker *p)
 	if (error)
 		return error;
 	error = neo_audio_power(p->aop, NEO_SPEAKER_DEVICE, NEO_MIC_ON, 2);
+	if (!error)
+		p->firmware_active = true;
 	neo_amp_off(p);
 	if (error)
 		return error;
@@ -809,6 +817,8 @@ static int neo_play_trigger(struct snd_pcm_substream *stream, int command)
 	spin_unlock_irqrestore(&p->dma_lock, flags);
 	if (error) goto abort;
 	error = neo_audio_power(p->aop, NEO_SPEAKER_DEVICE, NEO_MIC_ON, 2);
+	if (!error)
+		p->firmware_active = true;
 	neo_amp_off(p);
 	if (error || READ_ONCE(p->disabled)) goto abort;
 	error = neo_speaker_set_mute(p, false);
