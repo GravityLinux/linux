@@ -253,6 +253,8 @@ struct apple_dcp {
 
 	/* Is the DCP booted? */
 	bool active;
+	/* Keep firmware running until component teardown has stopped its endpoints. */
+	bool unbinding;
 
 	/* eDP display without DP-HDMI conversion */
 	bool main_display;
