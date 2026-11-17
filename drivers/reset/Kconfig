@@ -440,6 +440,17 @@ config RESET_ZYNQMP
 	help
 	  This enables the reset controller driver for Xilinx ZynqMP SoCs.
 
+config RESET_APPLE_SMC
+	tristate "Apple SMC peripheral reset outputs"
+	depends on MFD_MACSMC
+	help
+	  Enable peripheral reset outputs controlled through the SMC pcIO
+	  command, including the MacBook Neo touchpad AFE reset. This interface
+	  is separate from the older per-pin SMC GPIO-key banks.
+
+	  To compile this driver as a module, choose M here. The module will
+	  be called reset-apple-smc.
+
 source "drivers/reset/amlogic/Kconfig"
 source "drivers/reset/hisilicon/Kconfig"
 source "drivers/reset/spacemit/Kconfig"
