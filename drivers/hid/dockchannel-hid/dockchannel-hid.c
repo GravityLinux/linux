@@ -14,6 +14,7 @@
 #include <linux/hid.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
 #include <linux/soc/apple/dockchannel.h>
@@ -170,6 +171,7 @@ struct dchid_iface {
 
 	struct gpio_desc *gpio;
 	struct gpio_desc *reset_gpio;
+	struct reset_control *reset;
 	char gpio_name[MAX_GPIO_NAME];
 	int gpio_id;
 
@@ -221,10 +223,28 @@ static ssize_t apple_layout_id_show(struct device *dev,
 
 static DEVICE_ATTR_RO(apple_layout_id);
 
+static struct reset_control *dchid_get_reset(struct device_node *node)
+{
+	/* GPIO resets are acquired separately; avoid the reset GPIO fallback. */
+	if (!of_property_present(node, "resets"))
+		return NULL;
+
+	return of_reset_control_get_exclusive(node, NULL);
+}
+
+static void dchid_put_reset(void *data)
+{
+	struct reset_control *reset = data;
+
+	reset_control_deassert(reset);
+	reset_control_put(reset);
+}
+
 static struct dchid_iface *
 dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 {
 	struct dchid_iface *iface;
+	bool reset_managed = false;
 
 	if (index >= MAX_INTERFACES) {
 		dev_err(dchid->dev, "Interface index %d out of range\n", index);
@@ -261,6 +281,26 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 		return NULL;
 	}
 
+	iface->reset = dchid_get_reset(iface->of_node);
+	if (IS_ERR(iface->reset)) {
+		dev_err(dchid->dev, "Failed to request %s reset: %pe\n",
+			name, iface->reset);
+		goto err_reset;
+	}
+	if (iface->reset) {
+		int ret;
+
+		ret = devm_add_action_or_reset(dchid->dev, dchid_put_reset, iface->reset);
+		if (ret)
+			goto err_reset;
+		reset_managed = true;
+		ret = reset_control_assert(iface->reset);
+		if (ret) {
+			dev_err(dchid->dev, "Failed to assert %s reset: %d\n", name, ret);
+			goto err_reset;
+		}
+	}
+
 	if (of_property_present(iface->of_node, "reset-gpios")) {
 		/* Keep AFE reset asserted until the provisioning release phase. */
 		iface->reset_gpio = devm_fwnode_gpiod_get_index(dchid->dev,
@@ -268,14 +308,19 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 		if (IS_ERR(iface->reset_gpio)) {
 			dev_err(dchid->dev, "Failed to request %s reset GPIO: %pe\n",
 				name, iface->reset_gpio);
-			destroy_workqueue(iface->wq);
-			of_node_put(iface->of_node);
-			return NULL;
+			goto err_reset;
 		}
 	}
 
 	dchid->ifaces[index] = iface;
 	return iface;
+
+err_reset:
+	if (reset_managed)
+		devm_release_action(dchid->dev, dchid_put_reset, iface->reset);
+	destroy_workqueue(iface->wq);
+	of_node_put(iface->of_node);
+	return NULL;
 }
 
 static u32 dchid_checksum(void *p, size_t length)
@@ -403,7 +448,7 @@ static int dchid_reset_interface(struct dchid_iface *iface, int state)
 
 	if (!iface->dchid->use_ring)
 		return dchid_comm_cmd(iface->dchid, msg, sizeof(msg));
-	if (iface->reset_gpio && state != 0 && state != 2)
+	if ((iface->reset_gpio || iface->reset) && state != 0 && state != 2)
 		return -EINVAL;
 
 	/*
@@ -421,9 +466,15 @@ static int dchid_reset_interface(struct dchid_iface *iface, int state)
 		ret = gpiod_set_value_cansleep(iface->reset_gpio, state == 0);
 		if (ret)
 			return ret;
-		if (state == 0)
-			msleep(50);
 	}
+	if (iface->reset) {
+		ret = state == 0 ? reset_control_assert(iface->reset) :
+				   reset_control_deassert(iface->reset);
+		if (ret)
+			return ret;
+	}
+	if ((iface->reset_gpio || iface->reset) && state == 0)
+		msleep(50);
 	msg2[4] = 1;
 	return dchid_comm_cmd(iface->dchid, msg2, sizeof(msg2));
 }
@@ -1320,6 +1371,16 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 	 */
 
 	for_each_child_of_node(dev->of_node, child) {
+		struct reset_control *reset;
+
+		reset = dchid_get_reset(child);
+		if (IS_ERR(reset)) {
+			of_node_put(child);
+			return dev_err_probe(dev, PTR_ERR(reset),
+					     "Failed to get interface reset\n");
+		}
+		reset_control_put(reset);
+
 		for_each_property_of_node(child, prop) {
 			size_t len = strlen(prop->name);
 			struct gpio_desc *gpio;
