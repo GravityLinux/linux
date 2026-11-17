@@ -17,7 +17,12 @@ properties:
   compatible:
     oneOf:
       - items:
-          - const: apple,t6020-smc
+          - enum:
+              - apple,t6020-smc
+              - apple,t6041-smc
+              - apple,t8122-smc
+              - apple,t8132-smc
+              - apple,t8140-smc
           - const: apple,t8103-smc
       - items:
           - enum:
@@ -45,6 +50,9 @@ properties:
 
   gpio-low:
     $ref: /schemas/gpio/apple,smc-gpio.yaml
+
+  reset-controller:
+    $ref: /schemas/reset/apple,smc-pcio-reset.yaml
 
   reboot:
     $ref: /schemas/power/reset/apple,smc-reboot.yaml
