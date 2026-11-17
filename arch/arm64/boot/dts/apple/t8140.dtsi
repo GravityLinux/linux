@@ -711,6 +711,11 @@
 				#gpio-cells = <2>;
 			};
 
+			smc_reset: reset-controller {
+				compatible = "apple,smc-pcio-reset";
+				#reset-cells = <1>;
+			};
+
 			smc_reboot: reboot {
 				compatible = "apple,smc-reboot";
 				nvmem-cells = <&shutdown_flag>, <&boot_stage>,

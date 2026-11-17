@@ -92,6 +92,7 @@
 &mtp_hid {
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j700.bin";
+		resets = <&smc_reset 0x13>;
 	};
 	mtp {
 	};
