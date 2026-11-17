@@ -46,6 +46,9 @@ properties:
   gpio-low:
     $ref: /schemas/gpio/apple,smc-gpio.yaml
 
+  reset-controller:
+    $ref: /schemas/reset/apple,smc-pcio-reset.yaml
+
   reboot:
     $ref: /schemas/power/reset/apple,smc-reboot.yaml
 
