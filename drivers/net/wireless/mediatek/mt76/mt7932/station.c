@@ -377,7 +377,7 @@ int mt7932_host_set_authorized(struct mt792x_dev *dev, u16 aid)
 	int ret;
 
 	lockdep_assert_held(&dev->mt76.mutex);
-	if (aid > MT7932_MAX_AID)
+	if (aid > IEEE80211_MAX_AID)
 		return -EINVAL;
 	if (READ_ONCE(host->authorized_aid) == aid)
 		return 0;

@@ -302,7 +302,7 @@ int mt7932_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
 	int ret, idx;
 
-	if (sta->aid > MT7932_MAX_AID)
+	if (sta->aid > IEEE80211_MAX_AID)
 		return -ENOENT;
 
 	idx = mt76_wcid_alloc(dev->mt76.wcid_mask, 13);
@@ -354,7 +354,7 @@ int mt7932_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
 	int ret;
 
-	if (sta->aid > MT7932_MAX_AID)
+	if (sta->aid > IEEE80211_MAX_AID)
 		return -ENOENT;
 
 	if (mt7932_vif_priv(mvif)->roc_join_held && !sta->tdls &&
