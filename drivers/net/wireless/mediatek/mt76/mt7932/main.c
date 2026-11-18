@@ -274,7 +274,7 @@ static void mt7932_bss_info_changed(struct ieee80211_hw *hw,
 
 	mt792x_mutex_acquire(dev);
 	/* Emulated contexts keep the operating chandef on the PHY. */
-	ret = mt7932_bss_update(dev, vif);
+	ret = mt7932_bss_update(dev, vif, vif->cfg.assoc);
 
 	if (!ret && ((changed & BSS_CHANGED_ASSOC) ||
 		     (vif->cfg.assoc && changed & (BSS_CHANGED_BEACON_INFO |
@@ -367,7 +367,10 @@ int mt7932_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 
 	mt792x_mutex_acquire(dev);
 
-	ret = mt7932_bss_update(dev, vif);
+	/* mac80211 publishes vif->cfg.assoc after the STA_ASSOC callback.
+	 * The firmware peer must already see a connected BSS and its RLM.
+	 */
+	ret = mt7932_bss_update(dev, vif, true);
 	if (ret)
 		goto out;
 
@@ -408,7 +411,7 @@ void mt7932_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 		mvif->wep_sta = NULL;
 		mt7932_vif_priv(mvif)->roc_join_held = false;
 		ewma_rssi_init(&mvif->bss_conf.rssi);
-		mt7932_bss_update(dev, vif);
+		mt7932_bss_update(dev, vif, false);
 	}
 
 	spin_lock_bh(&dev->mt76.sta_poll_lock);

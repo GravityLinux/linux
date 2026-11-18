@@ -53,7 +53,8 @@ int mt7932_mcu_add_interface(struct mt792x_dev *dev, struct ieee80211_vif *vif,
 int mt7932_fill_channel_request(struct mt792x_phy *phy,
 				struct mt7932_host_channel_request *request);
 int mt7932_mcu_set_channel(struct mt792x_phy *phy, u8 bss_idx);
-int mt7932_bss_update(struct mt792x_dev *dev, struct ieee80211_vif *vif);
+int mt7932_bss_update(struct mt792x_dev *dev, struct ieee80211_vif *vif,
+		      bool associated);
 
 int mt7932_sta_update(struct mt792x_dev *dev, struct ieee80211_sta *sta,
 		      struct ieee80211_vif *vif, bool enable,

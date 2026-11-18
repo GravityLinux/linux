@@ -396,7 +396,8 @@ static u16 mt7932_legacy_rates(enum nl80211_band band, u32 rates)
 	return cck | FIELD_PREP(MT7932_RATESET_OFDM, rates);
 }
 
-int mt7932_bss_update(struct mt792x_dev *dev, struct ieee80211_vif *vif)
+int mt7932_bss_update(struct mt792x_dev *dev, struct ieee80211_vif *vif,
+		      bool associated)
 {
 	struct mt792x_vif *mvif = (void *)vif->drv_priv;
 	struct ieee80211_bss_conf *info = &vif->bss_conf;
@@ -409,11 +410,11 @@ int mt7932_bss_update(struct mt792x_dev *dev, struct ieee80211_vif *vif)
 				       &dev->mphy.chandef;
 	if (!ch->chan || vif->cfg.ssid_len > sizeof(vif->cfg.ssid))
 		return -EINVAL;
-	if (vif->cfg.assoc && !mvif->wep_sta)
+	if (associated && !mvif->wep_sta)
 		return -ENOENT;
 	bss.bss_idx = mvif->bss_conf.mt76.idx;
 	/* Legacy ENUM_PARAM_MEDIA_STATE: connected=0, disconnected=1. */
-	bss.connection_state = !vif->cfg.assoc;
+	bss.connection_state = !associated;
 	bss.ssid_len = vif->cfg.ssid_len;
 	memcpy(bss.ssid, vif->cfg.ssid, bss.ssid_len);
 	if (info->bssid)
@@ -442,12 +443,15 @@ int mt7932_bss_update(struct mt792x_dev *dev, struct ieee80211_vif *vif)
 	       sizeof(bss.he_oper_params));
 	bss.bss_color = info->he_bss_color.color;
 	bss.he_basic_mcs = cpu_to_le16(info->he_oper.nss_set);
-	ret = mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_SET_RLM, &bss.rlm,
-				sizeof(bss.rlm), false);
+	/* RLM is admitted only after the firmware BSS is connected. Set its
+	 * state first so a band change is applied before peer activation.
+	 */
+	ret = mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_SET_BSS, &bss,
+				sizeof(bss), false);
 	if (ret)
 		return ret;
-	return mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_SET_BSS, &bss,
-				 sizeof(bss), false);
+	return mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_SET_RLM, &bss.rlm,
+				 sizeof(bss.rlm), false);
 }
 
 static int mt7932_sta_send(struct mt792x_dev *dev,
@@ -486,7 +490,7 @@ int mt7932_sta_update(struct mt792x_dev *dev, struct ieee80211_sta *sta,
 	int idx, band, ret;
 
 	if (!sta)
-		return mt7932_bss_update(dev, vif);
+		return mt7932_bss_update(dev, vif, vif->cfg.assoc);
 	msta = (void *)sta->drv_priv;
 	link = &sta->deflink;
 	idx = msta->deflink.wcid.idx;
