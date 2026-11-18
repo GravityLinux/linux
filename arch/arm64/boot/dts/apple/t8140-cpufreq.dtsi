@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Apple T8140 CPU DVFS domains.
+ *
+ * Copyright The Asahi Linux Contributors
+ *
+ * m1n1 fills opp-hz from each board's PMGR SRAM frequency table.
+ */
+/ {
+	cpu_e_opp: opp-table-cpu-e {
+		compatible = "operating-points-v2";
+		opp-shared;
+		opp01 { opp-hz = /bits/ 64 <0>; opp-level = <1>; };
+		opp02 { opp-hz = /bits/ 64 <0>; opp-level = <2>; };
+		opp03 { opp-hz = /bits/ 64 <0>; opp-level = <3>; };
+		opp04 { opp-hz = /bits/ 64 <0>; opp-level = <4>; };
+		opp05 { opp-hz = /bits/ 64 <0>; opp-level = <5>; };
+		opp06 { opp-hz = /bits/ 64 <0>; opp-level = <6>; };
+	};
+	cpu_p_opp: opp-table-cpu-p {
+		compatible = "operating-points-v2";
+		opp-shared;
+		opp01 { opp-hz = /bits/ 64 <0>; opp-level = <1>; };
+		opp02 { opp-hz = /bits/ 64 <0>; opp-level = <2>; };
+		opp03 { opp-hz = /bits/ 64 <0>; opp-level = <3>; };
+		opp04 { opp-hz = /bits/ 64 <0>; opp-level = <4>; };
+		opp05 { opp-hz = /bits/ 64 <0>; opp-level = <5>; };
+		opp06 { opp-hz = /bits/ 64 <0>; opp-level = <6>; };
+		opp07 { opp-hz = /bits/ 64 <0>; opp-level = <7>; };
+		opp08 { opp-hz = /bits/ 64 <0>; opp-level = <8>; };
+		opp09 { opp-hz = /bits/ 64 <0>; opp-level = <9>; };
+		opp10 { opp-hz = /bits/ 64 <0>; opp-level = <10>; };
+		opp11 { opp-hz = /bits/ 64 <0>; opp-level = <11>; };
+		opp12 { opp-hz = /bits/ 64 <0>; opp-level = <12>; };
+		opp13 { opp-hz = /bits/ 64 <0>; opp-level = <13>; };
+		opp14 { opp-hz = /bits/ 64 <0>; opp-level = <14>; };
+		opp15 { opp-hz = /bits/ 64 <0>; opp-level = <15>; };
+		opp16 { opp-hz = /bits/ 64 <0>; opp-level = <16>; };
+		opp17 { opp-hz = /bits/ 64 <0>; opp-level = <17>; };
+	};
+};
+
+&{/soc} {
+	cpufreq_e: performance-controller@210e20000 {
+		compatible = "apple,t8140-cluster-cpufreq", "apple,t8112-cluster-cpufreq";
+		reg = <0x2 0x10e20000 0 0x1000>;
+		#performance-domain-cells = <0>;
+	};
+	cpufreq_p: performance-controller@211e20000 {
+		compatible = "apple,t8140-cluster-cpufreq", "apple,t8112-cluster-cpufreq";
+		reg = <0x2 0x11e20000 0 0x1000>;
+		#performance-domain-cells = <0>;
+	};
+};
+
+&cpu_e0 { operating-points-v2 = <&cpu_e_opp>; performance-domains = <&cpufreq_e>; };
+&cpu_e1 { operating-points-v2 = <&cpu_e_opp>; performance-domains = <&cpufreq_e>; };
+&cpu_e2 { operating-points-v2 = <&cpu_e_opp>; performance-domains = <&cpufreq_e>; };
+&cpu_e3 { operating-points-v2 = <&cpu_e_opp>; performance-domains = <&cpufreq_e>; };
+&cpu_p0 { operating-points-v2 = <&cpu_p_opp>; performance-domains = <&cpufreq_p>; };
+&cpu_p1 { operating-points-v2 = <&cpu_p_opp>; performance-domains = <&cpufreq_p>; };
