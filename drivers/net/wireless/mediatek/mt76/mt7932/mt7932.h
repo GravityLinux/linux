@@ -83,7 +83,6 @@ int mt7932_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb, int cmd,
 int mt7932_mcu_parse_response(struct mt76_dev *mdev, int cmd,
 			      struct sk_buff *skb, int seq);
 
-#define MT7932_MAX_AID 20
 #define to_rcpi(rssi) (2 * (rssi) + 220)
 
 #define MT7932_TX_RING_SIZE 2048
