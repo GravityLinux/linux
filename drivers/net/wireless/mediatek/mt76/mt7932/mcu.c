@@ -709,7 +709,7 @@ void mt7932_ba_event(struct mt792x_dev *dev, struct sk_buff *skb)
 	priv->rx_ba[tid].active = add;
 	spin_unlock_bh(&priv->ba_lock);
 	dev_dbg(dev->mt76.dev, "BA offload: add=%u wcid=%u tid=%u ssn=%u size=%u\n",
-		 add, idx, tid, ssn, size);
+		add, idx, tid, ssn, size);
 	if (add)
 		ieee80211_start_rx_ba_session_offl(vif, sta->addr, tid);
 	else

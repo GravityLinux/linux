@@ -48,6 +48,7 @@ void mt7932_host_stop(struct mt792x_dev *dev);
 void mt7932_host_abort_scan(struct mt792x_dev *dev);
 void mt7932_host_quiesce(struct mt792x_dev *dev);
 void mt7932_host_invalidate(struct mt792x_dev *dev);
+int mt7932_host_set_authorized(struct mt792x_dev *dev, u16 aid);
 void mt7932_host_reset_prepare(struct mt792x_dev *dev);
 void mt7932_host_fail(struct mt792x_dev *dev);
 bool mt7932_host_ready(struct mt792x_dev *dev);
