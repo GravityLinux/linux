@@ -22,6 +22,7 @@
 /* Firmware negotiates BA in normal receive mode. mt76 retains reordering. */
 struct mt7932_sta {
 	struct mt792x_sta mt792x;
+	/* Protect RX BA state shared by firmware events and mac80211. */
 	spinlock_t ba_lock;
 	struct {
 		u16 ssn;

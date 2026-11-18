@@ -39,6 +39,7 @@ struct mt7932_host {
 	u32 roc_duration;
 	bool removing, failed, ready;
 	u8 loaded_firmware;
+	u16 authorized_aid;
 	u8 alpha2[2];
 	enum nl80211_dfs_regions region;
 	enum environment_cap environment;
@@ -271,6 +272,7 @@ void mt7932_host_invalidate(struct mt792x_dev *dev)
 	if (host) {
 		spin_lock_bh(&host->lock);
 		WRITE_ONCE(host->ready, false);
+		WRITE_ONCE(host->authorized_aid, 0);
 		mt7932_host_key_cancel_locked(host);
 		host->roc_duration = 0;
 		host->epoch++;
@@ -318,6 +320,7 @@ void mt7932_host_fail(struct mt792x_dev *dev)
 	if (!host->removing) {
 		WRITE_ONCE(host->failed, true);
 		WRITE_ONCE(host->ready, false);
+		WRITE_ONCE(host->authorized_aid, 0);
 		mt7932_host_key_cancel_locked(host);
 		host->roc_duration = 0;
 		ieee80211_stop_queues(mt76_hw(dev));
@@ -353,16 +356,38 @@ bool mt7932_host_calibration_pending(struct mt792x_dev *dev, unsigned int epoch)
 	       !READ_ONCE(host->removing);
 }
 
-/* Keep the current channel when changing only raw receive handling. */
-static int mt7932_host_raw_receive(struct mt792x_dev *dev)
+/* Keep the current channel when changing receive mode. */
+static int mt7932_host_receive_mode(struct mt792x_dev *dev)
 {
+	struct mt7932_host *host = mt7932_priv(dev)->host_auth;
+	u16 aid = READ_ONCE(host->authorized_aid);
 	struct mt7932_host_monitor receive = {
-		.enable = 1,
+		.enable = !aid,
+		.aid = cpu_to_le16(aid),
 		.band = MT7932_BAND_UNSPECIFIED,
 	};
 
 	return mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_SET_MONITOR, &receive,
 				 sizeof(receive), false);
+}
+
+int mt7932_host_set_authorized(struct mt792x_dev *dev, u16 aid)
+{
+	struct mt7932_host *host = mt7932_priv(dev)->host_auth;
+	int ret;
+
+	lockdep_assert_held(&dev->mt76.mutex);
+	if (aid > MT7932_MAX_AID)
+		return -EINVAL;
+	if (READ_ONCE(host->authorized_aid) == aid)
+		return 0;
+
+	WRITE_ONCE(host->authorized_aid, aid);
+	ret = mt7932_host_receive_mode(dev);
+	if (ret)
+		mt7932_host_fail(dev);
+
+	return ret;
 }
 
 static int
@@ -386,8 +411,8 @@ mt7932_host_program_channel(struct mt792x_dev *dev,
 	ret = mt7932_mcu_set_rxfilter(dev, 0, 0, 0);
 	if (ret)
 		return ret;
-	/* Request raw receive handling without selecting another channel. */
-	ret = mt7932_host_raw_receive(dev);
+	/* Restore the authorized receive mode without retuning again. */
+	ret = mt7932_host_receive_mode(dev);
 	if (ret)
 		return ret;
 
@@ -1200,7 +1225,7 @@ int mt7932_host_scan_switch(struct mt792x_dev *dev)
 					     MT7932_ROC_REQ_ROC);
 	if (!ret && !vif->cfg.assoc) {
 		mt792x_mutex_acquire(dev);
-		ret = mt7932_host_raw_receive(dev);
+		ret = mt7932_host_receive_mode(dev);
 		mt792x_mutex_release(dev);
 	}
 	if (ret)

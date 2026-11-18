@@ -364,19 +364,12 @@ int mt7932_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 	}
 
 	if (ev != MT76_STA_EVENT_ASSOC) {
-		if (ev == MT76_STA_EVENT_AUTHORIZE) {
-			/* Keep raw management reception through host authentication.
-			 * Enable normal associated receive and firmware BA handling
-			 * only once the peer and its keys have been authorized.
-			 */
-			struct mt7932_host_monitor monitor = {
-				.aid = cpu_to_le16(vif->cfg.aid),
-			};
+		if (ev == MT76_STA_EVENT_AUTHORIZE ||
+		    ev == MT76_STA_EVENT_DISASSOC) {
+			u16 aid = ev == MT76_STA_EVENT_AUTHORIZE ? vif->cfg.aid : 0;
 
 			mt792x_mutex_acquire(dev);
-			ret = mt76_mcu_send_msg(&dev->mt76,
-					       MT7932_CMD_SET_MONITOR, &monitor,
-					       sizeof(monitor), false);
+			ret = mt7932_host_set_authorized(dev, aid);
 			mt792x_mutex_release(dev);
 			return ret;
 		}
@@ -480,7 +473,7 @@ static int mt7932_ampdu_action(struct ieee80211_hw *hw,
 			break;
 		}
 		ret = mt76_rx_aggr_start(&dev->mt76, wcid, params->tid,
-					ssn, size);
+					 ssn, size);
 		break;
 	case IEEE80211_AMPDU_RX_STOP:
 		mt76_rx_aggr_stop(&dev->mt76, wcid, params->tid);
