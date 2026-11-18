@@ -309,6 +309,7 @@ int mt7932_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 	if (idx < 0)
 		return -ENOSPC;
 
+	spin_lock_init(&mt7932_sta_priv(sta)->ba_lock);
 	INIT_LIST_HEAD(&msta->deflink.wcid.poll_list);
 	msta->vif = mvif;
 	msta->deflink.wcid.sta = 1;
@@ -362,8 +363,25 @@ int mt7932_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 		mt7932_abort_roc(mvif->phy, mvif);
 	}
 
-	if (ev != MT76_STA_EVENT_ASSOC)
+	if (ev != MT76_STA_EVENT_ASSOC) {
+		if (ev == MT76_STA_EVENT_AUTHORIZE) {
+			/* Keep raw management reception through host authentication.
+			 * Enable normal associated receive and firmware BA handling
+			 * only once the peer and its keys have been authorized.
+			 */
+			struct mt7932_host_monitor monitor = {
+				.aid = cpu_to_le16(vif->cfg.aid),
+			};
+
+			mt792x_mutex_acquire(dev);
+			ret = mt76_mcu_send_msg(&dev->mt76,
+					       MT7932_CMD_SET_MONITOR, &monitor,
+					       sizeof(monitor), false);
+			mt792x_mutex_release(dev);
+			return ret;
+		}
 		return 0;
+	}
 
 	mt792x_mutex_acquire(dev);
 
@@ -439,82 +457,40 @@ static int mt7932_ampdu_action(struct ieee80211_hw *hw,
 			       struct ieee80211_vif *vif,
 			       struct ieee80211_ampdu_params *params)
 {
-	enum ieee80211_ampdu_mlme_action action = params->action;
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
-	struct ieee80211_sta *sta = params->sta;
-	struct ieee80211_txq *txq = sta->txq[params->tid];
-	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
-	u16 tid = params->tid;
-	u16 ssn = params->ssn;
-	struct mt76_txq *mtxq;
-
-	int fw_ret;
+	struct mt7932_sta *sta = mt7932_sta_priv(params->sta);
+	struct mt76_wcid *wcid = &sta->mt792x.deflink.wcid;
+	u16 ssn, size;
+	bool active;
 	int ret = 0;
 
-	if (!txq)
+	if (params->tid >= IEEE80211_NUM_TIDS)
 		return -EINVAL;
 
-	mtxq = (struct mt76_txq *)txq->drv_priv;
-
 	mt792x_mutex_acquire(dev);
-	if (!mt7932_host_ready(dev) &&
-	    (action == IEEE80211_AMPDU_RX_START ||
-	     action == IEEE80211_AMPDU_TX_START ||
-	     action == IEEE80211_AMPDU_TX_OPERATIONAL)) {
-		ret = -ESHUTDOWN;
-		goto out;
-	}
-	switch (action) {
+	switch (params->action) {
 	case IEEE80211_AMPDU_RX_START:
-		fw_ret = mt76_rx_aggr_start(&dev->mt76, &msta->deflink.wcid,
-					    tid, ssn, params->buf_size);
-		if (fw_ret) {
-			ret = fw_ret;
+		spin_lock_bh(&sta->ba_lock);
+		ssn = sta->rx_ba[params->tid].ssn;
+		size = sta->rx_ba[params->tid].size;
+		active = sta->rx_ba[params->tid].active;
+		spin_unlock_bh(&sta->ba_lock);
+		if (!active || !mt7932_host_ready(dev)) {
+			ret = -EINVAL;
 			break;
 		}
-		fw_ret = mt7932_mcu_set_rx_ba(dev, params, true);
-		if (fw_ret) {
-			mt76_rx_aggr_stop(&dev->mt76, &msta->deflink.wcid, tid);
-			ret = fw_ret;
-		}
+		ret = mt76_rx_aggr_start(&dev->mt76, wcid, params->tid,
+					ssn, size);
 		break;
 	case IEEE80211_AMPDU_RX_STOP:
-		mt76_rx_aggr_stop(&dev->mt76, &msta->deflink.wcid, tid);
-		mt7932_mcu_set_rx_ba(dev, params, false);
+		mt76_rx_aggr_stop(&dev->mt76, wcid, params->tid);
 		break;
-	case IEEE80211_AMPDU_TX_OPERATIONAL:
-		mtxq->aggr = true;
-		mtxq->send_bar = false;
-		fw_ret = mt7932_mcu_set_tx_ba(dev, params, true);
-		if (fw_ret) {
-			mtxq->aggr = false;
-			ret = fw_ret;
-		}
-		break;
-	case IEEE80211_AMPDU_TX_STOP_FLUSH:
-	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
-		mtxq->aggr = false;
-		clear_bit(tid, &msta->deflink.wcid.ampdu_state);
-		mt7932_mcu_set_tx_ba(dev, params, false);
-		break;
-	case IEEE80211_AMPDU_TX_START:
-		set_bit(tid, &msta->deflink.wcid.ampdu_state);
-		ret = IEEE80211_AMPDU_TX_START_IMMEDIATE;
-		break;
-	case IEEE80211_AMPDU_TX_STOP_CONT:
-		mtxq->aggr = false;
-		clear_bit(tid, &msta->deflink.wcid.ampdu_state);
-		mt7932_mcu_set_tx_ba(dev, params, false);
-		ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
+	default:
+		/* Firmware owns TX session setup and teardown. */
+		ret = -EOPNOTSUPP;
 		break;
 	}
-out:
 	mt792x_mutex_release(dev);
-
-	/* mac80211 ignores the TX_OPERATIONAL return value. */
-	if (ret && action == IEEE80211_AMPDU_TX_OPERATIONAL)
-		ieee80211_stop_tx_ba_session(sta, tid);
-
 	return ret;
 }
 

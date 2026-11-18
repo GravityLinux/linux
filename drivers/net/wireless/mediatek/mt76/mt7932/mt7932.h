@@ -19,6 +19,24 @@
 #define MT7932_FIRMWARE_WM "mediatek/W7932_2.bin"
 #define MT7932_ROM_PATCH "mediatek/WIFI_MT7932_patch_mcu_1_2_hdr.bin"
 
+/* Firmware negotiates BA in normal receive mode. mt76 retains reordering. */
+struct mt7932_sta {
+	struct mt792x_sta mt792x;
+	spinlock_t ba_lock;
+	struct {
+		u16 ssn;
+		u16 size;
+		bool active;
+	} rx_ba[IEEE80211_NUM_TIDS];
+};
+
+static inline struct mt7932_sta *mt7932_sta_priv(struct ieee80211_sta *sta)
+{
+	return (struct mt7932_sta *)sta->drv_priv;
+}
+
+void mt7932_ba_event(struct mt792x_dev *dev, struct sk_buff *skb);
+
 struct mt7932_vif {
 	struct mt792x_vif mt792x;
 	bool roc_join_held;
@@ -185,11 +203,6 @@ int mt7932e_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
 bool mt7932_rx_check(struct mt76_dev *mdev, void *data, int len);
 void mt7932_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 			 struct sk_buff *skb, u32 *info);
-
-int mt7932_mcu_set_tx_ba(struct mt792x_dev *dev,
-			 struct ieee80211_ampdu_params *params, bool enable);
-int mt7932_mcu_set_rx_ba(struct mt792x_dev *dev,
-			 struct ieee80211_ampdu_params *params, bool enable);
 
 void mt7932_roc_work(struct work_struct *work);
 void mt7932_csa_work(struct work_struct *work);

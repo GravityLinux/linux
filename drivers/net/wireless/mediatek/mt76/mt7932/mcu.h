@@ -583,6 +583,8 @@ static_assert(sizeof(struct mt7932_patch_semaphore) == 4);
 static_assert(sizeof(struct mt7932_patch_finish) == 4);
 
 enum mt7932_event {
+	MT7932_EVENT_RX_ADDBA = 0x0a,
+	MT7932_EVENT_RX_DELBA = 0x0b,
 	MT7932_EVENT_ACTIVATE_STA = 0x0c,
 	MT7932_EVENT_ADD_PKEY_DONE = 0x24,
 	MT7932_EVENT_PRECAL_REQUEST = 0xd7,
@@ -600,6 +602,43 @@ enum mt7932_event {
 #define MT7932_BOOT_SUCCESS 1
 /* ROM has no four-byte extended event tail. */
 #define MT7932_BOOT_HEADER_SIZE offsetof(struct mt76_connac2_mcu_rxd, ext_eid)
+
+/* CMD_MONITOR_SET_INFO configures the raw receive path.
+ * Zero band/channel fields request receive-mode control without retuning.
+ */
+struct mt7932_host_monitor {
+	u8 enable;
+	u8 band;
+	u8 primary_channel;
+	u8 secondary_channel_offset;
+	u8 channel_width;
+	u8 channel_s1;
+	u8 channel_s2;
+	u8 band_index;
+	__le16 aid;
+	u8 drop_fcs_error_frame;
+	u8 reserved[5];
+} __packed;
+
+static_assert(sizeof(struct mt7932_host_monitor) == 16);
+
+/* Public gen4m EVENT_RX_ADDBA/EVENT_RX_DELBA wire records. */
+struct mt7932_rx_addba_event {
+	u8 record_id;
+	u8 dialog_token;
+	__le16 ba_parameter;
+	__le16 ba_timeout;
+	__le16 start_sequence;
+} __packed;
+
+struct mt7932_rx_delba_event {
+	u8 record_id;
+	u8 tid;
+	u8 reserved[2];
+} __packed;
+
+static_assert(sizeof(struct mt7932_rx_addba_event) == 8);
+static_assert(sizeof(struct mt7932_rx_delba_event) == 4);
 
 struct mt7932_command_result {
 	u8 cid;

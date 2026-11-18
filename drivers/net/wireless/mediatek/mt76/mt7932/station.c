@@ -13,25 +13,6 @@
 #include "mcu.h"
 #include "station.h"
 
-/* CMD_MONITOR_SET_INFO configures the raw receive path.
- * Zero band/channel fields request receive-mode control without retuning.
- */
-struct mt7932_host_monitor {
-	u8 enable;
-	u8 band;
-	u8 primary_channel;
-	u8 secondary_channel_offset;
-	u8 channel_width;
-	u8 channel_s1;
-	u8 channel_s2;
-	u8 band_index;
-	__le16 aid;
-	u8 drop_fcs_error_frame;
-	u8 reserved[5];
-} __packed;
-
-static_assert(sizeof(struct mt7932_host_monitor) == 16);
-
 #define MT7932_GEOMETRY_PRIMARY GENMASK(7, 0)
 #define MT7932_GEOMETRY_WIDTH GENMASK(15, 8)
 #define MT7932_GEOMETRY_CENTER GENMASK(31, 16)
@@ -1038,6 +1019,7 @@ int mt7932_host_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	request.bss_idx = mvif->bss_conf.mt76.idx;
 	request.key_id = key->keyidx;
 	request.wlan_idx = wcid->idx;
+	request.management_protection = sta->mfp;
 	if (cmd == SET_KEY) {
 		request.tx_key = 1;
 		request.algorithm = MT_CIPHER_AES_CCMP;
@@ -1133,6 +1115,8 @@ static int mt7932_host_init_wiphy(struct mt76_dev *mdev)
 		}
 	}
 	hw->vif_data_size = sizeof(struct mt7932_vif);
+	hw->sta_data_size = sizeof(struct mt7932_sta);
+	ieee80211_hw_set(hw, TX_AMPDU_SETUP_IN_HW);
 	wiphy->reg_notifier = mt7932_host_regulatory;
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
 	/* One infrastructure BSS and one radio; do not inherit MT7921's

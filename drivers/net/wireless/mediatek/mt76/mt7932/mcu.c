@@ -211,6 +211,12 @@ void mt7932_mcu_rx_event(struct mt792x_dev *dev, struct sk_buff *skb)
 	}
 	rxd = (struct mt76_connac2_mcu_rxd *)skb->data;
 	mt7932_host_event(dev, skb);
+	if (rxd->eid == MT7932_EVENT_RX_ADDBA ||
+	    rxd->eid == MT7932_EVENT_RX_DELBA) {
+		mt7932_ba_event(dev, skb);
+		dev_kfree_skb(skb);
+		return;
+	}
 	/* D7/D9 are unsolicited calibration events even with a nonzero
 	 * sequence. Never let them satisfy an unrelated MCU waiter.
 	 */
@@ -241,30 +247,6 @@ void mt7932_mcu_rx_event(struct mt792x_dev *dev, struct sk_buff *skb)
 		mt7932_mcu_rx_unsolicited_event(dev, skb);
 	else
 		mt76_mcu_rx_event(&dev->mt76, skb);
-}
-
-/** starec & wtbl **/
-int mt7932_mcu_set_tx_ba(struct mt792x_dev *dev,
-			 struct ieee80211_ampdu_params *params, bool enable)
-{
-	struct mt792x_sta *msta = (struct mt792x_sta *)params->sta->drv_priv;
-	int cmd = MCU_EXT_CMD(STA_REC_UPDATE);
-
-	if (enable && !params->amsdu)
-		msta->deflink.wcid.amsdu = false;
-
-	return mt76_connac_mcu_sta_ba(&dev->mt76, &msta->vif->bss_conf.mt76,
-				      params, cmd, enable, true);
-}
-
-int mt7932_mcu_set_rx_ba(struct mt792x_dev *dev,
-			 struct ieee80211_ampdu_params *params, bool enable)
-{
-	struct mt792x_sta *msta = (struct mt792x_sta *)params->sta->drv_priv;
-	int cmd = MCU_EXT_CMD(STA_REC_UPDATE);
-
-	return mt76_connac_mcu_sta_ba(&dev->mt76, &msta->vif->bss_conf.mt76,
-				      params, cmd, enable, false);
 }
 
 struct mt7932_phy_cap {
@@ -671,4 +653,67 @@ int mt7932_mcu_set_rxfilter(struct mt792x_dev *dev, u32 fif, u8 bit_op,
 	/* Preserve the qualified mask; the high bits remain undecoded. */
 	return mt76_mcu_send_msg(&dev->mt76, 0x0a, &filter, sizeof(filter),
 				 false);
+}
+
+/* Public gen4m EVENT_RX_ADDBA/EVENT_RX_DELBA, not ED25 station TLVs. */
+void mt7932_ba_event(struct mt792x_dev *dev, struct sk_buff *skb)
+{
+	const struct mt76_connac2_mcu_rxd *rxd = (const void *)skb->data;
+	const struct mt7932_rx_addba_event *addba;
+	const struct mt7932_rx_delba_event *delba;
+	const u8 *body = skb->data + sizeof(*rxd);
+	struct ieee80211_vif *vif;
+	struct ieee80211_sta *sta;
+	struct mt7932_sta *priv;
+	struct mt76_wcid *wcid;
+	u16 param, size = 0, ssn = 0;
+	u8 idx, tid;
+	bool add;
+
+	if (rxd->eid != MT7932_EVENT_RX_ADDBA &&
+	    rxd->eid != MT7932_EVENT_RX_DELBA)
+		return;
+	add = rxd->eid == MT7932_EVENT_RX_ADDBA;
+	if (skb->len < sizeof(*rxd) + (add ? sizeof(*addba) : sizeof(*delba)) ||
+	    body[0] < MT7932_STA_FLAT_FIRST_PEER)
+		return;
+	idx = body[0] - MT7932_STA_FLAT_FIRST_PEER;
+	if (idx >= MT7932_HOST_PEER_LIMIT)
+		return;
+	if (add) {
+		addba = (const void *)body;
+		param = le16_to_cpu(addba->ba_parameter);
+		tid = FIELD_GET(IEEE80211_ADDBA_PARAM_TID_MASK, param);
+		size = FIELD_GET(IEEE80211_ADDBA_PARAM_BUF_SIZE_MASK, param);
+		ssn = IEEE80211_SEQ_TO_SN(le16_to_cpu(addba->start_sequence));
+		if (!size || size > IEEE80211_MAX_AMPDU_BUF_HE)
+			return;
+	} else {
+		delba = (const void *)body;
+		tid = delba->tid;
+	}
+	if (tid >= IEEE80211_FIRST_TSPEC_TSID)
+		return;
+
+	rcu_read_lock();
+	wcid = rcu_dereference(dev->mt76.wcid[idx]);
+	if (!wcid || !wcid->sta)
+		goto out;
+	sta = wcid_to_sta(wcid);
+	priv = mt7932_sta_priv(sta);
+	vif = container_of((void *)priv->mt792x.vif,
+			   struct ieee80211_vif, drv_priv);
+	spin_lock_bh(&priv->ba_lock);
+	priv->rx_ba[tid].ssn = ssn;
+	priv->rx_ba[tid].size = size;
+	priv->rx_ba[tid].active = add;
+	spin_unlock_bh(&priv->ba_lock);
+	dev_dbg(dev->mt76.dev, "BA offload: add=%u wcid=%u tid=%u ssn=%u size=%u\n",
+		 add, idx, tid, ssn, size);
+	if (add)
+		ieee80211_start_rx_ba_session_offl(vif, sta->addr, tid);
+	else
+		ieee80211_stop_rx_ba_session_offl(vif, sta->addr, tid);
+out:
+	rcu_read_unlock();
 }
