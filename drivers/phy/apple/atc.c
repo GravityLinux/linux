@@ -3309,7 +3309,10 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
 						if (ret)
 							return ret;
 					}
-					atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+					/* Prepare the PHY and its domains before DWC3 reset/core
+					 * initialization. The later host-mode request owns BIST.
+					 */
+					return t6040_cio4_usb3_enable(atcphy);
 				}
 				return 0;
 			}
