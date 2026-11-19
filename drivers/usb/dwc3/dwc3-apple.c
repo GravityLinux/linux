@@ -123,6 +123,10 @@ struct dwc3_apple {
 	struct reset_control *reset;
 	struct apple_tunable *host_tunable;
 	void __iomem *cfg_regs;
+	void __iomem *link_regs;
+	void __iomem *bulk_regs;
+	struct apple_tunable *link_host_tunable;
+	struct apple_tunable *bulk_tunable;
 	struct apple_tunable *cfg_host_tunable;
 	struct usb_role_switch *role_sw;
 	bool ss_port_disabled;
@@ -158,6 +162,16 @@ struct dwc3_apple {
 #define APPLE_DWC3_CIO_PM_LC_TIMER_VALUE 0xa
 #define APPLE_DWC3_CIO_PM_ENTRY_TIMER GENMASK(7, 0)
 #define APPLE_DWC3_CIO_PM_ENTRY_TIMER_VALUE 0x10
+
+/* T6040 host protocol controls from the qualified native register sequence.
+ * Their clock-field meanings are not established; do not infer a clock rate.
+ */
+#define APPLE_DWC3_T6040_LINK_HOST 0x20
+#define APPLE_DWC3_T6040_LINK_HOST_VALUE 0xc0018000
+#define APPLE_DWC3_T6040_CFG_60 0x60
+#define APPLE_DWC3_T6040_CFG_60_VALUE 0x600
+#define APPLE_DWC3_T6040_CFG_800 0x800
+#define APPLE_DWC3_T6040_CFG_800_VALUE 8
 
 static inline void dwc3_apple_writel(struct dwc3_apple *appledwc, u32 offset, u32 value)
 {
@@ -324,6 +338,17 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 	 */
 	apple_tunable_apply(appledwc->dwc.regs, appledwc->host_tunable);
 	apple_tunable_apply(appledwc->cfg_regs, appledwc->cfg_host_tunable);
+	if (appledwc->link_regs && state == DWC3_APPLE_HOST) {
+		/* J616c native host link configuration, then board-specific fields. */
+		writel(APPLE_DWC3_T6040_LINK_HOST_VALUE,
+		       appledwc->link_regs + APPLE_DWC3_T6040_LINK_HOST);
+		apple_tunable_apply(appledwc->link_regs, appledwc->link_host_tunable);
+		apple_tunable_apply(appledwc->bulk_regs, appledwc->bulk_tunable);
+		writel(APPLE_DWC3_T6040_CFG_800_VALUE,
+		       appledwc->cfg_regs + APPLE_DWC3_T6040_CFG_800);
+		writel(APPLE_DWC3_T6040_CFG_60_VALUE,
+		       appledwc->cfg_regs + APPLE_DWC3_T6040_CFG_60);
+	}
 
 	/*
 	 * Now that the core is initialized and already went through dwc3_core_soft_reset we can
@@ -726,6 +751,33 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 		appledwc->cfg_regs = devm_ioremap_resource(dev, cfg);
 		if (IS_ERR(appledwc->cfg_regs))
 			return PTR_ERR(appledwc->cfg_regs);
+	}
+
+	if (of_device_is_compatible(dev->of_node, "apple,t6040-dwc3")) {
+		static const char * const resources[] = { "link", "bulk" };
+		static const char * const properties[] = {
+			"apple,tunable-link-host", "apple,tunable-bulk",
+		};
+		void __iomem **maps[] = { &appledwc->link_regs, &appledwc->bulk_regs };
+		struct apple_tunable **tables[] = {
+			&appledwc->link_host_tunable, &appledwc->bulk_tunable,
+		};
+
+		if (!appledwc->cfg_regs) {
+			appledwc->cfg_regs = devm_platform_ioremap_resource_byname(pdev, "dwc3-cfg");
+			if (IS_ERR(appledwc->cfg_regs))
+				return PTR_ERR(appledwc->cfg_regs);
+		}
+		for (int i = 0; i < ARRAY_SIZE(resources); i++) {
+			struct resource *res = platform_get_resource_byname(pdev, IORESOURCE_MEM, resources[i]);
+
+			*maps[i] = devm_ioremap_resource(dev, res);
+			if (IS_ERR(*maps[i]))
+				return PTR_ERR(*maps[i]);
+			*tables[i] = devm_apple_tunable_parse(dev, dev->of_node, properties[i], res);
+			if (IS_ERR(*tables[i]))
+				return PTR_ERR(*tables[i]);
+		}
 	}
 
 	appledwc->apple_regs = devm_platform_ioremap_resource_byname(pdev, "dwc3-apple");
