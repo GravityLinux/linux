@@ -561,6 +561,8 @@ static int apple_probe_per_dcp(struct device *dev,
 	}
 
 	crtc = kzalloc(sizeof(*crtc), GFP_KERNEL);
+	if (!crtc)
+		return -ENOMEM;
 	ret = drm_crtc_init_with_planes(drm, &crtc->base, primary_plane,
 					NULL,
 					&apple_crtc_funcs, NULL);
