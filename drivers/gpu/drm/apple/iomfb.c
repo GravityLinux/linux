@@ -725,7 +725,7 @@ void dcp_host_on_hotplug(void *dcp_ptr, u64 connected)
 
 	if (!connected) {
 		dcp->valid_mode = false;
-		schedule_work(&dcp->vblank_wq);
+		dcp_drm_crtc_vblank_next(dcp->crtc);
 	}
 
 	if (connector && connector->connected != !!connected) {
@@ -786,8 +786,6 @@ void dcp_host_on_swap_submitted(void *dcp_ptr, u32 ret_status, bool is_clear)
 		dcp_drm_crtc_vblank(dcp->crtc);
 		return;
 	}
-	if (!is_clear)
-		dcp->swap_start = ktime_get();
 
 	while (!list_empty(&dcp->swapped_out_fbs)) {
 		struct dcp_fb_reference *entry;
@@ -807,7 +805,7 @@ void dcp_host_schedule_vblank(void *dcp_ptr)
 {
 	struct apple_dcp *dcp = dcp_ptr;
 
-	schedule_work(&dcp->vblank_wq);
+	dcp_drm_crtc_vblank_next(dcp->crtc);
 }
 
 void dcp_host_crtc_vblank(void *dcp_ptr)
@@ -1189,7 +1187,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 			dev_err(dcp->dev, "unexpected busy command channel\n");
 			dcp->warned_cmd_busy = true;
 		}
-		schedule_work(&dcp->vblank_wq);
+		dcp_drm_crtc_vblank_next(dcp->crtc);
 		return;
 	} else if (dcp->warned_cmd_busy) {
 		dcp->warned_cmd_busy = false;
@@ -1197,7 +1195,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 
 	snap = kzalloc(sizeof(*snap), GFP_KERNEL);
 	if (!snap) {
-		schedule_work(&dcp->vblank_wq);
+		dcp_drm_crtc_vblank_next(dcp->crtc);
 		return;
 	}
 

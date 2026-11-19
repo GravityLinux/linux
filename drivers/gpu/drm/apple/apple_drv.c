@@ -308,6 +308,9 @@ static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	if (crtc_state->active)
 		dcp_crtc_atomic_modeset(crtc, commit);
+
+	apple_crtc_vblank_reset(to_apple_crtc(crtc));
+	drm_crtc_vblank_on(crtc);
 }
 
 static void apple_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -320,6 +323,8 @@ static void apple_crtc_atomic_disable(struct drm_crtc *crtc,
 		struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
 		dcp_poweroff(apple_crtc->dcp);
 	}
+
+	drm_crtc_vblank_off(crtc);
 
 	if (crtc->state->event && !crtc->state->active) {
 		spin_lock_irq(&crtc->dev->event_lock);
@@ -337,8 +342,12 @@ static void apple_crtc_atomic_begin(struct drm_crtc *crtc,
 	unsigned long flags;
 
 	if (crtc->state->event) {
+		/* Keep vblanks counting until the event is sent. */
+		bool vblank_ref = drm_crtc_vblank_get(crtc) == 0;
+
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		apple_crtc->event = crtc->state->event;
+		apple_crtc->event_vblank_ref = vblank_ref;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		crtc->state->event = NULL;
 	}
@@ -346,6 +355,7 @@ static void apple_crtc_atomic_begin(struct drm_crtc *crtc,
 
 static void apple_crtc_cleanup(struct drm_crtc *crtc)
 {
+	hrtimer_cancel(&to_apple_crtc(crtc)->vblank_timer);
 	drm_crtc_cleanup(crtc);
 	kfree(to_apple_crtc(crtc));
 }
@@ -413,7 +423,9 @@ static const struct drm_crtc_funcs apple_crtc_funcs = {
 	.set_crc_source		= apple_crtc_set_crc_source,
 	.verify_crc_source	= apple_crtc_verify_crc_source,
 	.get_crc_sources	= apple_crtc_get_crc_sources,
-
+	.enable_vblank		= apple_crtc_enable_vblank,
+	.disable_vblank		= apple_crtc_disable_vblank,
+	.get_vblank_timestamp	= apple_crtc_get_vblank_timestamp,
 };
 
 static const struct drm_mode_config_funcs apple_mode_config_funcs = {
@@ -563,6 +575,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	crtc = kzalloc(sizeof(*crtc), GFP_KERNEL);
 	if (!crtc)
 		return -ENOMEM;
+	apple_crtc_vblank_init(crtc);
 	ret = drm_crtc_init_with_planes(drm, &crtc->base, primary_plane,
 					NULL,
 					&apple_crtc_funcs, NULL);
@@ -770,6 +783,10 @@ static int apple_drm_init(struct device *dev)
 	apple->drm.mode_config.helper_private = &apple_mode_config_helpers;
 
 	ret = apple_drm_init_dcp(dev);
+	if (ret)
+		goto err_unbind;
+
+	ret = drm_vblank_init(&apple->drm, apple->drm.mode_config.num_crtc);
 	if (ret)
 		goto err_unbind;
 

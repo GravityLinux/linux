@@ -11,6 +11,7 @@ appledrm-y += retirement.o
 appledrm-y += ibootep.o
 appledrm-y += epic/dpavservep.o
 appledrm-y += plane.o
+appledrm-y += vblank.o
 
 
 appledrm-$(CONFIG_TRACING) += trace.o

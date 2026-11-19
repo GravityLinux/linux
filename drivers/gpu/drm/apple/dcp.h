@@ -4,6 +4,9 @@
 #ifndef __APPLE_DCP_H__
 #define __APPLE_DCP_H__
 
+#include <linux/hrtimer.h>
+#include <linux/spinlock.h>
+
 #include <drm/drm_atomic.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_fourcc.h>
@@ -15,7 +18,24 @@
 struct apple_crtc {
 	struct drm_crtc base;
 	struct drm_pending_vblank_event *event;
+	/* Whether @event holds a vblank reference. */
+	bool event_vblank_ref;
 	bool vsync_disabled;
+
+	/* Vblank timing, modelled from swap completions (vblank.c). */
+	spinlock_t vblank_lock;
+	struct hrtimer vblank_timer;
+	bool vblank_enabled;
+	/* Whether a completion has placed the grid. */
+	bool vblank_synced;
+	/* A vblank timestamp, and the grid's period in ns. */
+	ktime_t vblank_base;
+	u64 vblank_period;
+	/* Where the period measurement started, and frames since. */
+	ktime_t vblank_ref;
+	u64 vblank_ref_frames;
+	/* Swap completion minus its frame's vblank timestamp, in ns. */
+	s64 vblank_offset;
 
 	/* Reference to the DCP device owning this CRTC */
 	struct platform_device *dcp;
@@ -50,6 +70,15 @@ bool dcp_is_initialized(struct platform_device *pdev);
 bool dcp_is_unhealthy(struct platform_device *pdev);
 void apple_crtc_vblank(struct apple_crtc *apple);
 void dcp_drm_crtc_vblank(struct apple_crtc *crtc);
+void dcp_drm_crtc_vblank_next(struct apple_crtc *crtc);
+
+void apple_crtc_vblank_init(struct apple_crtc *crtc);
+void apple_crtc_vblank_reset(struct apple_crtc *crtc);
+void apple_crtc_vblank_completion(struct apple_crtc *crtc, ktime_t now);
+int apple_crtc_enable_vblank(struct drm_crtc *crtc);
+void apple_crtc_disable_vblank(struct drm_crtc *crtc);
+bool apple_crtc_get_vblank_timestamp(struct drm_crtc *crtc, int *max_error,
+				     ktime_t *vblank_time, bool in_vblank_irq);
 int dcp_get_modes(struct drm_connector *connector);
 enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 				    const struct drm_display_mode *mode);

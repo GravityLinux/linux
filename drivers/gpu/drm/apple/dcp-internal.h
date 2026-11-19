@@ -189,7 +189,6 @@ struct apple_dcp {
 
 	/* swap id of the last completed swap */
 	u32 last_swap_id;
-	ktime_t swap_start;
 
 	/* Neo mode changes wait for the clear-frame callback to be ACKed. */
 	wait_queue_head_t swap_ack_wait;
@@ -243,9 +242,6 @@ struct apple_dcp {
 	int width_mm, height_mm;
 
 	unsigned notch_height;
-
-	/* Workqueue for sending vblank events when a dcp swap is not possible */
-	struct work_struct vblank_wq;
 
 	/* List of referenced drm_framebuffers which can be unreferenced
 	 * on the next successfully completed swap.
