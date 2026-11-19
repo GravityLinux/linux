@@ -24,6 +24,7 @@
 	disp0_dart: iommu@412300000 {
 		compatible = "apple,t8140-dart", "apple,t8110-dart";
 		reg = <0x4 0x12300000 0 0xc000>;
+		power-domains = <&ps_disp_fe>;
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 698 IRQ_TYPE_LEVEL_HIGH>;
