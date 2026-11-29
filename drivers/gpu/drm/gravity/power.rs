@@ -164,6 +164,12 @@ impl_has_delayed_work! {
     impl HasDelayedWork<Self> for PowerController { self.idle_work }
 }
 
+enum PowerStep {
+    Done,
+    RescheduleMs(u32),
+    Continue,
+}
+
 impl PowerController {
     #[inline]
     fn idle_ms_since_submit(&self) -> i64 {
@@ -171,141 +177,164 @@ impl PowerController {
         let last_ns = self.last_submit_ns.load(Ordering::Relaxed);
         (now_ns.saturating_sub(last_ns) / 1_000_000) as i64
     }
+
+    fn run_vote_only(&self) -> Option<u32> {
+        let mut st = self.state.lock();
+        if st.stopped {
+            return None;
+        }
+        let idle_ms = self.idle_ms_since_submit();
+        if self.boost_pending.swap(false, Ordering::AcqRel)
+            && !st.boosted
+            && idle_ms < IDLE_RELEASE_MS
+        {
+            st.boosted = true;
+            self.boosted_fast.store(true, Ordering::Release);
+            if matches!(self.spec, PowerSpec::PmpActivityVoteOnly) {
+                unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(1) };
+            }
+            return Some(50);
+        }
+        if !st.boosted {
+            return None;
+        }
+        if idle_ms < IDLE_RELEASE_MS {
+            return Some((IDLE_RELEASE_MS - idle_ms).clamp(1, 50) as u32);
+        }
+        st.boosted = false;
+        self.boosted_fast.store(false, Ordering::Release);
+        self.submit_count.store(0, Ordering::Relaxed);
+        if matches!(self.spec, PowerSpec::PmpActivityVoteOnly) {
+            unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(0) };
+        }
+        None
+    }
+
+    fn run_host_dvfs(&self, prof: &DvfsPmpProfile) -> Option<u32> {
+        match self.try_async_boost(prof) {
+            PowerStep::Done => return None,
+            PowerStep::RescheduleMs(ms) => return Some(ms),
+            PowerStep::Continue => {}
+        }
+        match self.try_keepalive(prof) {
+            PowerStep::Done => return None,
+            PowerStep::RescheduleMs(ms) => return Some(ms),
+            PowerStep::Continue => {}
+        }
+        self.release_idle(prof)
+    }
+
+    /// Async boost path: runs off the submit hot path (never blocks submitters).
+    fn try_async_boost(&self, prof: &DvfsPmpProfile) -> PowerStep {
+        if !self.boost_pending.swap(false, Ordering::AcqRel) {
+            return PowerStep::Continue;
+        }
+        if self.idle_ms_since_submit() >= IDLE_RELEASE_MS {
+            return PowerStep::Continue;
+        }
+        let Some(need_hwdata) = self.activate_boost_pmp(prof) else {
+            return PowerStep::Done;
+        };
+        if need_hwdata {
+            self.apply_boost_hwdata(prof);
+        }
+        PowerStep::RescheduleMs(PMP_KEEPALIVE_MS)
+    }
+
+    fn activate_boost_pmp(&self, prof: &DvfsPmpProfile) -> Option<bool> {
+        let mut st = self.state.lock();
+        if st.stopped {
+            return None;
+        }
+        if st.boosted {
+            return Some(false);
+        }
+        let now = Instant::<Monotonic>::now();
+        st.boost_start = now;
+        st.last_pmp_refresh = now;
+        st.steady_logged = false;
+        self.boost_pmp_locked(prof, &mut st, self.max_pstate);
+        self.boosted_fast.store(true, Ordering::Release);
+        Some(st.target_pstate != self.max_pstate)
+    }
+
+    fn apply_boost_hwdata(&self, prof: &DvfsPmpProfile) {
+        let mut fw = self.firmware.lock();
+        let mut st = self.state.lock();
+        if !st.stopped && !fw.has_crashed() {
+            if apply_hwdata_pstate(prof, &mut fw, self.max_pstate, self.max_pstate).is_ok() {
+                st.target_pstate = self.max_pstate;
+            }
+        }
+    }
+
+    /// Fast keepalive path: keep PTD DVFS slot locked without contending on `firmware` mutex.
+    fn try_keepalive(&self, prof: &DvfsPmpProfile) -> PowerStep {
+        let mut st = self.state.lock();
+        if st.stopped || !st.boosted {
+            return PowerStep::Done;
+        }
+        let idle_ms = self.idle_ms_since_submit();
+        if idle_ms >= IDLE_RELEASE_MS {
+            return PowerStep::Continue;
+        }
+        unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(1) };
+        let target_ps = st.target_pstate;
+        let mut asserted = false;
+        if let Some(ref io) = st.io {
+            if io.pmp_ready() {
+                let bit = 1u64 << prof.pmp_power_report_bit;
+                let cur_req = io.read_ptd(prof.ptd_ps_req_index);
+                if (cur_req & bit) == 0 {
+                    io.write_ptd(prof.ptd_ps_req_index, cur_req | bit);
+                    asserted = true;
+                }
+                let dvfs_idx = prof.ptd_dvfs_index + prof.pmp_dvfs_slot;
+                let dvfs_val = PMP_DVFS_TAG_BIT61 | u64::from(target_ps);
+                io.write_ptd(dvfs_idx, dvfs_val);
+            }
+        }
+        if asserted {
+            st.we_asserted_ps_req = true;
+        }
+        st.last_pmp_refresh = Instant::<Monotonic>::now();
+        let rem_ms = (IDLE_RELEASE_MS - idle_ms).clamp(1, i64::from(PMP_KEEPALIVE_MS)) as u32;
+        PowerStep::RescheduleMs(rem_ms)
+    }
+
+    /// Idle release path: acquire `firmware` before `state` (strict lock ordering).
+    fn release_idle(&self, prof: &DvfsPmpProfile) -> Option<u32> {
+        let mut fw = self.firmware.lock();
+        let mut st = self.state.lock();
+        if st.stopped || !st.boosted {
+            return None;
+        }
+        let idle_ms = self.idle_ms_since_submit();
+        if idle_ms < IDLE_RELEASE_MS {
+            return Some((IDLE_RELEASE_MS - idle_ms).clamp(1, i64::from(PMP_KEEPALIVE_MS)) as u32);
+        }
+        if !fw.has_crashed() && st.target_pstate != PSTATE_IDLE {
+            let _ = apply_hwdata_pstate(prof, &mut fw, PSTATE_IDLE, self.max_pstate);
+        }
+        self.boosted_fast.store(false, Ordering::Release);
+        self.submit_count.store(0, Ordering::Relaxed);
+        self.release_pmp_locked(prof, &mut st);
+        None
+    }
 }
 
 impl WorkItem for PowerController {
     type Pointer = Arc<Self>;
 
     fn run(this: Arc<Self>) {
-        let PowerSpec::HostDvfsAndPmpPtd(prof) = this.spec else {
-            let mut st = this.state.lock();
-            if st.stopped {
-                return;
-            }
-            let idle_ms = this.idle_ms_since_submit();
-            if this.boost_pending.swap(false, Ordering::AcqRel) && !st.boosted && idle_ms < IDLE_RELEASE_MS {
-                st.boosted = true;
-                this.boosted_fast.store(true, Ordering::Release);
-                if matches!(this.spec, PowerSpec::PmpActivityVoteOnly) {
-                    unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(1) };
-                }
-                drop(st);
-                let _ = workqueue::system_highpri()
-                    .enqueue_delayed(this, kernel::time::msecs_to_jiffies(50));
-                return;
-            }
-            if !st.boosted {
-                return;
-            }
-            if idle_ms < IDLE_RELEASE_MS {
-                let rem_ms = (IDLE_RELEASE_MS - idle_ms).clamp(1, 50) as u32;
-                drop(st);
-                let _ = workqueue::system_highpri()
-                    .enqueue_delayed(this, kernel::time::msecs_to_jiffies(rem_ms));
-                return;
-            }
-            st.boosted = false;
-            this.boosted_fast.store(false, Ordering::Release);
-            this.submit_count.store(0, Ordering::Relaxed);
-            if matches!(this.spec, PowerSpec::PmpActivityVoteOnly) {
-                unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(0) };
-            }
-            return;
+        let reschedule_ms = match this.spec {
+            PowerSpec::HostDvfsAndPmpPtd(prof) => this.run_host_dvfs(&prof),
+            _ => this.run_vote_only(),
         };
-
-        // Async boost path: runs off the submit hot path (never blocks submitters).
-        if this.boost_pending.swap(false, Ordering::AcqRel) {
-            let idle_ms = this.idle_ms_since_submit();
-            if idle_ms < IDLE_RELEASE_MS {
-                let mut need_hwdata = false;
-                {
-                    let mut st = this.state.lock();
-                    if st.stopped {
-                        return;
-                    }
-                    if !st.boosted {
-                        let now = Instant::<Monotonic>::now();
-                        st.boost_start = now;
-                        st.last_pmp_refresh = now;
-                        st.steady_logged = false;
-                        this.boost_pmp_locked(&prof, &mut st, this.max_pstate);
-                        this.boosted_fast.store(true, Ordering::Release);
-                        need_hwdata = st.target_pstate != this.max_pstate;
-                    }
-                }
-                if need_hwdata {
-                    let mut fw = this.firmware.lock();
-                    let mut st = this.state.lock();
-                    if !st.stopped && !fw.has_crashed() {
-                        if apply_hwdata_pstate(&prof, &mut fw, this.max_pstate, this.max_pstate).is_ok() {
-                            st.target_pstate = this.max_pstate;
-                        }
-                    }
-                }
-                let jiffies = kernel::time::msecs_to_jiffies(PMP_KEEPALIVE_MS);
-                let _ = workqueue::system_highpri().enqueue_delayed(this, jiffies);
-                return;
-            }
-        }
-
-        // Fast keepalive path: keep PTD DVFS slot locked without contending on `firmware` mutex.
-        {
-            let mut st = this.state.lock();
-            if st.stopped || !st.boosted {
-                return;
-            }
-            let idle_ms = this.idle_ms_since_submit();
-            if idle_ms < IDLE_RELEASE_MS {
-                unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(1) };
-                let target_ps = st.target_pstate;
-                let mut asserted = false;
-                if let Some(ref io) = st.io {
-                    if io.pmp_ready() {
-                        let bit = 1u64 << prof.pmp_power_report_bit;
-                        let cur_req = io.read_ptd(prof.ptd_ps_req_index);
-                        if (cur_req & bit) == 0 {
-                            io.write_ptd(prof.ptd_ps_req_index, cur_req | bit);
-                            asserted = true;
-                        }
-                        let dvfs_idx = prof.ptd_dvfs_index + prof.pmp_dvfs_slot;
-                        let dvfs_val = PMP_DVFS_TAG_BIT61 | u64::from(target_ps);
-                        io.write_ptd(dvfs_idx, dvfs_val);
-                    }
-                }
-                if asserted {
-                    st.we_asserted_ps_req = true;
-                }
-                st.last_pmp_refresh = Instant::<Monotonic>::now();
-                let rem_ms =
-                    (IDLE_RELEASE_MS - idle_ms).clamp(1, i64::from(PMP_KEEPALIVE_MS)) as u32;
-                drop(st);
-                let jiffies = kernel::time::msecs_to_jiffies(rem_ms);
-                let _ = workqueue::system_highpri().enqueue_delayed(this, jiffies);
-                return;
-            }
-        }
-
-        // Idle release path: acquire `firmware` before `state` (strict lock ordering).
-        let mut fw = this.firmware.lock();
-        let mut st = this.state.lock();
-        if st.stopped || !st.boosted {
-            return;
-        }
-        let idle_ms = this.idle_ms_since_submit();
-        if idle_ms < IDLE_RELEASE_MS {
-            let rem_ms = (IDLE_RELEASE_MS - idle_ms).clamp(1, i64::from(PMP_KEEPALIVE_MS)) as u32;
-            drop(st);
-            drop(fw);
-            let jiffies = kernel::time::msecs_to_jiffies(rem_ms);
+        if let Some(delay_ms) = reschedule_ms {
+            let jiffies = kernel::time::msecs_to_jiffies(delay_ms);
             let _ = workqueue::system_highpri().enqueue_delayed(this, jiffies);
-            return;
         }
-        if !fw.has_crashed() && st.target_pstate != PSTATE_IDLE {
-            let _ = apply_hwdata_pstate(&prof, &mut fw, PSTATE_IDLE, this.max_pstate);
-        }
-        this.boosted_fast.store(false, Ordering::Release);
-        this.submit_count.store(0, Ordering::Relaxed);
-        this.release_pmp_locked(&prof, &mut st);
     }
 }
 
