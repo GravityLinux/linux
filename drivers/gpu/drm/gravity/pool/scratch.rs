@@ -42,8 +42,8 @@ struct CachedGeometry {
     heap_offset: usize,
     tpc_size_reg: u64,
     sequence: u64,
-    in_use_mask: u32,
-    dirty_mask: u32,
+    in_use_mask: u64,
+    dirty_mask: u64,
     last_used: u64,
 }
 
@@ -183,12 +183,13 @@ impl RenderScratchCache {
                 .ok_or(ENOMEM)?;
             let tpc_stride =
                 ((tpc_size_reg as usize).checked_add(page - 1).ok_or(ENOMEM)?) & !(page - 1);
+            const TARGET_SCRATCH_RING_BYTES: usize = 32 * 1024 * 1024;
             const MAX_SCRATCH_BYTES_PER_GEOM: usize = 128 * 1024 * 1024;
             let per_slot_bytes = geom
                 .scratch_stride
                 .saturating_add(tpc_stride)
                 .max(page);
-            let max_fit = (MAX_SCRATCH_BYTES_PER_GEOM / per_slot_bytes).max(1);
+            let max_fit = (TARGET_SCRATCH_RING_BYTES / per_slot_bytes).max(1);
             let slot_count = max_fit.min(layout::RENDER_SCRATCH_SLOTS);
             let ring_raw = geom
                 .scratch_stride
@@ -261,7 +262,7 @@ impl RenderScratchCache {
         let mut chosen = None;
         for off in 0..nslots {
             let cand = (start + off) % nslots;
-            if (entry.in_use_mask & (1u32 << cand)) == 0 {
+            if (entry.in_use_mask & (1u64 << cand)) == 0 {
                 chosen = Some(cand);
                 break;
             }
@@ -269,11 +270,14 @@ impl RenderScratchCache {
         let Some(slot) = chosen else {
             return Err(EAGAIN);
         };
-        let slot_bit = 1u32 << slot;
+        let slot_bit = 1u64 << slot;
         let tilemap_va = entry.ring_va + (slot * entry.scratch_stride) as u64;
         let tpc_slot_va = entry.tpc_va + (slot * entry.tpc_stride) as u64;
         if (entry.dirty_mask & slot_bit) != 0 {
-            vm.zero_kernel_region(tilemap_va, entry.scratch_stride)?;
+            let meta_len = entry.scratch_stride.saturating_sub(entry.heap_offset);
+            if meta_len > 0 {
+                vm.zero_kernel_region(tilemap_va + entry.heap_offset as u64, meta_len)?;
+            }
         }
         entry.in_use_mask |= slot_bit;
         entry.dirty_mask |= slot_bit;
@@ -309,7 +313,7 @@ impl RenderScratchCache {
             return;
         }
         if let Some(entry) = self.entries.iter_mut().find(|e| e.ring_va == ring_va) {
-            entry.in_use_mask &= !(1u32 << slot_idx);
+            entry.in_use_mask &= !(1u64 << slot_idx);
         }
     }
 }
