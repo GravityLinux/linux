@@ -86,7 +86,8 @@ pub(crate) const FW_DYNAMIC_ARENA_SIZE: u64 = 58u64 << 30;
 /// Maximum number of VMs a single open DRM file may own simultaneously.
 pub(crate) const MAX_VMS_PER_FILE: usize = 64;
 /// Maximum number of persistent queues a single open DRM file may own simultaneously.
-pub(crate) const MAX_QUEUES_PER_FILE: usize = 128;
+/// Bounded to prevent a single unprivileged process from exhausting hardware EventGrids.
+pub(crate) const MAX_QUEUES_PER_FILE: usize = 4;
 
 /// Allowed `DRM_ASAHI_VM_BIND` flag bits.
 pub(crate) const ALLOWED_BIND_FLAGS: u32 = uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND
@@ -539,12 +540,6 @@ impl KernelPage {
             )
         };
         let raw = NonNull::new(ptr).ok_or(ENOMEM)?;
-        // SAFETY: `raw` owns a valid 16 KiB zeroed page; clean to PoC for GPU visibility.
-        unsafe {
-            let dst = bindings::kmap_local_page(raw.as_ptr()).cast::<u8>();
-            crate::mem::clean_invalidate_dcache_range(dst, PAGE_SIZE);
-            bindings::kunmap_local(dst.cast());
-        }
         Ok(Self { raw })
     }
 
@@ -562,7 +557,6 @@ impl KernelPage {
         unsafe {
             let dst = bindings::kmap_local_page(self.raw.as_ptr()).cast::<u8>();
             core::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(offset), src.len());
-            crate::mem::clean_invalidate_dcache_range(dst.add(offset), src.len());
             bindings::kunmap_local(dst.cast());
         }
         Ok(())
@@ -576,7 +570,6 @@ impl KernelPage {
         unsafe {
             let dst = bindings::kmap_local_page(self.raw.as_ptr()).cast::<u8>();
             core::ptr::write_bytes(dst.add(offset), 0, len);
-            crate::mem::clean_invalidate_dcache_range(dst.add(offset), len);
             bindings::kunmap_local(dst.cast());
         }
         Ok(())
@@ -1343,7 +1336,7 @@ impl<'drm> Vm<'drm> {
             pages.push(page, GFP_KERNEL)?;
             phys_addrs.push(phys, GFP_KERNEL)?;
         }
-        dsb_sy();
+        crate::mem::dmb_oshst();
 
         let iommu_prot = user_leaf_iommu_prot(true, true).ok_or(EINVAL)?;
         let asid = self.slots.lookup_vm_asid(self.vm_id);
@@ -1692,7 +1685,7 @@ impl<'drm> Vm<'drm> {
             pages.push(page, GFP_KERNEL)?;
             phys_addrs.push(phys, GFP_KERNEL)?;
         }
-        dsb_sy();
+        crate::mem::dmb_oshst();
 
         let iommu_prot = user_leaf_iommu_prot(true, true).ok_or(EINVAL)?;
         let asid = self.slots.lookup_vm_asid(self.vm_id);

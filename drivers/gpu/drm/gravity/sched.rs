@@ -123,8 +123,9 @@ const MAX_RENDER_DIM_PX: u16 = 16384;
 /// Hardware job timeout handed to `drm_gpu_scheduler` (`10 s`).
 pub(crate) const SCHED_TIMEOUT_MS: u32 = 10_000;
 
-/// Bit 3 of `drm_asahi_cmd_render::flags`: place `vdm_barrier` on FR instead of TA.
-const RENDER_FLAG_VDM_BARRIER_FRAGMENT: u32 = 1u32 << 3;
+/// Bit 29 of `drm_asahi_cmd_render::flags`: place `vdm_barrier` on FR instead of TA.
+const RENDER_FLAG_VDM_BARRIER_FRAGMENT: u32 =
+    uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT;
 
 /// Allowed bits in `drm_asahi_cmd_render::flags`.
 const ALLOWED_RENDER_FLAGS: u32 =
@@ -815,7 +816,7 @@ impl<'drm> GravityExecShared<'drm> {
         if fw.has_crashed() {
             return Err(EIO);
         }
-        self.power.on_submit(&mut fw);
+        self.power.on_submit();
         fw.ensure_user_context(dev, job.asid, vm.root_phys(), vm.upper_root_phys())?;
 
         let needs_compute_pool =
@@ -1322,12 +1323,7 @@ impl<'drm> GravityExecShared<'drm> {
                     };
                     dev_err!(
                         dev,
-                        "gravity: FAIL render-vm bg_pa={:?} eot_pa={:?} vdm_pa={:?} scis_pa={:?} db_pa={:?} mapped_pgs={}\n",
-                        vm.translate(if c.bg.usc == 0 { 0 } else { job.queue.usc_exec_base() + u64::from(c.bg.usc) }),
-                        vm.translate(if c.eot.usc == 0 { 0 } else { job.queue.usc_exec_base() + u64::from(c.eot.usc) }),
-                        vm.translate(c.vdm_ctrl_stream_base),
-                        vm.translate(c.isp_scissor_base),
-                        vm.translate(c.isp_dbias_base),
+                        "gravity: FAIL render-vm mapped_pgs={}\n",
                         vm.mapped_pages()
                     );
                     dev_err!(
@@ -1399,7 +1395,7 @@ impl<'drm> GravityExecShared<'drm> {
         asid: u16,
         err: Error,
     ) {
-        let vm = queue.vm();
+        let _vm = queue.vm();
         let info_lo = self
             .sgx
             .try_read(sgx::UAT_FAULT_INFO_LO)
@@ -1476,7 +1472,7 @@ impl<'drm> GravityExecShared<'drm> {
         };
         dev_err!(
             dev,
-            "{}: submit failed ({:?}) asid={} grids=[cl={},ta={},fr={}] UAT_FAULT_INFO={:#x} (u={:#x} slot={} r={}) fault_va={:#x} vm_pa={:?} cl=[{},{},{}] ta=[{},{},{}] fr=[{},{},{}]\n",
+            "{}: submit failed ({:?}) asid={} grids=[cl={},ta={},fr={}] UAT_FAULT_INFO={:#x} (u={:#x} slot={} r={}) fault_va={:#x} cl=[{},{},{}] ta=[{},{},{}] fr=[{},{},{}]\n",
             self.chip.name,
             err,
             asid,
@@ -1488,7 +1484,6 @@ impl<'drm> GravityExecShared<'drm> {
             fault_slot,
             fault_reason,
             fault_va,
-            vm.translate(fault_va),
             cl_done,
             cl_read,
             cl_write,
@@ -1501,7 +1496,7 @@ impl<'drm> GravityExecShared<'drm> {
         );
     }
 
-    fn check_post_submit_uat_fault(&self, dev: &Device<Bound>, vm: &Vm<'_>) {
+    fn check_post_submit_uat_fault(&self, dev: &Device<Bound>, _vm: &Vm<'_>) {
         if self.chip.is_dual_asc() {
             return;
         }
@@ -1526,12 +1521,11 @@ impl<'drm> GravityExecShared<'drm> {
             let addr = (u64::from(addr_hi) << 32) | u64::from(addr_lo);
             dev_warn!(
                 dev,
-                "{}: post-submit UAT_FAULT_INFO={:#x} UAT_FAULT_ADDR={:#x} (va={:#x} vm_pa={:?})\n",
+                "{}: post-submit UAT_FAULT_INFO={:#x} UAT_FAULT_ADDR={:#x} (va={:#x})\n",
                 self.chip.name,
                 info,
                 addr,
                 addr << 6,
-                vm.translate(addr << 6),
             );
         }
     }

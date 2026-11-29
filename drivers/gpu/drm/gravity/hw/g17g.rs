@@ -516,7 +516,7 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
     save_span: 0x0800_0000,
     save_stride: 0x8_0000,
     save_size: 0x7_8000,
-    save_slot_count: 256,
+    save_slot_count: 2,
     robustness_extra_page: true,
     compute_state_span: 0x2_0000,
     fixed_save_area_offset: Some(0x0400_0000),

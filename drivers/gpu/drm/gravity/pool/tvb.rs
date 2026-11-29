@@ -485,10 +485,12 @@ impl TvbPool {
 
     /// Release PB slot and reclaim all firmware DMA pages + `fw_arena` VAs.
     pub(crate) fn release(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+        let mut deferred_pas = KVec::new();
         for &(va, sz) in self.fw_allocs.iter() {
-            fw.unmap_and_free_fw(va, sz);
+            fw.unmap_fw_deferred(va, sz, &mut deferred_pas);
             let _ = slots.free_fw_va(va, sz as u64);
         }
+        fw.finish_fw_unmap_batch(deferred_pas);
         if self.owns_pb_slot {
             let _ = slots.pb_slots().lock().free(self.pb_slot);
         }

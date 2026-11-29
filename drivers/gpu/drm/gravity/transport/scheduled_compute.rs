@@ -291,8 +291,9 @@ impl QueueStorage {
     pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
         let page = uat::PAGE_SIZE;
         let ctx_closed = fw.close_queue_context(self.queue_va + QUEUE_CONTEXT_OFFSET);
+        let mut deferred_pas = KVec::new();
         for slot in self.slots.iter() {
-            fw.unmap_ctx0_alias(slot.desc_alias_va, page);
+            fw.unmap_ctx0_alias_deferred(slot.desc_alias_va, page);
             for off in [
                 SLOT_DESC_OFFSET,
                 SLOT_PRELUDE_OFFSET,
@@ -300,21 +301,22 @@ impl QueueStorage {
                 SLOT_SHARED_OFFSET,
                 SLOT_ZERO_PAGE_OFFSET,
             ] {
-                fw.unmap_and_free_fw(slot.base_va + off, page);
+                fw.unmap_fw_deferred(slot.base_va + off, page, &mut deferred_pas);
             }
             let _ = slots.free_fw_va(slot.base_va, COMPUTE_WORK_SLOT_SIZE);
         }
-        fw.unmap_ctx0_alias(self.scratch_low_va, WORK_SCRATCH_ARRAY_SIZE);
-        fw.unmap_and_free_fw(self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE);
+        fw.unmap_ctx0_alias_deferred(self.scratch_low_va, WORK_SCRATCH_ARRAY_SIZE);
+        fw.unmap_fw_deferred(self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE, &mut deferred_pas);
         let _ = slots.free_fw_va(self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE as u64);
         if ctx_closed {
-            fw.unmap_and_free_fw(self.queue_va, page);
+            fw.unmap_fw_deferred(self.queue_va, page, &mut deferred_pas);
             let _ = slots.free_fw_va(self.queue_va, page as u64);
         }
         for va in [self.pointers_va, self.ring_va] {
-            fw.unmap_and_free_fw(va, page);
+            fw.unmap_fw_deferred(va, page, &mut deferred_pas);
             let _ = slots.free_fw_va(va, page as u64);
         }
+        fw.finish_fw_unmap_batch(deferred_pas);
     }
 }
 
@@ -573,14 +575,12 @@ pub(crate) fn ensure_vm_operand_pool(
                     upper_aliases.push((ctx0_base + (dir_size as u64) + 0x8000, tbl_copy), GFP_KERNEL)?;
                 }
 
-                spans.push((directory_va, dir_phys, true), GFP_KERNEL)?;
-                spans.push((table_va, tbl_phys, true), GFP_KERNEL)?;
+                // Only share the invariant VA directory/table/state metadata;
+                // each VM allocates its own private physical pages for the compute
+                // scratch buffers (`buf_va`) below to prevent cross-VM data leaks.
+                spans.push((directory_va, dir_phys, false), GFP_KERNEL)?;
+                spans.push((table_va, tbl_phys, false), GFP_KERNEL)?;
                 spans.push((state_va, state_phys, true), GFP_KERNEL)?;
-                for i in 0..(num_buffers as usize) {
-                    let buf_va = first_buf_va + (i as u64) * buf_stride;
-                    let bp = SharedComputeBacking::alloc_span(&mut pages_store, buf_size, None)?;
-                    spans.push((buf_va, bp, true), GFP_KERNEL)?;
-                }
                 if let Some((drain_va, _)) = chip.uat.reserved_user_va {
                     let drain_img = build_cdm_stop_drain_page(drain_va)?;
                     let dp = SharedComputeBacking::alloc_span(
@@ -639,6 +639,12 @@ pub(crate) fn ensure_vm_operand_pool(
             }
             for (va, phys, writable) in backing.spans.iter() {
                 vm.map_existing_kernel_pages(*va, phys, *writable)?;
+            }
+            // Allocate private per-VM compute scratch backing pages at the invariant VAs.
+            let first_buf_va = backing.directory_va + (dir_size as u64) + 0x4_8000;
+            for i in 0..(num_buffers as usize) {
+                let buf_va = first_buf_va + (i as u64) * buf_stride;
+                vm.alloc_and_map_kernel_region(dev, buf_va, buf_size, None)?;
             }
             for (va, phys) in backing.upper_aliases.iter() {
                 let _ = vm.map_existing_upper_pages(*va, phys, true);
@@ -860,7 +866,8 @@ pub(crate) fn stage_and_kick_compute(
     let slot_save_area_va = input.storage.save_area_va + (save_idx as u64) * prof.save_stride;
     let slot_robustness_va = input.storage.robustness_va + (input.slot_idx as u64) * 0x40;
 
-    input.vm.zero_kernel_region(slot_save_area_va, prof.save_size)?;
+    // Preemption save areas are zeroed at initial allocation and written by HW
+    // only on preemption; only the 64-byte robustness record needs per-dispatch zeroing.
     input.vm.zero_kernel_region(slot_robustness_va, 64)?;
 
     // 1. Build compute register program via chip's ScheduledCodec.

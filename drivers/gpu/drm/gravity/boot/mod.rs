@@ -537,6 +537,15 @@ impl FirmwareSession {
             .any(|p| p.data.crashed.load(Ordering::Acquire))
     }
 
+    /// Mark firmware faulted/unresponsive (e.g. after a GPU job timeout) so no
+    /// further work is submitted and hung memory/ASIDs remain quarantined.
+    pub(crate) fn mark_crashed(&self) {
+        for p in self.peers.iter() {
+            p.data.crashed.store(true, Ordering::Release);
+        }
+        self.notify_hub.signal();
+    }
+
     /// Clone the shared IRQ wakeup hub for registering async completion work.
     #[inline]
     pub(crate) fn notify_hub(&self) -> Arc<AscNotifyHub> {
@@ -602,8 +611,7 @@ impl FirmwareSession {
             pt.map_fw_range(dev, mem, va + off as u64, pa, chunk, pte_flags, false)?;
             off += chunk;
         }
-        pt.mirror_secondary_l0(mem)?;
-        tlbi_vmalle1os();
+        dsb_sy();
         Ok(())
     }
 
@@ -635,6 +643,42 @@ impl FirmwareSession {
         };
         if let Ok(pas) = pt.unmap_fw_range(mem, va, len) {
             tlbi_vmalle1os();
+            for pa in pas {
+                mem.free_dma(pa);
+            }
+        }
+    }
+
+    /// Unmap firmware high-VA pages without issuing a TLBI yet.
+    pub(crate) fn unmap_fw_deferred(&mut self, va: u64, len: usize, out_pas: &mut KVec<u64>) {
+        if va == 0 || len == 0 {
+            return;
+        }
+        let (Some(mem), Some(pt)) = (self.mem.as_mut(), self.pt.as_ref()) else {
+            return;
+        };
+        if let Ok(pas) = pt.unmap_fw_range(mem, va, len) {
+            for pa in pas {
+                let _ = out_pas.push(pa, GFP_KERNEL);
+            }
+        }
+    }
+
+    /// Unmap a `ctx0` low-VA alias without issuing a TLBI yet.
+    pub(crate) fn unmap_ctx0_alias_deferred(&mut self, low_va: u64, len: usize) {
+        if low_va == 0 || len == 0 {
+            return;
+        }
+        let (Some(mem), Some(pt)) = (self.mem.as_mut(), self.pt.as_ref()) else {
+            return;
+        };
+        let _ = pt.unmap_ctx_range(mem, 0, low_va, len);
+    }
+
+    /// Issue one firmware-space TLB invalidation and free deferred DMA pages.
+    pub(crate) fn finish_fw_unmap_batch(&mut self, pas: KVec<u64>) {
+        tlbi_vmalle1os();
+        if let Some(mem) = self.mem.as_mut() {
             for pa in pas {
                 mem.free_dma(pa);
             }
@@ -997,7 +1041,6 @@ impl FirmwareSession {
         let mem = self.mem.as_mut().ok_or(ENODEV)?;
         let pt = self.pt.as_ref().ok_or(ENODEV)?;
         let prod = ch.push_entry_with_sgx(mem, pt, sgx_io, entry)?;
-        pt.mirror_secondary_l0(mem)?;
         Ok(prod as u8)
     }
 

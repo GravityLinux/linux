@@ -176,8 +176,8 @@ impl GravityFile {
         // initialization guarantees all padding bytes are zeroed.
         let mut params: uapi::drm_asahi_params_global = unsafe { core::mem::zeroed() };
         params.features = 0;
-        if chip.uat.reserved_user_va.is_some() {
-            params.features |= 1u64 << 28; // DRM_ASAHI_FEATURE_G17G_RESERVED_VA
+        if matches!(chip.submission, crate::hw::SubmissionModel::Scheduled) {
+            params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIER as u64;
         }
         params.gpu_generation = chip.gpu_gen.number();
         params.gpu_variant = chip.gpu_variant.ascii();

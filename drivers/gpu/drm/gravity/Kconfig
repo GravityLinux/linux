@@ -4,7 +4,7 @@ config DRM_GRAVITY
 	tristate "Gravity (Apple AGX GPU DRM driver)"
 	depends on DRM=y
 	depends on RUST
-	depends on ARM64 || COMPILE_TEST
+	depends on (ARM64 && ARM64_16K_PAGES) || COMPILE_TEST
 	depends on OF
 	depends on MMU
 	depends on !GENERIC_ATOMIC64 # for IOMMU_IO_PGTABLE_APPLE_UAT

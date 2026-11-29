@@ -90,6 +90,20 @@ pub(crate) const fn user_leaf_iommu_prot(read: bool, write: bool) -> Option<u32>
     Some(flags)
 }
 
+/// Construct coherent privileged (firmware/GPU-engine only, inaccessible to user
+/// shaders) `IOMMU_*` protection flags for per-VM kernel-managed structures.
+#[inline]
+pub(crate) const fn priv_leaf_iommu_prot(read: bool, write: bool) -> Option<u32> {
+    if !read && !write {
+        return None;
+    }
+    let mut flags = kernel::bindings::IOMMU_PRIV | prot::READ | prot::CACHE;
+    if write {
+        flags |= prot::WRITE;
+    }
+    Some(flags)
+}
+
 /// Encode a 64-bit branch (L0/L1 table) PTE pointing at `child_phys`.
 #[inline]
 pub(crate) const fn encode_branch_pte(child_phys: u64) -> u64 {
@@ -475,7 +489,7 @@ impl FirmwarePageTables {
         pt.snapshot_table_once(mem, shared_l2, 1)?;
         mem.zero_phys(shared_l2, uat::PAGE_SIZE)?;
         mem.clean_phys(shared_l2, uat::PAGE_SIZE)?;
-        mem.write_phys_u64(fw_root + 2 * 8, encode_branch_pte(shared_l2))?;
+        mem.write_pte_u64(fw_root + 2 * 8, encode_branch_pte(shared_l2))?;
         mem.clean_phys(fw_root, uat::PAGE_SIZE)?;
         Ok(pt)
     }
@@ -589,7 +603,7 @@ impl FirmwarePageTables {
     /// cold boot while preserving bootloader-mapped firmware entries `L0[0..3]`.
     pub(crate) fn clear_upper_fw_l0(&self, mem: &mut FirmwareMemory) -> Result {
         for idx in 3..UAT_L0_ENTRIES {
-            mem.write_phys_u64(self.fw_root + (idx as u64) * 8, 0)?;
+            mem.write_pte_u64(self.fw_root + (idx as u64) * 8, 0)?;
         }
         mem.clean_phys(self.fw_root, uat::PAGE_SIZE)
     }
@@ -607,7 +621,7 @@ impl FirmwarePageTables {
         for idx in 2..UAT_L0_ENTRIES {
             let entry = mem.read_phys_u64(self.fw_root + (idx as u64) * 8)?;
             if entry != 0 {
-                mem.write_phys_u64(sec_root + (idx as u64) * 8, entry)?;
+                mem.write_pte_u64(sec_root + (idx as u64) * 8, entry)?;
             }
         }
         mem.clean_phys(self.fw_root, uat::PAGE_SIZE)?;
@@ -615,6 +629,7 @@ impl FirmwarePageTables {
     }
 
     fn walk_or_alloc_l2(
+        &self,
         dev: &Device<Bound>,
         mem: &mut FirmwareMemory,
         root: u64,
@@ -626,7 +641,16 @@ impl FirmwarePageTables {
             e0 & uat::PTE_ADDR_MASK
         } else {
             let new_l1 = mem.alloc_dma(dev, uat::PAGE_SIZE)?;
-            mem.write_phys_u64(l0_slot, encode_branch_pte(new_l1))?;
+            let pte = encode_branch_pte(new_l1);
+            mem.write_pte_u64(l0_slot, pte)?;
+            // On dual-ASC chips, mirror newly populated upper firmware L0 slots
+            // into the secondary ASC L0 immediately (at most once per 64 GiB slot)
+            // instead of re-mirroring on every ring push.
+            if root == self.fw_root && self.secondary_l0_mirror && idx.l0 >= 2 {
+                if let Some(sec_root) = self.fw_root.checked_add(layout::SECONDARY_L0_OFFSET) {
+                    mem.write_pte_u64(sec_root + (idx.l0 as u64) * 8, pte)?;
+                }
+            }
             new_l1
         };
 
@@ -636,7 +660,7 @@ impl FirmwarePageTables {
             e1 & uat::PTE_ADDR_MASK
         } else {
             let new_l2 = mem.alloc_dma(dev, uat::PAGE_SIZE)?;
-            mem.write_phys_u64(l1_slot, encode_branch_pte(new_l2))?;
+            mem.write_pte_u64(l1_slot, encode_branch_pte(new_l2))?;
             new_l2
         };
         Ok(l2)
@@ -680,12 +704,12 @@ impl FirmwarePageTables {
         }
         while len > 0 {
             let idx = UatIndices::from_fw_va_ias(va, self.fw_ias).ok_or(EINVAL)?;
-            let l2 = Self::walk_or_alloc_l2(dev, mem, self.fw_root, idx)?;
+            let l2 = self.walk_or_alloc_l2(dev, mem, self.fw_root, idx)?;
             let slot = l2 + (idx.l2 as u64) * 8;
             if !overwrite && (mem.read_phys_u64(slot)? & uat::PTE_VALID) != 0 {
                 return Err(EBUSY);
             }
-            mem.write_phys_u64(slot, encode_leaf_pte(phys, pte_flags))?;
+            mem.write_pte_u64(slot, encode_leaf_pte(phys, pte_flags))?;
             self.fw_tlb.insert(va, phys);
             va += page as u64;
             phys += page as u64;
@@ -714,8 +738,8 @@ impl FirmwarePageTables {
             let idx = UatIndices::from_fw_va_ias(cur, self.fw_ias).ok_or(EINVAL)?;
             if Self::lookup_pte(mem, self.fw_root, idx)?.is_none() {
                 let pa = mem.alloc_dma(dev, uat::PAGE_SIZE)?;
-                let l2 = Self::walk_or_alloc_l2(dev, mem, self.fw_root, idx)?;
-                mem.write_phys_u64(l2 + (idx.l2 as u64) * 8, encode_leaf_pte(pa, pte_flags))?;
+                let l2 = self.walk_or_alloc_l2(dev, mem, self.fw_root, idx)?;
+                mem.write_pte_u64(l2 + (idx.l2 as u64) * 8, encode_leaf_pte(pa, pte_flags))?;
                 self.fw_tlb.insert(cur, pa);
             }
             cur += page;
@@ -747,12 +771,12 @@ impl FirmwarePageTables {
         }
         while len > 0 {
             let idx = UatIndices::from_va(va).ok_or(EINVAL)?;
-            let l2 = Self::walk_or_alloc_l2(dev, mem, root, idx)?;
+            let l2 = self.walk_or_alloc_l2(dev, mem, root, idx)?;
             let pte_slot = l2 + (idx.l2 as u64) * 8;
             if !overwrite && (mem.read_phys_u64(pte_slot)? & uat::PTE_VALID) != 0 {
                 return Err(EBUSY);
             }
-            mem.write_phys_u64(pte_slot, encode_leaf_pte(phys, pte_flags))?;
+            mem.write_pte_u64(pte_slot, encode_leaf_pte(phys, pte_flags))?;
             va += page as u64;
             phys += page as u64;
             len -= page;
@@ -782,8 +806,8 @@ impl FirmwarePageTables {
             let idx = UatIndices::from_va(cur).ok_or(EINVAL)?;
             if Self::lookup_pte(mem, root, idx)?.is_none() {
                 let pa = mem.alloc_dma(dev, uat::PAGE_SIZE)?;
-                let l2 = Self::walk_or_alloc_l2(dev, mem, root, idx)?;
-                mem.write_phys_u64(l2 + (idx.l2 as u64) * 8, encode_leaf_pte(pa, pte_flags))?;
+                let l2 = self.walk_or_alloc_l2(dev, mem, root, idx)?;
+                mem.write_pte_u64(l2 + (idx.l2 as u64) * 8, encode_leaf_pte(pa, pte_flags))?;
             }
             cur += page;
         }
@@ -931,12 +955,12 @@ impl FirmwarePageTables {
             .ttbs_base()
             .checked_add((slot as u64) * (uat::TTBAT_ENTRY_SIZE as u64))
             .ok_or(EINVAL)?;
-        mem.write_phys_u64(at, 0)?;
-        mem.write_phys_u64(at + 8, 0)?;
+        mem.write_pte_u64(at, 0)?;
+        mem.write_pte_u64(at + 8, 0)?;
         tlbi_vmalle1os();
         let tag = ((slot as u64) << uat::TTBAT_ASID_SHIFT) | uat::TTBAT_VALID;
-        mem.write_phys_u64(at, (self.ctx_low_roots[slot] & uat::PTE_ADDR_MASK) | tag)?;
-        mem.write_phys_u64(
+        mem.write_pte_u64(at, (self.ctx_low_roots[slot] & uat::PTE_ADDR_MASK) | tag)?;
+        mem.write_pte_u64(
             at + 8,
             (self.ctx_high_roots[slot] & uat::PTE_ADDR_MASK) | tag,
         )?;
@@ -958,12 +982,12 @@ impl FirmwarePageTables {
             .ttbs_base()
             .checked_add((slot as u64) * (uat::TTBAT_ENTRY_SIZE as u64))
             .ok_or(EINVAL)?;
-        mem.write_phys_u64(at, 0)?;
-        mem.write_phys_u64(at + 8, 0)?;
+        mem.write_pte_u64(at, 0)?;
+        mem.write_pte_u64(at + 8, 0)?;
         tlbi_vmalle1os();
         let tag = ((slot as u64) << uat::TTBAT_ASID_SHIFT) | uat::TTBAT_VALID;
-        mem.write_phys_u64(at, (self.ctx_low_roots[slot] & uat::PTE_ADDR_MASK) | tag)?;
-        mem.write_phys_u64(at + 8, (self.fw_root & uat::PTE_ADDR_MASK) | tag)?;
+        mem.write_pte_u64(at, (self.ctx_low_roots[slot] & uat::PTE_ADDR_MASK) | tag)?;
+        mem.write_pte_u64(at + 8, (self.fw_root & uat::PTE_ADDR_MASK) | tag)?;
         tlbi_vmalle1os();
         Ok(())
     }
@@ -999,7 +1023,7 @@ impl FirmwarePageTables {
                     let e2 = mem.read_phys_u64(l2_slot)?;
                     if (e2 & uat::PTE_VALID) != 0 {
                         let pa = e2 & uat::PTE_ADDR_MASK;
-                        mem.write_phys_u64(l2_slot, 0)?;
+                        mem.write_pte_u64(l2_slot, 0)?;
                         let _ = unmapped_pas.push(pa, GFP_KERNEL);
                     }
                 }
@@ -1037,7 +1061,7 @@ impl FirmwarePageTables {
                     let l2_slot = (e1 & uat::PTE_ADDR_MASK) + (idx.l2 as u64) * 8;
                     let e2 = mem.read_phys_u64(l2_slot)?;
                     if (e2 & uat::PTE_VALID) != 0 {
-                        mem.write_phys_u64(l2_slot, 0)?;
+                        mem.write_pte_u64(l2_slot, 0)?;
                     }
                 }
             }
@@ -1078,16 +1102,14 @@ impl FirmwarePageTables {
         // Clear valid bits & flush TLB before programming new roots.
         let prev0 = mem.read_phys_u64(at)?;
         let prev1 = mem.read_phys_u64(at + 8)?;
-        mem.write_phys_u64(at, prev0 & !uat::TTBAT_VALID)?;
-        mem.write_phys_u64(at + 8, prev1 & !uat::TTBAT_VALID)?;
+        mem.write_pte_u64(at, prev0 & !uat::TTBAT_VALID)?;
+        mem.write_pte_u64(at + 8, prev1 & !uat::TTBAT_VALID)?;
         tlbi_aside1os(asid);
-        tlbi_vmalle1os();
 
         let tag = ((asid as u64) << uat::TTBAT_ASID_SHIFT) | uat::TTBAT_VALID;
-        mem.write_phys_u64(at, (user_ttbr0_pa & uat::PTE_ADDR_MASK) | tag)?;
-        mem.write_phys_u64(at + 8, (upper_pa & uat::PTE_ADDR_MASK) | tag)?;
+        mem.write_pte_u64(at, (user_ttbr0_pa & uat::PTE_ADDR_MASK) | tag)?;
+        mem.write_pte_u64(at + 8, (upper_pa & uat::PTE_ADDR_MASK) | tag)?;
         tlbi_aside1os(asid);
-        tlbi_vmalle1os();
         Ok(())
     }
 
@@ -1100,10 +1122,9 @@ impl FirmwarePageTables {
             .ttbs_base()
             .checked_add((asid as u64) * (uat::TTBAT_ENTRY_SIZE as u64))
             .ok_or(EINVAL)?;
-        mem.write_phys_u64(at, 0)?;
-        mem.write_phys_u64(at + 8, 0)?;
+        mem.write_pte_u64(at, 0)?;
+        mem.write_pte_u64(at + 8, 0)?;
         tlbi_aside1os(asid);
-        tlbi_vmalle1os();
         Ok(())
     }
 
