@@ -78,8 +78,6 @@ use crate::{
             QueuePriority,
             RtkitEndpoint, //
         },
-        put_u32,
-        put_u64,
         queue::{
             QueueParameters,
             QueuePointersG17G,
@@ -299,8 +297,8 @@ pub(super) fn boot_g17p(
 
     for slot in 3..uat::MAX_CONTEXTS {
         let at = mem.ttbs_base() + (slot as u64) * (uat::TTBAT_ENTRY_SIZE as u64);
-        mem.write_phys_u64(at, 0)?;
-        mem.write_phys_u64(at + 8, 0)?;
+        *mem.phys_struct_mut::<crate::fw::initdata::TtbatEntry>(at)? =
+            crate::fw::initdata::TtbatEntry::default();
     }
     mem.clean_phys(mem.ttbs_base(), uat::MAX_CONTEXTS * uat::TTBAT_ENTRY_SIZE)?;
 
@@ -628,10 +626,9 @@ fn g17g_main_config(role: FirmwareRole, channels: &[ChannelDesc; 17]) -> MainCon
 }
 
 fn g17g_channel_control() -> [u8; 0x40] {
+    let ctrl = crate::fw::initdata::ChannelControl::default_g17();
     let mut out = [0u8; 0x40];
-    put_u64(&mut out, 0x00, 0x0000_0100_0000_ffff);
-    put_u64(&mut out, 0x20, 0x0002_0000_0000_0000);
-    put_u64(&mut out, 0x30, 0x0000_0000_ff00_0000);
+    out.copy_from_slice(crate::fw::WireStruct::wire_as_bytes(&ctrl));
     out
 }
 
@@ -643,24 +640,11 @@ fn g17g_resource_descriptor(
     flags: u64,
     relative: u32,
 ) -> [u8; 0xa0] {
-    let mut tail = [0u8; 0xa0];
-    let words: &[u32] = &[
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1_8000, 0x30, 0x5cd, 0x3, 0, 0, 0, 0, 0, 0x2f,
-        0x8_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0x5cd0, 0x1ef0, relative,
-    ];
-    for (chunk, &w) in tail.chunks_exact_mut(4).zip(words.iter()) {
-        chunk.copy_from_slice(&w.to_le_bytes());
-    }
-    for (off, addr) in [
-        (0x20usize, index),
-        (0x28, scratch),
-        (0x44, ids),
-        (0x4c, status),
-        (0x64, flags),
-    ] {
-        put_u64(&mut tail, off, addr);
-    }
-    tail
+    let desc =
+        crate::fw::initdata::G17gResourceDescriptor::new(index, scratch, ids, status, flags, relative);
+    let mut out = [0u8; 0xa0];
+    out.copy_from_slice(crate::fw::WireStruct::wire_as_bytes(&desc));
+    out
 }
 
 fn g17g_write_operand_support(
@@ -672,29 +656,20 @@ fn g17g_write_operand_support(
     cursor: u32,
     kind: u32,
 ) -> Result {
-    if directory >= (1u64 << 43) || table >= (1u64 << 43) || resource_mib >= (1u32 << 24) {
-        return Err(EINVAL);
-    }
-    out.fill(0);
-    for (off, w) in [
-        (0x00usize, 1u32),
-        (0x10, kind),
-        (0x14, directory as u32),
-        (0x48, cursor),
-        (0x60, 2),
-    ] {
-        put_u32(out, off, w);
-    }
-    let size = u64::from(resource_mib) << 40;
-    for (off, w) in [
-        (0x18usize, 0x0008_0000_0000_0000 | (directory >> 32)),
-        (0x20, size),
-        (0x28, size),
-        (0x30, table),
-        (0x4c, state),
-    ] {
-        put_u64(out, off, w);
-    }
+    let rec = crate::fw::render::OperandSupport::for_g17g(
+        1,
+        0,
+        kind,
+        2,
+        0,
+        directory,
+        table,
+        state,
+        resource_mib,
+        cursor,
+    )
+    .map_err(|_| EINVAL)?;
+    out.copy_from_slice(rec.as_bytes());
     Ok(())
 }
 
@@ -810,11 +785,20 @@ fn populate_g17g_graph(
         let mc = g17g_main_config(role, channels);
         pt.write_fw_bytes(mem, G17G_MAIN[idx], mc.as_bytes())?;
         pt.write_fw_u32(mem, channels[ChannelIndex::Control as usize].states[2], 1)?;
-        for off in [4u64, 0x10, 0x14] {
-            pt.write_fw_u32(mem, G17G_STATUS_A[idx] + off, 1)?;
-        }
+        let st_a = crate::fw::initdata::G17gStatusAHeader {
+            state: 0u32.into(),
+            enable: 1u32.into(),
+            pad_08: [0; 8],
+            flag_10: 1u32.into(),
+            flag_14: 1u32.into(),
+        };
+        pt.write_fw_bytes(mem, G17G_STATUS_A[idx], crate::fw::WireStruct::wire_as_bytes(&st_a))?;
     }
-    pt.write_fw_u32(mem, G17G_STATUS_B + 4, 1)?;
+    let st_b = crate::fw::initdata::StatusControlHeader {
+        state: 0u32.into(),
+        enable: 1u32.into(),
+    };
+    pt.write_fw_bytes(mem, G17G_STATUS_B, crate::fw::WireStruct::wire_as_bytes(&st_b))?;
     Ok(())
 }
 
@@ -900,21 +884,26 @@ fn post_control_g17g(
     }
 
     for i in 0u64..36 {
-        pt.write_fw_u64(mem, G17G_ADDRESS_TABLE + i * 0x100, G17G_SCHEDULER_SLOTS + i * 4)?;
+        let entry = crate::fw::initdata::G17gAddressTableEntry {
+            scheduler_slot: crate::fw::FwPtr::from_va(G17G_SCHEDULER_SLOTS + i * 4),
+            pad_08: [0; 0xf8],
+        };
+        pt.write_fw_bytes(
+            mem,
+            G17G_ADDRESS_TABLE + i * 0x100,
+            crate::fw::WireStruct::wire_as_bytes(&entry),
+        )?;
     }
 
     for i in 0u64..80 {
-        let mut rec = [0u8; 0x80];
-        for (off, word) in [
-            (0x00usize, 0x10_0008_0000u64 + i * 0x40),
-            (0x08, G17G_BASE + 0x162_0000 + i * 0x40),
-            (0x28, 0x22_0000 + (i % 36) * 0x40),
-            (0x40, G17G_BASE + 0x161_8000 + 0x40),
-            (0x48, u64::from(i == 1) << 32),
-        ] {
-            put_u64(&mut rec, off, word);
-        }
-        pt.write_fw_bytes(mem, G17G_TARGET_RECORDS + i * 0x80, &rec)?;
+        let mut rec = crate::fw::render::SceneRecord::new(
+            0x10_0008_0000u64 + i * 0x40,
+            G17G_BASE + 0x162_0000 + i * 0x40,
+            0x22_0000 + (i % 36) * 0x40,
+            G17G_BASE + 0x161_8000 + 0x40,
+        );
+        rec.active = u32::from(i == 1).into();
+        pt.write_fw_bytes(mem, G17G_TARGET_RECORDS + i * 0x80, rec.as_bytes())?;
     }
 
     for (i, start) in [0x11u32, 0x22, 0x33].into_iter().enumerate() {
@@ -1024,9 +1013,12 @@ pub(super) fn boot_g17g(
     {
         let handoff = mem.handoff_base();
         mem.zero_phys(handoff, uat::PAGE_SIZE)?;
-        mem.write_phys_u64(handoff, HANDOFF_COLD_MAGIC)?;
-        mem.write_phys_u32(handoff + 0x18, 0xffff)?;
-        mem.write_phys_bytes(handoff + 0x638, &[1])?;
+        {
+            let hdr = mem.phys_struct_mut::<crate::fw::initdata::G17ColdHandoffHeader>(handoff)?;
+            hdr.host_magic = HANDOFF_COLD_MAGIC.into();
+            hdr.context_value = 0xffffu32.into();
+            hdr.flag = 1;
+        }
         mem.clean_phys(handoff, uat::PAGE_SIZE)?;
         mem.zero_phys(mem.ttbs_base(), uat::MAX_CONTEXTS * uat::TTBAT_ENTRY_SIZE)?;
         mem.clean_phys(mem.ttbs_base(), uat::MAX_CONTEXTS * uat::TTBAT_ENTRY_SIZE)?;
@@ -1430,7 +1422,9 @@ fn populate_g17p_graph(
         bundle[main_off..main_off + MainConfigG17P::SIZE].copy_from_slice(mc.as_bytes());
 
         let sa_rel = sa_off - il::PRIVATE_CLUSTER_OFFSET;
-        put_u32(&mut private, sa_rel + 4, 1);
+        <crate::fw::initdata::StatusControlHeader as crate::fw::WireStruct>::wire_from_bytes_mut(&mut private[sa_rel..])
+            .map_err(|_| EINVAL)?
+            .enable = 1u32.into();
 
         if role == FirmwareRole::Primary {
             let sb_rel = (st_off + il::STATUS_B_OFFSET) - il::PRIVATE_CLUSTER_OFFSET;
@@ -1479,7 +1473,11 @@ fn populate_g17p_graph(
     }
 
     let sec_ctrl_state = all_channels[1][ChannelIndex::Control as usize].states[0] + 0xc0;
-    put_u64(&mut bundle, 0x8ed8, sec_ctrl_state);
+    <crate::fw::hwdata::BundleG17PExt as crate::fw::WireStruct>::wire_from_bytes_mut(
+        &mut bundle[0x8ed8..],
+    )
+    .map_err(|_| EINVAL)?
+    .sec_ctrl_state = crate::fw::FwPtr::from_va(sec_ctrl_state);
 
     pt.write_fw_bytes(mem, base + il::PRIVATE_CLUSTER_OFFSET as u64, &private)?;
     pt.write_fw_bytes(mem, hwdata_va, &bundle)?;
@@ -1512,115 +1510,101 @@ fn populate_g17p_graph(
         pt.ensure_fw_mapped(dev, mem, va, pages * uat::PAGE_SIZE, flags)?;
     }
 
-    let ctx_defs: [(u64, u64, &[(usize, u64)]); 2] = [
-        (
-            0xffff_fc20_001d_8000,
-            0x70_0043_8000,
-            &[
-                (0x200, 0x1000_0000_0000_0004),
-                (0x220, 0xffff_0c00_0000_0001),
-                (0x350, 0x0002_3803_8000_0003),
-                (0x378, 0x003f_ffff_ffff_ffff),
-            ],
-        ),
-        (
-            0xffff_fc20_0020_0000,
-            0x70_0046_0000,
-            &[
-                (0x200, 0x1000_0400_0000_0004),
-                (0x220, 0xffff_1800_0000_0003),
-                (0x228, 1),
-                (0x230, 0x100_0000_0000),
-                (0x350, 0x0002_b003_8000_4c05),
-                (0x358, 0x0000_8003_8000_4c3e),
-                (0x360, 0x0000_b803_8000_4c77),
-                (0x368, 0x0000_5003_8000_4cb0),
-                (0x378, 0x003f_ffff_ffff_ffff),
-            ],
-        ),
-    ];
-    for (high, low, words) in ctx_defs {
-        pt.ensure_ctx_mapped(dev, mem, 1, low, 8 * uat::PAGE_SIZE, uat::PTE_GPU_SHARED_RW)?;
-        let mut blk = KVVec::new();
-        blk.extend_with(0x380, 0, GFP_KERNEL)?;
-        for &(off, val) in words {
-            put_u64(&mut blk, off, val);
+    {
+        use crate::fw::{initdata::G17pBootCtxBlock, WireStruct};
+        let mut blk0 = KVVec::new();
+        blk0.extend_with(G17pBootCtxBlock::WIRE_SIZE, 0u8, GFP_KERNEL)?;
+        {
+            let b = G17pBootCtxBlock::wire_init_in_slice(&mut blk0).map_err(|_| EINVAL)?;
+            b.config_200 = 0x1000_0000_0000_0004u64.into();
+            b.mask_220 = 0xffff_0c00_0000_0001u64.into();
+            b.slots_350[0] = 0x0002_3803_8000_0003u64.into();
+            b.active_mask_378 = 0x003f_ffff_ffff_ffffu64.into();
         }
-        pt.write_fw_bytes(mem, high, &blk)?;
+        pt.ensure_ctx_mapped(dev, mem, 1, 0x70_0043_8000, 8 * uat::PAGE_SIZE, uat::PTE_GPU_SHARED_RW)?;
+        pt.write_fw_bytes(mem, 0xffff_fc20_001d_8000, &blk0)?;
+
+        let mut blk1 = KVVec::new();
+        blk1.extend_with(G17pBootCtxBlock::WIRE_SIZE, 0u8, GFP_KERNEL)?;
+        {
+            let b = G17pBootCtxBlock::wire_init_in_slice(&mut blk1).map_err(|_| EINVAL)?;
+            b.config_200 = 0x1000_0400_0000_0004u64.into();
+            b.mask_220 = 0xffff_1800_0000_0003u64.into();
+            b.flag_228 = 1u64.into();
+            b.aperture_230 = 0x100_0000_0000u64.into();
+            b.slots_350 = [
+                0x0002_b003_8000_4c05u64.into(),
+                0x0000_8003_8000_4c3eu64.into(),
+                0x0000_b803_8000_4c77u64.into(),
+                0x0000_5003_8000_4cb0u64.into(),
+            ];
+            b.active_mask_378 = 0x003f_ffff_ffff_ffffu64.into();
+        }
+        pt.ensure_ctx_mapped(dev, mem, 1, 0x70_0046_0000, 8 * uat::PAGE_SIZE, uat::PTE_GPU_SHARED_RW)?;
+        pt.write_fw_bytes(mem, 0xffff_fc20_0020_0000, &blk1)?;
     }
 
-    let mut ch_ctrl = [0u8; 0x40];
-    put_u64(&mut ch_ctrl, 0x00, 0x0000_0100_0000_ffff);
-    put_u64(&mut ch_ctrl, 0x20, 0x0002_0000_0000_0000);
-    put_u64(&mut ch_ctrl, 0x30, 0x0000_0000_ff00_0000);
-    pt.write_fw_bytes(mem, 0xffff_fc20_c07b_8000, &ch_ctrl)?;
+    let ch_ctrl = crate::fw::initdata::ChannelControl::default_g17();
+    pt.write_fw_bytes(
+        mem,
+        0xffff_fc20_c07b_8000,
+        crate::fw::WireStruct::wire_as_bytes(&ch_ctrl),
+    )?;
 
     for &(low_va, pages, high_va, flags) in G17P_CTX0_ALIASES {
         pt.alias_fw_to_ctx(dev, mem, 0, low_va, high_va, pages * uat::PAGE_SIZE, flags)?;
     }
 
-    let mut sup = [0u8; 0x70];
-    put_u32(&mut sup, 0x00, 1);
-    put_u32(&mut sup, 0x10, 2);
-    put_u64(&mut sup, 0x18, 0x0004_0000_0000_0070);
-    put_u64(&mut sup, 0x20, 0x1900_0000_0000);
-    put_u64(&mut sup, 0x28, 0x1900_0000_0000);
-    put_u64(&mut sup, 0x30, 0x70_0020_8000);
-    put_u32(&mut sup, 0x40, 4);
-    put_u32(&mut sup, 0x48, 0xe0);
-    put_u64(&mut sup, 0x4c, 0xffff_fc20_0160_0000);
-    put_u32(&mut sup, 0x60, 3);
-    pt.write_fw_bytes(mem, 0xffff_fc20_c082_8000, &sup)?;
+    let sup = crate::fw::render::OperandSupportG17PRender::new(
+        1,
+        0,
+        0x70_0000_0000,
+        0x70_0020_8000,
+        0xffff_fc20_0160_0000,
+        0x1900,
+        28,
+    );
+    pt.write_fw_bytes(mem, 0xffff_fc20_c082_8000, sup.as_bytes())?;
     pt.write_fw_u32(mem, 0xffff_fc20_0160_0000, 2)?;
 
-    let mut res_rec = [0u8; 8];
-    put_u32(&mut res_rec, 0, 0x1_9000);
-    put_u32(&mut res_rec, 4, 0x20);
-    let mut disp_rec = [0u8; 0x20];
-    put_u32(&mut disp_rec, 0, 0xe004_0000);
-    put_u32(&mut disp_rec, 4, 0x0800_0000);
-    put_u32(&mut disp_rec, 12, 0x3800);
-    put_u32(&mut disp_rec, 16, 0x1c00);
-    let mut comp_disp = [0u8; 0x20];
-    put_u32(&mut comp_disp, 0, 0xe000_0000);
-    put_u32(&mut comp_disp, 4, 0x0800_0000);
-    put_u32(&mut comp_disp, 12, 0x2a00);
-    put_u32(&mut comp_disp, 16, 0x1500);
-    pt.write_ctx_bytes(mem, 0, 0x70_0183_8000, &res_rec)?;
-    pt.write_ctx_bytes(mem, 0, 0x70_0184_0000, &disp_rec)?;
-    pt.write_ctx_bytes(mem, 0, 0x70_0184_0020, &comp_disp)?;
-    pt.write_fw_bytes(mem, 0xffff_fc20_015e_8000, &disp_rec)?;
-    pt.write_fw_bytes(mem, 0xffff_fc20_015e_8020, &comp_disp)?;
+    let pb_rec = crate::fw::render::ParameterDescriptor::new_with_upper(0x10_0019_0000, 0x20, false)
+        .map_err(|_| EINVAL)?;
+    let disp_rec =
+        crate::fw::render::OperandBankEntry::new(1u64 << 59, 0x70_0200_0000, 28 * 256);
+    let comp_disp =
+        crate::fw::render::OperandBankEntry::new(1u64 << 59, 0x70_0000_0000, 21 * 256);
+    pt.write_ctx_bytes(mem, 0, 0x70_0183_8000, &pb_rec.as_bytes()[..8])?;
+    pt.write_ctx_bytes(mem, 0, 0x70_0184_0000, disp_rec.as_bytes())?;
+    pt.write_ctx_bytes(mem, 0, 0x70_0184_0020, comp_disp.as_bytes())?;
+    pt.write_fw_bytes(mem, 0xffff_fc20_015e_8000, disp_rec.as_bytes())?;
+    pt.write_fw_bytes(mem, 0xffff_fc20_015e_8020, comp_disp.as_bytes())?;
 
     for (idx, addr) in [0xffff_fc20_c07d_0000u64, 0xffff_fc20_c07f_8000u64]
         .into_iter()
         .enumerate()
     {
-        let mut cj = [0u8; 0x80];
-        for (j, (hdr, sec, desc, q)) in [
-            (
-                0x0001_0000_0000_0013u64,
-                0x20u64,
-                0xffff_fc20_c001_8000u64,
-                0xffff_fc20_c000_0000u64,
+        use crate::fw::{initdata::ControlJobEntry, WireStruct};
+        let entries = [
+            ControlJobEntry::new(
+                0x0001_0000_0000_0013,
+                if idx == 1 { 0 } else { 0x20 },
+                0xffff_fc20_c001_8000,
+                0xffff_fc20_c000_0000,
             ),
-            (
+            ControlJobEntry::new(
                 0x0101_0000_0000_0223,
-                0x82,
+                if idx == 1 { 0 } else { 0x82 },
                 0xffff_fc20_c00b_0000,
                 0xffff_fc20_c000_00c0,
             ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let b = j * 0x40;
-            put_u64(&mut cj, b, hdr);
-            put_u64(&mut cj, b + 8, if idx == 1 { 0 } else { sec });
-            put_u64(&mut cj, b + 0x30, desc);
-            put_u64(&mut cj, b + 0x38, q);
+        ];
+        for (j, e) in entries.iter().enumerate() {
+            pt.write_fw_bytes(
+                mem,
+                addr + (j * ControlJobEntry::WIRE_SIZE) as u64,
+                e.wire_as_bytes(),
+            )?;
         }
-        pt.write_fw_bytes(mem, addr, &cj)?;
     }
 
     for (slot, role) in [FirmwareRole::Primary, FirmwareRole::Secondary]

@@ -10,7 +10,6 @@ use kernel::prelude::*;
 use crate::{
     fw::{
         proto::layout,
-        put_u32,
         render::RenderGeometry, //
     },
     hw::{
@@ -109,15 +108,17 @@ impl RenderScratchCache {
                     vm.alloc_and_map_render_region(c.ta_status_va, page, None)?;
                     vm.alloc_and_map_render_region(c.fr_status_va, page, None)?;
                 }
-                if c.aux_fb_init.is_empty() {
-                    vm.alloc_and_map_render_region(c.aux_fb_va, c.aux_fb_size, None)?;
-                } else {
+                if let Some((off, desc_lo, desc_hi)) = c.aux_fb_seed {
+                    use crate::fw::{initdata::AuxFbHeader, WireStruct};
                     let mut aux_init = KVVec::new();
                     aux_init.extend_with(c.aux_fb_size, 0, GFP_KERNEL)?;
-                    for &(off, val) in c.aux_fb_init {
-                        put_u32(&mut aux_init, off, val);
-                    }
+                    let hdr = AuxFbHeader::wire_from_bytes_mut(&mut aux_init[off..])
+                        .map_err(|_| EINVAL)?;
+                    hdr.descriptor_lo = desc_lo.into();
+                    hdr.descriptor_hi = desc_hi.into();
                     vm.alloc_and_map_render_region(c.aux_fb_va, c.aux_fb_size, Some(&aux_init))?;
+                } else {
+                    vm.alloc_and_map_render_region(c.aux_fb_va, c.aux_fb_size, None)?;
                 }
                 Ok(Self {
                     spec,

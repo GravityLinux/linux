@@ -205,12 +205,17 @@ impl TvbPool {
         vm.write_kernel_bytes(page_list_va, &plist_init)?;
 
         // Seed BlockControl (`total`, `wptr`), Counter, and Stats (`reset = 1`).
-        let mut ctrl = [0u8; 12];
-        put_u32(&mut ctrl, 0, init_blocks);
-        put_u32(&mut ctrl, 4, init_blocks);
-        fw.write_fw_bytes(block_control_va, &ctrl)?;
+        {
+            let mut ctrl = fw.fw_mut(crate::fw::FwPtr::<crate::fw::initdata::TvbBlockControlHeader>::from_va(
+                block_control_va,
+            ))?;
+            ctrl.total = init_blocks.into();
+            ctrl.wptr = init_blocks.into();
+            ctrl.reserved = 0u32.into();
+        }
         fw.write_fw_u32(counter_va, 1)?;
-        fw.write_fw_u32(stats_va + 0x20, 1)?; // Stats.reset = 1
+        fw.fw_mut(crate::fw::FwPtr::<crate::fw::initdata::TvbStatsHeader>::from_va(stats_va))?
+            .reset = 1u32.into();
 
         // Encode `BufferInfo` into `manager_va` and 80 `BufferScene` slots (stride `0x80`).
         let mut scene_rec = [0u8; 0x80];
@@ -360,11 +365,9 @@ impl TvbPool {
         fw.write_fw_bytes(page_list_va, &page_list_buf)?;
         fw.write_fw_bytes(block_list_va, &block_list_buf)?;
 
-        let mut ctrl_buf = [0u8; 0x68];
-        put_u32(&mut ctrl_buf, 0x00, init_blocks);
-        put_u32(&mut ctrl_buf, 0x04, init_blocks);
-        put_u32(&mut ctrl_buf, 0x60, 1);
-        fw.write_fw_bytes(block_control_va, &ctrl_buf)?;
+        *fw.fw_mut(crate::fw::FwPtr::<crate::fw::render::TvbBlockControl>::from_va(
+            block_control_va,
+        ))? = crate::fw::render::TvbBlockControl::new(init_blocks);
         fw.write_fw_u32(counter_va, 1)?;
 
         let mut scenes_buf = KVVec::new();
@@ -436,9 +439,13 @@ impl TvbPool {
         )
         .map_err(|_| EINVAL)?;
         if c.uses_upper_root {
-            put_u64(&mut mgr_buf, 0x28, uat::G17G_UPPER_ROOT_BIT | c.gpu_page_list_va);
             let gpu_aux_off = (c.gpu_aux_va - TVB_CONTEXT_BASE) | uat::G17G_REL_UPPER_ROOT_BIT;
-            put_u64(&mut mgr_buf, 0x84, gpu_aux_off);
+            ParameterManager::set_upper_root_va(
+                &mut mgr_buf,
+                uat::G17G_UPPER_ROOT_BIT | c.gpu_page_list_va,
+                gpu_aux_off,
+            )
+            .map_err(|_| EINVAL)?;
         }
         fw.write_fw_bytes(manager_va, &mgr_buf)?;
 
@@ -462,11 +469,16 @@ impl TvbPool {
                     fw_allocs.push((va, page), GFP_KERNEL)?;
                 }
 
+                use crate::fw::{render::PoolADirectoryEntry, WireStruct};
                 let mut pa_buf = KVVec::new();
                 pa_buf.extend_with(page, 0, GFP_KERNEL)?;
-                put_u64(&mut pa_buf, 0, pa_slots_va);
+                let e0 = PoolADirectoryEntry::new(pa_slots_va);
+                pa_buf[..PoolADirectoryEntry::WIRE_SIZE].copy_from_slice(e0.wire_as_bytes());
                 for i in 0..c.pool_a_entries {
-                    put_u64(&mut pa_buf, (i + 1) * 0x100, pa_slots_va + 4 + (i as u64) * 4);
+                    let e = PoolADirectoryEntry::new(pa_slots_va + 4 + (i as u64) * 4);
+                    let off = (i + 1) * PoolADirectoryEntry::WIRE_SIZE;
+                    pa_buf[off..off + PoolADirectoryEntry::WIRE_SIZE]
+                        .copy_from_slice(e.wire_as_bytes());
                 }
                 fw.write_fw_bytes(pa_va, &pa_buf)?;
 
@@ -590,10 +602,13 @@ impl TvbPool {
                 )?;
                 dsb_sy();
                 let new_total = old_blocks + granted;
-                let mut ctrl_pair = [0u8; 8];
-                put_u32(&mut ctrl_pair, 0, new_total);
-                put_u32(&mut ctrl_pair, 4, new_total);
-                fw.write_fw_bytes(self.block_control_va, &ctrl_pair)?;
+                {
+                    let mut ctrl = fw.fw_mut(crate::fw::FwPtr::<crate::fw::render::TvbBlockControl>::from_va(
+                        self.block_control_va,
+                    ))?;
+                    ctrl.blocks = new_total.into();
+                    ctrl.blocks_mirror = new_total.into();
+                }
                 dsb_sy();
                 self.blocks = new_total;
             }

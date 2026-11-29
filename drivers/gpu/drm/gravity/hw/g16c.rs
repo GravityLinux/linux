@@ -794,7 +794,7 @@ pub(crate) const SCRATCH_SPEC_G16S: ScratchSpec = ScratchSpec::Compact(CompactSc
     deflake_offsets: [0x820, 0xa0, 0],
     aux_fb_va: TVB_CONTEXT_BASE + 0x4d_0000,
     aux_fb_size: uat::PAGE_SIZE,
-    aux_fb_init: &[],
+    aux_fb_seed: None,
     ta_status_va: TVB_CONTEXT_BASE + 0x07_8000,
     fr_status_va: TVB_CONTEXT_BASE + 0x49_0000,
     maps_status_in_scratch: true,
@@ -809,7 +809,7 @@ pub(crate) const SCRATCH_SPEC_G16: ScratchSpec = ScratchSpec::Compact(CompactScr
     deflake_offsets: [0xda0, 0x120, 0],
     aux_fb_va: TVB_CONTEXT_BASE + 0x4d_0000,
     aux_fb_size: uat::PAGE_SIZE,
-    aux_fb_init: &[],
+    aux_fb_seed: None,
     ta_status_va: TVB_CONTEXT_BASE + 0x07_8000,
     fr_status_va: TVB_CONTEXT_BASE + 0x49_0000,
     maps_status_in_scratch: true,
@@ -1031,22 +1031,17 @@ fn encode_compute_operand_support_g16(
     buf_size: usize,
     dir_size: usize,
 ) -> Result<EncodedOperandSupport, WireError> {
-    let total_4k_pages = num_buffers * ((buf_size / 0x1000) as u32);
-    let mut buf = [0u8; 0x64];
-    buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
-    buf[0x08..0x0c].copy_from_slice(&operand_bank.to_le_bytes());
-    buf[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
-    buf[0x14..0x1c].copy_from_slice(&directory_va.to_le_bytes());
-    buf[0x1c..0x20].copy_from_slice(&((dir_size / 8) as u32).to_le_bytes());
-    buf[0x24..0x28].copy_from_slice(&total_4k_pages.to_le_bytes());
-    buf[0x2c..0x30].copy_from_slice(&total_4k_pages.to_le_bytes());
-    buf[0x30..0x38].copy_from_slice(&table_va.to_le_bytes());
-    buf[0x40..0x44].copy_from_slice(&4u32.to_le_bytes());
-    buf[0x48..0x4c].copy_from_slice(&(num_buffers * 8).to_le_bytes());
-    buf[0x4c..0x54].copy_from_slice(&aux_va.to_le_bytes());
-    buf[0x5c..0x60].copy_from_slice(&1u32.to_le_bytes());
-    buf[0x60..0x64].copy_from_slice(&2u32.to_le_bytes());
-    EncodedOperandSupport::from_slice(&buf)
+    let rec = OperandSupport::for_banked_compute(
+        1,
+        operand_bank,
+        directory_va,
+        table_va,
+        aux_va,
+        num_buffers,
+        buf_size,
+        dir_size,
+    );
+    EncodedOperandSupport::from_slice(rec.as_bytes())
 }
 
 fn encode_render_operand_support_g16(
@@ -1375,9 +1370,7 @@ fn encode_fragment_descriptor_g16(
     let tib = encode_tib_config_g16(&p.prog.geom);
     let raw = FragmentDescriptor::encode_common(out, p, progs, tib, true)?;
     let n = progs.primary().len() as u16;
-    raw.header.counts[0..2].copy_from_slice(&(n - 4).to_le_bytes());
-    raw.header.counts[2..4].copy_from_slice(&(n - 3).to_le_bytes());
-    raw.header.counts[4..6].copy_from_slice(&(n - 3).to_le_bytes());
+    raw.header.counts = [n - 4, n - 3, n - 3].map(u16::to_le_bytes);
     raw.header.primary_words = n.to_le_bytes();
     raw.tail.sync_grow = [0];
     raw.tail.fragment_flags = 0u32.to_le_bytes();

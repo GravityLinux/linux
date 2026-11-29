@@ -12,7 +12,6 @@ use kernel::uapi;
 
 use crate::fw::{
     proto::Stage,
-    put_u64,
     WireError, //
 };
 
@@ -183,15 +182,43 @@ pub(crate) struct MicroseqRenderParams<'a> {
     pub(crate) tiling_control: u32,
 }
 
-/// Encode the shared 24-byte (`0x18`) `NotifierList` / `Jobs` intrusive list head
-/// (`+0x08 = self_va`) used by both M1/M2 and Base M4 (`G16G`) queues.
+/// 24-byte (`0x18`) `NotifierList` / `Jobs` intrusive list head shared by M1/M2 and `G16G`.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct NotifierList {
+    pub(crate) pad_00: [u8; 8],
+    pub(crate) head: crate::fw::FwPtr<NotifierList>,
+    pub(crate) pad_10: [u8; 8],
+}
+
+// SAFETY: `NotifierList` is `#[repr(C)]`, `align == 1`, `FwPtr` + byte arrays.
+unsafe impl crate::fw::WireStruct for NotifierList {}
+
+impl NotifierList {
+    pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub(crate) const fn new(self_va: u64) -> Self {
+        Self {
+            pad_00: [0; 8],
+            head: crate::fw::FwPtr::from_va(self_va),
+            pad_10: [0; 8],
+        }
+    }
+}
+
+const _: () = {
+    assert!(NotifierList::SIZE == 0x18);
+    assert!(core::mem::offset_of!(NotifierList, head) == 0x08);
+};
+
+/// Encode the shared 24-byte (`0x18`) [`NotifierList`] head.
 pub(crate) fn encode_notifier_list(self_va: u64, out: &mut [u8]) -> Result<usize, WireError> {
-    if out.len() < 0x18 {
+    let rec = NotifierList::new(self_va);
+    if out.len() < NotifierList::SIZE {
         return Err(WireError::InvalidSize);
     }
-    out[..0x18].fill(0);
-    put_u64(out, 0x08, self_va);
-    Ok(0x18)
+    out[..NotifierList::SIZE].copy_from_slice(crate::fw::WireStruct::wire_as_bytes(&rec));
+    Ok(NotifierList::SIZE)
 }
 
 /// 64-byte (`0x40`) M1/M2 (`G13`/`G14`) Dekker handoff header (`HND0`).

@@ -17,9 +17,11 @@ use crate::{
             handoff,
             ChannelIndex, //
         },
-        put_u32,
-        put_u64,
-        WireError, //
+        FwPtr,
+        Le32,
+        Le64,
+        WireError,
+        WireStruct, //
     },
     hw::{
         regs::uat,
@@ -520,12 +522,40 @@ pub(crate) const PRIMARY_STATUS_POWER_LIMIT_OFFSET: usize = 0xe56c;
 
 /// Populate a `RegionC` staging buffer in-place from a chip's [`BootProfile`]
 /// and optional board-specific DT power limit (mW).
+/// Typed `RegionC` dynamic fields (`power_limit_mw` at `+0x0e0c`).
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct RegionCDynamic {
+    pub(crate) pad_0000: [u8; REGION_C_POWER_LIMIT_OFFSET],
+    pub(crate) power_limit_mw: Le32,
+}
+unsafe impl WireStruct for RegionCDynamic {}
+
+/// Typed `PrimaryStatus` dynamic fields (`fwctl_state`/`fwctl_ring` at `+0xe3f0`, `power_limit_mw` at `+0xe56c`).
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct PrimaryStatusDynamic {
+    pub(crate) pad_0000: [u8; PRIMARY_STATUS_FWCTL_STATE_OFFSET],
+    pub(crate) fwctl_state: FwPtr<u8>,
+    pub(crate) fwctl_ring: FwPtr<u8>,
+    pub(crate) pad_e400: [u8; PRIMARY_STATUS_POWER_LIMIT_OFFSET - PRIMARY_STATUS_FWCTL_RING_OFFSET - 8],
+    pub(crate) power_limit_mw: Le32,
+}
+unsafe impl WireStruct for PrimaryStatusDynamic {}
+
+const _: () = {
+    assert!(core::mem::offset_of!(RegionCDynamic, power_limit_mw) == REGION_C_POWER_LIMIT_OFFSET);
+    assert!(core::mem::offset_of!(PrimaryStatusDynamic, fwctl_state) == PRIMARY_STATUS_FWCTL_STATE_OFFSET);
+    assert!(core::mem::offset_of!(PrimaryStatusDynamic, fwctl_ring) == PRIMARY_STATUS_FWCTL_RING_OFFSET);
+    assert!(core::mem::offset_of!(PrimaryStatusDynamic, power_limit_mw) == PRIMARY_STATUS_POWER_LIMIT_OFFSET);
+};
+
 pub(crate) fn write_region_c(
     out: &mut [u8],
     profile: &BootProfile,
     max_power_mw: Option<u32>,
 ) -> Result<(), WireError> {
-    if out.len() != profile.region_c_size || out.len() < REGION_C_POWER_LIMIT_OFFSET + 4 {
+    if out.len() != profile.region_c_size || out.len() < RegionCDynamic::WIRE_SIZE {
         return Err(WireError::InvalidSize);
     }
     out.fill(0);
@@ -533,10 +563,10 @@ pub(crate) fn write_region_c(
         if off + 4 > out.len() {
             return Err(WireError::Overflow);
         }
-        put_u32(out, off, val);
+        out[off..off + 4].copy_from_slice(&val.to_le_bytes());
     }
     if let Some(limit) = max_power_mw {
-        put_u32(out, REGION_C_POWER_LIMIT_OFFSET, limit);
+        RegionCDynamic::wire_from_bytes_mut(out)?.power_limit_mw = limit.into();
     }
     Ok(())
 }
@@ -550,9 +580,7 @@ pub(crate) fn write_primary_status(
     fwctl_ring_va: u64,
     max_power_mw: Option<u32>,
 ) -> Result<(), WireError> {
-    if out.len() != profile.primary_status_size
-        || out.len() < PRIMARY_STATUS_POWER_LIMIT_OFFSET + 4
-    {
+    if out.len() != profile.primary_status_size || out.len() < PrimaryStatusDynamic::WIRE_SIZE {
         return Err(WireError::InvalidSize);
     }
     out.fill(0);
@@ -560,29 +588,397 @@ pub(crate) fn write_primary_status(
         if off + 4 > out.len() {
             return Err(WireError::Overflow);
         }
-        put_u32(out, off, val);
+        out[off..off + 4].copy_from_slice(&val.to_le_bytes());
     }
-    put_u64(out, PRIMARY_STATUS_FWCTL_STATE_OFFSET, fwctl_state_va);
-    put_u64(out, PRIMARY_STATUS_FWCTL_RING_OFFSET, fwctl_ring_va);
+    let ps = PrimaryStatusDynamic::wire_from_bytes_mut(out)?;
+    ps.fwctl_state = FwPtr::from_va(fwctl_state_va);
+    ps.fwctl_ring = FwPtr::from_va(fwctl_ring_va);
     if let Some(limit) = max_power_mw {
-        put_u32(out, PRIMARY_STATUS_POWER_LIMIT_OFFSET, limit);
+        ps.power_limit_mw = limit.into();
     }
     Ok(())
 }
 
-/// Write the host-to-firmware boot handoff header into a staging slice
-/// representing the `"handoff"` reserved memory region.
+/// 16-byte (`0x10`) compact firmware handoff header (`host_magic`, `context`, `flag`).
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct HandoffHeader {
+    pub(crate) host_magic: Le64,
+    pub(crate) context_value: Le32,
+    pub(crate) flag: u8,
+    pub(crate) pad_0d: [u8; 3],
+}
+
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/byte arrays.
+unsafe impl WireStruct for HandoffHeader {}
+
+/// 1608-byte (`0x648`) Apple9/10 cold-boot handoff header (`handoff_base`).
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct G17ColdHandoffHeader {
+    pub(crate) host_magic: Le64,
+    pub(crate) pad_08: [u8; 0x10],
+    pub(crate) context_value: Le32,
+    pub(crate) pad_1c: [u8; 0x61c],
+    pub(crate) flag: u8,
+    pub(crate) pad_639: [u8; 7],
+    pub(crate) clear_word: Le64,
+}
+
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/byte arrays.
+unsafe impl WireStruct for G17ColdHandoffHeader {}
+
+/// `G16` `status_b + 0x4018` topology header (`topology`, `packed_mask`, `mode`).
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct StatusBTopologyG16 {
+    pub(crate) topology: Le64,
+    pub(crate) packed_mask: Le64,
+    pub(crate) pad_10: [u8; 0x88],
+    pub(crate) mode: Le64,
+}
+unsafe impl WireStruct for StatusBTopologyG16 {}
+
+/// `G16` `status_b + 0x48e0` maintenance pointer pair.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct StatusBMaintPointersG16 {
+    pub(crate) maint_a: FwPtr<u8>,
+    pub(crate) maint_b: FwPtr<u8>,
+}
+unsafe impl WireStruct for StatusBMaintPointersG16 {}
+
+/// `G17G` `status_a` control header (`+0x00..+0x18`).
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+pub(crate) struct G17gStatusAHeader {
+    pub(crate) state: Le32,
+    pub(crate) enable: Le32,
+    pub(crate) pad_08: [u8; 8],
+    pub(crate) flag_10: Le32,
+    pub(crate) flag_14: Le32,
+}
+unsafe impl WireStruct for G17gStatusAHeader {}
+
+/// 256-byte (`0x100`) `G17G` address-table entry pointing at a scheduler slot.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct G17gAddressTableEntry {
+    pub(crate) scheduler_slot: FwPtr<u32>,
+    pub(crate) pad_08: [u8; 0xf8],
+}
+unsafe impl WireStruct for G17gAddressTableEntry {}
+
+/// `G16G` runtime pointer & enable block at `0xffff_fc20_0003_4f88`.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct G16gRuntimePointers {
+    pub(crate) ring_a: FwPtr<u8>,
+    pub(crate) ring_b: FwPtr<u8>,
+    pub(crate) pad_10: [u8; 0x3c],
+    pub(crate) enable: Le32,
+}
+unsafe impl WireStruct for G16gRuntimePointers {}
+
+/// `G16G` opening boot-barrier status pair at `0xffff_fc20_0003_f190`.
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+pub(crate) struct G16gBootBarrierStatus {
+    pub(crate) slot_a: Le32,
+    pub(crate) pad_04: [u8; 4],
+    pub(crate) slot_b: Le32,
+}
+unsafe impl WireStruct for G16gBootBarrierStatus {}
+
+/// `G13`/`G14` `GpuGlobalStatsFrag` current-stamp sentinel fields.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct FragStatsCurStamp {
+    pub(crate) cur_stamp_id: Le32,
+    pub(crate) pad_04: [u8; 0x14],
+    pub(crate) unk_id: Le32,
+}
+unsafe impl WireStruct for FragStatsCurStamp {}
+
+/// 8-byte auxiliary framebuffer descriptor seed written into `aux_fb` on `G16G`/`G17P`/`G17G`.
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+pub(crate) struct AuxFbHeader {
+    pub(crate) descriptor_lo: Le32,
+    pub(crate) descriptor_hi: Le32,
+}
+unsafe impl WireStruct for AuxFbHeader {}
+
+/// 12-byte (`0x0c`) M1/M2 TVB `BlockControl` header (`total`, `wptr`, `reserved`).
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+pub(crate) struct TvbBlockControlHeader {
+    pub(crate) total: Le32,
+    pub(crate) wptr: Le32,
+    pub(crate) reserved: Le32,
+}
+unsafe impl WireStruct for TvbBlockControlHeader {}
+
+/// 36-byte (`0x24`) M1/M2 TVB `Stats` header (`reset` at `+0x20`).
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+pub(crate) struct TvbStatsHeader {
+    pub(crate) pad_00: [u8; 0x20],
+    pub(crate) reset: Le32,
+}
+unsafe impl WireStruct for TvbStatsHeader {}
+
+/// 16-byte (`0x10`) UAT TTBAT context entry (`ttb0`, `ttb1`).
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+pub(crate) struct TtbatEntry {
+    pub(crate) ttb0: Le64,
+    pub(crate) ttb1: Le64,
+}
+unsafe impl WireStruct for TtbatEntry {}
+
+/// 8-byte (`0x08`) firmware status control header (`state`, `enable`).
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+pub(crate) struct StatusControlHeader {
+    pub(crate) state: Le32,
+    pub(crate) enable: Le32,
+}
+unsafe impl WireStruct for StatusControlHeader {}
+
+/// 64-byte (`0x40`) dual-ASC (`G17P`/`G17G`) firmware channel control block.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct ChannelControl {
+    pub(crate) mode: Le64,
+    pub(crate) pad_08: [u8; 0x18],
+    pub(crate) flags: Le64,
+    pub(crate) pad_28: [u8; 0x08],
+    pub(crate) mask: Le64,
+    pub(crate) pad_38: [u8; 0x08],
+}
+unsafe impl WireStruct for ChannelControl {}
+
+impl ChannelControl {
+    pub(crate) const fn default_g17() -> Self {
+        Self {
+            mode: Le64::new(0x0000_0100_0000_ffff),
+            pad_08: [0; 0x18],
+            flags: Le64::new(0x0002_0000_0000_0000),
+            pad_28: [0; 0x08],
+            mask: Le64::new(0x0000_0000_ff00_0000),
+            pad_38: [0; 0x08],
+        }
+    }
+}
+
+/// 160-byte (`0xa0`) M5 (`G17G`) boot resource descriptor block.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct G17gResourceDescriptor {
+    pub(crate) pad_00: [u8; 0x20],
+    pub(crate) index: FwPtr<u8>,
+    pub(crate) scratch: FwPtr<u8>,
+    pub(crate) size_30: Le32,
+    pub(crate) stride_34: Le32,
+    pub(crate) limit_38: Le32,
+    pub(crate) count_3c: Le32,
+    pub(crate) pad_40: [u8; 4],
+    pub(crate) ids: FwPtr<u8>,
+    pub(crate) status: FwPtr<u8>,
+    pub(crate) tag_54: Le32,
+    pub(crate) span_58: Le32,
+    pub(crate) pad_5c: [u8; 8],
+    pub(crate) flags: FwPtr<u8>,
+    pub(crate) pad_6c: [u8; 0x10],
+    pub(crate) cap_7c: Le32,
+    pub(crate) cap_80: Le32,
+    pub(crate) relative: Le32,
+    pub(crate) pad_88: [u8; 0x18],
+}
+unsafe impl WireStruct for G17gResourceDescriptor {}
+
+impl G17gResourceDescriptor {
+    pub(crate) const fn new(
+        index: u64,
+        scratch: u64,
+        ids: u64,
+        status: u64,
+        flags: u64,
+        relative: u32,
+    ) -> Self {
+        Self {
+            pad_00: [0; 0x20],
+            index: FwPtr::from_va(index),
+            scratch: FwPtr::from_va(scratch),
+            size_30: Le32::new(0x1_8000),
+            stride_34: Le32::new(0x30),
+            limit_38: Le32::new(0x5cd),
+            count_3c: Le32::new(0x3),
+            pad_40: [0; 4],
+            ids: FwPtr::from_va(ids),
+            status: FwPtr::from_va(status),
+            tag_54: Le32::new(0x2f),
+            span_58: Le32::new(0x8_0000),
+            pad_5c: [0; 8],
+            flags: FwPtr::from_va(flags),
+            pad_6c: [0; 0x10],
+            cap_7c: Le32::new(0x5cd0),
+            cap_80: Le32::new(0x1ef0),
+            relative: Le32::new(relative),
+            pad_88: [0; 0x18],
+        }
+    }
+}
+
+/// 64-byte (`0x40`) `G17P` boot control-job entry.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct ControlJobEntry {
+    pub(crate) header: Le64,
+    pub(crate) secondary: Le64,
+    pub(crate) pad_10: [u8; 0x20],
+    pub(crate) descriptor: FwPtr<u8>,
+    pub(crate) queue: FwPtr<u8>,
+}
+unsafe impl WireStruct for ControlJobEntry {}
+
+impl ControlJobEntry {
+    pub(crate) const fn new(header: u64, secondary: u64, descriptor: u64, queue: u64) -> Self {
+        Self {
+            header: Le64::new(header),
+            secondary: Le64::new(secondary),
+            pad_10: [0; 0x20],
+            descriptor: FwPtr::from_va(descriptor),
+            queue: FwPtr::from_va(queue),
+        }
+    }
+}
+
+/// 64-byte (`0x40`) `G16` firmware resume-table entry.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct ResumeTableEntry {
+    pub(crate) target: FwPtr<u8>,
+    pub(crate) pad_08: [u8; 0x38],
+}
+unsafe impl WireStruct for ResumeTableEntry {}
+
+impl ResumeTableEntry {
+    pub(crate) const fn new(target: u64) -> Self {
+        Self {
+            target: FwPtr::from_va(target),
+            pad_08: [0; 0x38],
+        }
+    }
+}
+
+/// 896-byte (`0x380`) `G17P` boot context descriptor block.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct G17pBootCtxBlock {
+    pub(crate) pad_000: [u8; 0x200],
+    pub(crate) config_200: Le64,
+    pub(crate) pad_208: [u8; 0x18],
+    pub(crate) mask_220: Le64,
+    pub(crate) flag_228: Le64,
+    pub(crate) aperture_230: Le64,
+    pub(crate) pad_238: [u8; 0x118],
+    pub(crate) slots_350: [Le64; 4],
+    pub(crate) pad_370: [u8; 0x08],
+    pub(crate) active_mask_378: Le64,
+}
+unsafe impl WireStruct for G17pBootCtxBlock {}
+
+/// 16-byte (`0x10`) `G13`/`G14` firmware status header (`fwctl_state`, `fwctl_ring`).
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct FwStatusHeader {
+    pub(crate) fwctl_state: FwPtr<u8>,
+    pub(crate) fwctl_ring: FwPtr<u8>,
+}
+unsafe impl WireStruct for FwStatusHeader {}
+
+/// 64-byte (`0x40`) `G13`/`G14` `DeviceControl` Initialize message.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct DevCtrlInitMsg {
+    pub(crate) opcode: Le32,
+    pub(crate) pad_04: [u8; 0x3c],
+}
+unsafe impl WireStruct for DevCtrlInitMsg {}
+
+/// 36-byte (`0x24`) `G13`/`G14` `DeviceControl` ring state header.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct DevCtrlState {
+    pub(crate) pad_00: [u8; 0x20],
+    pub(crate) write_ptr: Le32,
+}
+unsafe impl WireStruct for DevCtrlState {}
+
+const _: () = {
+    assert!(core::mem::size_of::<HandoffHeader>() == 0x10);
+    assert!(core::mem::offset_of!(HandoffHeader, host_magic) == handoff::HOST_MAGIC_OFFSET);
+    assert!(core::mem::offset_of!(HandoffHeader, context_value) == handoff::CONTEXT_OFFSET);
+    assert!(core::mem::offset_of!(HandoffHeader, flag) == handoff::FLAG_OFFSET);
+    assert!(core::mem::size_of::<G17ColdHandoffHeader>() == 0x648);
+    assert!(core::mem::offset_of!(G17ColdHandoffHeader, host_magic) == 0x00);
+    assert!(core::mem::offset_of!(G17ColdHandoffHeader, context_value) == 0x18);
+    assert!(core::mem::offset_of!(G17ColdHandoffHeader, flag) == 0x638);
+    assert!(core::mem::offset_of!(G17ColdHandoffHeader, clear_word) == 0x640);
+    assert!(core::mem::offset_of!(StatusBTopologyG16, packed_mask) == 0x08);
+    assert!(core::mem::offset_of!(StatusBTopologyG16, mode) == 0x98);
+    assert!(core::mem::size_of::<StatusBMaintPointersG16>() == 0x10);
+    assert!(core::mem::offset_of!(G17gStatusAHeader, enable) == 0x04);
+    assert!(core::mem::offset_of!(G17gStatusAHeader, flag_10) == 0x10);
+    assert!(core::mem::offset_of!(G17gStatusAHeader, flag_14) == 0x14);
+    assert!(core::mem::size_of::<G17gAddressTableEntry>() == 0x100);
+    assert!(core::mem::offset_of!(G16gRuntimePointers, ring_b) == 0x08);
+    assert!(core::mem::offset_of!(G16gRuntimePointers, enable) == 0x4c);
+    assert!(core::mem::offset_of!(G16gBootBarrierStatus, slot_b) == 0x08);
+    assert!(core::mem::offset_of!(FragStatsCurStamp, unk_id) == 0x18);
+    assert!(core::mem::size_of::<AuxFbHeader>() == 0x08);
+    assert!(core::mem::size_of::<TvbBlockControlHeader>() == 0x0c);
+    assert!(core::mem::offset_of!(TvbStatsHeader, reset) == 0x20);
+    assert!(core::mem::size_of::<TtbatEntry>() == 0x10);
+    assert!(core::mem::size_of::<StatusControlHeader>() == 0x08);
+    assert!(core::mem::size_of::<ChannelControl>() == 0x40);
+    assert!(core::mem::offset_of!(ChannelControl, flags) == 0x20);
+    assert!(core::mem::offset_of!(ChannelControl, mask) == 0x30);
+    assert!(core::mem::size_of::<G17gResourceDescriptor>() == 0xa0);
+    assert!(core::mem::offset_of!(G17gResourceDescriptor, index) == 0x20);
+    assert!(core::mem::offset_of!(G17gResourceDescriptor, size_30) == 0x30);
+    assert!(core::mem::offset_of!(G17gResourceDescriptor, ids) == 0x44);
+    assert!(core::mem::offset_of!(G17gResourceDescriptor, status) == 0x4c);
+    assert!(core::mem::offset_of!(G17gResourceDescriptor, tag_54) == 0x54);
+    assert!(core::mem::offset_of!(G17gResourceDescriptor, flags) == 0x64);
+    assert!(core::mem::offset_of!(G17gResourceDescriptor, cap_7c) == 0x7c);
+    assert!(core::mem::offset_of!(G17gResourceDescriptor, relative) == 0x84);
+    assert!(core::mem::size_of::<ControlJobEntry>() == 0x40);
+    assert!(core::mem::offset_of!(ControlJobEntry, descriptor) == 0x30);
+    assert!(core::mem::offset_of!(ControlJobEntry, queue) == 0x38);
+    assert!(core::mem::size_of::<ResumeTableEntry>() == 0x40);
+    assert!(core::mem::size_of::<G17pBootCtxBlock>() == 0x380);
+    assert!(core::mem::offset_of!(G17pBootCtxBlock, config_200) == 0x200);
+    assert!(core::mem::offset_of!(G17pBootCtxBlock, mask_220) == 0x220);
+    assert!(core::mem::offset_of!(G17pBootCtxBlock, slots_350) == 0x350);
+    assert!(core::mem::offset_of!(G17pBootCtxBlock, active_mask_378) == 0x378);
+    assert!(core::mem::size_of::<FwStatusHeader>() == 0x10);
+    assert!(core::mem::size_of::<DevCtrlInitMsg>() == 0x40);
+    assert!(core::mem::offset_of!(DevCtrlState, write_ptr) == 0x20);
+};
+
+/// Populate the firmware handoff page header (`host_magic`, `context`, `flag`).
 pub(crate) fn write_handoff_header(
     out: &mut [u8],
     host_magic: u64,
     context_value: u32,
 ) -> Result<(), WireError> {
-    if out.len() < handoff::FLAG_OFFSET + 1 {
-        return Err(WireError::InvalidSize);
-    }
-    put_u64(out, handoff::HOST_MAGIC_OFFSET, host_magic);
-    put_u32(out, handoff::CONTEXT_OFFSET, context_value);
-    out[handoff::FLAG_OFFSET] = handoff::FLAG_READY;
+    let hdr = HandoffHeader::wire_from_bytes_mut(out)?;
+    hdr.host_magic = host_magic.into();
+    hdr.context_value = context_value.into();
+    hdr.flag = handoff::FLAG_READY;
     Ok(())
 }
 

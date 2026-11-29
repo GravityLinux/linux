@@ -289,7 +289,8 @@ pub(crate) struct ComputeDescriptor {
     pub(crate) pad_0f64: [u8; 4],
     pub(crate) identity_low: [u8; 8],
     pub(crate) ordinal: [u8; 4],
-    pub(crate) pad_0f74: [u8; 8],
+    pub(crate) ordinal_hi: [u8; 4],
+    pub(crate) pad_0f78: [u8; 4],
     pub(crate) status: [[u8; 8]; 2],
     pub(crate) timestamps: [[u8; 8]; 2],
     pub(crate) pad_0f9c: [u8; 0x14],
@@ -297,13 +298,16 @@ pub(crate) struct ComputeDescriptor {
     pub(crate) support: [u8; 8],
     pub(crate) support_control: [u8; 4],
     pub(crate) support_flags: [u8; 4],
-    pub(crate) pad_0fc2: [u8; 3],
+    pub(crate) pad_0fc2: [u8; 2],
+    pub(crate) support_g17g_flag: [u8; 1],
     pub(crate) support_kind: [u8; 2],
     pub(crate) pad_0fc7: [u8; 1],
     pub(crate) ordinal_overlap: [u8; 3],
     pub(crate) zero_page: [u8; 8],
     pub(crate) support_phase: [u8; 1],
-    pub(crate) pad_0fd4: [u8; 0x2c],
+    pub(crate) pad_0fd4: [u8; 6],
+    pub(crate) support_g17g_tail: [u8; 1],
+    pub(crate) pad_0fdb: [u8; 0x25],
 }
 
 fn find_reg(registers: &[RegisterWrite], reg_num: u32, reverse: bool) -> Result<u64, WireError> {
@@ -497,4 +501,10 @@ const _: () = {
     assert!(core::mem::offset_of!(ComputeDescriptor, ordinal_overlap) == 0x0fc8);
     assert!(core::mem::offset_of!(ComputeDescriptor, zero_page) == 0x0fcb);
     assert!(core::mem::offset_of!(ComputeDescriptor, support_phase) == 0x0fd3);
+};
+
+const _: () = {
+    assert!(core::mem::offset_of!(ComputeDescriptor, ordinal_hi) == 0xf74);
+    assert!(core::mem::offset_of!(ComputeDescriptor, support_g17g_flag) == 0xfc4);
+    assert!(core::mem::offset_of!(ComputeDescriptor, support_g17g_tail) == 0xfda);
 };

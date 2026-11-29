@@ -610,7 +610,7 @@ pub(crate) const SCRATCH_SPEC_G17G: ScratchSpec = ScratchSpec::Compact(CompactSc
     deflake_offsets: [0x340, 0x40, 0],
     aux_fb_va: TVB_CONTEXT_BASE + 0x06_c000,
     aux_fb_size: 2 * uat::PAGE_SIZE,
-    aux_fb_init: &[(0x480, 0x6000_0000), (0x484, 0x35b)],
+    aux_fb_seed: Some((0x480, 0x6000_0000, 0x35b)),
     ta_status_va: TVB_CONTEXT_BASE + 0x08_0000,
     fr_status_va: TVB_CONTEXT_BASE + 0x26_0000,
     maps_status_in_scratch: false,
@@ -740,29 +740,19 @@ pub(crate) fn write_g17g_operand_support(
     cursor: u32,
     kind: u32,
 ) -> Result<(), WireError> {
-    if directory >= (1u64 << 43) || table >= (1u64 << 43) || resource_mib >= (1u32 << 24) {
-        return Err(WireError::Invalid);
-    }
-    out.fill(0);
-    for (off, word) in [
-        (0x00, 1u32),
-        (0x10, kind),
-        (0x14, directory as u32),
-        (0x48, cursor),
-        (0x60, 2),
-    ] {
-        out[off..off + 4].copy_from_slice(&word.to_le_bytes());
-    }
-    let size = u64::from(resource_mib) << 40;
-    for (off, word) in [
-        (0x18, 0x0008_0000_0000_0000u64 | (directory >> 32)),
-        (0x20, size),
-        (0x28, size),
-        (0x30, table),
-        (0x4c, state),
-    ] {
-        out[off..off + 8].copy_from_slice(&word.to_le_bytes());
-    }
+    let rec = crate::fw::render::OperandSupport::for_g17g(
+        1,
+        0,
+        kind,
+        2,
+        0,
+        directory,
+        table,
+        state,
+        resource_mib,
+        cursor,
+    )?;
+    out.copy_from_slice(rec.as_bytes());
     Ok(())
 }
 
@@ -836,16 +826,15 @@ fn encode_compute_descriptor_g17g(
     raw.counts = [n - 3, n - 1, n - 1, n].map(u16::to_le_bytes);
     raw.primary_count = u32::from(n).to_le_bytes();
     raw.secondary_count = 4u32.to_le_bytes();
-    let seq = p.sequence.to_le_bytes();
-    raw.ordinal.copy_from_slice(&seq[..4]);
-    raw.pad_0f74[..4].copy_from_slice(&seq[4..]);
+    raw.ordinal = (p.sequence as u32).to_le_bytes();
+    raw.ordinal_hi = ((p.sequence >> 32) as u32).to_le_bytes();
     raw.support_opcode = 0u16.to_le_bytes();
     raw.support_control = 0xb100_0001u32.to_le_bytes();
     raw.support_flags = 0u32.to_le_bytes();
-    raw.pad_0fc2[2] = 0x80;
+    raw.support_g17g_flag = [0x80];
     raw.support_kind = 0x66u16.to_le_bytes();
     raw.support_phase = [2];
-    raw.pad_0fd4[6] = 4;
+    raw.support_g17g_tail = [4];
     Ok(())
 }
 
@@ -897,18 +886,19 @@ fn encode_compute_operand_support_g17g(
     buf_size: usize,
     _dir_size: usize,
 ) -> Result<EncodedOperandSupport, WireError> {
-    let mut buf = [0u8; 0x64];
-    write_g17g_operand_support(
-        &mut buf,
+    let rec = crate::fw::render::OperandSupport::for_g17g(
+        1,
+        0,
+        2,
+        2,
+        1,
         directory_va,
         table_va,
         aux_va,
         num_buffers * ((buf_size >> 20) as u32),
         num_buffers * 8,
-        2,
     )?;
-    buf[0x5c] = 1;
-    EncodedOperandSupport::from_slice(&buf)
+    EncodedOperandSupport::from_slice(rec.as_bytes())
 }
 
 fn encode_render_operand_support_g17g(
@@ -919,21 +909,20 @@ fn encode_render_operand_support_g17g(
     allocated_buffers: u32,
     _initial_registered: u32,
 ) -> Result<EncodedOperandSupport, WireError> {
-    let mut buf = [0u8; 0x64];
     let upper = uat::G17G_UPPER_ROOT_BIT;
-    write_g17g_operand_support(
-        &mut buf,
+    let rec = crate::fw::render::OperandSupport::for_g17g(
+        2,
+        1,
+        2,
+        3,
+        0,
         upper | directory_va,
         upper | table_va,
         aux_va,
         allocated_buffers * 2,
         allocated_buffers * 8,
-        2,
     )?;
-    buf[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-    buf[0x08..0x0c].copy_from_slice(&1u32.to_le_bytes());
-    buf[0x60..0x64].copy_from_slice(&3u32.to_le_bytes());
-    EncodedOperandSupport::from_slice(&buf)
+    EncodedOperandSupport::from_slice(rec.as_bytes())
 }
 
 fn build_tiling_program_g17g(p: &TilingProgramParams) -> Result<TilingProgram, WireError> {
@@ -1264,24 +1253,21 @@ fn encode_tiling_descriptor_g17g(
     let raw = TilingDescriptor::encode_common(out, p, program.as_slice())?;
     let n = program.as_slice().len() as u16;
     raw.header.pool_slot = 0u32.to_le_bytes();
-    raw.header.counts[0..2].copy_from_slice(&(n + 6).to_le_bytes());
-    raw.header.counts[2..4].copy_from_slice(&(n + 9).to_le_bytes());
-    raw.header.counts[4..6].copy_from_slice(&(n + 9).to_le_bytes());
-    let wi = u64::from(p.work_index).to_le_bytes();
-    raw.header.work_index.copy_from_slice(&wi[..4]);
-    raw.header.pad_004c[..4].copy_from_slice(&wi[4..]);
+    raw.header.counts = [n + 6, n + 9, n + 9].map(u16::to_le_bytes);
+    raw.header.work_index = p.work_index.to_le_bytes();
+    raw.header.work_index_hi = 0u32.to_le_bytes();
     raw.primary.count = u32::from(n + 9).to_le_bytes();
     encode_register_array(&mut raw.primary.entries[(n as usize) * 12..], program.secondary());
     raw.meta.tpc =
         (uat::G17G_UPPER_ROOT_BIT | p.tpc_va.saturating_sub(TVB_CONTEXT_BASE)).to_le_bytes();
-    raw.meta.pad_05a[0x85f - 0x7da] = 7;
+    raw.meta.g17g_flag = [7];
     raw.tail.next_work = [(p.stamp >> 8) as u8, 0, 0, 0];
     raw.tail.uuid = (p.ta_lifecycle as u32).to_le_bytes();
     raw.tail.queue_ordinal = [p.item_milestone as u8, 0, 0, 0];
     raw.tail.support_opcode = [0];
     raw.tail.support_aux = 0x9080_0001u64.to_le_bytes();
     raw.tail.tail_flags = [2];
-    raw.tail.pad_0c4[0x954 - 0x94e] = 4;
+    raw.tail.g17g_tail_flag = [4];
     Ok(())
 }
 
@@ -1295,9 +1281,7 @@ fn encode_fragment_descriptor_g17g(
     let n = progs.primary().len() as u16;
     raw.header.multisample_control = p.prog.ppp_multisamplectl.to_le_bytes();
     raw.header.samples = u32::from(p.prog.geom.samples).to_le_bytes();
-    raw.header.counts[0..2].copy_from_slice(&(n - 2).to_le_bytes());
-    raw.header.counts[2..4].copy_from_slice(&n.to_le_bytes());
-    raw.header.counts[4..6].copy_from_slice(&n.to_le_bytes());
+    raw.header.counts = [n - 2, n, n].map(u16::to_le_bytes);
     raw.header.primary_words = (n + 1).to_le_bytes();
     raw.primary.count = u32::from(n + 1).to_le_bytes();
     raw.partial_store.count = (progs.partial_store().len() as u32).to_le_bytes();
@@ -1311,11 +1295,11 @@ fn encode_fragment_descriptor_g17g(
     raw.tail.support_opcode = [0];
     raw.tail.support_aux = 0x8700u32.to_le_bytes();
     raw.tail.tail_flags = [2];
-    raw.tail.pad_0ec[0x21ee - 0x21e8] = 4;
+    raw.tail.g17g_tail_flag = [4];
     raw.tail.enable_2208 = [0];
     raw.tail.enable_220c = [0];
-    raw.tail.pad_111[0x220f - 0x220d] = 1;
-    raw.tail.pad_111[0x2213 - 0x220d] = 1;
+    raw.tail.g17g_enable_220f = [1];
+    raw.tail.g17g_enable_2213 = [1];
     raw.tail.tail_aux = 0u32.to_le_bytes();
     Ok(())
 }

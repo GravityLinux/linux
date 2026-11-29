@@ -205,11 +205,11 @@ pub(crate) struct WorkWrapper {
     pub(crate) pad_68: [u8; 6],
     pub(crate) buffer_manager: [u8; 8],
     pub(crate) lifecycle: [u8; 2],
-    pub(crate) pad_78: [u8; 6],
+    pub(crate) lifecycle_sentinel: [u8; 6],
     pub(crate) namespace: [u8; 2],
-    pub(crate) pad_80: [u8; 2],
+    pub(crate) namespace_sentinel: [u8; 2],
     pub(crate) next_event_grid: [u8; 2],
-    pub(crate) pad_84: [u8; 2],
+    pub(crate) next_grid_sentinel: [u8; 2],
     pub(crate) pad_86: [u8; 0x3a],
 }
 
@@ -221,11 +221,11 @@ impl Default for WorkWrapper {
         raw.stage_kind = (Stage::Compute as u16).to_le_bytes();
         raw.version_flag = 1u16.to_le_bytes();
         raw.lifecycle = [0xff; 2];
-        raw.pad_78 = [0xff; 6];
+        raw.lifecycle_sentinel = [0xff; 6];
         raw.namespace = [0xff; 2];
-        raw.pad_80 = [0xff; 2];
+        raw.namespace_sentinel = [0xff; 2];
         raw.next_event_grid = [0xff; 2];
-        raw.pad_84 = [0xff; 2];
+        raw.next_grid_sentinel = [0xff; 2];
         raw
     }
 }
@@ -285,11 +285,11 @@ impl WorkWrapper {
             }
             raw.buffer_manager = p.buffer_manager_va.to_le_bytes();
             raw.lifecycle = p.lifecycle_id.to_le_bytes();
-            raw.pad_78 = [0; 6];
+            raw.lifecycle_sentinel = [0; 6];
             raw.namespace = p.namespace_id.to_le_bytes();
-            raw.pad_80 = [0; 2];
+            raw.namespace_sentinel = [0; 2];
             raw.next_event_grid = (p.common.event_grid + 1).to_le_bytes();
-            raw.pad_84 = [0; 2];
+            raw.next_grid_sentinel = [0; 2];
         }
         Ok(raw)
     }
@@ -387,7 +387,7 @@ pub(crate) struct ScheduledComputeRecordParams<'a> {
 #[repr(C)]
 pub(crate) struct WorkRecord {
     pub(crate) header: [u8; 8],
-    pub(crate) pad_008: [u8; 8],
+    pub(crate) render_meta: [u8; 8],
     pub(crate) descriptor: [u8; 8],
     pub(crate) queue: [u8; 8],
     pub(crate) dependency_header: [u8; 8],
@@ -936,3 +936,67 @@ const _: () = {
     assert!(core::mem::offset_of!(ComputeScheduler, job_list) == 0xa0);
     assert!(core::mem::offset_of!(ComputeScheduler, completion_kind) == 0xc0);
 };
+
+// SAFETY: `WorkRecord` is `#[repr(C)]`, `align == 1`, plain byte arrays.
+unsafe impl crate::fw::WireStruct for WorkRecord {}
+
+impl WorkRecord {
+    /// Merge updated fields from `next` into an already-retired `WorkRecord`
+    /// slot on 256-slot circular wrap reuse, preserving firmware-owned runtime
+    /// words without raw byte-slice indexing.
+    pub(crate) fn merge_wrapped_from(
+        &mut self,
+        next: &Self,
+        is_direct: bool,
+        is_compute: bool,
+        is_fragment: bool,
+    ) {
+        self.header = next.header;
+        self.descriptor = next.descriptor;
+        self.queue = next.queue;
+        self.dependency_header = next.dependency_header;
+        self.arrays[0] = next.arrays[0];
+        self.execution_mask = next.execution_mask;
+
+        if is_direct {
+            self.waits[0] = next.waits[0];
+            if is_compute {
+                self.arrays[1] = next.arrays[1];
+                self.word_180 = next.word_180;
+            } else if is_fragment {
+                self.render_meta = next.render_meta;
+                self.waits[1] = next.waits[1];
+                self.arrays[1] = next.arrays[1];
+                self.arrays[2] = next.arrays[2];
+                self.arrays[3] = next.arrays[3];
+            }
+        } else {
+            self.control_130 = next.control_130;
+            self.retire_control = next.retire_control;
+            self.ready = next.ready;
+            if is_compute {
+                self.waits[0] = next.waits[0];
+                self.arrays[1] = next.arrays[1];
+            } else if is_fragment {
+                self.render_meta = next.render_meta;
+                self.arrays[1] = next.arrays[1];
+                self.arrays[2] = next.arrays[2];
+                self.arrays[3] = next.arrays[3];
+            }
+        }
+
+        let dep_mask = u32::from_le_bytes([
+            next.dependency_header[0],
+            next.dependency_header[1],
+            next.dependency_header[2],
+            next.dependency_header[3],
+        ]);
+        let dep_slots = if dep_mask == 0 {
+            0usize
+        } else {
+            (32 - dep_mask.leading_zeros()) as usize
+        };
+        let n = dep_slots.min(layout::MAX_WORK_DEPS);
+        self.waits[..n].copy_from_slice(&next.waits[..n]);
+    }
+}

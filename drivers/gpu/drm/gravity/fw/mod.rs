@@ -15,7 +15,9 @@
 //! - None of these codecs borrow live firmware-mutated DMA memory.
 
 #[macro_use]
-mod wire;
+pub(crate) mod wire;
+#[allow(unused_imports)]
+pub(crate) use wire::{FwPtr, Le16, Le32, Le64, WireStruct};
 
 pub(crate) mod compute;
 pub(crate) mod control;
@@ -43,12 +45,6 @@ pub(crate) enum WireError {
     UnsupportedExecBase,
     /// Ring buffer has no free slot available for the requested publication.
     RingFull,
-}
-
-/// Write a little-endian `u16` at `offset` in a staging byte slice.
-#[inline]
-pub(crate) fn put_u16(buf: &mut [u8], offset: usize, val: u16) {
-    buf[offset..offset + 2].copy_from_slice(&val.to_le_bytes());
 }
 
 /// Write a little-endian `u32` at `offset` in a staging byte slice.

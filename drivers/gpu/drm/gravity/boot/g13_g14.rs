@@ -67,7 +67,6 @@ use crate::{
             ChannelIndex,
             RtkitEndpoint, //
         },
-        put_u32,
         softfp::SoftF32,
         WireError, //
     },
@@ -1547,8 +1546,16 @@ pub(super) fn boot_g13_g14(
         stats_frag_va =
             fw_va.alloc_and_map(dev, mem, pt, frag_stats_size, uat::PTE_FW_PRIVATE_RW)?;
         let frag_cur_stamp_off: u64 = 8 + if soc.is_g14x { 0x910 } else { 0 } + 0x100;
-        pt.write_fw_u32(mem, stats_frag_va + frag_cur_stamp_off, u32::MAX)?; // cur_stamp_id = -1
-        pt.write_fw_u32(mem, stats_frag_va + frag_cur_stamp_off + 0x18, u32::MAX)?; // unk_id = -1
+        let frag_stamps = crate::fw::initdata::FragStatsCurStamp {
+            cur_stamp_id: u32::MAX.into(),
+            pad_04: [0; 0x14],
+            unk_id: u32::MAX.into(),
+        };
+        pt.write_fw_bytes(
+            mem,
+            stats_frag_va + frag_cur_stamp_off,
+            crate::fw::WireStruct::wire_as_bytes(&frag_stamps),
+        )?;
         stats_comp_va = fw_va.alloc_and_map(dev, mem, pt, 0x3000, uat::PTE_FW_PRIVATE_RW)?;
 
         // 4. Allocate & encode `HwDataA`, `HwDataB`, and `Globals`.
@@ -1668,8 +1675,11 @@ pub(super) fn boot_g13_g14(
         pt.write_fw_bytes(mem, runtime_ptrs_va, &rptr_buf[..rptr_len])?;
 
         let fw_status_va = fw_va.alloc_and_map(dev, mem, pt, 0x100, uat::PTE_FW_SHARED_RW)?;
-        pt.write_fw_u64(mem, fw_status_va, fwctl_state_va)?;
-        pt.write_fw_u64(mem, fw_status_va + 8, fwctl_ring_va)?;
+        let fw_st = crate::fw::initdata::FwStatusHeader {
+            fwctl_state: crate::fw::FwPtr::from_va(fwctl_state_va),
+            fwctl_ring: crate::fw::FwPtr::from_va(fwctl_ring_va),
+        };
+        pt.write_fw_bytes(mem, fw_status_va, crate::fw::WireStruct::wire_as_bytes(&fw_st))?;
 
         let unk_buf_va = fw_va.alloc_and_map(dev, mem, pt, 0x4000, uat::PTE_FW_SHARED_RO)?;
 
@@ -1758,11 +1768,20 @@ pub(super) fn boot_g13_g14(
     }
 
     // Send opening `DeviceControlMsg::Initialize` (`0x19`) on the 2-ptr control ring.
-    let mut init_msg = [0u8; 0x40];
-    put_u32(&mut init_msg, 0, DEVCTL_INITIALIZE_OP);
-    session.write_fw_bytes(devctrl_ring_va, &init_msg[..devctrl_entry_size])?;
+    let init_msg = crate::fw::initdata::DevCtrlInitMsg {
+        opcode: DEVCTL_INITIALIZE_OP.into(),
+        pad_04: [0; 0x3c],
+    };
+    session.write_fw_bytes(
+        devctrl_ring_va,
+        &crate::fw::WireStruct::wire_as_bytes(&init_msg)[..devctrl_entry_size],
+    )?;
     dsb_sy();
-    session.write_fw_u32(devctrl_state_va + 0x20, 1)?;
+    session
+        .fw_mut(crate::fw::FwPtr::<crate::fw::initdata::DevCtrlState>::from_va(
+            devctrl_state_va,
+        ))?
+        .write_ptr = 1u32.into();
     dsb_sy();
     session.send_rtkit(
         0,

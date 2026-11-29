@@ -329,8 +329,13 @@ pub(super) fn boot_g16g(
         alloc_and_map(mem, 0xffff_fc20_001b_8000, page, uat::PTE_FW_SHARED_RO)?;
         alloc_and_map(mem, COMPUTE_STATS_VA, page, uat::PTE_FW_PRIVATE_RW)?;
         pt.write_fw_u32(mem, 0xffff_fc20_001b_0000, 1)?;
+        let res_entry = crate::fw::initdata::ResumeTableEntry::new(0x0000_0070_0000_1822);
         for rec in 0..96u64 {
-            pt.write_fw_u64(mem, 0xffff_fc20_001b_8000 + rec * 0x40, 0x0000_0070_0000_1822)?;
+            pt.write_fw_bytes(
+                mem,
+                0xffff_fc20_001b_8000 + rec * (<crate::fw::initdata::ResumeTableEntry as crate::fw::WireStruct>::WIRE_SIZE as u64),
+                crate::fw::WireStruct::wire_as_bytes(&res_entry),
+            )?;
         }
 
         // 5. Context 0 low-VA aliases for firmware shared buffers & PB table.
@@ -409,8 +414,12 @@ pub(super) fn boot_g16g(
             .map_err(|_| EINVAL)?;
         pt.write_fw_bytes(mem, region_c_va, &region_c)?;
 
-        pt.write_fw_u32(mem, status_a_va + 4, 1)?;
-        pt.write_fw_u32(mem, status_b_va + 4, 1)?;
+        let en = crate::fw::initdata::StatusControlHeader {
+            state: 0u32.into(),
+            enable: 1u32.into(),
+        };
+        pt.write_fw_bytes(mem, status_a_va, crate::fw::WireStruct::wire_as_bytes(&en))?;
+        pt.write_fw_bytes(mem, status_b_va, crate::fw::WireStruct::wire_as_bytes(&en))?;
         pt.write_fw_bytes(mem, g16g::ROOT_ADDRESS, &g16g::encode_root_pointers_g16g())?;
 
         // 8. Seed opening boot barrier queue & opening FList control data.
@@ -572,9 +581,16 @@ pub(super) fn boot_g16g(
         return Err(EIO);
     }
     sgx_io.try_write32(3, sgx::CHANNEL_PROD_BASE + 0x60)?;
-    session.write_fw_u64(0xffff_fc20_0003_4f88, 0xffff_fc21_8100_0000)?;
-    session.write_fw_u64(0xffff_fc20_0003_4f90, 0xffff_fc21_8100_8000)?;
-    session.write_fw_u32(0xffff_fc20_0003_4fd4, 1)?;
+    {
+        let mut rtp = session.fw_mut(
+            crate::fw::FwPtr::<crate::fw::initdata::G16gRuntimePointers>::from_va(
+                0xffff_fc20_0003_4f88,
+            ),
+        )?;
+        rtp.ring_a = crate::fw::FwPtr::from_va(0xffff_fc21_8100_0000);
+        rtp.ring_b = crate::fw::FwPtr::from_va(0xffff_fc21_8100_8000);
+        rtp.enable = 1u32.into();
+    }
     tlbi_vmalle1os();
     dsb_sy();
     fsleep(Delta::from_millis(100));
@@ -601,8 +617,15 @@ pub(super) fn boot_g16g(
     }
 
     // 11. Submit and retire opening boot barrier on pair-0 fragment channel.
-    session.write_fw_u32(0xffff_fc20_0003_f190, 0)?;
-    session.write_fw_u32(0xffff_fc20_0003_f198, 0)?;
+    {
+        let mut bst = session.fw_mut(
+            crate::fw::FwPtr::<crate::fw::initdata::G16gBootBarrierStatus>::from_va(
+                0xffff_fc20_0003_f190,
+            ),
+        )?;
+        bst.slot_a = 0u32.into();
+        bst.slot_b = 0u32.into();
+    }
     let mut slot_bytes = [0u8; 0x18];
     let _ = (codec.encode_outer_slot)(
         &MicroseqOuterSlotParams {

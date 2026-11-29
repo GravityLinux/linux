@@ -479,12 +479,13 @@ fn apply_hwdata_pstate(
     let scaled = pstate.clamp(PSTATE_IDLE, max_pstate) * 100;
     if prof.hwdata_scale_offset != 0 {
         let scale = SoftF32::from_u32(1000u32.saturating_sub(scaled)) / SoftF32::from_u32(95);
-        fw.write_fw_u32(bundle_va + prof.hwdata_scale_offset as u64, scale.to_bits())?;
-        for &off in &prof.hwdata_target_offsets {
-            if off != 0 {
-                fw.write_fw_u32(bundle_va + off as u64, scaled)?;
-            }
-        }
+        let mut ctl = fw.fw_mut(crate::fw::FwPtr::<crate::fw::hwdata::DvfsPstateControls>::from_va(
+            bundle_va + prof.hwdata_scale_offset as u64,
+        ))?;
+        ctl.slope_scale = scale.to_bits().into();
+        ctl.base_pstate = scaled.into();
+        ctl.target_pstate = scaled.into();
+        ctl.active_pstate = scaled.into();
     }
     Ok(())
 }

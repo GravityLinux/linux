@@ -142,7 +142,9 @@ impl RenderOperandPool {
         };
         for i in 0..(num_bufs as usize) {
             let buf_va = va_root_bit | (first_buf_va + (i as u64) * buf_stride);
-            put_u64(&mut table_bytes, i * 0x40, buf_va | stage_spec.table_flag);
+            let ent = crate::fw::render::OperandTableEntry::new(buf_va | stage_spec.table_flag);
+            table_bytes[i * 0x40..i * 0x40 + 0x40]
+                .copy_from_slice(crate::fw::WireStruct::wire_as_bytes(&ent));
             for pg in 0..pages_per_buf {
                 let entry_off = (i * pages_per_buf + pg) * 8;
                 put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);

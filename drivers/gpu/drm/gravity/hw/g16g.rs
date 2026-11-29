@@ -26,9 +26,11 @@ use crate::{
             layout,
             QueuePriority, //
         },
-        put_u16,
-        put_u32,
-        put_u64,
+        FwPtr,
+        Le16,
+        Le32,
+        Le64,
+        WireStruct,
         queue::{
             OuterRingSlot,
             QueueContextG16G,
@@ -262,26 +264,31 @@ pub(crate) fn encode_main_config_g16g(bundle_va: u64) -> [u8; MAIN_SIZE] {
 /// Opening FList descriptor at `CONTROL_DATA_VA` admitted by control opcode `0x20`.
 pub(crate) fn encode_opening_flist() -> [u8; 0x80] {
     let mut out = [0u8; 0x80];
-    for (off, val) in [(0usize, 1u32), (0x1c, 0x40_0000 / 8), (0x28, 1)] {
-        put_u32(&mut out, off, val);
+    if let Ok(fl) = OpeningFlistG16G::wire_init_in_slice(&mut out) {
+        fl.flags = 1u32.into();
+        fl.directory = FwPtr::from_va(0x70_0000_0000);
+        fl.dir_entries = ((0x40_0000u32) / 8).into();
+        fl.enable = 1u32.into();
+        fl.operand_table = FwPtr::from_va(OPERAND_TABLE_VA);
+        fl.control_aux = FwPtr::from_va(CONTROL_AUX_VA);
     }
-    put_u64(&mut out, 0x14, 0x70_0000_0000);
-    put_u64(&mut out, 0x30, OPERAND_TABLE_VA);
-    put_u64(&mut out, 0x4c, CONTROL_AUX_VA);
     out
 }
 
 /// Opening control ring pair (`0x16` + `0x20`) published after firmware consumes slot 0.
 pub(crate) fn encode_opening_control() -> [u8; 0x80] {
     let mut out = [0u8; 0x80];
-    put_u32(&mut out, 0, 0x16);
-    let rec = &mut out[0x40..];
-    for (off, val) in [(0usize, 0x20u32), (4, 1), (8, 0x3f), (0x2c, 20 * 8), (0x34, 1)] {
-        put_u32(rec, off, val);
+    if let Ok(cp) = OpeningControlPairG16G::wire_init_in_slice(&mut out) {
+        cp.opcode_0 = 0x16u32.into();
+        cp.opcode_1 = 0x20u32.into();
+        cp.version = 1u32.into();
+        cp.mask = 0x3fu32.into();
+        cp.control_data = FwPtr::from_va(CONTROL_DATA_VA);
+        cp.operand_table_a = FwPtr::from_va(OPERAND_TABLE_VA);
+        cp.operand_table_b = FwPtr::from_va(OPERAND_TABLE_VA);
+        cp.buffer_slots = (20u32 * 8).into();
+        cp.enable = 1u32.into();
     }
-    put_u64(rec, 0x14, CONTROL_DATA_VA);
-    put_u64(rec, 0x1c, OPERAND_TABLE_VA);
-    put_u64(rec, 0x24, OPERAND_TABLE_VA);
     out
 }
 
@@ -543,6 +550,868 @@ pub(crate) const DOORBELLS_G16G: DoorbellMap = DoorbellMap {
 // Base M4 (`T8132` / `G16G`) Apple9 microsequence wire codec
 // ============================================================================
 
+/// 12-byte register write entry (`reg`, `val`) inside `G16G` work items.
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+struct RegWriteEntry {
+    reg: Le32,
+    val: Le64,
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`.
+unsafe impl WireStruct for RegWriteEntry {}
+
+/// 76-byte (`0x4c`) timestamp microsequence opcode block inside `G16G` microsequences.
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct TimestampOpG16G {
+    opcode: Le32,
+    flag_ptr: FwPtr<u8>,
+    start_ptr: FwPtr<u8>,
+    update_ptr: FwPtr<u8>,
+    queue: FwPtr<u8>,
+    user_ts: FwPtr<u8>,
+    meta_ptr: FwPtr<u8>,
+    cmd_ptr: FwPtr<u8>,
+    pad_3c: [u8; 8],
+    uuid: Le32,
+    pad_48: [u8; 4],
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for TimestampOpG16G {}
+
+/// `G16G` opening FList descriptor (`0x80` bytes).
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct OpeningFlistG16G {
+    flags: Le32,
+    pad_4: [u8; 0x10],
+    directory: FwPtr<u8>,
+    dir_entries: Le32,
+    pad_20: [u8; 0x8],
+    enable: Le32,
+    pad_2c: [u8; 0x4],
+    operand_table: FwPtr<u8>,
+    pad_38: [u8; 0x14],
+    control_aux: FwPtr<u8>,
+    pad_54: [u8; 0x2c],
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for OpeningFlistG16G {}
+
+/// `G16G` opening control ring pair (`0x80` bytes).
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct OpeningControlPairG16G {
+    opcode_0: Le32,
+    pad_4: [u8; 0x3c],
+    opcode_1: Le32,
+    version: Le32,
+    mask: Le32,
+    pad_4c: [u8; 0x8],
+    control_data: FwPtr<u8>,
+    operand_table_a: FwPtr<u8>,
+    operand_table_b: FwPtr<u8>,
+    buffer_slots: Le32,
+    pad_70: [u8; 0x4],
+    enable: Le32,
+    pad_78: [u8; 0x8],
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for OpeningControlPairG16G {}
+
+/// `G16G` microsequence queue notifier (`0x100` bytes).
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct NotifierG16G {
+    threshold: FwPtr<u8>,
+    event_gen: Le32,
+    count: Le32,
+    scheduler_enable: Le32,
+    pad_14: [u8; 0x10],
+    asid: Le32,
+    pad_28: [u8; 0xd8],
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for NotifierG16G {}
+
+/// `G16G` microsequence barrier work item (`0x40` bytes).
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct BarrierG16G {
+    opcode: Le32,
+    wait_stamp_a: FwPtr<u8>,
+    wait_stamp_b: FwPtr<u8>,
+    wait_value: Le32,
+    pad_18: [u8; 0x8],
+    wait_event_slot: Le32,
+    stamp_self: Le32,
+    uuid: Le32,
+    pad_2c: [u8; 0x4],
+    external: Le32,
+    pad_34: [u8; 0xc],
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for BarrierG16G {}
+
+/// `G16G` microsequence InitBM work item (`0x40` bytes).
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct InitBmG16G {
+    opcode: Le32,
+    asid: Le32,
+    pb_slot: Le32,
+    pad_c: [u8; 0x4],
+    block_count: Le32,
+    manager: FwPtr<u8>,
+    stamp_value: Le32,
+    pad_20: [u8; 0x20],
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for InitBmG16G {}
+
+/// `G16G` 12-byte CDM trampoline stream.
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct CdmTrampolineG16G {
+    header: Le32,
+    stream_hi: Le32,
+    stream_lo: Le32,
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for CdmTrampolineG16G {}
+
+/// `G16G` compute work item (`0x8c0` bytes).
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct ComputeWorkG16G {
+    opcode: Le32,
+    counter: Le64,
+    asid: Le32,
+    notifier: FwPtr<u8>,
+    pad_18: [u8; 0x8],
+    registers: [RegWriteEntry; 28],
+    pad_170: [u8; 0x5b0],
+    register_alias: FwPtr<u8>,
+    register_counts: Le32,
+    pad_72c: [u8; 0x34],
+    microseq: FwPtr<u8>,
+    microseq_size: Le32,
+    pad_76c: [u8; 0x2c],
+    save_area: FwPtr<u8>,
+    cdm_end_m4: FwPtr<u8>,
+    pad_7a8: [u8; 0x20],
+    dispatch_cfg: Le32,
+    dispatch_enable: Le32,
+    pad_7d0: [u8; 0x10],
+    identity_hi: Le32,
+    pad_7e4: [u8; 0x4],
+    sampler_heap: FwPtr<u8>,
+    sampler_count: Le32,
+    sampler_count_plus1: Le32,
+    pad_7f8: [u8; 0x8],
+    driver_stamp: FwPtr<u8>,
+    fw_stamp: FwPtr<u8>,
+    stamp_value: Le32,
+    event_slot: Le32,
+    pad_818: [u8; 0x4],
+    submit_flag: Le32,
+    identity_lo: Le32,
+    pad_824: [u8; 0x4],
+    ordinal: Le32,
+    pad_82c: [u8; 0x8],
+    ts_start: FwPtr<u8>,
+    ts_end: FwPtr<u8>,
+    pad_844: [u8; 0x26],
+    support: FwPtr<u8>,
+    tail_flag_872: u8,
+    pad_873: [u8; 0x1],
+    tail_cfg_874: Le32,
+    pad_878: [u8; 0x4],
+    tail_cfg_87c: Le32,
+    pad_880: [u8; 0x3],
+    tail_zero_883: Le64,
+    tail_flag_88b: u8,
+    pad_88c: [u8; 0x34],
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for ComputeWorkG16G {}
+
+/// `G16G` compute microsequence program (`0x300` bytes).
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct ComputeMicroseqG16G {
+    start_op: Le32,
+    pad_4: [u8; 0x10],
+    regs_ptr: FwPtr<u8>,
+    stats: FwPtr<u8>,
+    queue: FwPtr<u8>,
+    asid: Le32,
+    start_flag: Le32,
+    event_generation: Le32,
+    pad_38: [u8; 0xc],
+    cmd_info: FwPtr<u8>,
+    pad_4c: [u8; 0x4],
+    uuid: Le32,
+    pad_54: [u8; 0x10c],
+    support: FwPtr<u8>,
+    pad_168: [u8; 0x10],
+    marker: FwPtr<u8>,
+    pad_180: [u8; 0x8],
+    scratch_0: FwPtr<u8>,
+    scratch_1: FwPtr<u8>,
+    scratch_2: FwPtr<u8>,
+    scratch_3: FwPtr<u8>,
+    work_tail_a: FwPtr<u8>,
+    counter_lo: Le32,
+    pad_1b4: [u8; 0x4],
+    event_slot: Le32,
+    ts_start: TimestampOpG16G,
+    ts_mid_flag: Le32,
+    ts_end: TimestampOpG16G,
+    fin_op: Le32,
+    fin_stats: FwPtr<u8>,
+    fin_queue: FwPtr<u8>,
+    fin_asid: Le32,
+    fin_cmd_info: FwPtr<u8>,
+    pad_278: [u8; 0x4],
+    fin_uuid: Le32,
+    pad_280: [u8; 0x4],
+    fw_stamp: FwPtr<u8>,
+    stamp_value: Le32,
+    pad_290: [u8; 0x24],
+    self_support_ptr: FwPtr<u8>,
+    restart_offset: Le32,
+    pad_2c0: [u8; 0x1],
+    fin_work_tail_a: FwPtr<u8>,
+    fin_work_tail_b: FwPtr<u8>,
+    pad_2d1: [u8; 0x3],
+    retire_op: Le32,
+    pad_2d8: [u8; 0x28],
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for ComputeMicroseqG16G {}
+
+/// `G16G` tiling (TA) work item (`0x940` bytes).
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct TilingWorkG16G {
+    opcode: Le32,
+    ta_counter: Le64,
+    asid: Le32,
+    notifier: FwPtr<u8>,
+    pb_slot: Le64,
+    manager: FwPtr<u8>,
+    scene: FwPtr<u8>,
+    empty_buffer: FwPtr<u8>,
+    pad_38: [u8; 0x8],
+    registers: [RegWriteEntry; 75],
+    pad_3c4: [u8; 0x37c],
+    register_alias: FwPtr<u8>,
+    register_count: Le16,
+    register_bytes: Le16,
+    pad_74c: [u8; 0x14],
+    tpc: FwPtr<u8>,
+    tpc_size: Le64,
+    microseq: FwPtr<u8>,
+    microseq_size: Le32,
+    fr_event_slot: Le32,
+    fr_stamp: Le32,
+    pad_784: [u8; 0x24],
+    deflake_1_off: Le64,
+    pad_7b0: [u8; 0x90],
+    lifecycle_hi: Le64,
+    sentinel_848: Le32,
+    sampler_heap: FwPtr<u8>,
+    sampler_count: Le32,
+    sampler_count_plus1: Le32,
+    pad_85c: [u8; 0x1c],
+    driver_stamp: FwPtr<u8>,
+    fw_stamp: FwPtr<u8>,
+    ta_stamp: Le32,
+    ta_event_slot: Le32,
+    pad_890: [u8; 0x8],
+    ta_uuid: Le32,
+    pad_89c: [u8; 0x4],
+    layers_m1: Le64,
+    pad_8a8: [u8; 0x20],
+    ta_ts_start: FwPtr<u8>,
+    pad_8d0: [u8; 0x8],
+    user_ts_vtx_start: FwPtr<u8>,
+    user_ts_vtx_end: FwPtr<u8>,
+    pad_8e8: [u8; 0x17],
+    tagged_support: Le64,
+    pad_907: [u8; 0x1],
+    tail_flags_908: Le64,
+    tagged_shared_tail: Le64,
+    pad_918: [u8; 0x28],
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for TilingWorkG16G {}
+
+/// `G16G` tiling (TA) microsequence program (`0x300` bytes).
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct TilingMicroseqG16G {
+    start_op: Le32,
+    pad_4: [u8; 0x10],
+    regs_ptr: FwPtr<u8>,
+    manager: FwPtr<u8>,
+    scene: FwPtr<u8>,
+    ta_stats: FwPtr<u8>,
+    queue: FwPtr<u8>,
+    work_85c: FwPtr<u8>,
+    asid: Le32,
+    ta_counter_lo: Le32,
+    pad_4c: [u8; 0x4],
+    pb_slot: Le64,
+    pad_58: [u8; 0xc],
+    work_784: FwPtr<u8>,
+    work_8a8: FwPtr<u8>,
+    pad_74: [u8; 0x8],
+    ta_uuid: Le32,
+    pad_80: [u8; 0x110],
+    support: FwPtr<u8>,
+    pad_198: [u8; 0x10],
+    ta_status_page: FwPtr<u8>,
+    pad_1b0: [u8; 0x8],
+    start_flag: Le64,
+    ta_event_slot: Le32,
+    pad_1c4: [u8; 0x8],
+    ts_start: TimestampOpG16G,
+    ts_mid_flag: Le32,
+    ts_end: TimestampOpG16G,
+    fin_op: Le32,
+    fin_scene: FwPtr<u8>,
+    fin_manager: FwPtr<u8>,
+    fin_ta_stats: FwPtr<u8>,
+    fin_queue: FwPtr<u8>,
+    fin_work_85c: FwPtr<u8>,
+    fin_asid: Le32,
+    pad_298: [u8; 0x4],
+    fin_work_784: FwPtr<u8>,
+    pad_2a4: [u8; 0x4],
+    fin_ta_uuid: Le32,
+    pad_2ac: [u8; 0x4],
+    ta_fw_stamp: FwPtr<u8>,
+    ta_stamp: Le32,
+    pad_2bc: [u8; 0x24],
+    self_support_ptr: FwPtr<u8>,
+    restart_offset: Le32,
+    pad_2ec: [u8; 0x1],
+    work_918: FwPtr<u8>,
+    tail_flag_2f5: u8,
+    pad_2f6: [u8; 0x6],
+    retire_op: Le32,
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for TilingMicroseqG16G {}
+
+/// `G16G` fragment (FR) work item (`0xcc0` bytes).
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct FragmentWorkG16G {
+    opcode: Le32,
+    fr_counter: Le64,
+    asid: Le32,
+    pad_10: [u8; 0x4],
+    microseq: FwPtr<u8>,
+    microseq_size: Le32,
+    notifier: FwPtr<u8>,
+    manager: FwPtr<u8>,
+    scene: FwPtr<u8>,
+    empty_buffer: FwPtr<u8>,
+    tilemap: FwPtr<u8>,
+    ppp_multisamplectl: Le64,
+    samples: Le32,
+    macro_size: Le32,
+    pad_58: [u8; 0x10],
+    merge_x: Le32,
+    merge_y: Le32,
+    pad_70: [u8; 0x8],
+    total_tiles: Le64,
+    registers: [RegWriteEntry; 91],
+    pad_4c4: [u8; 0x1bc],
+    aux_const_0: Le64,
+    aux_const_1: Le64,
+    aux_const_2: Le64,
+    aux_const_3: Le64,
+    pad_6a0: [u8; 0xe0],
+    register_alias: FwPtr<u8>,
+    register_count: Le16,
+    register_bytes: Le16,
+    pad_78c: [u8; 0x14],
+    isp_dbias_base: FwPtr<u8>,
+    pad_7a8: [u8; 0x8],
+    isp_scissor_base: FwPtr<u8>,
+    pad_7b8: [u8; 0x8],
+    isp_oclqry_base: FwPtr<u8>,
+    pad_7c8: [u8; 0x130],
+    load_bind: Le64,
+    load_pipe: Le64,
+    pad_908: [u8; 0x20],
+    partial_load_bind: Le64,
+    partial_load_pipe: Le64,
+    zls_ctrl: Le64,
+    zls_flags_940: Le32,
+    pad_944: [u8; 0x4],
+    depth_base_0: FwPtr<u8>,
+    depth_stride: Le64,
+    depth_comp_stride: Le64,
+    depth_base_1: FwPtr<u8>,
+    depth_base_2: FwPtr<u8>,
+    depth_comp_base: FwPtr<u8>,
+    stencil_base_0: FwPtr<u8>,
+    stencil_stride: Le64,
+    stencil_comp_stride: Le64,
+    stencil_base_1: FwPtr<u8>,
+    stencil_base_2: FwPtr<u8>,
+    stencil_comp_base: FwPtr<u8>,
+    pad_9a8: [u8; 0x10],
+    tib_enc: Le32,
+    pad_9bc: [u8; 0x4],
+    aux_fb_flags: Le64,
+    dimensions: Le64,
+    aux_fb_pages: Le64,
+    tile_config: Le64,
+    pad_9e0: [u8; 0x14],
+    store_bind: Le32,
+    pad_9f8: [u8; 0x4],
+    store_pipe: Le64,
+    pad_a04: [u8; 0x10],
+    partial_store_bind: Le32,
+    pad_a18: [u8; 0x4],
+    partial_store_pipe: Le64,
+    pad_a24: [u8; 0x4],
+    isp_bgobjdepth: Le32,
+    isp_bgobjvals: Le32,
+    sample_size: Le64,
+    pad_a38: [u8; 0x18],
+    isp_zls_pixels: Le64,
+    pad_a58: [u8; 0x130],
+    lifecycle_hi: Le64,
+    sentinel_b90: Le32,
+    sampler_heap: FwPtr<u8>,
+    sampler_count: Le32,
+    sampler_count_plus1: Le32,
+    process_empty_tiles: Le32,
+    flag_ba8: Le32,
+    is_msaa: Le32,
+    pad_bb0: [u8; 0x10],
+    driver_stamp: FwPtr<u8>,
+    fw_stamp: FwPtr<u8>,
+    fr_stamp: Le32,
+    fr_event_slot: Le32,
+    pad_bd8: [u8; 0x4],
+    submit_flag: Le32,
+    fr_uuid: Le32,
+    pad_be4: [u8; 0x4],
+    layers_m1: Le64,
+    pad_bf0: [u8; 0x20],
+    fr_ts_start: FwPtr<u8>,
+    fr_ts_end: FwPtr<u8>,
+    user_ts_frag_start: FwPtr<u8>,
+    user_ts_frag_end: FwPtr<u8>,
+    pad_c30: [u8; 0x17],
+    tagged_support: Le64,
+    pad_c4f: [u8; 0x1],
+    tail_flags_c50: Le64,
+    tagged_shared_tail: Le64,
+    pad_c60: [u8; 0x20],
+    tail_const_c80: Le64,
+    pad_c88: [u8; 0x38],
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for FragmentWorkG16G {}
+
+/// `G16G` fragment (FR) microsequence program (`0x380` bytes).
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct FragmentMicroseqG16G {
+    start_op: Le32,
+    pad_4: [u8; 0x10],
+    regs_ptr: FwPtr<u8>,
+    scene: FwPtr<u8>,
+    fr_stats: FwPtr<u8>,
+    work_b70: FwPtr<u8>,
+    scene_54: FwPtr<u8>,
+    work_bb0: FwPtr<u8>,
+    work_bb4: FwPtr<u8>,
+    queue: FwPtr<u8>,
+    work: FwPtr<u8>,
+    asid: Le32,
+    ta_counter_lo: Le32,
+    pad_64: [u8; 0x4],
+    pb_slot: Le64,
+    pad_70: [u8; 0xc],
+    work_a58: FwPtr<u8>,
+    work_bf0: FwPtr<u8>,
+    pad_8c: [u8; 0x14],
+    fr_uuid: Le32,
+    pad_a4: [u8; 0x10c],
+    support: FwPtr<u8>,
+    pad_1b8: [u8; 0x10],
+    fr_status_page: FwPtr<u8>,
+    pad_1d0: [u8; 0x10],
+    fr_event_slot: Le32,
+    start_flag: Le32,
+    pad_1e8: [u8; 0x4],
+    ts_start: TimestampOpG16G,
+    ts_mid_flag: Le32,
+    ts_end: TimestampOpG16G,
+    fin_op: Le32,
+    fin_fr_uuid: Le32,
+    pad_290: [u8; 0x4],
+    fr_fw_stamp: FwPtr<u8>,
+    fr_stamp: Le32,
+    pad_2a0: [u8; 0x4],
+    fin_scene: FwPtr<u8>,
+    fin_manager: FwPtr<u8>,
+    fin_flag_2b4: Le32,
+    fin_fr_stats: FwPtr<u8>,
+    fin_work_bb0: FwPtr<u8>,
+    fin_work_bb4: FwPtr<u8>,
+    fin_work_b70: FwPtr<u8>,
+    fin_queue: FwPtr<u8>,
+    fin_work: FwPtr<u8>,
+    fin_asid: Le32,
+    fin_work_a58: FwPtr<u8>,
+    pad_2f4: [u8; 0x2c],
+    self_support_ptr: FwPtr<u8>,
+    restart_offset: Le32,
+    pad_32c: [u8; 0x1],
+    work_c60: FwPtr<u8>,
+    tail_tag_335: Le64,
+    pad_33d: [u8; 0x7],
+    retire_op: Le32,
+    pad_348: [u8; 0x38],
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for FragmentMicroseqG16G {}
+
+const _: () = {
+    assert!(core::mem::size_of::<RegWriteEntry>() == 12);
+    assert!(core::mem::size_of::<TimestampOpG16G>() == 0x4c);
+    assert!(core::mem::offset_of!(TimestampOpG16G, flag_ptr) == 0x04);
+    assert!(core::mem::offset_of!(TimestampOpG16G, start_ptr) == 0x0c);
+    assert!(core::mem::offset_of!(TimestampOpG16G, update_ptr) == 0x14);
+    assert!(core::mem::offset_of!(TimestampOpG16G, queue) == 0x1c);
+    assert!(core::mem::offset_of!(TimestampOpG16G, user_ts) == 0x24);
+    assert!(core::mem::offset_of!(TimestampOpG16G, meta_ptr) == 0x2c);
+    assert!(core::mem::offset_of!(TimestampOpG16G, cmd_ptr) == 0x34);
+    assert!(core::mem::offset_of!(TimestampOpG16G, uuid) == 0x44);
+    assert!(core::mem::size_of::<OpeningFlistG16G>() == 0x80);
+    assert!(core::mem::offset_of!(OpeningFlistG16G, flags) == 0x0);
+    assert!(core::mem::offset_of!(OpeningFlistG16G, directory) == 0x14);
+    assert!(core::mem::offset_of!(OpeningFlistG16G, dir_entries) == 0x1c);
+    assert!(core::mem::offset_of!(OpeningFlistG16G, enable) == 0x28);
+    assert!(core::mem::offset_of!(OpeningFlistG16G, operand_table) == 0x30);
+    assert!(core::mem::offset_of!(OpeningFlistG16G, control_aux) == 0x4c);
+    assert!(core::mem::size_of::<OpeningControlPairG16G>() == 0x80);
+    assert!(core::mem::offset_of!(OpeningControlPairG16G, opcode_0) == 0x0);
+    assert!(core::mem::offset_of!(OpeningControlPairG16G, opcode_1) == 0x40);
+    assert!(core::mem::offset_of!(OpeningControlPairG16G, version) == 0x44);
+    assert!(core::mem::offset_of!(OpeningControlPairG16G, mask) == 0x48);
+    assert!(core::mem::offset_of!(OpeningControlPairG16G, control_data) == 0x54);
+    assert!(core::mem::offset_of!(OpeningControlPairG16G, operand_table_a) == 0x5c);
+    assert!(core::mem::offset_of!(OpeningControlPairG16G, operand_table_b) == 0x64);
+    assert!(core::mem::offset_of!(OpeningControlPairG16G, buffer_slots) == 0x6c);
+    assert!(core::mem::offset_of!(OpeningControlPairG16G, enable) == 0x74);
+    assert!(core::mem::size_of::<NotifierG16G>() == 0x100);
+    assert!(core::mem::offset_of!(NotifierG16G, threshold) == 0x0);
+    assert!(core::mem::offset_of!(NotifierG16G, event_gen) == 0x8);
+    assert!(core::mem::offset_of!(NotifierG16G, count) == 0xc);
+    assert!(core::mem::offset_of!(NotifierG16G, scheduler_enable) == 0x10);
+    assert!(core::mem::offset_of!(NotifierG16G, asid) == 0x24);
+    assert!(core::mem::size_of::<BarrierG16G>() == 0x40);
+    assert!(core::mem::offset_of!(BarrierG16G, opcode) == 0x0);
+    assert!(core::mem::offset_of!(BarrierG16G, wait_stamp_a) == 0x4);
+    assert!(core::mem::offset_of!(BarrierG16G, wait_stamp_b) == 0xc);
+    assert!(core::mem::offset_of!(BarrierG16G, wait_value) == 0x14);
+    assert!(core::mem::offset_of!(BarrierG16G, wait_event_slot) == 0x20);
+    assert!(core::mem::offset_of!(BarrierG16G, stamp_self) == 0x24);
+    assert!(core::mem::offset_of!(BarrierG16G, uuid) == 0x28);
+    assert!(core::mem::offset_of!(BarrierG16G, external) == 0x30);
+    assert!(core::mem::size_of::<InitBmG16G>() == 0x40);
+    assert!(core::mem::offset_of!(InitBmG16G, opcode) == 0x0);
+    assert!(core::mem::offset_of!(InitBmG16G, asid) == 0x4);
+    assert!(core::mem::offset_of!(InitBmG16G, pb_slot) == 0x8);
+    assert!(core::mem::offset_of!(InitBmG16G, block_count) == 0x10);
+    assert!(core::mem::offset_of!(InitBmG16G, manager) == 0x14);
+    assert!(core::mem::offset_of!(InitBmG16G, stamp_value) == 0x1c);
+    assert!(core::mem::size_of::<CdmTrampolineG16G>() == 0xc);
+    assert!(core::mem::offset_of!(CdmTrampolineG16G, header) == 0x0);
+    assert!(core::mem::offset_of!(CdmTrampolineG16G, stream_hi) == 0x4);
+    assert!(core::mem::offset_of!(CdmTrampolineG16G, stream_lo) == 0x8);
+    assert!(core::mem::size_of::<ComputeWorkG16G>() == 0x8c0);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, opcode) == 0x0);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, counter) == 0x4);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, asid) == 0xc);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, notifier) == 0x10);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, registers) == 0x20);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, register_alias) == 0x720);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, register_counts) == 0x728);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, microseq) == 0x760);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, microseq_size) == 0x768);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, save_area) == 0x798);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, cdm_end_m4) == 0x7a0);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, dispatch_cfg) == 0x7c8);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, dispatch_enable) == 0x7cc);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, identity_hi) == 0x7e0);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, sampler_heap) == 0x7e8);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, sampler_count) == 0x7f0);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, sampler_count_plus1) == 0x7f4);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, driver_stamp) == 0x800);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, fw_stamp) == 0x808);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, stamp_value) == 0x810);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, event_slot) == 0x814);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, submit_flag) == 0x81c);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, identity_lo) == 0x820);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, ordinal) == 0x828);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, ts_start) == 0x834);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, ts_end) == 0x83c);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, support) == 0x86a);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, tail_flag_872) == 0x872);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, tail_cfg_874) == 0x874);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, tail_cfg_87c) == 0x87c);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, tail_zero_883) == 0x883);
+    assert!(core::mem::offset_of!(ComputeWorkG16G, tail_flag_88b) == 0x88b);
+    assert!(core::mem::size_of::<ComputeMicroseqG16G>() == 0x300);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, start_op) == 0x0);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, regs_ptr) == 0x14);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, stats) == 0x1c);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, queue) == 0x24);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, asid) == 0x2c);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, start_flag) == 0x30);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, event_generation) == 0x34);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, cmd_info) == 0x44);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, uuid) == 0x50);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, support) == 0x160);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, marker) == 0x178);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, scratch_0) == 0x188);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, scratch_1) == 0x190);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, scratch_2) == 0x198);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, scratch_3) == 0x1a0);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, work_tail_a) == 0x1a8);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, counter_lo) == 0x1b0);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, event_slot) == 0x1b8);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, ts_start) == 0x1bc);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, ts_mid_flag) == 0x208);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, ts_end) == 0x20c);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, fin_op) == 0x258);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, fin_stats) == 0x25c);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, fin_queue) == 0x264);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, fin_asid) == 0x26c);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, fin_cmd_info) == 0x270);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, fin_uuid) == 0x27c);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, fw_stamp) == 0x284);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, stamp_value) == 0x28c);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, self_support_ptr) == 0x2b4);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, restart_offset) == 0x2bc);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, fin_work_tail_a) == 0x2c1);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, fin_work_tail_b) == 0x2c9);
+    assert!(core::mem::offset_of!(ComputeMicroseqG16G, retire_op) == 0x2d4);
+    assert!(core::mem::size_of::<TilingWorkG16G>() == 0x940);
+    assert!(core::mem::offset_of!(TilingWorkG16G, opcode) == 0x0);
+    assert!(core::mem::offset_of!(TilingWorkG16G, ta_counter) == 0x4);
+    assert!(core::mem::offset_of!(TilingWorkG16G, asid) == 0xc);
+    assert!(core::mem::offset_of!(TilingWorkG16G, notifier) == 0x10);
+    assert!(core::mem::offset_of!(TilingWorkG16G, pb_slot) == 0x18);
+    assert!(core::mem::offset_of!(TilingWorkG16G, manager) == 0x20);
+    assert!(core::mem::offset_of!(TilingWorkG16G, scene) == 0x28);
+    assert!(core::mem::offset_of!(TilingWorkG16G, empty_buffer) == 0x30);
+    assert!(core::mem::offset_of!(TilingWorkG16G, registers) == 0x40);
+    assert!(core::mem::offset_of!(TilingWorkG16G, register_alias) == 0x740);
+    assert!(core::mem::offset_of!(TilingWorkG16G, register_count) == 0x748);
+    assert!(core::mem::offset_of!(TilingWorkG16G, register_bytes) == 0x74a);
+    assert!(core::mem::offset_of!(TilingWorkG16G, tpc) == 0x760);
+    assert!(core::mem::offset_of!(TilingWorkG16G, tpc_size) == 0x768);
+    assert!(core::mem::offset_of!(TilingWorkG16G, microseq) == 0x770);
+    assert!(core::mem::offset_of!(TilingWorkG16G, microseq_size) == 0x778);
+    assert!(core::mem::offset_of!(TilingWorkG16G, fr_event_slot) == 0x77c);
+    assert!(core::mem::offset_of!(TilingWorkG16G, fr_stamp) == 0x780);
+    assert!(core::mem::offset_of!(TilingWorkG16G, deflake_1_off) == 0x7a8);
+    assert!(core::mem::offset_of!(TilingWorkG16G, lifecycle_hi) == 0x840);
+    assert!(core::mem::offset_of!(TilingWorkG16G, sentinel_848) == 0x848);
+    assert!(core::mem::offset_of!(TilingWorkG16G, sampler_heap) == 0x84c);
+    assert!(core::mem::offset_of!(TilingWorkG16G, sampler_count) == 0x854);
+    assert!(core::mem::offset_of!(TilingWorkG16G, sampler_count_plus1) == 0x858);
+    assert!(core::mem::offset_of!(TilingWorkG16G, driver_stamp) == 0x878);
+    assert!(core::mem::offset_of!(TilingWorkG16G, fw_stamp) == 0x880);
+    assert!(core::mem::offset_of!(TilingWorkG16G, ta_stamp) == 0x888);
+    assert!(core::mem::offset_of!(TilingWorkG16G, ta_event_slot) == 0x88c);
+    assert!(core::mem::offset_of!(TilingWorkG16G, ta_uuid) == 0x898);
+    assert!(core::mem::offset_of!(TilingWorkG16G, layers_m1) == 0x8a0);
+    assert!(core::mem::offset_of!(TilingWorkG16G, ta_ts_start) == 0x8c8);
+    assert!(core::mem::offset_of!(TilingWorkG16G, user_ts_vtx_start) == 0x8d8);
+    assert!(core::mem::offset_of!(TilingWorkG16G, user_ts_vtx_end) == 0x8e0);
+    assert!(core::mem::offset_of!(TilingWorkG16G, tagged_support) == 0x8ff);
+    assert!(core::mem::offset_of!(TilingWorkG16G, tail_flags_908) == 0x908);
+    assert!(core::mem::offset_of!(TilingWorkG16G, tagged_shared_tail) == 0x910);
+    assert!(core::mem::size_of::<TilingMicroseqG16G>() == 0x300);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, start_op) == 0x0);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, regs_ptr) == 0x14);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, manager) == 0x1c);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, scene) == 0x24);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, ta_stats) == 0x2c);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, queue) == 0x34);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, work_85c) == 0x3c);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, asid) == 0x44);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, ta_counter_lo) == 0x48);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, pb_slot) == 0x50);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, work_784) == 0x64);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, work_8a8) == 0x6c);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, ta_uuid) == 0x7c);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, support) == 0x190);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, ta_status_page) == 0x1a8);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, start_flag) == 0x1b8);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, ta_event_slot) == 0x1c0);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, ts_start) == 0x1cc);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, ts_mid_flag) == 0x218);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, ts_end) == 0x21c);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, fin_op) == 0x268);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, fin_scene) == 0x26c);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, fin_manager) == 0x274);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, fin_ta_stats) == 0x27c);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, fin_queue) == 0x284);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, fin_work_85c) == 0x28c);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, fin_asid) == 0x294);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, fin_work_784) == 0x29c);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, fin_ta_uuid) == 0x2a8);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, ta_fw_stamp) == 0x2b0);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, ta_stamp) == 0x2b8);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, self_support_ptr) == 0x2e0);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, restart_offset) == 0x2e8);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, work_918) == 0x2ed);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, tail_flag_2f5) == 0x2f5);
+    assert!(core::mem::offset_of!(TilingMicroseqG16G, retire_op) == 0x2fc);
+    assert!(core::mem::size_of::<FragmentWorkG16G>() == 0xcc0);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, opcode) == 0x0);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, fr_counter) == 0x4);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, asid) == 0xc);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, microseq) == 0x14);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, microseq_size) == 0x1c);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, notifier) == 0x20);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, manager) == 0x28);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, scene) == 0x30);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, empty_buffer) == 0x38);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, tilemap) == 0x40);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, ppp_multisamplectl) == 0x48);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, samples) == 0x50);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, macro_size) == 0x54);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, merge_x) == 0x68);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, merge_y) == 0x6c);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, total_tiles) == 0x78);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, registers) == 0x80);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, aux_const_0) == 0x680);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, aux_const_1) == 0x688);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, aux_const_2) == 0x690);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, aux_const_3) == 0x698);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, register_alias) == 0x780);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, register_count) == 0x788);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, register_bytes) == 0x78a);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, isp_dbias_base) == 0x7a0);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, isp_scissor_base) == 0x7b0);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, isp_oclqry_base) == 0x7c0);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, load_bind) == 0x8f8);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, load_pipe) == 0x900);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, partial_load_bind) == 0x928);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, partial_load_pipe) == 0x930);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, zls_ctrl) == 0x938);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, zls_flags_940) == 0x940);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, depth_base_0) == 0x948);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, depth_stride) == 0x950);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, depth_comp_stride) == 0x958);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, depth_base_1) == 0x960);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, depth_base_2) == 0x968);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, depth_comp_base) == 0x970);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, stencil_base_0) == 0x978);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, stencil_stride) == 0x980);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, stencil_comp_stride) == 0x988);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, stencil_base_1) == 0x990);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, stencil_base_2) == 0x998);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, stencil_comp_base) == 0x9a0);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, tib_enc) == 0x9b8);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, aux_fb_flags) == 0x9c0);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, dimensions) == 0x9c8);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, aux_fb_pages) == 0x9d0);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, tile_config) == 0x9d8);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, store_bind) == 0x9f4);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, store_pipe) == 0x9fc);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, partial_store_bind) == 0xa14);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, partial_store_pipe) == 0xa1c);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, isp_bgobjdepth) == 0xa28);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, isp_bgobjvals) == 0xa2c);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, sample_size) == 0xa30);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, isp_zls_pixels) == 0xa50);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, lifecycle_hi) == 0xb88);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, sentinel_b90) == 0xb90);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, sampler_heap) == 0xb94);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, sampler_count) == 0xb9c);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, sampler_count_plus1) == 0xba0);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, process_empty_tiles) == 0xba4);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, flag_ba8) == 0xba8);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, is_msaa) == 0xbac);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, driver_stamp) == 0xbc0);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, fw_stamp) == 0xbc8);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, fr_stamp) == 0xbd0);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, fr_event_slot) == 0xbd4);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, submit_flag) == 0xbdc);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, fr_uuid) == 0xbe0);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, layers_m1) == 0xbe8);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, fr_ts_start) == 0xc10);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, fr_ts_end) == 0xc18);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, user_ts_frag_start) == 0xc20);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, user_ts_frag_end) == 0xc28);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, tagged_support) == 0xc47);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, tail_flags_c50) == 0xc50);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, tagged_shared_tail) == 0xc58);
+    assert!(core::mem::offset_of!(FragmentWorkG16G, tail_const_c80) == 0xc80);
+    assert!(core::mem::size_of::<FragmentMicroseqG16G>() == 0x380);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, start_op) == 0x0);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, regs_ptr) == 0x14);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, scene) == 0x1c);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fr_stats) == 0x24);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, work_b70) == 0x2c);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, scene_54) == 0x34);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, work_bb0) == 0x3c);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, work_bb4) == 0x44);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, queue) == 0x4c);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, work) == 0x54);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, asid) == 0x5c);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, ta_counter_lo) == 0x60);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, pb_slot) == 0x68);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, work_a58) == 0x7c);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, work_bf0) == 0x84);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fr_uuid) == 0xa0);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, support) == 0x1b0);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fr_status_page) == 0x1c8);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fr_event_slot) == 0x1e0);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, start_flag) == 0x1e4);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, ts_start) == 0x1ec);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, ts_mid_flag) == 0x238);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, ts_end) == 0x23c);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_op) == 0x288);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_fr_uuid) == 0x28c);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fr_fw_stamp) == 0x294);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fr_stamp) == 0x29c);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_scene) == 0x2a4);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_manager) == 0x2ac);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_flag_2b4) == 0x2b4);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_fr_stats) == 0x2b8);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_work_bb0) == 0x2c0);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_work_bb4) == 0x2c8);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_work_b70) == 0x2d0);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_queue) == 0x2d8);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_work) == 0x2e0);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_asid) == 0x2e8);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, fin_work_a58) == 0x2ec);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, self_support_ptr) == 0x320);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, restart_offset) == 0x328);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, work_c60) == 0x32d);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, tail_tag_335) == 0x335);
+    assert!(core::mem::offset_of!(FragmentMicroseqG16G, retire_op) == 0x344);
+};
+
 #[inline]
 fn tagged_page_g16g(address: u64) -> u64 {
     (1u64 << 56) | (address >> 8)
@@ -601,16 +1470,13 @@ fn encode_notifier_g16g(
     asid: u32,
     out: &mut [u8],
 ) -> Result<usize, WireError> {
-    if out.len() < 0x100 {
-        return Err(WireError::InvalidSize);
-    }
-    out[..0x100].fill(0);
-    put_u64(out, 0x00, threshold_va);
-    put_u32(out, 0x08, event_gen);
-    put_u32(out, 0x0c, count);
-    put_u32(out, 0x10, 0x50);
-    put_u32(out, 0x24, asid);
-    Ok(0x100)
+    let n = NotifierG16G::wire_init_in_slice(out)?;
+    n.threshold = FwPtr::from_va(threshold_va);
+    n.event_gen = event_gen.into();
+    n.count = count.into();
+    n.scheduler_enable = 0x50u32.into();
+    n.asid = asid.into();
+    Ok(NotifierG16G::WIRE_SIZE)
 }
 
 fn encode_outer_slot_g16g(p: &MicroseqOuterSlotParams, out: &mut [u8]) -> Result<usize, WireError> {
@@ -631,41 +1497,37 @@ fn encode_outer_slot_g16g(p: &MicroseqOuterSlotParams, out: &mut [u8]) -> Result
 }
 
 fn encode_barrier_g16g(p: &MicroseqBarrierParams, out: &mut [u8]) -> Result<usize, WireError> {
-    if out.len() < 0x40 {
-        return Err(WireError::InvalidSize);
-    }
-    out[..0x40].fill(0);
-    put_u32(out, 0x00, 4);
-    put_u64(out, 0x04, p.wait_stamp_va);
-    put_u64(out, 0x0c, p.wait_stamp_va);
-    put_u32(out, 0x14, p.wait_value);
-    put_u32(out, 0x20, p.wait_event_slot);
-    put_u32(out, 0x24, p.stamp_self);
-    put_u32(out, 0x28, p.uuid);
+    let b = BarrierG16G::wire_init_in_slice(out)?;
+    b.opcode = 4u32.into();
+    b.wait_stamp_a = FwPtr::from_va(p.wait_stamp_va);
+    b.wait_stamp_b = FwPtr::from_va(p.wait_stamp_va);
+    b.wait_value = p.wait_value.into();
+    b.wait_event_slot = p.wait_event_slot.into();
+    b.stamp_self = p.stamp_self.into();
+    b.uuid = p.uuid.into();
     if p.external {
-        put_u32(out, 0x30, 1);
+        b.external = 1u32.into();
     }
-    Ok(0x40)
+    Ok(BarrierG16G::WIRE_SIZE)
 }
 
 fn encode_init_bm_g16g(p: &MicroseqInitBmParams, out: &mut [u8]) -> Result<usize, WireError> {
-    if out.len() < 0x40 {
-        return Err(WireError::InvalidSize);
-    }
-    out[..0x40].fill(0);
-    put_u32(out, 0x00, 6);
-    put_u32(out, 0x04, p.asid);
-    put_u32(out, 0x08, p.pb_slot);
-    put_u32(out, 0x10, p.block_count);
-    put_u64(out, 0x14, p.manager_va);
-    put_u32(out, 0x1c, p.stamp_value);
-    Ok(0x40)
+    let bm = InitBmG16G::wire_init_in_slice(out)?;
+    bm.opcode = 6u32.into();
+    bm.asid = p.asid.into();
+    bm.pb_slot = p.pb_slot.into();
+    bm.block_count = p.block_count.into();
+    bm.manager = FwPtr::from_va(p.manager_va);
+    bm.stamp_value = p.stamp_value.into();
+    Ok(InitBmG16G::WIRE_SIZE)
 }
 
 fn encode_cdm_trampoline_g16g(stream_va: u64, out: &mut [u8; 12]) {
-    put_u32(out, 0, 0x600f_ffff);
-    put_u32(out, 4, 0x2000_0000 | ((stream_va >> 32) as u32));
-    put_u32(out, 8, stream_va as u32);
+    if let Ok(t) = CdmTrampolineG16G::wire_init_in_slice(out) {
+        t.header = 0x600f_ffffu32.into();
+        t.stream_hi = (0x2000_0000 | ((stream_va >> 32) as u32)).into();
+        t.stream_lo = (stream_va as u32).into();
+    }
 }
 
 fn encode_compute_work_g16g(
@@ -680,11 +1542,11 @@ fn encode_compute_work_g16g(
     if cdm == 0 || (cdm & 3) != 0 || cdm_end <= cdm || (cdm_end & 3) != 0 {
         return Err(WireError::Invalid);
     }
-    out[..0x8c0].fill(0);
-    put_u32(out, 0x00, 3);
-    put_u64(out, 0x04, p.counter);
-    put_u32(out, 0x0c, p.asid);
-    put_u64(out, 0x10, p.notifier_va);
+    let w = ComputeWorkG16G::wire_init_in_slice(out)?;
+    w.opcode = 3u32.into();
+    w.counter = p.counter.into();
+    w.asid = p.asid.into();
+    w.notifier = FwPtr::from_va(p.notifier_va);
 
     let reg_identity = (1u64 << 32) + 1;
     let identity = (1u64 << 32) | u64::from(p.uuid);
@@ -723,9 +1585,9 @@ fn encode_compute_work_g16g(
         (0x014a9, reg_identity),
         (0x0a351, reg_identity),
     ];
-    for (idx, &(reg, val)) in registers.iter().enumerate() {
-        put_u32(out, 0x20 + idx * 12, reg);
-        put_u64(out, 0x24 + idx * 12, val);
+    for (dst, &(reg, val)) in w.registers.iter_mut().zip(registers.iter()) {
+        dst.reg = reg.into();
+        dst.val = val.into();
     }
 
     let sampler_count = p.cmd.sampler_count;
@@ -734,107 +1596,93 @@ fn encode_compute_work_g16g(
     } else {
         p.cmd.sampler_heap
     };
-    for (off, val) in [
-        (0x720usize, p.register_alias_va),
-        (0x760, p.microseq_va),
-        (0x798, p.save_area_va),
-        (0x7a0, cdm_end - 4),
-        (0x7e8, sampler_heap),
-        (0x800, p.driver_stamp_va),
-        (0x808, p.fw_stamp_va),
-        (0x834, p.ts_start_va),
-        (0x83c, p.ts_end_va),
-        (0x86a, p.support_va),
-        (0x883, 0),
-    ] {
-        put_u64(out, off, val);
-    }
-    for (off, val) in [
-        (0x728usize, (registers.len() as u32) | (((registers.len() * 12) as u32) << 16)),
-        (0x768, 0x300),
-        (0x7c8, 0x5402_4201),
-        (0x7cc, 1),
-        (0x7e0, (identity >> 32) as u32),
-        (0x7f0, sampler_count),
-        (0x7f4, if sampler_count == 0 { 0 } else { sampler_count + 1 }),
-        (0x810, p.stamp_value),
-        (0x814, p.event_slot),
-        (0x81c, 1),
-        (0x820, identity as u32),
-        (0x828, p.ordinal),
-        (0x874, 0x21b00),
-        (0x87c, 0x11700),
-    ] {
-        put_u32(out, off, val);
-    }
-    out[0x872] = 1;
-    out[0x88b] = 1;
-    Ok(0x8c0)
+    w.register_alias = FwPtr::from_va(p.register_alias_va);
+    w.register_counts = ((registers.len() as u32) | (((registers.len() * 12) as u32) << 16)).into();
+    w.microseq = FwPtr::from_va(p.microseq_va);
+    w.microseq_size = 0x300u32.into();
+    w.save_area = FwPtr::from_va(p.save_area_va);
+    w.cdm_end_m4 = FwPtr::from_va(cdm_end - 4);
+    w.dispatch_cfg = 0x5402_4201u32.into();
+    w.dispatch_enable = 1u32.into();
+    w.identity_hi = ((identity >> 32) as u32).into();
+    w.sampler_heap = FwPtr::from_va(sampler_heap);
+    w.sampler_count = sampler_count.into();
+    w.sampler_count_plus1 = (if sampler_count == 0 { 0 } else { sampler_count + 1 }).into();
+    w.driver_stamp = FwPtr::from_va(p.driver_stamp_va);
+    w.fw_stamp = FwPtr::from_va(p.fw_stamp_va);
+    w.stamp_value = p.stamp_value.into();
+    w.event_slot = p.event_slot.into();
+    w.submit_flag = 1u32.into();
+    w.identity_lo = (identity as u32).into();
+    w.ordinal = p.ordinal.into();
+    w.ts_start = FwPtr::from_va(p.ts_start_va);
+    w.ts_end = FwPtr::from_va(p.ts_end_va);
+    w.support = FwPtr::from_va(p.support_va);
+    w.tail_flag_872 = 1;
+    w.tail_cfg_874 = 0x21b00u32.into();
+    w.tail_cfg_87c = 0x11700u32.into();
+    w.tail_zero_883 = 0u64.into();
+    w.tail_flag_88b = 1;
+    Ok(ComputeWorkG16G::WIRE_SIZE)
 }
 
 fn encode_compute_microseq_g16g(
     p: &MicroseqComputeParams<'_>,
     out: &mut [u8],
 ) -> Result<usize, WireError> {
-    if out.len() < 0x300 {
-        return Err(WireError::InvalidSize);
-    }
-    out[..0x300].fill(0);
-    for (off, val) in [
-        (0x00usize, 0x0bu32),
-        (0x2c, p.asid),
-        (0x30, 1),
-        (0x34, p.event_generation),
-        (0x50, p.uuid),
-        (0x1b0, p.counter as u32),
-        (0x1b8, p.event_slot),
-        (0x208, 1),
-        (0x258, 0x0c),
-        (0x26c, p.asid),
-        (0x27c, p.uuid),
-        (0x28c, p.stamp_value),
-        (0x2bc, (-0x258i32) as u32),
-        (0x2d4, 0x4000_0002),
-    ] {
-        put_u32(out, off, val);
-    }
-    for (off, val) in [
-        (0x14usize, p.work_va + 0x20),
-        (0x1c, p.stats_va),
-        (0x24, p.queue_va),
-        (0x44, p.work_va + 0x76c),
-        (0x160, p.support_va),
-        (0x178, p.marker_va),
-        (0x188, p.scratch_va),
-        (0x190, p.scratch_va + 0xf400),
-        (0x198, p.scratch_va + 0x1e800),
-        (0x1a0, p.scratch_va + 0x1f000),
-        (0x1a8, p.work_va + 0x8ac),
-        (0x25c, p.stats_va),
-        (0x264, p.queue_va),
-        (0x270, p.work_va + 0x76c),
-        (0x284, p.fw_stamp_va),
-        (0x2b4, p.microseq_va + 0x160),
-        (0x2c1, p.work_va + 0x8ac),
-        (0x2c9, p.work_va + 0x88c),
-    ] {
-        put_u64(out, off, val);
-    }
-    for (base, opcode, update) in [(0x1bcusize, 0x8000_0003u32, 0x834u64), (0x20c, 3, 0x83c)] {
-        put_u32(out, base, opcode);
-        for (off, val) in [
-            (4usize, p.work_va + 0x82c),
-            (12, p.work_va + 0x834),
-            (20, p.work_va + update),
-            (28, p.queue_va),
-            (44, p.work_va + 0x89c),
-            (52, p.work_va + 0x7dc),
-        ] {
-            put_u64(out, base + off, val);
-        }
-        put_u32(out, base + 68, p.uuid);
-    }
-    Ok(0x300)
+    let ms = ComputeMicroseqG16G::wire_init_in_slice(out)?;
+    ms.start_op = 0x0bu32.into();
+    ms.regs_ptr = FwPtr::from_va(p.work_va + 0x20);
+    ms.stats = FwPtr::from_va(p.stats_va);
+    ms.queue = FwPtr::from_va(p.queue_va);
+    ms.asid = p.asid.into();
+    ms.start_flag = 1u32.into();
+    ms.event_generation = p.event_generation.into();
+    ms.cmd_info = FwPtr::from_va(p.work_va + 0x76c);
+    ms.uuid = p.uuid.into();
+    ms.support = FwPtr::from_va(p.support_va);
+    ms.marker = FwPtr::from_va(p.marker_va);
+    ms.scratch_0 = FwPtr::from_va(p.scratch_va);
+    ms.scratch_1 = FwPtr::from_va(p.scratch_va + 0xf400);
+    ms.scratch_2 = FwPtr::from_va(p.scratch_va + 0x1e800);
+    ms.scratch_3 = FwPtr::from_va(p.scratch_va + 0x1f000);
+    ms.work_tail_a = FwPtr::from_va(p.work_va + 0x8ac);
+    ms.counter_lo = (p.counter as u32).into();
+    ms.event_slot = p.event_slot.into();
+
+    ms.ts_start.opcode = 0x8000_0003u32.into();
+    ms.ts_start.flag_ptr = FwPtr::from_va(p.work_va + 0x82c);
+    ms.ts_start.start_ptr = FwPtr::from_va(p.work_va + 0x834);
+    ms.ts_start.update_ptr = FwPtr::from_va(p.work_va + 0x834);
+    ms.ts_start.queue = FwPtr::from_va(p.queue_va);
+    ms.ts_start.meta_ptr = FwPtr::from_va(p.work_va + 0x89c);
+    ms.ts_start.cmd_ptr = FwPtr::from_va(p.work_va + 0x7dc);
+    ms.ts_start.uuid = p.uuid.into();
+    ms.ts_mid_flag = 1u32.into();
+
+    ms.ts_end.opcode = 3u32.into();
+    ms.ts_end.flag_ptr = FwPtr::from_va(p.work_va + 0x82c);
+    ms.ts_end.start_ptr = FwPtr::from_va(p.work_va + 0x834);
+    ms.ts_end.update_ptr = FwPtr::from_va(p.work_va + 0x83c);
+    ms.ts_end.queue = FwPtr::from_va(p.queue_va);
+    ms.ts_end.meta_ptr = FwPtr::from_va(p.work_va + 0x89c);
+    ms.ts_end.cmd_ptr = FwPtr::from_va(p.work_va + 0x7dc);
+    ms.ts_end.uuid = p.uuid.into();
+
+    ms.fin_op = 0x0cu32.into();
+    ms.fin_stats = FwPtr::from_va(p.stats_va);
+    ms.fin_queue = FwPtr::from_va(p.queue_va);
+    ms.fin_asid = p.asid.into();
+    ms.fin_cmd_info = FwPtr::from_va(p.work_va + 0x76c);
+    ms.fin_uuid = p.uuid.into();
+    ms.fw_stamp = FwPtr::from_va(p.fw_stamp_va);
+    ms.stamp_value = p.stamp_value.into();
+    ms.self_support_ptr = FwPtr::from_va(p.microseq_va + 0x160);
+    ms.restart_offset = ((-0x258i32) as u32).into();
+    ms.fin_work_tail_a = FwPtr::from_va(p.work_va + 0x8ac);
+    ms.fin_work_tail_b = FwPtr::from_va(p.work_va + 0x88c);
+    ms.retire_op = 0x4000_0002u32.into();
+    Ok(ComputeMicroseqG16G::WIRE_SIZE)
 }
 
 struct G16gGeom {
@@ -1029,62 +1877,55 @@ fn encode_tiling_work_g16g(
         (0x01740, 1),
     ];
 
-    out[..0x940].fill(0);
-    put_u32(out, 0x00, 0);
-    put_u64(out, 0x04, p.ta_counter);
-    put_u32(out, 0x0c, p.asid);
-    put_u64(out, 0x10, p.notifier_va);
-    put_u64(out, 0x18, u64::from(p.pb_slot));
-    put_u64(out, 0x20, p.manager_va);
-    put_u64(out, 0x28, p.scene_va);
-    put_u64(out, 0x30, p.empty_buffer_va);
-    for (i, &(reg, val)) in regs.iter().enumerate() {
-        put_u32(out, 0x40 + i * 12, reg);
-        put_u64(out, 0x44 + i * 12, val);
+    let w = TilingWorkG16G::wire_init_in_slice(out)?;
+    w.opcode = 0u32.into();
+    w.ta_counter = p.ta_counter.into();
+    w.asid = p.asid.into();
+    w.notifier = FwPtr::from_va(p.notifier_va);
+    w.pb_slot = u64::from(p.pb_slot).into();
+    w.manager = FwPtr::from_va(p.manager_va);
+    w.scene = FwPtr::from_va(p.scene_va);
+    w.empty_buffer = FwPtr::from_va(p.empty_buffer_va);
+    for (dst, &(reg, val)) in w.registers.iter_mut().zip(regs.iter()) {
+        dst.reg = reg.into();
+        dst.val = val.into();
     }
-    put_u64(out, 0x740, p.ta_register_alias_va);
-    put_u16(out, 0x748, regs.len() as u16);
-    put_u16(out, 0x74a, (regs.len() * 12) as u16);
-    put_u64(out, 0x760, p.tpc_va);
-    put_u64(out, 0x768, (g.size3 << 6) * layers);
-    put_u64(out, 0x770, p.ta_microseq_va);
-    put_u32(out, 0x778, 0x300);
-    put_u32(out, 0x77c, p.fr_event_slot);
-    put_u32(out, 0x780, p.fr_stamp);
-    put_u64(out, 0x7a8, d1);
-    put_u64(out, 0x840, ta_lifecycle >> 32);
-    put_u32(out, 0x848, u32::MAX);
+    w.register_alias = FwPtr::from_va(p.ta_register_alias_va);
+    w.register_count = (regs.len() as u16).into();
+    w.register_bytes = ((regs.len() * 12) as u16).into();
+    w.tpc = FwPtr::from_va(p.tpc_va);
+    w.tpc_size = ((g.size3 << 6) * layers).into();
+    w.microseq = FwPtr::from_va(p.ta_microseq_va);
+    w.microseq_size = 0x300u32.into();
+    w.fr_event_slot = p.fr_event_slot.into();
+    w.fr_stamp = p.fr_stamp.into();
+    w.deflake_1_off = d1.into();
+    w.lifecycle_hi = (ta_lifecycle >> 32).into();
+    w.sentinel_848 = u32::MAX.into();
     let sc = u32::from(c.sampler_count);
-    put_u64(out, 0x84c, c.sampler_heap);
-    put_u32(out, 0x854, sc);
-    put_u32(out, 0x858, if sc == 0 { 0 } else { sc + 1 });
-    put_u64(out, 0x878, p.ta_driver_stamp_va);
-    put_u64(out, 0x880, p.ta_fw_stamp_va);
-    put_u32(out, 0x888, p.ta_stamp);
-    put_u32(out, 0x88c, p.ta_event_slot);
-    put_u32(out, 0x898, p.ta_uuid);
-    put_u64(out, 0x8a0, layers - 1);
-    put_u64(out, 0x8c8, p.ta_ts_start_va);
-    put_u64(out, 0x8d8, p.user_ts_vtx_start_va);
-    put_u64(out, 0x8e0, p.user_ts_vtx_end_va);
-    put_u64(out, 0x8ff, tagged_page_g16g(p.support_va));
-    put_u64(
-        out,
-        0x908,
-        0xdaa0 | if layers > 1 { 1u64 << 62 } else { 0 },
-    );
-    put_u64(out, 0x910, tagged_page_g16g(p.shared_tail_ta_va));
-    Ok(0x940)
+    w.sampler_heap = FwPtr::from_va(c.sampler_heap);
+    w.sampler_count = sc.into();
+    w.sampler_count_plus1 = (if sc == 0 { 0 } else { sc + 1 }).into();
+    w.driver_stamp = FwPtr::from_va(p.ta_driver_stamp_va);
+    w.fw_stamp = FwPtr::from_va(p.ta_fw_stamp_va);
+    w.ta_stamp = p.ta_stamp.into();
+    w.ta_event_slot = p.ta_event_slot.into();
+    w.ta_uuid = p.ta_uuid.into();
+    w.layers_m1 = (layers - 1).into();
+    w.ta_ts_start = FwPtr::from_va(p.ta_ts_start_va);
+    w.user_ts_vtx_start = FwPtr::from_va(p.user_ts_vtx_start_va);
+    w.user_ts_vtx_end = FwPtr::from_va(p.user_ts_vtx_end_va);
+    w.tagged_support = tagged_page_g16g(p.support_va).into();
+    w.tail_flags_908 = (0xdaa0 | if layers > 1 { 1u64 << 62 } else { 0 }).into();
+    w.tagged_shared_tail = tagged_page_g16g(p.shared_tail_ta_va).into();
+    Ok(TilingWorkG16G::WIRE_SIZE)
 }
 
 fn encode_tiling_microseq_g16g(
     p: &MicroseqRenderParams<'_>,
     out: &mut [u8],
 ) -> Result<usize, WireError> {
-    if out.len() < 0x300 {
-        return Err(WireError::InvalidSize);
-    }
-    out[..0x300].fill(0);
+    let ms = TilingMicroseqG16G::wire_init_in_slice(out)?;
     let work = p.ta_work_va;
     let queue = p.ta_queue_va;
     let user_ts = if p.user_ts_vtx_start_va != 0 || p.user_ts_vtx_end_va != 0 {
@@ -1092,75 +1933,62 @@ fn encode_tiling_microseq_g16g(
     } else {
         0
     };
-    put_u32(out, 0x00, 5);
-    for (off, val) in [
-        (0x14usize, work + 0x40),
-        (0x1c, p.manager_va),
-        (0x24, p.scene_va),
-        (0x2c, p.ta_stats_va),
-        (0x34, queue),
-        (0x3c, work + 0x85c),
-    ] {
-        put_u64(out, off, val);
-    }
-    put_u32(out, 0x44, p.asid);
-    put_u32(out, 0x48, p.ta_counter as u32);
-    put_u64(out, 0x50, u64::from(p.pb_slot));
-    put_u64(out, 0x64, work + 0x784);
-    put_u64(out, 0x6c, work + 0x8a8);
-    put_u32(out, 0x7c, p.ta_uuid);
-    put_u64(out, 0x190, p.support_va);
-    put_u64(out, 0x1a8, p.ta_status_va & !uat::PAGE_OFFSET_MASK);
-    put_u64(out, 0x1b8, 1);
-    put_u32(out, 0x1c0, p.ta_event_slot);
-    put_u32(out, 0x1cc, 0x8000_0003);
-    for (off, val) in [
-        (0x1d0usize, work + 0x8c0),
-        (0x1d8, work + 0x8c8),
-        (0x1e0, work + 0x8c8),
-        (0x1e8, queue),
-        (0x1f0, user_ts),
-        (0x1f8, work + 0x928),
-        (0x200, work + 0x83c),
-    ] {
-        put_u64(out, off, val);
-    }
-    put_u32(out, 0x210, p.ta_uuid);
-    put_u32(out, 0x218, 1);
-    put_u32(out, 0x21c, 3);
-    for (off, val) in [
-        (0x220usize, work + 0x8c0),
-        (0x228, work + 0x8c8),
-        (0x230, work + 0x8d0),
-        (0x238, queue),
-        (0x240, user_ts),
-        (0x248, work + 0x928),
-        (0x250, work + 0x83c),
-    ] {
-        put_u64(out, off, val);
-    }
-    put_u32(out, 0x260, p.ta_uuid);
-    put_u32(out, 0x268, 6);
-    for (off, val) in [
-        (0x26cusize, p.scene_va),
-        (0x274, p.manager_va),
-        (0x27c, p.ta_stats_va),
-        (0x284, queue),
-        (0x28c, work + 0x85c),
-    ] {
-        put_u64(out, off, val);
-    }
-    put_u32(out, 0x294, p.asid);
-    put_u64(out, 0x29c, work + 0x784);
-    put_u32(out, 0x2a8, p.ta_uuid);
-    put_u64(out, 0x2b0, p.ta_fw_stamp_va);
-    put_u32(out, 0x2b8, p.ta_stamp);
-    put_u64(out, 0x2e0, p.ta_microseq_va + 0x190);
-    put_u32(out, 0x2e8, (-0x268i32) as u32);
-    put_u64(out, 0x2ed, work + 0x918);
-    put_u64(out, 0x2f5, 0x0200_0000_0000_0001);
-    put_u32(out, 0x2fc, 0x4000_0002);
-    Ok(0x300)
+    ms.start_op = 5u32.into();
+    ms.regs_ptr = FwPtr::from_va(work + 0x40);
+    ms.manager = FwPtr::from_va(p.manager_va);
+    ms.scene = FwPtr::from_va(p.scene_va);
+    ms.ta_stats = FwPtr::from_va(p.ta_stats_va);
+    ms.queue = FwPtr::from_va(queue);
+    ms.work_85c = FwPtr::from_va(work + 0x85c);
+    ms.asid = p.asid.into();
+    ms.ta_counter_lo = (p.ta_counter as u32).into();
+    ms.pb_slot = u64::from(p.pb_slot).into();
+    ms.work_784 = FwPtr::from_va(work + 0x784);
+    ms.work_8a8 = FwPtr::from_va(work + 0x8a8);
+    ms.ta_uuid = p.ta_uuid.into();
+    ms.support = FwPtr::from_va(p.support_va);
+    ms.ta_status_page = FwPtr::from_va(p.ta_status_va & !uat::PAGE_OFFSET_MASK);
+    ms.start_flag = 1u64.into();
+    ms.ta_event_slot = p.ta_event_slot.into();
+
+    ms.ts_start.opcode = 0x8000_0003u32.into();
+    ms.ts_start.flag_ptr = FwPtr::from_va(work + 0x8c0);
+    ms.ts_start.start_ptr = FwPtr::from_va(work + 0x8c8);
+    ms.ts_start.update_ptr = FwPtr::from_va(work + 0x8c8);
+    ms.ts_start.queue = FwPtr::from_va(queue);
+    ms.ts_start.user_ts = FwPtr::from_va(user_ts);
+    ms.ts_start.meta_ptr = FwPtr::from_va(work + 0x928);
+    ms.ts_start.cmd_ptr = FwPtr::from_va(work + 0x83c);
+    ms.ts_start.uuid = p.ta_uuid.into();
+    ms.ts_mid_flag = 1u32.into();
+
+    ms.ts_end.opcode = 3u32.into();
+    ms.ts_end.flag_ptr = FwPtr::from_va(work + 0x8c0);
+    ms.ts_end.start_ptr = FwPtr::from_va(work + 0x8c8);
+    ms.ts_end.update_ptr = FwPtr::from_va(work + 0x8d0);
+    ms.ts_end.queue = FwPtr::from_va(queue);
+    ms.ts_end.user_ts = FwPtr::from_va(user_ts);
+    ms.ts_end.meta_ptr = FwPtr::from_va(work + 0x928);
+    ms.ts_end.cmd_ptr = FwPtr::from_va(work + 0x83c);
+    ms.ts_end.uuid = p.ta_uuid.into();
+
+    ms.fin_op = 6u32.into();
+    ms.fin_scene = FwPtr::from_va(p.scene_va);
+    ms.fin_manager = FwPtr::from_va(p.manager_va);
+    ms.fin_ta_stats = FwPtr::from_va(p.ta_stats_va);
+    ms.fin_queue = FwPtr::from_va(queue);
+    ms.fin_work_85c = FwPtr::from_va(work + 0x85c);
+    ms.fin_asid = p.asid.into();
+    ms.fin_work_784 = FwPtr::from_va(work + 0x784);
+    ms.fin_ta_uuid = p.ta_uuid.into();
+    ms.ta_fw_stamp = FwPtr::from_va(p.ta_fw_stamp_va);
+    ms.ta_stamp = p.ta_stamp.into();
+    ms.self_support_ptr = FwPtr::from_va(p.ta_microseq_va + 0x190);
+    ms.restart_offset = ((-0x268i32) as u32).into();
+    ms.work_918 = FwPtr::from_va(work + 0x918);
+    ms.tail_flag_2f5 = 1;
+    ms.retire_op = 0x4000_0002u32.into();
+    Ok(TilingMicroseqG16G::WIRE_SIZE)
 }
 
 fn encode_fragment_work_g16g(
@@ -1326,109 +2154,100 @@ fn encode_fragment_work_g16g(
         (0x01731, 1),
     ];
 
-    out[..0xcc0].fill(0);
-    put_u32(out, 0x00, 1);
-    put_u64(out, 0x04, p.fr_counter);
-    put_u32(out, 0x0c, p.asid);
-    put_u64(out, 0x14, p.fr_microseq_va);
-    put_u32(out, 0x1c, 0x380);
-    put_u64(out, 0x20, p.notifier_va);
-    put_u64(out, 0x28, p.manager_va);
-    put_u64(out, 0x30, p.scene_va);
-    put_u64(out, 0x38, p.empty_buffer_va);
-    put_u64(out, 0x40, p.tilemap_va);
-    put_u64(out, 0x48, c.ppp_multisamplectl);
-    put_u32(out, 0x50, samples as u32);
-    put_u32(out, 0x54, g.macro_size as u32);
-    put_u32(out, 0x68, merge_x as u32);
-    put_u32(out, 0x6c, merge_y as u32);
-    put_u64(out, 0x78, g.tiles_x * g.tiles_y);
-    for (i, &(reg, val)) in regs.iter().enumerate() {
-        put_u32(out, 0x80 + i * 12, reg);
-        put_u64(out, 0x84 + i * 12, val);
+    let w = FragmentWorkG16G::wire_init_in_slice(out)?;
+    w.opcode = 1u32.into();
+    w.fr_counter = p.fr_counter.into();
+    w.asid = p.asid.into();
+    w.microseq = FwPtr::from_va(p.fr_microseq_va);
+    w.microseq_size = 0x380u32.into();
+    w.notifier = FwPtr::from_va(p.notifier_va);
+    w.manager = FwPtr::from_va(p.manager_va);
+    w.scene = FwPtr::from_va(p.scene_va);
+    w.empty_buffer = FwPtr::from_va(p.empty_buffer_va);
+    w.tilemap = FwPtr::from_va(p.tilemap_va);
+    w.ppp_multisamplectl = c.ppp_multisamplectl.into();
+    w.samples = (samples as u32).into();
+    w.macro_size = (g.macro_size as u32).into();
+    w.merge_x = (merge_x as u32).into();
+    w.merge_y = (merge_y as u32).into();
+    w.total_tiles = (g.tiles_x * g.tiles_y).into();
+    for (dst, &(reg, val)) in w.registers.iter_mut().zip(regs.iter()) {
+        dst.reg = reg.into();
+        dst.val = val.into();
     }
-    put_u64(out, 0x680, 0x008c_0200_01dd_dc00);
-    put_u64(out, 0x688, 0x0000_0a00_01de_1800);
-    put_u64(out, 0x690, 0x008c_0202_0002_9800);
-    put_u64(out, 0x698, 0x0000_2202_0003_9520);
-    put_u64(out, 0x780, p.fr_register_alias_va);
-    put_u16(out, 0x788, regs.len() as u16);
-    put_u16(out, 0x78a, (regs.len() * 12) as u16);
-    put_u64(out, 0x7a0, c.isp_dbias_base);
-    put_u64(out, 0x7b0, c.isp_scissor_base);
-    put_u64(out, 0x7c0, c.isp_oclqry_base);
-    put_u64(out, 0x8f8, load_bind);
-    put_u64(out, 0x900, load_pipe);
-    put_u64(out, 0x928, partial_load_bind);
-    put_u64(out, 0x930, partial_load_pipe);
-    put_u64(out, 0x938, c.zls_ctrl);
-    put_u32(out, 0x940, 0x0404_0404);
-    put_u64(out, 0x948, c.depth.base);
-    put_u64(out, 0x950, u64::from(c.depth.stride));
-    put_u64(out, 0x958, u64::from(c.depth.comp_stride));
-    put_u64(out, 0x960, c.depth.base);
-    put_u64(out, 0x968, c.depth.base);
-    put_u64(out, 0x970, c.depth.comp_base);
-    put_u64(out, 0x978, c.stencil.base);
-    put_u64(out, 0x980, u64::from(c.stencil.stride));
-    put_u64(out, 0x988, u64::from(c.stencil.comp_stride));
-    put_u64(out, 0x990, c.stencil.base);
-    put_u64(out, 0x998, c.stencil.base);
-    put_u64(out, 0x9a0, c.stencil.comp_base);
-    put_u32(out, 0x9b8, tib_enc as u32);
-    put_u64(out, 0x9c0, aux_fb_flags);
-    put_u64(out, 0x9c8, (u64::from(c.height_px) << 32) | u64::from(c.width_px));
-    put_u64(out, 0x9d0, aux_fb_pages);
-    put_u64(out, 0x9d8, tile_config);
-    put_u32(out, 0x9f4, store_bind as u32);
-    put_u64(out, 0x9f8, (store_pipe & 0xffff_ffff) << 32);
-    put_u64(out, 0x9fc, store_pipe);
-    put_u32(out, 0xa14, partial_store_bind as u32);
-    put_u64(out, 0xa18, (partial_store_pipe & 0xffff_ffff) << 32);
-    put_u64(out, 0xa1c, partial_store_pipe);
-    put_u32(out, 0xa28, c.isp_bgobjdepth);
-    put_u32(out, 0xa2c, (c.isp_bgobjvals & 0xff) | 0x300);
-    put_u64(out, 0xa30, u64::from(c.sample_size_B));
-    put_u64(out, 0xa50, u64::from(c.isp_zls_pixels));
-    put_u64(out, 0xb88, fr_lifecycle >> 32);
-    put_u32(out, 0xb90, u32::MAX);
+    w.aux_const_0 = 0x008c_0200_01dd_dc00u64.into();
+    w.aux_const_1 = 0x0000_0a00_01de_1800u64.into();
+    w.aux_const_2 = 0x008c_0202_0002_9800u64.into();
+    w.aux_const_3 = 0x0000_2202_0003_9520u64.into();
+    w.register_alias = FwPtr::from_va(p.fr_register_alias_va);
+    w.register_count = (regs.len() as u16).into();
+    w.register_bytes = ((regs.len() * 12) as u16).into();
+    w.isp_dbias_base = FwPtr::from_va(c.isp_dbias_base);
+    w.isp_scissor_base = FwPtr::from_va(c.isp_scissor_base);
+    w.isp_oclqry_base = FwPtr::from_va(c.isp_oclqry_base);
+    w.load_bind = load_bind.into();
+    w.load_pipe = load_pipe.into();
+    w.partial_load_bind = partial_load_bind.into();
+    w.partial_load_pipe = partial_load_pipe.into();
+    w.zls_ctrl = c.zls_ctrl.into();
+    w.zls_flags_940 = 0x0404_0404u32.into();
+    w.depth_base_0 = FwPtr::from_va(c.depth.base);
+    w.depth_stride = u64::from(c.depth.stride).into();
+    w.depth_comp_stride = u64::from(c.depth.comp_stride).into();
+    w.depth_base_1 = FwPtr::from_va(c.depth.base);
+    w.depth_base_2 = FwPtr::from_va(c.depth.base);
+    w.depth_comp_base = FwPtr::from_va(c.depth.comp_base);
+    w.stencil_base_0 = FwPtr::from_va(c.stencil.base);
+    w.stencil_stride = u64::from(c.stencil.stride).into();
+    w.stencil_comp_stride = u64::from(c.stencil.comp_stride).into();
+    w.stencil_base_1 = FwPtr::from_va(c.stencil.base);
+    w.stencil_base_2 = FwPtr::from_va(c.stencil.base);
+    w.stencil_comp_base = FwPtr::from_va(c.stencil.comp_base);
+    w.tib_enc = (tib_enc as u32).into();
+    w.aux_fb_flags = aux_fb_flags.into();
+    w.dimensions = ((u64::from(c.height_px) << 32) | u64::from(c.width_px)).into();
+    w.aux_fb_pages = aux_fb_pages.into();
+    w.tile_config = tile_config.into();
+    w.store_bind = (store_bind as u32).into();
+    w.store_pipe = store_pipe.into();
+    w.partial_store_bind = (partial_store_bind as u32).into();
+    w.partial_store_pipe = partial_store_pipe.into();
+    w.isp_bgobjdepth = c.isp_bgobjdepth.into();
+    w.isp_bgobjvals = ((c.isp_bgobjvals & 0xff) | 0x300).into();
+    w.sample_size = u64::from(c.sample_size_B).into();
+    w.isp_zls_pixels = u64::from(c.isp_zls_pixels).into();
+    w.lifecycle_hi = (fr_lifecycle >> 32).into();
+    w.sentinel_b90 = u32::MAX.into();
     let sc = u32::from(c.sampler_count);
-    put_u64(out, 0xb94, c.sampler_heap);
-    put_u32(out, 0xb9c, sc);
-    put_u32(out, 0xba0, if sc == 0 { 0 } else { sc + 1 });
-    put_u32(out, 0xba4, u32::from(proc_empty));
-    put_u32(out, 0xba8, 1);
-    put_u32(out, 0xbac, u32::from(samples > 1));
-    put_u64(out, 0xbc0, p.fr_driver_stamp_va);
-    put_u64(out, 0xbc8, p.fr_fw_stamp_va);
-    put_u32(out, 0xbd0, p.fr_stamp);
-    put_u32(out, 0xbd4, p.fr_event_slot);
-    put_u32(out, 0xbdc, 1);
-    put_u32(out, 0xbe0, p.fr_uuid);
-    put_u64(out, 0xbe8, layers - 1);
-    put_u64(out, 0xc10, p.fr_ts_start_va);
-    put_u64(out, 0xc18, p.fr_ts_end_va);
-    put_u64(out, 0xc20, p.user_ts_frag_start_va);
-    put_u64(out, 0xc28, p.user_ts_frag_end_va);
-    put_u64(out, 0xc47, tagged_page_g16g(p.support_va));
-    put_u64(
-        out,
-        0xc50,
-        0x113a0 | if layers > 1 { 1u64 << 62 } else { 0 },
-    );
-    put_u64(out, 0xc58, tagged_page_g16g(p.shared_tail_fr_va));
-    put_u64(out, 0xc80, 0x1_0000_0000);
-    Ok(0xcc0)
+    w.sampler_heap = FwPtr::from_va(c.sampler_heap);
+    w.sampler_count = sc.into();
+    w.sampler_count_plus1 = (if sc == 0 { 0 } else { sc + 1 }).into();
+    w.process_empty_tiles = u32::from(proc_empty).into();
+    w.flag_ba8 = 1u32.into();
+    w.is_msaa = u32::from(samples > 1).into();
+    w.driver_stamp = FwPtr::from_va(p.fr_driver_stamp_va);
+    w.fw_stamp = FwPtr::from_va(p.fr_fw_stamp_va);
+    w.fr_stamp = p.fr_stamp.into();
+    w.fr_event_slot = p.fr_event_slot.into();
+    w.submit_flag = 1u32.into();
+    w.fr_uuid = p.fr_uuid.into();
+    w.layers_m1 = (layers - 1).into();
+    w.fr_ts_start = FwPtr::from_va(p.fr_ts_start_va);
+    w.fr_ts_end = FwPtr::from_va(p.fr_ts_end_va);
+    w.user_ts_frag_start = FwPtr::from_va(p.user_ts_frag_start_va);
+    w.user_ts_frag_end = FwPtr::from_va(p.user_ts_frag_end_va);
+    w.tagged_support = tagged_page_g16g(p.support_va).into();
+    w.tail_flags_c50 = (0x113a0 | if layers > 1 { 1u64 << 62 } else { 0 }).into();
+    w.tagged_shared_tail = tagged_page_g16g(p.shared_tail_fr_va).into();
+    w.tail_const_c80 = 0x1_0000_0000u64.into();
+    Ok(FragmentWorkG16G::WIRE_SIZE)
 }
 
 fn encode_fragment_microseq_g16g(
     p: &MicroseqRenderParams<'_>,
     out: &mut [u8],
 ) -> Result<usize, WireError> {
-    if out.len() < 0x380 {
-        return Err(WireError::InvalidSize);
-    }
-    out[..0x380].fill(0);
+    let ms = FragmentMicroseqG16G::wire_init_in_slice(out)?;
     let work = p.fr_work_va;
     let queue = p.fr_queue_va;
     let user_ts = if p.user_ts_frag_start_va != 0 || p.user_ts_frag_end_va != 0 {
@@ -1436,82 +2255,69 @@ fn encode_fragment_microseq_g16g(
     } else {
         0
     };
-    put_u32(out, 0x00, 7);
-    for (off, val) in [
-        (0x14usize, work + 0x80),
-        (0x1c, p.scene_va),
-        (0x24, p.fr_stats_va),
-        (0x2c, work + 0xb70),
-        (0x34, p.scene_va + 0x54),
-        (0x3c, work + 0xbb0),
-        (0x44, work + 0xbb4),
-        (0x4c, queue),
-        (0x54, work),
-    ] {
-        put_u64(out, off, val);
-    }
-    put_u32(out, 0x5c, p.asid);
-    put_u32(out, 0x60, p.ta_counter as u32);
-    put_u64(out, 0x68, u64::from(p.pb_slot));
-    put_u64(out, 0x7c, work + 0xa58);
-    put_u64(out, 0x84, work + 0xbf0);
-    put_u32(out, 0xa0, p.fr_uuid);
-    put_u64(out, 0x1b0, p.support_va);
-    put_u64(out, 0x1c8, p.fr_status_va & !uat::PAGE_OFFSET_MASK);
-    put_u32(out, 0x1e0, p.fr_event_slot);
-    put_u32(out, 0x1e4, 1);
-    put_u32(out, 0x1ec, 0x8000_0003);
-    for (off, val) in [
-        (0x1f0usize, work + 0xc08),
-        (0x1f8, work + 0xc10),
-        (0x200, work + 0xc10),
-        (0x208, queue),
-        (0x210, user_ts),
-        (0x218, work + 0xc70),
-        (0x220, work + 0xb84),
-    ] {
-        put_u64(out, off, val);
-    }
-    put_u32(out, 0x230, p.fr_uuid);
-    put_u32(out, 0x238, 1);
-    put_u32(out, 0x23c, 3);
-    for (off, val) in [
-        (0x240usize, work + 0xc08),
-        (0x248, work + 0xc10),
-        (0x250, work + 0xc18),
-        (0x258, queue),
-        (0x260, user_ts),
-        (0x268, work + 0xc70),
-        (0x270, work + 0xb84),
-    ] {
-        put_u64(out, off, val);
-    }
-    put_u32(out, 0x280, p.fr_uuid);
-    put_u32(out, 0x288, 8);
-    put_u32(out, 0x28c, p.fr_uuid);
-    put_u64(out, 0x294, p.fr_fw_stamp_va);
-    put_u32(out, 0x29c, p.fr_stamp);
-    for (off, val) in [
-        (0x2a4usize, p.scene_va),
-        (0x2ac, p.manager_va),
-        (0x2b4, 1),
-        (0x2b8, p.fr_stats_va),
-        (0x2c0, work + 0xbb0),
-        (0x2c8, work + 0xbb4),
-        (0x2d0, work + 0xb70),
-        (0x2d8, queue),
-        (0x2e0, work),
-    ] {
-        put_u64(out, off, val);
-    }
-    put_u32(out, 0x2e8, p.asid);
-    put_u64(out, 0x2ec, work + 0xa58);
-    put_u64(out, 0x320, p.fr_microseq_va + 0x1b0);
-    put_u32(out, 0x328, (-0x288i32) as u32);
-    put_u64(out, 0x32d, work + 0xc60);
-    put_u64(out, 0x335, 0x0000_1101_0000_0001);
-    put_u32(out, 0x344, 0x4000_0002);
-    Ok(0x380)
+    ms.start_op = 7u32.into();
+    ms.regs_ptr = FwPtr::from_va(work + 0x80);
+    ms.scene = FwPtr::from_va(p.scene_va);
+    ms.fr_stats = FwPtr::from_va(p.fr_stats_va);
+    ms.work_b70 = FwPtr::from_va(work + 0xb70);
+    ms.scene_54 = FwPtr::from_va(p.scene_va + 0x54);
+    ms.work_bb0 = FwPtr::from_va(work + 0xbb0);
+    ms.work_bb4 = FwPtr::from_va(work + 0xbb4);
+    ms.queue = FwPtr::from_va(queue);
+    ms.work = FwPtr::from_va(work);
+    ms.asid = p.asid.into();
+    ms.ta_counter_lo = (p.ta_counter as u32).into();
+    ms.pb_slot = u64::from(p.pb_slot).into();
+    ms.work_a58 = FwPtr::from_va(work + 0xa58);
+    ms.work_bf0 = FwPtr::from_va(work + 0xbf0);
+    ms.fr_uuid = p.fr_uuid.into();
+    ms.support = FwPtr::from_va(p.support_va);
+    ms.fr_status_page = FwPtr::from_va(p.fr_status_va & !uat::PAGE_OFFSET_MASK);
+    ms.fr_event_slot = p.fr_event_slot.into();
+    ms.start_flag = 1u32.into();
+
+    ms.ts_start.opcode = 0x8000_0003u32.into();
+    ms.ts_start.flag_ptr = FwPtr::from_va(work + 0xc08);
+    ms.ts_start.start_ptr = FwPtr::from_va(work + 0xc10);
+    ms.ts_start.update_ptr = FwPtr::from_va(work + 0xc10);
+    ms.ts_start.queue = FwPtr::from_va(queue);
+    ms.ts_start.user_ts = FwPtr::from_va(user_ts);
+    ms.ts_start.meta_ptr = FwPtr::from_va(work + 0xc70);
+    ms.ts_start.cmd_ptr = FwPtr::from_va(work + 0xb84);
+    ms.ts_start.uuid = p.fr_uuid.into();
+    ms.ts_mid_flag = 1u32.into();
+
+    ms.ts_end.opcode = 3u32.into();
+    ms.ts_end.flag_ptr = FwPtr::from_va(work + 0xc08);
+    ms.ts_end.start_ptr = FwPtr::from_va(work + 0xc10);
+    ms.ts_end.update_ptr = FwPtr::from_va(work + 0xc18);
+    ms.ts_end.queue = FwPtr::from_va(queue);
+    ms.ts_end.user_ts = FwPtr::from_va(user_ts);
+    ms.ts_end.meta_ptr = FwPtr::from_va(work + 0xc70);
+    ms.ts_end.cmd_ptr = FwPtr::from_va(work + 0xb84);
+    ms.ts_end.uuid = p.fr_uuid.into();
+
+    ms.fin_op = 8u32.into();
+    ms.fin_fr_uuid = p.fr_uuid.into();
+    ms.fr_fw_stamp = FwPtr::from_va(p.fr_fw_stamp_va);
+    ms.fr_stamp = p.fr_stamp.into();
+    ms.fin_scene = FwPtr::from_va(p.scene_va);
+    ms.fin_manager = FwPtr::from_va(p.manager_va);
+    ms.fin_flag_2b4 = 1u32.into();
+    ms.fin_fr_stats = FwPtr::from_va(p.fr_stats_va);
+    ms.fin_work_bb0 = FwPtr::from_va(work + 0xbb0);
+    ms.fin_work_bb4 = FwPtr::from_va(work + 0xbb4);
+    ms.fin_work_b70 = FwPtr::from_va(work + 0xb70);
+    ms.fin_queue = FwPtr::from_va(queue);
+    ms.fin_work = FwPtr::from_va(work);
+    ms.fin_asid = p.asid.into();
+    ms.fin_work_a58 = FwPtr::from_va(work + 0xa58);
+    ms.self_support_ptr = FwPtr::from_va(p.fr_microseq_va + 0x1b0);
+    ms.restart_offset = ((-0x288i32) as u32).into();
+    ms.work_c60 = FwPtr::from_va(work + 0xc60);
+    ms.tail_tag_335 = 0x0000_1101_0000_0001u64.into();
+    ms.retire_op = 0x4000_0002u32.into();
+    Ok(FragmentMicroseqG16G::WIRE_SIZE)
 }
 
 pub(crate) const CODEC_G16G: MicroseqCodec = MicroseqCodec {
@@ -1626,7 +2432,7 @@ pub(crate) const SCRATCH_SPEC_G16G: ScratchSpec = ScratchSpec::Compact(CompactSc
     deflake_offsets: [0x560, 0x60, 0],
     aux_fb_va: TVB_CONTEXT_BASE + 0x4d_0000,
     aux_fb_size: uat::PAGE_SIZE,
-    aux_fb_init: &[(0x600, 0x6000_0000), (0x604, 0x35b)],
+    aux_fb_seed: Some((0x600, 0x6000_0000, 0x35b)),
     ta_status_va: TVB_CONTEXT_BASE + 0x07_8000,
     fr_status_va: TVB_CONTEXT_BASE + 0x49_0000,
     maps_status_in_scratch: true,
