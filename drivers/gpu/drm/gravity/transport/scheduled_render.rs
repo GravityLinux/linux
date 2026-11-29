@@ -187,6 +187,8 @@ pub(crate) struct RenderQueueStorage {
     pub(crate) fr_scratch_low_va: u64,
     pub(crate) context_va: u64,
     pub(crate) slots: KVec<RenderWorkSlot>,
+    pub(crate) ta_stage: KVVec<u8>,
+    pub(crate) fr_stage: KVVec<u8>,
 }
 
 impl RenderQueueStorage {
@@ -267,6 +269,11 @@ impl RenderQueueStorage {
             )?;
         }
 
+        let mut ta_stage = KVVec::new();
+        ta_stage.extend_with(TilingDescriptor::SIZE, 0, GFP_KERNEL)?;
+        let mut fr_stage = KVVec::new();
+        fr_stage.extend_with(FragmentDescriptor::SIZE, 0, GFP_KERNEL)?;
+
         dsb_sy();
         Ok(Self {
             ta_queue_va,
@@ -281,6 +288,8 @@ impl RenderQueueStorage {
             fr_scratch_low_va,
             context_va,
             slots: KVec::new(),
+            ta_stage,
+            fr_stage,
         })
     }
 
@@ -372,7 +381,7 @@ pub(crate) struct RenderKickInput<'a, 'drm> {
     pub(crate) ta_grid: u8,
     pub(crate) fr_grid: u8,
     pub(crate) usc_exec_base: u64,
-    pub(crate) storage: &'a RenderQueueStorage,
+    pub(crate) storage: &'a mut RenderQueueStorage,
     pub(crate) slot: RenderWorkSlot,
     pub(crate) slot_idx: usize,
     pub(crate) ordinal: u32,
@@ -735,10 +744,8 @@ pub(crate) fn stage_and_kick_render(
         ScheduledFraming::WrappedWithEndMarker => 0x0000_0003_0580_0001u64,
     };
 
-    let mut ta_buf = KVVec::new();
-    ta_buf.extend_with(TilingDescriptor::SIZE, 0, GFP_KERNEL)?;
     (prof.codec.encode_tiling_descriptor)(
-        &mut ta_buf,
+        &mut input.storage.ta_stage,
         &TilingDescriptorParams {
             counter: u64::from(ordinal) * 2 + 1,
             asid: u32::from(input.asid),
@@ -777,10 +784,8 @@ pub(crate) fn stage_and_kick_render(
         ScheduledFraming::DirectWithEventSignal => ordinal + 1,
         ScheduledFraming::WrappedWithEndMarker => (ordinal + 1) & 0xff,
     };
-    let mut fr_buf = KVVec::new();
-    fr_buf.extend_with(FragmentDescriptor::SIZE, 0, GFP_KERNEL)?;
     (prof.codec.encode_fragment_descriptor)(
-        &mut fr_buf,
+        &mut input.storage.fr_stage,
         &FragmentDescriptorParams {
             prog: fr_prog_params,
             counter: u64::from(ordinal) * 2,
@@ -833,13 +838,13 @@ pub(crate) fn stage_and_kick_render(
         fw.write_fw_u32(input.pools.tvb.block_control_va + 0x60, 1)?;
         fw.write_fw_u32(pool_a_slot_va, phase_base)?;
 
-        fw.write_fw_bytes(fr_desc_va, &fr_buf)?;
+        fw.write_fw_bytes(fr_desc_va, &input.storage.fr_stage)?;
         fw.write_fw_u32(pool_a_slot_va, phase_base.wrapping_add(1))?;
         fw.write_fw_u32(aux_va, tvb_ordinal.wrapping_mul(2).wrapping_add(1))?;
         fw.write_fw_bytes(fr_shared_tail_va, &[0u8; 0x40])?;
         fw.write_fw_u32(input.pools.tvb.counter_va, tvb_ordinal.wrapping_add(1))?;
 
-        fw.write_fw_bytes(ta_desc_va, &ta_buf)?;
+        fw.write_fw_bytes(ta_desc_va, &input.storage.ta_stage)?;
         fw.write_fw_u32(pool_a_slot_va, phase_base.wrapping_add(2))?;
         fw.write_fw_u32(aux_va, tvb_ordinal.wrapping_mul(2).wrapping_add(2))?;
         fw.write_fw_bytes(ta_shared_tail_va, &[0u8; 0x40])?;
@@ -850,8 +855,8 @@ pub(crate) fn stage_and_kick_render(
         // while concurrent renders may be executing on this ParameterManager.
         fw.write_fw_u32(manager_va, tvb_ordinal)?;
     } else {
-        fw.write_fw_bytes(ta_desc_va, &ta_buf)?;
-        fw.write_fw_bytes(fr_desc_va, &fr_buf)?;
+        fw.write_fw_bytes(ta_desc_va, &input.storage.ta_stage)?;
+        fw.write_fw_bytes(fr_desc_va, &input.storage.fr_stage)?;
         let mut event = [0u8; 0x28];
         event[..8].copy_from_slice(&event_counter_va.to_le_bytes());
         event[0x10..0x14].copy_from_slice(&layout::COMPUTE_SCHEDULER_ENABLE.to_le_bytes());
@@ -1138,6 +1143,7 @@ pub(crate) fn stage_and_kick_render(
         _pinned_bos: input.pinned_bos,
         completed: false,
         quiescent: false,
+        near_complete: false,
         oom_reported: false,
         scratch_ring_va: scratch.ring_va,
         scratch_slot_idx: scratch.slot_idx,
@@ -1218,6 +1224,8 @@ pub(crate) fn poll_render_flight_no_rx(
         u32::from(flight.fr_outer_target_prod),
         layout::OUTER_RING_SLOTS as u32,
     );
+
+    flight.near_complete = matches!(flight.completion_mode, ScheduledCompletionMode::DirectRingAndStatus) && fr_inner_done;
 
     if !flight.completed {
         let done_now = match flight.completion_mode {

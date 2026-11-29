@@ -175,6 +175,7 @@ pub(crate) struct QueueStorage {
     pub(crate) save_area_va: u64,
     pub(crate) robustness_va: u64,
     pub(crate) slots: KVec<ComputeWorkSlot>,
+    pub(crate) desc_stage: KVVec<u8>,
 }
 
 impl QueueStorage {
@@ -249,6 +250,9 @@ impl QueueStorage {
             vm.alloc_and_map_kernel_region(dev, robustness_va + 0x8000, page, None)?;
         }
 
+        let mut desc_stage = KVVec::new();
+        desc_stage.extend_with(ComputeDescriptor::SIZE, 0, GFP_KERNEL)?;
+
         dsb_sy();
         Ok(Self {
             queue_va,
@@ -259,6 +263,7 @@ impl QueueStorage {
             save_area_va,
             robustness_va,
             slots: KVec::new(),
+            desc_stage,
         })
     }
 
@@ -807,7 +812,7 @@ pub(crate) struct ComputeKickInput<'a, 'drm> {
     pub(crate) event_grid: u16,
     pub(crate) usc_exec_base: u64,
     pub(crate) pool: VmOperandPool,
-    pub(crate) storage: &'a QueueStorage,
+    pub(crate) storage: &'a mut QueueStorage,
     pub(crate) slot: ComputeWorkSlot,
     pub(crate) slot_idx: usize,
     pub(crate) ordinal: u32,
@@ -898,9 +903,8 @@ pub(crate) fn stage_and_kick_compute(
     )
     .map_err(|_| EINVAL)?;
 
-    // 2. Encode 4 KiB ComputeDescriptor directly in heap staging buffer.
-    let mut desc_buf = KVVec::new();
-    desc_buf.extend_with(ComputeDescriptor::SIZE, 0, GFP_KERNEL)?;
+    // 2. Encode 4 KiB ComputeDescriptor in persistent per-queue staging buffer (zero alloc).
+    let desc_buf = &mut input.storage.desc_stage;
     let dispatch_addrs = if prof.compute_dispatch_uses_slot_va {
         [dispatch_a_va, dispatch_b_va]
     } else {
@@ -910,7 +914,7 @@ pub(crate) fn stage_and_kick_compute(
         ]
     };
     (prof.codec.encode_compute_descriptor)(
-        &mut desc_buf,
+        desc_buf,
         &ComputeDescriptorParams {
             save_area_va: slot_save_area_va,
             cdm_stream_va: input.cmd.cdm_ctrl_stream_base,
@@ -944,7 +948,7 @@ pub(crate) fn stage_and_kick_compute(
         prog.as_slice(),
     )
     .map_err(|_| EINVAL)?;
-    fw.write_fw_bytes(desc_va, &desc_buf)?;
+    fw.write_fw_bytes(desc_va, desc_buf)?;
 
     // 3. Write ComputeScheduler via chip codec (binds `job_list` on direct-mode chips) & clear status/timestamps.
     let sched = (prof.codec.encode_compute_scheduler)(
@@ -1007,10 +1011,9 @@ pub(crate) fn stage_and_kick_compute(
             let evt = EventSignalItem::new(ordinal + 1, input.event_grid, Stage::Compute, 2)
                 .map_err(|_| EINVAL)?;
             fw.write_fw_bytes(end_item_va, evt.as_bytes())?;
-            let zeros = [0u8; 64];
-            for off in (EventSignalItem::SIZE..0x400).step_by(zeros.len()) {
-                fw.write_fw_bytes(end_item_va + off as u64, &zeros)?;
-            }
+            const EVENT_TAIL_ZERO: [u8; 0x400 - EventSignalItem::SIZE] =
+                [0u8; 0x400 - EventSignalItem::SIZE];
+            fw.write_fw_bytes(end_item_va + EventSignalItem::SIZE as u64, &EVENT_TAIL_ZERO)?;
         }
         ScheduledFraming::WrappedWithEndMarker => {
             let end_mark = EndMarker::new(input.event_grid, ordinal).map_err(|_| EINVAL)?;
@@ -1043,13 +1046,20 @@ pub(crate) fn stage_and_kick_compute(
         } else {
             0x28 + (32 - dep_mask.leading_zeros()) as usize * 8
         };
-        for at in [0x00, 0x10, 0x18, 0x20, 0x28, 0x130, 0x138, 0x150, 0x158, 0x178] {
-            prev[at..at + 8].copy_from_slice(&cur[at..at + 8]);
+        match prof.framing {
+            ScheduledFraming::DirectWithEventSignal => {
+                for at in [0x00, 0x10, 0x18, 0x20, 0x28, 0x150, 0x158, 0x178, 0x180] {
+                    prev[at..at + 8].copy_from_slice(&cur[at..at + 8]);
+                }
+            }
+            ScheduledFraming::WrappedWithEndMarker => {
+                for at in [0x00, 0x10, 0x18, 0x20, 0x28, 0x130, 0x138, 0x150, 0x158, 0x178] {
+                    prev[at..at + 8].copy_from_slice(&cur[at..at + 8]);
+                }
+                prev[0x144..0x148].copy_from_slice(&cur[0x144..0x148]);
+            }
         }
         prev[0x20..dep_end.min(0x130)].copy_from_slice(&cur[0x20..dep_end.min(0x130)]);
-        if matches!(prof.framing, ScheduledFraming::WrappedWithEndMarker) {
-            prev[0x144..0x148].copy_from_slice(&cur[0x144..0x148]);
-        }
         fw.write_fw_bytes(rec_va, &prev)?;
     } else {
         fw.write_fw_bytes(rec_va, rec.as_bytes())?;
@@ -1129,6 +1139,7 @@ pub(crate) fn stage_and_kick_compute(
         _pinned_bos: input.pinned_bos,
         completed: false,
         quiescent: false,
+        near_complete: false,
     };
 
     Ok(ComputeKickResult {
@@ -1174,6 +1185,8 @@ pub(crate) fn poll_compute_flight_no_rx(
         u32::from(flight.outer_target_prod),
         layout::OUTER_RING_SLOTS as u32,
     );
+
+    flight.near_complete = matches!(flight.completion_mode, ScheduledCompletionMode::DirectRingAndStatus) && inner_done;
 
     if !flight.completed {
         let done_now = match flight.completion_mode {

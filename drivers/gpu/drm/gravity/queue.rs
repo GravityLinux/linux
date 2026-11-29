@@ -91,6 +91,7 @@ pub(crate) struct RenderLaneState {
     pub(crate) storage: RenderQueueStorage,
     pub(crate) free_slots: KVec<usize>,
     pub(crate) next_slot_id: usize,
+    pub(crate) in_flight: usize,
     pub(crate) ordinal: u32,
     pub(crate) ta_inner_write: u32,
     pub(crate) fr_inner_write: u32,
@@ -99,7 +100,8 @@ pub(crate) struct RenderLaneState {
 }
 
 impl RenderLaneState {
-    /// Acquire a reusable render work slot (`0..MAX_INFLIGHT_PER_LANE`).
+    /// Acquire a reusable render work slot with FIFO cool-down rotation
+    /// (up to 4 concurrently in flight across an 8-slot rotating ring).
     pub(crate) fn acquire_slot(
         &mut self,
         dev: &Device<Bound>,
@@ -107,27 +109,29 @@ impl RenderLaneState {
         fw: &mut FirmwareSession,
     ) -> Result<(usize, RenderWorkSlot)> {
         const MAX_RENDER_INFLIGHT: usize = 4;
-        if !self.free_slots.is_empty() && self.next_slot_id >= MAX_RENDER_INFLIGHT {
-            let idx = self.free_slots.remove(0).map_err(|_| EBUSY)?;
-            let slot = self.storage.slots[idx];
-            return Ok((idx, slot));
+        const RENDER_SLOT_POOL: usize = 8;
+        if self.in_flight >= MAX_RENDER_INFLIGHT {
+            return Err(EBUSY);
         }
-        if self.next_slot_id < MAX_RENDER_INFLIGHT {
+        if self.next_slot_id < RENDER_SLOT_POOL {
             let idx = self.next_slot_id;
             let slot = self.storage.get_or_alloc_slot(dev, slots, fw, idx)?;
             self.next_slot_id += 1;
+            self.in_flight += 1;
             return Ok((idx, slot));
         }
         if !self.free_slots.is_empty() {
             let idx = self.free_slots.remove(0).map_err(|_| EBUSY)?;
             let slot = self.storage.slots[idx];
+            self.in_flight += 1;
             return Ok((idx, slot));
         }
         Err(EBUSY)
     }
 
-    /// Return a quiescent render work slot index to the free list.
+    /// Return a quiescent render work slot index to the back of the FIFO ring.
     pub(crate) fn release_slot(&mut self, idx: usize) {
+        self.in_flight = self.in_flight.saturating_sub(1);
         let _ = self.free_slots.push(idx, GFP_KERNEL);
     }
 }
@@ -137,6 +141,7 @@ pub(crate) struct ScheduledQueueState {
     pub(crate) storage: QueueStorage,
     pub(crate) free_slots: KVec<usize>,
     pub(crate) next_slot_id: usize,
+    pub(crate) in_flight: usize,
     pub(crate) ordinal: u32,
     pub(crate) inner_write: u32,
     pub(crate) first_on_queue: bool,
@@ -145,6 +150,8 @@ pub(crate) struct ScheduledQueueState {
 }
 
 impl ScheduledQueueState {
+    /// Acquire a reusable compute work slot with FIFO cool-down rotation
+    /// (up to 4 concurrently in flight across an 8-slot rotating ring).
     pub(crate) fn acquire_slot(
         &mut self,
         dev: &Device<Bound>,
@@ -153,26 +160,28 @@ impl ScheduledQueueState {
         fw: &mut FirmwareSession,
     ) -> Result<(usize, ComputeWorkSlot)> {
         const MAX_COMPUTE_INFLIGHT: usize = 4;
-        if !self.free_slots.is_empty() && self.next_slot_id >= MAX_COMPUTE_INFLIGHT {
-            let idx = self.free_slots.remove(0).map_err(|_| EBUSY)?;
-            let slot = self.storage.slots[idx];
-            return Ok((idx, slot));
+        const COMPUTE_SLOT_POOL: usize = 8;
+        if self.in_flight >= MAX_COMPUTE_INFLIGHT {
+            return Err(EBUSY);
         }
-        if self.next_slot_id < MAX_COMPUTE_INFLIGHT {
+        if self.next_slot_id < COMPUTE_SLOT_POOL {
             let idx = self.next_slot_id;
             let slot = self.storage.get_or_alloc_slot(dev, slots, vm, fw, idx)?;
             self.next_slot_id += 1;
+            self.in_flight += 1;
             return Ok((idx, slot));
         }
         if !self.free_slots.is_empty() {
             let idx = self.free_slots.remove(0).map_err(|_| EBUSY)?;
             let slot = self.storage.slots[idx];
+            self.in_flight += 1;
             return Ok((idx, slot));
         }
         Err(EBUSY)
     }
 
     pub(crate) fn release_slot(&mut self, idx: usize) {
+        self.in_flight = self.in_flight.saturating_sub(1);
         let _ = self.free_slots.push(idx, GFP_KERNEL);
     }
 
@@ -189,25 +198,12 @@ impl ScheduledQueueState {
             let grid_alloc = fw.chip().scheduled_profile().ok_or(EINVAL)?.grid_alloc;
             let (ta_grid, fr_grid, init_ordinal) = {
                 let mut grids = slots.grids().lock();
-                let mut skipped: KVec<u8> = KVec::new();
-                let mut chosen = None;
-                while let Ok((g0, g1)) = grids.alloc_pair() {
-                    let reserved = g0 < 32 && ((grid_alloc.render_reserved_mask >> g0) & 1) != 0;
-                    if g0 < grid_alloc.render_max_grid && (g0 & 1) == 0 && !reserved {
-                        let ord = grids.milestone(g0).max(grids.milestone(g1));
-                        chosen = Some((g0, g1, ord));
-                        break;
-                    }
-                    let _ = skipped.push(g0, GFP_KERNEL);
-                    let _ = skipped.push(g1, GFP_KERNEL);
-                    if g0 >= grid_alloc.render_max_grid {
-                        break;
-                    }
-                }
-                for g in skipped {
-                    let _ = grids.release_single(g);
-                }
-                chosen.ok_or(ENOSPC)?
+                let (g0, g1) = grids.alloc_pair_below(
+                    grid_alloc.render_max_grid,
+                    grid_alloc.render_reserved_mask,
+                )?;
+                let ord = grids.milestone(g0).max(grids.milestone(g1));
+                (g0, g1, ord)
             };
 
             let ta_uuid = 0x300u16.wrapping_add(u16::from(ta_grid));
@@ -229,6 +225,7 @@ impl ScheduledQueueState {
                 storage,
                 free_slots: KVec::new(),
                 next_slot_id: 0,
+                in_flight: 0,
                 ordinal: init_ordinal,
                 ta_inner_write: 0,
                 fr_inner_write: 0,
@@ -339,6 +336,7 @@ impl<'drm> Queue<'drm> {
                     storage,
                     free_slots: KVec::new(),
                     next_slot_id: 0,
+                    in_flight: 0,
                     ordinal: init_ordinal,
                     inner_write: 0,
                     first_on_queue: true,

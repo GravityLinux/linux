@@ -37,7 +37,11 @@ use kernel::{
         Arc,
         Mutex, //
     },
-    time::msecs_to_jiffies,
+    time::{
+        delay::fsleep,
+        msecs_to_jiffies,
+        Delta, //
+    },
     types::Opaque,
     uaccess::{
         UserPtr,
@@ -252,11 +256,20 @@ pub(crate) fn parse_submit_cmdbuf(
     let user_addr = usize::try_from(cmdbuf_ptr).map_err(|_| EFAULT)?;
     let total = cmdbuf_size as usize;
 
-    let mut raw = KVVec::new();
-    raw.extend_with(total, 0, GFP_KERNEL)?;
-    UserSlice::new(UserPtr::from_addr(user_addr), total)
-        .reader()
-        .read_slice(&mut raw)?;
+    let mut stack_raw = [0u8; 512];
+    let mut heap_raw: KVVec<u8> = KVVec::new();
+    let raw: &[u8] = if total <= stack_raw.len() {
+        UserSlice::new(UserPtr::from_addr(user_addr), total)
+            .reader()
+            .read_slice(&mut stack_raw[..total])?;
+        &stack_raw[..total]
+    } else {
+        heap_raw.extend_with(total, 0, GFP_KERNEL)?;
+        UserSlice::new(UserPtr::from_addr(user_addr), total)
+            .reader()
+            .read_slice(&mut heap_raw)?;
+        &heap_raw[..]
+    };
 
     let mut parsed: KVec<ParsedCmd> = KVec::new();
     let mut off = 0usize;
@@ -357,8 +370,7 @@ pub(crate) fn parse_submit_cmdbuf(
                 if payload_len > RENDER_SIZE && payload[RENDER_SIZE..].iter().any(|&b| b != 0) {
                     return Err(EINVAL);
                 }
-                let mut cmd_bytes = KVVec::new();
-                cmd_bytes.extend_with(RENDER_SIZE, 0, GFP_KERNEL)?;
+                let mut cmd_bytes = [0u8; RENDER_SIZE];
                 let copy_len = payload_len.min(RENDER_SIZE);
                 cmd_bytes[..copy_len].copy_from_slice(&payload[..copy_len]);
                 // SAFETY: `cmd_bytes` is exact size of POD `drm_asahi_cmd_render`.
@@ -481,11 +493,20 @@ pub(crate) fn parse_submit_syncs(
         .checked_mul(SYNC_SIZE)
         .ok_or(EINVAL)?;
     let user_addr = usize::try_from(syncs_ptr).map_err(|_| EFAULT)?;
-    let mut raw = KVVec::new();
-    raw.extend_with(total_bytes, 0, GFP_KERNEL)?;
-    UserSlice::new(UserPtr::from_addr(user_addr), total_bytes)
-        .reader()
-        .read_slice(&mut raw)?;
+    let mut stack_raw = [0u8; 256];
+    let mut heap_raw: KVVec<u8> = KVVec::new();
+    let raw: &[u8] = if total_bytes <= stack_raw.len() {
+        UserSlice::new(UserPtr::from_addr(user_addr), total_bytes)
+            .reader()
+            .read_slice(&mut stack_raw[..total_bytes])?;
+        &stack_raw[..total_bytes]
+    } else {
+        heap_raw.extend_with(total_bytes, 0, GFP_KERNEL)?;
+        UserSlice::new(UserPtr::from_addr(user_addr), total_bytes)
+            .reader()
+            .read_slice(&mut heap_raw)?;
+        &heap_raw[..]
+    };
 
     for i in 0..(in_count as usize) {
         // SAFETY: `raw` has exact size `total_count * SYNC_SIZE`.
@@ -1061,7 +1082,7 @@ impl<'drm> GravityExecShared<'drm> {
                                 event_grid: u16::from(job.queue.event_grid()),
                                 usc_exec_base: job.queue.usc_exec_base(),
                                 pool,
-                                storage: &sched_q.storage,
+                                storage: &mut sched_q.storage,
                                 slot,
                                 slot_idx,
                                 ordinal,
@@ -1214,7 +1235,7 @@ impl<'drm> GravityExecShared<'drm> {
                                 ta_grid,
                                 fr_grid,
                                 usc_exec_base: job.queue.usc_exec_base(),
-                                storage: &r_lane.storage,
+                                storage: &mut r_lane.storage,
                                 slot,
                                 slot_idx,
                                 ordinal,
@@ -1325,10 +1346,10 @@ impl<'drm> GravityExecShared<'drm> {
     fn drain_and_dispatch_rx(
         fw: &mut FirmwareSession,
         active: &mut [ActiveJob<'drm>],
-    ) -> Result {
+    ) -> Result<bool> {
         let mut pending: [Option<RxReport>; 32] = [None; 32];
         let mut count = 0usize;
-        {
+        let rx_stats = {
             let mut handler = |report: RxReport| -> Result<bool> {
                 if matches!(
                     report,
@@ -1343,11 +1364,12 @@ impl<'drm> GravityExecShared<'drm> {
                 }
                 Ok(true)
             };
-            fw.drain_rx_with_handler(&mut handler)?;
-        }
+            fw.drain_rx_with_handler(&mut handler)?
+        };
+        let any_rx = rx_stats.progress_reports > 0 || rx_stats.work_events > 0;
 
         if count == 0 {
-            return Ok(());
+            return Ok(any_rx);
         }
 
         let render_ctrl_waits_rx = fw
@@ -1412,7 +1434,7 @@ impl<'drm> GravityExecShared<'drm> {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(any_rx)
     }
 
     /// IRQ-driven completion pass executed on `system_highpri_wq`.
@@ -1421,13 +1443,64 @@ impl<'drm> GravityExecShared<'drm> {
     /// every active job, releases retired work/scratch slots, kicks any pending
     /// deferred commands, and signals completed `hw_fence`s off-lock.
     fn poll_active_jobs(&self) {
+        // Bounded off-lock microsecond coalesce schedule: when an ASC Notify IRQ
+        // fires slightly ahead of ring quiescence or secondary-ASC phase writeback,
+        // re-checking after 10-40 us catches completion immediately instead of
+        // sleeping on a 1-2 ms jiffy timer (zero spin when idle or running long jobs).
+        const COALESCE_DELAYS_US: [i64; 6] = [10, 15, 20, 25, 30, 40];
+        let mut coalesce_step = 0usize;
+
+        loop {
+            let (
+                still_active,
+                any_completed_not_quiescent,
+                any_near_complete,
+                irq_or_rx_progress,
+                any_finished,
+                seq_before,
+            ) = self.poll_active_jobs_once();
+            if !still_active {
+                return;
+            }
+            if self.notify_hub.seq() != seq_before {
+                // Another Notify IRQ arrived while we were polling/finalizing:
+                // immediately run another pass (bounded to avoid starvation).
+                if coalesce_step < COALESCE_DELAYS_US.len() {
+                    coalesce_step += 1;
+                    continue;
+                }
+                self.schedule_poll_now();
+                return;
+            }
+            if (any_completed_not_quiescent
+                || any_near_complete
+                || (irq_or_rx_progress && !any_finished))
+                && coalesce_step < COALESCE_DELAYS_US.len()
+            {
+                let delay_us = COALESCE_DELAYS_US[coalesce_step];
+                coalesce_step += 1;
+                fsleep(Delta::from_micros(delay_us));
+                continue;
+            }
+            if any_completed_not_quiescent || any_near_complete {
+                self.schedule_poll_fallback(1);
+            } else {
+                self.schedule_poll_fallback(msecs_to_jiffies(2) as usize);
+            }
+            return;
+        }
+    }
+
+    fn poll_active_jobs_once(&self) -> (bool, bool, bool, bool, bool, u64) {
         let mut st = self.state.lock();
         if st.stopped || st.active.is_empty() {
-            return;
+            return (false, false, false, false, false, self.notify_hub.seq());
         }
 
         let seq_before = self.notify_hub.seq();
         let mut any_completed_not_quiescent = false;
+        let mut any_near_complete = false;
+        let mut any_rx_progress = false;
         let mut any_slot_freed = false;
 
         // Track retired work slots to release after dropping `firmware.lock()`.
@@ -1442,11 +1515,15 @@ impl<'drm> GravityExecShared<'drm> {
                 for job in st.active.iter() {
                     let _ = job_errors.push((job.job_id, EIO), GFP_KERNEL);
                 }
-            } else if let Err(e) = Self::drain_and_dispatch_rx(&mut fw, &mut st.active) {
-                for job in st.active.iter() {
-                    let _ = job_errors.push((job.job_id, e), GFP_KERNEL);
-                }
             } else {
+                match Self::drain_and_dispatch_rx(&mut fw, &mut st.active) {
+                    Err(e) => {
+                        for job in st.active.iter() {
+                            let _ = job_errors.push((job.job_id, e), GFP_KERNEL);
+                        }
+                    }
+                    Ok(rx_prog) => {
+                        any_rx_progress = rx_prog;
                 for job in st.active.iter_mut() {
                     let mut failed_err: Option<Error> = None;
 
@@ -1464,6 +1541,9 @@ impl<'drm> GravityExecShared<'drm> {
                             Ok(false) => {
                                 if job.compute_flights[i].completed {
                                     any_completed_not_quiescent = true;
+                                }
+                                if job.compute_flights[i].near_complete {
+                                    any_near_complete = true;
                                 }
                                 i += 1;
                             }
@@ -1502,6 +1582,9 @@ impl<'drm> GravityExecShared<'drm> {
                                 Ok(false) => {
                                     if job.render_flights[j].completed {
                                         any_completed_not_quiescent = true;
+                                    }
+                                    if job.render_flights[j].near_complete {
+                                        any_near_complete = true;
                                     }
                                     j += 1;
                                 }
@@ -1555,6 +1638,8 @@ impl<'drm> GravityExecShared<'drm> {
 
                     if let Some(e) = failed_err {
                         let _ = job_errors.push((job.job_id, e), GFP_KERNEL);
+                    }
+                }
                     }
                 }
             }
@@ -1622,6 +1707,7 @@ impl<'drm> GravityExecShared<'drm> {
         }
 
         let still_active = !st.active.is_empty();
+        let any_finished = !finished.is_empty();
         drop(st);
 
         // Finalize completed/failed jobs completely off `state` and `firmware` locks.
@@ -1629,15 +1715,14 @@ impl<'drm> GravityExecShared<'drm> {
             self.finish_job(job, res, log_failure);
         }
 
-        if still_active {
-            if self.notify_hub.seq() != seq_before {
-                self.schedule_poll_now();
-            } else if any_completed_not_quiescent {
-                self.schedule_poll_fallback(1);
-            } else {
-                self.schedule_poll_fallback(msecs_to_jiffies(2) as usize);
-            }
-        }
+        (
+            still_active,
+            any_completed_not_quiescent,
+            any_near_complete,
+            any_rx_progress,
+            any_finished,
+            seq_before,
+        )
     }
 
     fn release_job_flights(&self, job: &mut ActiveJob<'drm>) {
@@ -1806,6 +1891,48 @@ impl<'drm> GravityExecShared<'drm> {
                     job.asid,
                 );
                 self.log_submit_failure(dev, &job.queue, &q_inner, &fw, job.asid, ETIMEDOUT);
+                for fl in job.compute_flights.iter() {
+                    let work_id = fw.read_fw_u32(fl.scheduler_va + 0x08).unwrap_or(0);
+                    let phase = fw.read_fw_u32(fl.scheduler_va + 0x0c).unwrap_or(0);
+                    let active = fw.read_fw_u32(fl.scheduler_va + 0x24).unwrap_or(0);
+                    let job_list = fw.read_fw_u64(fl.scheduler_va + 0xa0).unwrap_or(0);
+                    let node = fw.read_fw_u64(fl.scheduler_va + 0xa8).unwrap_or(0);
+                    let jl0 = if job_list != 0 {
+                        fw.read_fw_u64(job_list).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let jl8 = if job_list != 0 {
+                        fw.read_fw_u64(job_list + 8).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let ts_start = fw.read_fw_u64(fl.ts_start_va).unwrap_or(0);
+                    let ts_end = fw.read_fw_u64(fl.ts_end_va).unwrap_or(0);
+                    let ch = fw.work_tx_cursors(fl.channel_idx).ok();
+                    let (cr, cd, cp) = ch.map_or((0, 0, 0), |c| (c.read, c.done, c.producer));
+                    dev_err!(
+                        dev,
+                        "gravity: TIMEOUT compute slot={} ord={} target_in={} target_out={} ch=[{},{},{}] phase={} act={} node={:#x} jl=[{:#x},{:#x}] ts=[{:#x},{:#x}] c={} q={}
+",
+                        fl.slot_idx,
+                        work_id,
+                        fl.inner_target_head,
+                        fl.outer_target_prod,
+                        cr,
+                        cd,
+                        cp,
+                        phase,
+                        active,
+                        node,
+                        jl0,
+                        jl8,
+                        ts_start,
+                        ts_end,
+                        fl.completed,
+                        fl.quiescent,
+                    );
+                }
             }
             job.hw_fence.set_error(ETIMEDOUT);
             job.hw_fence.signal();
