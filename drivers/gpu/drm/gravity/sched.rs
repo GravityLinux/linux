@@ -1083,6 +1083,7 @@ impl<'drm> GravityExecShared<'drm> {
             job.pools_initialized = true;
         }
 
+        let mut loop_err: Option<Error> = None;
         while let Some(cmd) = job.remaining_cmds.pop() {
             match self.kick_one_cmd(dev, job, &mut q_inner, &mut fw, cmd) {
                 Ok(None) => {
@@ -1096,8 +1097,21 @@ impl<'drm> GravityExecShared<'drm> {
                     let _ = job.remaining_cmds.push(deferred_cmd, GFP_KERNEL);
                     break;
                 }
+                Err(e) => {
+                    loop_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let QueueBackend::Microsequence(ref mut ms_q) = q_inner.backend {
+            match ms_q.flush_staged(&mut fw, &self.sgx, job.queue.priority()) {
+                Ok(()) => {}
+                Err(e) if e == EBUSY => {}
                 Err(e) => return Err(e),
             }
+        }
+        if let Some(e) = loop_err {
+            return Err(e);
         }
         Ok(())
     }
@@ -1240,7 +1254,6 @@ impl<'drm> GravityExecShared<'drm> {
                         }
                         let kicked = stage_and_kick_microseq_compute(
                             fw,
-                            &self.sgx,
                             ms_q,
                             MicroseqComputeKickInput {
                                 dev,
@@ -1249,7 +1262,6 @@ impl<'drm> GravityExecShared<'drm> {
                                 cmd: &parsed.cmd,
                                 attachments: &parsed.attachments,
                                 asid: job.asid,
-                                priority: job.queue.priority(),
                                 channel_idx: job.queue.channel_idx(),
                                 usc_exec_base: job.queue.usc_exec_base(),
                                 deps: &dep_slice[..dep_n],
@@ -1455,7 +1467,6 @@ impl<'drm> GravityExecShared<'drm> {
                         job.last_render_cmd = Some((ms_q.ta.ordinal, parsed.cmd));
                         let (fl, done_dep) = match stage_and_kick_microseq_render(
                             fw,
-                            &self.sgx,
                             ms_q,
                             MicroseqRenderKickInput {
                                 vm,
@@ -1464,7 +1475,6 @@ impl<'drm> GravityExecShared<'drm> {
                                 vtx_attachments: &parsed.vtx_attachments,
                                 frag_attachments: &parsed.frag_attachments,
                                 asid: job.asid,
-                                priority: job.queue.priority(),
                                 ta_channel_idx: ta_ch,
                                 fr_channel_idx: fr_ch,
                                 usc_exec_base: job.queue.usc_exec_base(),
@@ -1818,30 +1828,9 @@ impl<'drm> GravityExecShared<'drm> {
 
                     // 3. Poll all in-flight microsequence commands (M1/M2 & Base M4).
                     if failed_err.is_none() {
-                        let vm = job.queue.vm();
                         let mut k = 0usize;
                         while k < job.microseq_flights.len() {
-                            let poll_res = if let Some(ref pools_arc) = job.render_pools {
-                                let mut pools = pools_arc.lock();
-                                poll_microseq_flight(
-                                    vm,
-                                    job.asid,
-                                    Some(&mut pools),
-                                    &mut fw,
-                                    &self.sgx,
-                                    &mut job.microseq_flights[k],
-                                )
-                            } else {
-                                poll_microseq_flight(
-                                    vm,
-                                    job.asid,
-                                    None,
-                                    &mut fw,
-                                    &self.sgx,
-                                    &mut job.microseq_flights[k],
-                                )
-                            };
-                            match poll_res {
+                            match poll_microseq_flight(&mut fw, &mut job.microseq_flights[k]) {
                                 Ok(true) => {
                                     if let Ok(done_fl) = job.microseq_flights.remove(k) {
                                         if done_fl.scratch_ring_va != 0 {
@@ -1926,6 +1915,23 @@ impl<'drm> GravityExecShared<'drm> {
                     continue;
                 }
                 if job.remaining_cmds.is_empty() {
+                    if !job.microseq_flights.is_empty() {
+                        let mut q_inner = job.queue.lock_inner();
+                        if let QueueBackend::Microsequence(ref mut ms_q) = q_inner.backend {
+                            if ms_q.has_pending_flush() {
+                                let mut fw = self.firmware.lock();
+                                match ms_q.flush_staged(&mut fw, &self.sgx, job.queue.priority()) {
+                                    Ok(()) => {}
+                                    Err(e) if e == EBUSY => {}
+                                    Err(e) => {
+                                        if job.pending_error.is_none() {
+                                            job.pending_error = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 if blocked_queues.iter().any(|&b| b == qid) {
