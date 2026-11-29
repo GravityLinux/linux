@@ -23,6 +23,14 @@ use crate::{
 
 use bindings::io_pgtable_fmt;
 
+/// Quirk flags used in [`Config::quirks`].
+pub mod quirks {
+    use super::bindings;
+
+    /// Do not `WARN_ON()` on conflicting mappings or missing unmaps.
+    pub const NO_WARN: usize = bindings::IO_PGTABLE_QUIRK_NO_WARN as usize;
+}
+
 /// Protection flags used with IOMMU mappings.
 pub mod prot {
     /// Read access.
@@ -199,6 +207,16 @@ impl<'a, F: IoPageTableFmt> IoPageTable<'a, F> {
         // SAFETY: The safety requirements of this method are sufficient to call `unmap_pages`.
         unsafe { (unmap_pages)(self.raw_ops(), iova, pgsize, pgcount, core::ptr::null_mut()) }
     }
+
+    /// Translate an IOVA to its mapped physical address, if present.
+    #[inline]
+    pub fn iova_to_phys(&self, iova: usize) -> Option<PhysAddr> {
+        // SAFETY: `self.raw_ops()` points to a valid `io_pgtable_ops`.
+        let iova_to_phys = unsafe { (*self.raw_ops()).iova_to_phys }?;
+        // SAFETY: `iova_to_phys` is read-only and valid for the lifetime of `self`.
+        let pa = unsafe { (iova_to_phys)(self.raw_ops(), iova) };
+        (pa != 0).then_some(pa)
+    }
 }
 
 // For the initial users of these rust bindings, the GPU FW is managing the IOTLB and performs all
@@ -260,5 +278,26 @@ impl IoPageTable<'_, ARM64LPAES1> {
     pub fn mair(&self) -> u64 {
         // SAFETY: `arm_lpae_s1_cfg` is the right cfg type for `ARM64LPAES1`.
         unsafe { (*self.raw_cfg()).__bindgen_anon_1.arm_lpae_s1_cfg.mair }
+    }
+}
+
+/// The `APPLE_UAT` 16 KiB 3-level GPU page table format.
+pub enum AppleUat {}
+
+impl IoPageTableFmt for AppleUat {
+    const FORMAT: io_pgtable_fmt = bindings::io_pgtable_fmt_APPLE_UAT as io_pgtable_fmt;
+}
+
+impl IoPageTable<'_, AppleUat> {
+    /// Physical address of the 16 KiB Level-0 root table (`TTBAT[asid].ttb0`).
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure the hardware stops using this page table before
+    /// dropping it.
+    #[inline]
+    pub unsafe fn ttbr(&self) -> u64 {
+        // SAFETY: `apple_uat_cfg` is the active union member for `AppleUat`.
+        unsafe { (*self.raw_cfg()).__bindgen_anon_1.apple_uat_cfg.ttbr }
     }
 }

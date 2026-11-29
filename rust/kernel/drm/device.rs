@@ -158,6 +158,10 @@ impl<T: drm::Driver> UnregisteredDevice<T> {
         if T::FEAT_RENDER {
             features |= drm::driver::FEAT_RENDER;
         }
+        assert!(!(T::FEAT_RENDER && T::FEAT_ACCEL));
+        if T::FEAT_ACCEL {
+            features |= drm::driver::FEAT_ACCEL;
+        }
         if T::FEAT_SYNCOBJ {
             features |= drm::driver::FEAT_SYNCOBJ;
         }
@@ -201,8 +205,18 @@ impl<T: drm::Driver> UnregisteredDevice<T> {
         fops: &Self::GEM_FOPS,
     };
 
-    const GEM_FOPS: bindings::file_operations =
-        drm::gem::create_fops(crate::module::this_module::<T::OwnerModule>().as_ptr());
+    const GEM_FOPS: bindings::file_operations = {
+        let mut fops = drm::gem::create_fops(
+            crate::module::this_module::<T::OwnerModule>().as_ptr(),
+        );
+        if T::FEAT_ACCEL {
+            #[cfg(CONFIG_DRM_ACCEL)]
+            { fops.open = Some(bindings::accel_open); }
+            #[cfg(not(CONFIG_DRM_ACCEL))]
+            panic!("DRM accelerators require CONFIG_DRM_ACCEL");
+        }
+        fops
+    };
 
     /// Create a new `UnregisteredDevice` for a `drm::Driver`.
     ///
@@ -358,6 +372,22 @@ impl<T: drm::Driver> Device<T, Ioctl> {
     /// While [`RegistrationGuard`] is held the parent device is guaranteed to be bound.
     #[must_use]
     pub fn registration_guard(&self) -> Option<RegistrationGuard<'_, T>> {
+        // SAFETY: The ioctl context guarantees prior registration.
+        unsafe { self.registration_guard_assuming_registered() }
+    }
+}
+
+impl<T: drm::Driver> Device<T> {
+    /// Enter an SRCU read section for a device that was registered with DRM.
+    ///
+    /// # Safety
+    ///
+    /// The device must have been registered with DRM. An unplugged device is
+    /// allowed and returns `None`.
+    #[must_use]
+    pub unsafe fn registration_guard_assuming_registered(
+        &self,
+    ) -> Option<RegistrationGuard<'_, T>> {
         let mut idx: i32 = 0;
         // SAFETY: `self.as_raw()` is a valid pointer to a `struct drm_device`.
         if unsafe { bindings::drm_dev_enter(self.as_raw(), &mut idx) } {

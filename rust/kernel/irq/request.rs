@@ -214,6 +214,17 @@ impl<'a, T: Handler> Registration<'a, T> {
         &self.handler
     }
 
+    /// Temporarily disable this interrupt while running a sleepable operation.
+    pub fn with_disabled<R>(&self, operation: impl FnOnce() -> R) -> R {
+        // SAFETY: The IRQ registration remains alive throughout the operation.
+        // disable_irq waits for any handler running on another CPU to finish.
+        unsafe { bindings::disable_irq(self.request.irq) };
+        let result = operation();
+        // SAFETY: Balance the disable for the same registered IRQ.
+        unsafe { bindings::enable_irq(self.request.irq) };
+        result
+    }
+
     /// Wait for pending IRQ handlers on other CPUs.
     #[inline]
     pub fn synchronize(&self) {

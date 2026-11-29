@@ -18,6 +18,8 @@ use core::ptr::NonNull;
 pub(crate) const FEAT_GEM: u32 = bindings::drm_driver_feature_DRIVER_GEM;
 /// Driver supports render nodes, i.e.: /dev/dri/renderDXX devices.
 pub(crate) const FEAT_RENDER: u32 = bindings::drm_driver_feature_DRIVER_RENDER;
+/// Driver exposes a compute-accelerator node under `/dev/accel`.
+pub(crate) const FEAT_ACCEL: u32 = bindings::drm_driver_feature_DRIVER_COMPUTE_ACCEL;
 /// Driver supports DRM sync objects for explicit synchronization of command submission.
 pub const FEAT_SYNCOBJ: u32 = bindings::drm_driver_feature_DRIVER_SYNCOBJ;
 /// Driver supports the timeline flavor of DRM sync objects for explicit synchronization of command
@@ -143,6 +145,8 @@ pub trait Driver {
     /// usable from the render node (i.e. marked DRM_RENDER_ALLOW), whereas
     /// userspace processes using the master node can invoke any ioctl.
     const FEAT_RENDER: bool = false;
+    /// Expose `/dev/accel/accelN` instead of graphics device nodes.
+    const FEAT_ACCEL: bool = false;
     /// Sets the `DRIVER_SYNCOBJ` feature for this driver.
     const FEAT_SYNCOBJ: bool = false;
     /// Sets the `DRIVER_SYNCOBJ_TIMELINE` feature for this driver.

@@ -64,6 +64,12 @@ pub trait RawDmaFence: private::Sealed {
         }
     }
 
+    /// Return zero while pending, one on success, or a negative errno.
+    fn status(&self) -> i32 {
+        // SAFETY: raw() is a live fence and the query is internally locked.
+        unsafe { bindings::dma_fence_get_status(self.raw()) }
+    }
+
     /// Signal completion of this fence
     fn signal(&self) {
         // SAFETY: Safe to call on any valid dma_fence object
