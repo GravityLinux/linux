@@ -115,6 +115,35 @@ impl core::ops::Deref for EncodedOperandSupport {
     }
 }
 
+/// 256-byte (`0x100`) DirectFList (`G16G`) per-VM shader operand pool support descriptor.
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct OperandSupportDirectFList {
+    pub(crate) slot_hi: Le64,
+    pub(crate) slot: Le32,
+    pub(crate) pad_0c: [u8; 0x08],
+    pub(crate) directory: Le64,
+    pub(crate) dir_capacity: Le32,
+    pub(crate) pad_20: [u8; 0x04],
+    pub(crate) registered_pages: Le32,
+    pub(crate) pad_28: [u8; 0x04],
+    pub(crate) total_pages: Le32,
+    pub(crate) table: Le64,
+    pub(crate) pad_38: [u8; 0x10],
+    pub(crate) entries_bytes: Le32,
+    pub(crate) auxiliary: FwPtr<Le32>,
+    pub(crate) pad_54: [u8; 0xac],
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
+unsafe impl WireStruct for OperandSupportDirectFList {}
+
+impl Default for OperandSupportDirectFList {
+    fn default() -> Self {
+        // SAFETY: `WireStruct` guarantees all-zero is a valid representation.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
 /// 100-byte (`0x64`) per-VM shader operand pool (`FList`) descriptor shared
 /// across concurrent compute and render queues in a VM.
 #[derive(Copy, Clone)]
@@ -1740,6 +1769,16 @@ const _: () = {
     assert!(core::mem::offset_of!(OperandBankEntry, page_limit_x2) == 0x0c);
     assert!(core::mem::offset_of!(OperandBankEntry, page_limit) == 0x10);
     assert!(OperandSupportG17PRender::SIZE == 0x70);
+    assert!(core::mem::size_of::<OperandSupportDirectFList>() == 0x100);
+    assert!(core::mem::offset_of!(OperandSupportDirectFList, slot_hi) == 0x00);
+    assert!(core::mem::offset_of!(OperandSupportDirectFList, slot) == 0x08);
+    assert!(core::mem::offset_of!(OperandSupportDirectFList, directory) == 0x14);
+    assert!(core::mem::offset_of!(OperandSupportDirectFList, dir_capacity) == 0x1c);
+    assert!(core::mem::offset_of!(OperandSupportDirectFList, registered_pages) == 0x24);
+    assert!(core::mem::offset_of!(OperandSupportDirectFList, total_pages) == 0x2c);
+    assert!(core::mem::offset_of!(OperandSupportDirectFList, table) == 0x30);
+    assert!(core::mem::offset_of!(OperandSupportDirectFList, entries_bytes) == 0x48);
+    assert!(core::mem::offset_of!(OperandSupportDirectFList, auxiliary) == 0x4c);
     assert!(EventControl::SIZE == 0x28);
     assert!(core::mem::offset_of!(EventControl, render_node) == 0x08);
     assert!(core::mem::offset_of!(EventControl, pool_a_reused) == 0x0c);

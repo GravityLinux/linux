@@ -86,6 +86,8 @@ pub(crate) struct TvbPool {
     pub(crate) fr_status_fw_va: u64,
     /// Firmware `(va, size)` ranges owned by this pool, reclaimed on VM drop.
     fw_allocs: KVec<(u64, usize)>,
+    pub(crate) initialized: bool,
+    pub(crate) submissions: u32,
     first_grow_maint_sent: bool,
     next_ordinal: u32,
 }
@@ -274,6 +276,8 @@ impl TvbPool {
             ta_status_fw_va: 0,
             fr_status_fw_va: 0,
             fw_allocs,
+            initialized: false,
+            submissions: 0,
             first_grow_maint_sent: false,
             next_ordinal: 0,
         })
@@ -408,14 +412,22 @@ impl TvbPool {
                 scenes_buf[off..off + SceneRecord::SIZE].copy_from_slice(rec.as_bytes());
             }
         } else {
+            let is_g16g = fw.chip().abi == crate::hw::ChipAbi::G16G;
             for i in 0..=c.scene_table_slots.min(79) {
-                let compact_scene = c.cycle_base + ((i % 36) as u64) * c.cycle_stride;
-                let rec = SceneRecord::new(
+                let compact_scene = if is_g16g {
+                    c.cycle_base + (i as u64) * c.cycle_stride
+                } else {
+                    c.cycle_base + ((i % 36) as u64) * c.cycle_stride
+                };
+                let mut rec = SceneRecord::new(
                     upper_slot_bit | (c.gpu_scene_slots_va + (i as u64) * c.scene_slot_stride),
                     scene_list_va + (i as u64) * c.scene_slot_stride,
                     upper_rel_bit | compact_scene,
                     block_control_va + 0x40,
                 );
+                if is_g16g {
+                    rec.active = 1u32.into();
+                }
                 let off = i * SceneRecord::SIZE;
                 scenes_buf[off..off + SceneRecord::SIZE].copy_from_slice(rec.as_bytes());
             }
@@ -508,9 +520,19 @@ impl TvbPool {
             ta_status_fw_va,
             fr_status_fw_va,
             fw_allocs,
+            initialized: false,
+            submissions: 0,
             first_grow_maint_sent: false,
             next_ordinal: 0,
         })
+    }
+
+    /// Monotonically advance `counter_va` for each submitted G16G render.
+    pub(crate) fn increment_submissions(&mut self, fw: &mut FirmwareSession) -> Result {
+        let next = self.submissions.wrapping_add(1);
+        fw.write_fw_u32(self.counter_va, next)?;
+        self.submissions = next;
+        Ok(())
     }
 
     /// Allocate a monotonically increasing per-VM TVB/scene/status ordinal so
