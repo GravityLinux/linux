@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 The Gravity Linux Contributors
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/reset/apple,smc-pcio-reset.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple SMC peripheral reset outputs
+
+maintainers:
+  - Cody Ho <codyho@stanford.edu>
+
+description: |
+  Peripheral resets controlled through the eight-byte SMC pcIO key. The
+  control word uses bit 0 set for assertion and clear for release; the second
+  word identifies the reset in its upper 16 bits. The controller is a child
+  of the SMC node. Older SMC GPIO-key interfaces remain separate.
+
+properties:
+  compatible:
+    const: apple,smc-pcio-reset
+
+  '#reset-cells':
+    const: 1
+    description: SMC output selector before shifting it into bits 31 through 16.
+
+required:
+  - compatible
+  - '#reset-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    reset-controller {
+      compatible = "apple,smc-pcio-reset";
+      #reset-cells = <1>;
+    };
