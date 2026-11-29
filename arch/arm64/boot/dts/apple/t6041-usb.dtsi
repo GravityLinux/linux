@@ -1,3 +1,5 @@
+#ifndef _T6041_USB_DTSI
+#define _T6041_USB_DTSI
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /* EXPERIMENTAL: J616c right-hand Type-C USB host, ADT controller 2.
  * Controller 1 remains reserved for the development transport.
@@ -113,3 +115,4 @@
 		power-domains = <&ps_atc2_usb>;
 	};
 };
+#endif

@@ -4,6 +4,8 @@
 #include "t6041-usbc-dp.dtsi"
 
 &atcphy3 { status = "disabled"; };
+&usb4_2_acio { status = "disabled"; };
+&usb4_2_typec { /delete-property/ remote-endpoint; };
 &atcphy3_dp { /delete-property/ remote-endpoint; };
 &dcpext0 {
 	apple,connector-type = "DP";

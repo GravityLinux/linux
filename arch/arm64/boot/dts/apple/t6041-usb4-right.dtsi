@@ -1,3 +1,5 @@
+#ifndef _T6041_USB4_RIGHT_DTSI
+#define _T6041_USB4_RIGHT_DTSI
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /* EXPERIMENTAL: right-hand J616c USB4v2 router, native ADT resources. */
 #include "t6041-usbc-dp.dtsi"
@@ -191,3 +193,4 @@
 		};
 	};
 };
+#endif
