@@ -43,8 +43,8 @@ struct CachedGeometry {
     heap_offset: usize,
     tpc_size_reg: u64,
     sequence: u64,
-    in_use_mask: u8,
-    dirty_mask: u8,
+    in_use_mask: u32,
+    dirty_mask: u32,
     last_used: u64,
 }
 
@@ -153,7 +153,7 @@ impl RenderScratchCache {
         let idx = if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             pos
         } else {
-            if self.entries.len() >= MAX_CACHED_GEOMETRIES && !vm.has_in_flight_work() {
+            if self.entries.len() >= MAX_CACHED_GEOMETRIES {
                 if let Some((evict_idx, _)) = self
                     .entries
                     .iter()
@@ -182,17 +182,22 @@ impl RenderScratchCache {
                 .ok_or(ENOMEM)?;
             let tpc_stride =
                 ((tpc_size_reg as usize).checked_add(page - 1).ok_or(ENOMEM)?) & !(page - 1);
-            let slot_count = if tpc_stride > 256 * 1024 {
-                4usize.min(layout::RENDER_SCRATCH_SLOTS)
-            } else {
-                layout::RENDER_SCRATCH_SLOTS
-            };
+            const MAX_SCRATCH_BYTES_PER_GEOM: usize = 128 * 1024 * 1024;
+            let per_slot_bytes = geom
+                .scratch_stride
+                .saturating_add(tpc_stride)
+                .max(page);
+            let max_fit = (MAX_SCRATCH_BYTES_PER_GEOM / per_slot_bytes).max(1);
+            let slot_count = max_fit.min(layout::RENDER_SCRATCH_SLOTS);
             let ring_raw = geom
                 .scratch_stride
                 .checked_mul(slot_count)
                 .ok_or(ENOMEM)?;
             let ring_alloc_bytes = (ring_raw + page - 1) & !(page - 1);
             let tpc_alloc_bytes = tpc_stride.checked_mul(slot_count).ok_or(ENOMEM)?;
+            if ring_alloc_bytes.saturating_add(tpc_alloc_bytes) > MAX_SCRATCH_BYTES_PER_GEOM {
+                return Err(ENOMEM);
+            }
 
             let ring_span = (ring_alloc_bytes as u64) + (page as u64);
             let tpc_span = (tpc_alloc_bytes as u64) + (page as u64);
@@ -255,7 +260,7 @@ impl RenderScratchCache {
         let mut chosen = None;
         for off in 0..nslots {
             let cand = (start + off) % nslots;
-            if (entry.in_use_mask & (1u8 << cand)) == 0 {
+            if (entry.in_use_mask & (1u32 << cand)) == 0 {
                 chosen = Some(cand);
                 break;
             }
@@ -263,7 +268,7 @@ impl RenderScratchCache {
         let Some(slot) = chosen else {
             return Err(EAGAIN);
         };
-        let slot_bit = 1u8 << slot;
+        let slot_bit = 1u32 << slot;
         let tilemap_va = entry.ring_va + (slot * entry.scratch_stride) as u64;
         let tpc_slot_va = entry.tpc_va + (slot * entry.tpc_stride) as u64;
         if (entry.dirty_mask & slot_bit) != 0 {
@@ -303,7 +308,7 @@ impl RenderScratchCache {
             return;
         }
         if let Some(entry) = self.entries.iter_mut().find(|e| e.ring_va == ring_va) {
-            entry.in_use_mask &= !(1u8 << slot_idx);
+            entry.in_use_mask &= !(1u32 << slot_idx);
         }
     }
 }

@@ -1013,7 +1013,7 @@ pub(super) fn boot_g17g(
         chip,
         true,
         G17G_HWDATA,
-        G17G_BASE + PB_TABLE_OFFSET,
+        G17G_BASE + 0x015e_8000,
         BootState::ScheduledG17 { render_ordinal: 0 },
     )?;
 

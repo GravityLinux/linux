@@ -3,11 +3,17 @@
 
 //! GEM buffer objects built directly on [`kernel::drm::gem::shmem`].
 
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering, //
+};
+
 use kernel::{
     drm::gem::{
         self,
         shmem,
-        BaseObject, //
+        BaseObject,
+        IntoGEMObject, //
     },
     prelude::*,
     sync::aref::ARef,
@@ -77,7 +83,9 @@ impl gem::DriverObject for BoData {
         if obj.private_vm_id().is_some() {
             return Err(EPERM);
         }
-        obj.prime_export(flags)
+        let dmabuf = obj.prime_export(flags)?;
+        EXPORT_GEN.fetch_add(1, Ordering::Release);
+        Ok(dmabuf)
     }
 }
 
@@ -113,4 +121,26 @@ pub(crate) fn create_bo(
             private_vm_id,
         },
     )
+}
+
+/// Monotonic counter bumped whenever any Gravity GEM BO is exported via PRIME
+/// `dma_buf`, allowing per-VM cached `dmabuf_bos` lists to refresh lazily in O(1).
+static EXPORT_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn export_generation() -> u64 {
+    EXPORT_GEN.load(Ordering::Acquire)
+}
+
+/// Returns `true` if `bo` is backed by or exported as a PRIME `dma_buf`
+/// (the only BOs whose `dma_resv` can be observed by `apple-drm` scanout or
+/// another DRM process).
+#[inline]
+pub(crate) fn is_dmabuf_bo(bo: &Bo) -> bool {
+    if bo.private_vm_id().is_some() {
+        return false;
+    }
+    // SAFETY: `bo.as_raw()` is a live `drm_gem_object`.
+    let raw = bo.as_raw();
+    unsafe { !(*raw).dma_buf.is_null() || !(*raw).import_attach.is_null() }
 }

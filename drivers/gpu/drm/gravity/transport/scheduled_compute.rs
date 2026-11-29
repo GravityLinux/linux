@@ -322,6 +322,22 @@ impl QueueStorage {
         }
         fw.finish_fw_unmap_batch(deferred_pas);
     }
+
+    /// Reclaim VM-private preemption save areas, robustness buffers, and kernel VA
+    /// span owned by this compute queue (called off `firmware.lock()`).
+    pub(crate) fn release_vm(&self, vm: &Vm<'_>, prof: &crate::hw::ScheduledProfile) {
+        let page = uat::PAGE_SIZE;
+        let mapped_slots = self.slots.len().min(prof.save_slot_count);
+        for idx in 0..mapped_slots {
+            let slot_save_va = self.save_area_va + (idx as u64) * prof.save_stride;
+            vm.unmap_and_free_kernel_region(slot_save_va, prof.save_size);
+        }
+        if prof.robustness_extra_page {
+            vm.unmap_and_free_kernel_region(self.robustness_va + 0x8000, page);
+        }
+        vm.unmap_and_free_kernel_region(self.robustness_va, page);
+        vm.free_kernel_va(self.robustness_va, prof.save_span);
+    }
 }
 
 /// Build the 1-page read-only native CDM STOP drain payload mapped at
@@ -582,9 +598,9 @@ pub(crate) fn ensure_vm_operand_pool(
                 // Only share the invariant VA directory/table/state metadata;
                 // each VM allocates its own private physical pages for the compute
                 // scratch buffers (`buf_va`) below to prevent cross-VM data leaks.
+                let _ = state_phys;
                 spans.push((directory_va, dir_phys, false), GFP_KERNEL)?;
                 spans.push((table_va, tbl_phys, false), GFP_KERNEL)?;
-                spans.push((state_va, state_phys, true), GFP_KERNEL)?;
                 if let Some((drain_va, _)) = chip.uat.reserved_user_va {
                     let drain_img = build_cdm_stop_drain_page(drain_va)?;
                     let dp = SharedComputeBacking::alloc_span(
@@ -644,14 +660,15 @@ pub(crate) fn ensure_vm_operand_pool(
             for (va, phys, writable) in backing.spans.iter() {
                 vm.map_existing_kernel_pages(*va, phys, *writable)?;
             }
-            // Allocate private per-VM compute scratch backing pages at the invariant VAs.
+            // Allocate private per-VM compute state & scratch backing pages at the invariant VAs.
+            vm.alloc_and_map_kernel_region(dev, backing.state_va, page, None)?;
             let first_buf_va = backing.directory_va + (dir_size as u64) + 0x4_8000;
             for i in 0..(num_buffers as usize) {
                 let buf_va = first_buf_va + (i as u64) * buf_stride;
                 vm.alloc_and_map_kernel_region(dev, buf_va, buf_size, None)?;
             }
             for (va, phys) in backing.upper_aliases.iter() {
-                let _ = vm.map_existing_upper_pages(*va, phys, true);
+                vm.map_existing_upper_pages(*va, phys, false)?;
             }
             let pool = VmOperandPool {
                 directory_va: backing.directory_va,
@@ -816,6 +833,7 @@ pub(crate) struct ComputeKickInput<'a, 'drm> {
     pub(crate) slot: ComputeWorkSlot,
     pub(crate) slot_idx: usize,
     pub(crate) ordinal: u32,
+    pub(crate) wrap_reuse: bool,
     pub(crate) inner_write: u32,
     pub(crate) first_on_queue: bool,
     pub(crate) sksm_bound: bool,
@@ -965,7 +983,8 @@ pub(crate) fn stage_and_kick_compute(
     fw.write_fw_u64(ts_end_va, 0)?;
     fw.write_fw_bytes(zero_page_va, &[0u8; 0x40])?;
     if prof.compute_dispatch_uses_slot_va {
-        fw.write_fw_u32(input.pool.aux_va, ordinal + 1)?;
+        let aux_seq = fw.next_compute_aux_counter();
+        fw.write_fw_u32(input.pool.aux_va, aux_seq)?;
         fw.write_fw_u64(dispatch_a_va, 0)?;
         fw.write_fw_u64(dispatch_b_va, 0)?;
     } else {
@@ -1036,7 +1055,7 @@ pub(crate) fn stage_and_kick_compute(
     })
     .map_err(|_| EINVAL)?;
 
-    if ordinal >= (layout::WORK_RECORD_SLOTS as u32) - 1 {
+    if input.wrap_reuse {
         let mut prev = [0u8; layout::WORK_RECORD_SIZE];
         fw.read_fw_bytes(rec_va, &mut prev)?;
         let cur = rec.as_bytes();
@@ -1110,7 +1129,7 @@ pub(crate) fn stage_and_kick_compute(
         input.first_on_queue,
         Stage::Compute,
     );
-    let outer_prod = fw.push_work_tx(input.channel_idx, &outer_slot)?;
+    let outer_total = fw.push_work_tx(input.channel_idx, &outer_slot)?;
     dsb_sy();
 
     fw.ring_work_doorbell(input.priority, Stage::Compute)?;
@@ -1132,7 +1151,7 @@ pub(crate) fn stage_and_kick_compute(
         ts_start_va,
         ts_end_va,
         inner_target_head: new_inner_write,
-        outer_target_prod: outer_prod,
+        outer_target_total: outer_total,
         completion_mode: prof.completion_mode,
         user_ts_start: input.user_ts_start,
         user_ts_end: input.user_ts_end,
@@ -1151,7 +1170,7 @@ pub(crate) fn stage_and_kick_compute(
 /// Poll a [`ComputeFlight`] assuming the caller already drained RX once for
 /// this wakeup pass.
 pub(crate) fn poll_compute_flight_no_rx(
-    fw: &FirmwareSession,
+    fw: &mut FirmwareSession,
     flight: &mut ComputeFlight,
 ) -> Result<bool> {
     if flight.quiescent {
@@ -1163,7 +1182,7 @@ pub(crate) fn poll_compute_flight_no_rx(
 
     let q_done = fw.read_fw_u32(flight.pointers_va + POINTER_DONE_OFFSET)?;
     let q_read = fw.read_fw_u32(flight.pointers_va + POINTER_READ_OFFSET)?;
-    let ch = fw.work_tx_cursors(flight.channel_idx)?;
+    let (outer_read_total, outer_done_total) = fw.work_tx_totals(flight.channel_idx)?;
 
     let inner_done = ring_reached(
         q_done,
@@ -1175,16 +1194,8 @@ pub(crate) fn poll_compute_flight_no_rx(
         flight.inner_target_head,
         layout::INNER_RING_CAPACITY,
     );
-    let outer_done = ring_reached(
-        u32::from(ch.done),
-        u32::from(flight.outer_target_prod),
-        layout::OUTER_RING_SLOTS as u32,
-    );
-    let outer_read = ring_reached(
-        u32::from(ch.read),
-        u32::from(flight.outer_target_prod),
-        layout::OUTER_RING_SLOTS as u32,
-    );
+    let outer_done = outer_done_total >= flight.outer_target_total;
+    let outer_read = outer_read_total >= flight.outer_target_total;
 
     flight.near_complete = matches!(flight.completion_mode, ScheduledCompletionMode::DirectRingAndStatus) && inner_done;
 
@@ -1205,11 +1216,11 @@ pub(crate) fn poll_compute_flight_no_rx(
             flight.completed = true;
             if let Some(ref ts) = flight.user_ts_start {
                 let raw_ticks = fw.read_fw_u64(flight.ts_start_va)?;
-                ts.write_u64(ComputeFlight::ticks_to_ns(raw_ticks))?;
+                ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(raw_ticks))?;
             }
             if let Some(ref ts) = flight.user_ts_end {
                 let raw_ticks = fw.read_fw_u64(flight.ts_end_va)?;
-                ts.write_u64(ComputeFlight::ticks_to_ns(raw_ticks))?;
+                ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(raw_ticks))?;
             }
         }
     }

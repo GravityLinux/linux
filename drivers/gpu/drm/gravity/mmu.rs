@@ -87,7 +87,7 @@ pub(crate) const FW_DYNAMIC_ARENA_SIZE: u64 = 58u64 << 30;
 pub(crate) const MAX_VMS_PER_FILE: usize = 64;
 /// Maximum number of persistent queues a single open DRM file may own simultaneously.
 /// Bounded to prevent a single unprivileged process from exhausting hardware EventGrids.
-pub(crate) const MAX_QUEUES_PER_FILE: usize = 4;
+pub(crate) const MAX_QUEUES_PER_FILE: usize = 32;
 
 /// Allowed `DRM_ASAHI_VM_BIND` flag bits.
 pub(crate) const ALLOWED_BIND_FLAGS: u32 = uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND
@@ -135,14 +135,27 @@ pub(crate) struct MmuSlots {
 }
 
 impl MmuSlots {
-    /// Construct a new device-wide [`MmuSlots`] allocator set parameterized by [`UatConfig`].
+    /// Construct a new device-wide [`MmuSlots`] allocator set parameterized by [`crate::hw::ChipConfig`].
     pub(crate) fn new(
-        uat_cfg: &UatConfig,
+        chip: &crate::hw::ChipConfig,
         firmware: Arc<Mutex<KBox<FirmwareSession>>>,
     ) -> Result<Arc<Self>> {
+        let uat_cfg = &chip.uat;
         let mut asids = AsidAllocator::new();
         for boot_asid in 1..=uat_cfg.reserved_boot_asids {
             asids.reserve_boot_asid(boot_asid)?;
+        }
+        let mut operand_banks = OperandBankAllocator::new(layout::MAX_OPERAND_BANKS);
+        if matches!(
+            chip.operand_pool,
+            crate::hw::OperandPoolSpec::BankedFList {
+                bank_format: crate::hw::OperandBankFormat::G17PBankTable,
+                ..
+            }
+        ) {
+            // Boot seeds G17P hardware operand banks 0 and 1; keep dynamic VMs at 2..512.
+            let _ = operand_banks.alloc();
+            let _ = operand_banks.alloc();
         }
         let fw_arena = VaAllocator::new(uat_cfg.fw_arena_base, uat_cfg.fw_arena_size)?;
         Arc::pin_init(
@@ -151,7 +164,7 @@ impl MmuSlots {
                 asids <- new_mutex!(asids),
                 grids <- new_mutex!(EventGridAllocator::new()),
                 pb_slots <- new_mutex!(PbSlotAllocator::new(layout::MAX_PB_SLOTS)),
-                operand_banks <- new_mutex!(OperandBankAllocator::new(layout::MAX_OPERAND_BANKS)),
+                operand_banks <- new_mutex!(operand_banks),
                 fw_arena <- new_mutex!(fw_arena),
                 shared_compute <- new_mutex!(None),
                 next_vm_id: AtomicU32::new(1),
@@ -173,22 +186,32 @@ impl MmuSlots {
         &self.shared_compute
     }
 
-    /// Allocate a globally unique non-zero VM identifier.
+    /// Allocate a globally unique non-zero VM identifier without ever wrapping
+    /// back onto live low IDs.
     pub(crate) fn alloc_vm_id(&self) -> Result<u32> {
-        let id = self.next_vm_id.fetch_add(1, Ordering::Relaxed);
-        if id == 0 || id == u32::MAX {
-            return Err(ENOSPC);
-        }
-        Ok(id)
+        self.next_vm_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                if cur == 0 || cur == u32::MAX {
+                    None
+                } else {
+                    Some(cur + 1)
+                }
+            })
+            .map_err(|_| ENOSPC)
     }
 
-    /// Allocate a globally unique non-zero queue identifier.
+    /// Allocate a globally unique non-zero queue identifier without ever
+    /// wrapping back onto live low IDs.
     pub(crate) fn alloc_queue_id(&self) -> Result<u32> {
-        let id = self.next_queue_id.fetch_add(1, Ordering::Relaxed);
-        if id == 0 || id == u32::MAX {
-            return Err(ENOSPC);
-        }
-        Ok(id)
+        self.next_queue_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                if cur == 0 || cur == u32::MAX {
+                    None
+                } else {
+                    Some(cur + 1)
+                }
+            })
+            .map_err(|_| ENOSPC)
     }
 
     /// Look up the currently resident hardware ASID (`1..=63`) for `vm_id`, if any.
@@ -480,6 +503,9 @@ impl VmMapping {
 struct DeferredUnmap {
     va: u64,
     range: u64,
+    /// Work sequence active at unmap time; safe to unmap once all active works
+    /// have `seq > retire_after_seq` (or `active_work_seqs` is empty).
+    retire_after_seq: u64,
     _bo: ARef<Bo>,
 }
 
@@ -675,6 +701,9 @@ struct VmInner<'drm> {
     kernel_va: VaAllocator,
     compact_va: VaAllocator,
     compact_high_va: Option<VaAllocator>,
+    /// Active `(va, size)` ranges reserved from `compact_high_va`, guarded under
+    /// `Vm::inner` to eliminate any TOCTOU window with concurrent `VM_BIND`.
+    compact_high_allocs: KVec<(u64, u64)>,
     kernel_regions: KVec<KernelRegion>,
     upper_regions: KVec<KernelRegion>,
     aliased_render_ranges: KVec<(u64, u64)>,
@@ -684,7 +713,11 @@ struct VmInner<'drm> {
     mappings: KVec<VmMapping>,
     deferred_unmaps: KVec<DeferredUnmap>,
     pinned_bos: Arc<KVec<ARef<Bo>>>,
+    dmabuf_bos: Arc<KVec<(ARef<Bo>, bool)>>,
+    dmabuf_gen: u64,
     in_flight_works: u32,
+    work_seq: u64,
+    active_work_seqs: KVec<u64>,
 }
 
 impl VmInner<'_> {
@@ -705,11 +738,9 @@ impl VmInner<'_> {
     fn detach_overlapping(&mut self, asid: Option<u16>, addr: u64, end: u64) -> Result {
         // Pre-reserve worst-case vector growth BEFORE mutating `self.mappings`
         // or page tables so OOM can never leave torn PTEs or dropped mappings.
+        let start_idx = self.mappings.partition_point(|m| m.end() <= addr);
         let mut overlap_count = 0usize;
-        for m in self.mappings.iter() {
-            if m.end() <= addr {
-                continue;
-            }
+        for m in self.mappings[start_idx..].iter() {
             if m.va >= end {
                 break;
             }
@@ -723,7 +754,7 @@ impl VmInner<'_> {
             self.deferred_unmaps.reserve(overlap_count, GFP_KERNEL)?;
         }
 
-        let mut idx = 0;
+        let mut idx = start_idx;
         let mut mutated = false;
 
         while idx < self.mappings.len() {
@@ -793,6 +824,7 @@ impl VmInner<'_> {
                     DeferredUnmap {
                         va: overlap_start,
                         range: overlap_len,
+                        retire_after_seq: self.work_seq,
                         _bo: old.bo,
                     },
                     GFP_KERNEL,
@@ -810,24 +842,68 @@ impl VmInner<'_> {
                     crate::mem::tlbi_vmalle1os();
                 }
             }
+            self.dmabuf_gen = 0;
             self.rebuild_pinned_bos()?;
         }
         Ok(())
     }
 
     fn drain_deferred(&mut self, asid: Option<u16>) -> Result {
-        if self.in_flight_works != 0 || self.deferred_unmaps.is_empty() {
+        if self.deferred_unmaps.is_empty() {
             return Ok(());
         }
-        while let Some(item) = self.deferred_unmaps.pop() {
-            let _ = self.pgtable.unmap_range(item.va, item.range)?;
-            if let Some(a) = asid {
-                crate::mem::tlbi_va_range(a, item.va, item.range);
+        let min_active = self.active_work_seqs.iter().copied().min();
+        let mut idx = 0usize;
+        let mut unmapped_any = false;
+        while idx < self.deferred_unmaps.len() {
+            let can_drain = match min_active {
+                None => true,
+                Some(min_seq) => self.deferred_unmaps[idx].retire_after_seq < min_seq,
+            };
+            if can_drain {
+                if let Ok(item) = self.deferred_unmaps.remove(idx) {
+                    let _ = self.pgtable.unmap_range(item.va, item.range)?;
+                    if let Some(a) = asid {
+                        crate::mem::tlbi_va_range(a, item.va, item.range);
+                    }
+                    unmapped_any = true;
+                }
+            } else {
+                idx += 1;
             }
         }
-        if asid.is_none() {
+        if unmapped_any && asid.is_none() {
             crate::mem::tlbi_vmalle1os();
         }
+        Ok(())
+    }
+
+    fn rebuild_dmabuf_bos(&mut self, cur_gen: u64) -> Result {
+        let mut raw_list: KVec<(usize, ARef<Bo>, bool)> = KVec::new();
+        for m in self.mappings.iter() {
+            if !crate::gem::is_dmabuf_bo(&m.bo) {
+                continue;
+            }
+            let writable = (m.iommu_prot & bindings::IOMMU_WRITE) != 0;
+            // SAFETY: `m.bo` is a valid live GEM object.
+            let resv_key = unsafe { (*m.bo.as_raw()).resv as usize };
+            raw_list.push((resv_key, m.bo.clone(), writable), GFP_KERNEL)?;
+        }
+        raw_list.sort_unstable_by_key(|entry| entry.0);
+        let mut dedup: KVec<(ARef<Bo>, bool)> = KVec::with_capacity(raw_list.len(), GFP_KERNEL)?;
+        let mut prev_key = 0usize;
+        for (key, bo, writable) in raw_list {
+            if !dedup.is_empty() && key == prev_key {
+                if let Some(last) = dedup.last_mut() {
+                    last.1 |= writable;
+                }
+            } else {
+                prev_key = key;
+                dedup.push((bo, writable), GFP_KERNEL)?;
+            }
+        }
+        self.dmabuf_bos = Arc::new(dedup, GFP_KERNEL)?;
+        self.dmabuf_gen = cur_gen;
         Ok(())
     }
 }
@@ -912,6 +988,7 @@ impl<'drm> Vm<'drm> {
                 None
             };
         let pinned_bos = Arc::new(KVec::new(), GFP_KERNEL)?;
+        let dmabuf_bos = Arc::new(KVec::new(), GFP_KERNEL)?;
 
         Arc::pin_init(
             try_pin_init!(Self {
@@ -928,6 +1005,7 @@ impl<'drm> Vm<'drm> {
                     kernel_va,
                     compact_va,
                     compact_high_va,
+                    compact_high_allocs: KVec::new(),
                     kernel_regions: KVec::new(),
                     upper_regions: KVec::new(),
                     aliased_render_ranges: KVec::new(),
@@ -937,7 +1015,11 @@ impl<'drm> Vm<'drm> {
                     mappings: KVec::new(),
                     deferred_unmaps: KVec::new(),
                     pinned_bos,
+                    dmabuf_bos,
+                    dmabuf_gen: crate::gem::export_generation(),
                     in_flight_works: 0,
+                    work_seq: 0,
+                    active_work_seqs: KVec::new(),
                 }),
             }),
             GFP_KERNEL,
@@ -1086,6 +1168,10 @@ impl<'drm> Vm<'drm> {
         let iommu_prot = user_leaf_iommu_prot(read, write).ok_or(EINVAL)?;
 
         let bo_size = bo.size() as u64;
+        const MAX_SINGLE_PAGE_RANGE: u64 = 256 * 1024 * 1024;
+        if single_page && range > MAX_SINGLE_PAGE_RANGE {
+            return Err(EINVAL);
+        }
         let required_end = if single_page {
             bo_offset.checked_add(uat::PAGE_SIZE as u64).ok_or(EINVAL)?
         } else {
@@ -1110,29 +1196,38 @@ impl<'drm> Vm<'drm> {
                     .aliased_render_ranges
                     .iter()
                     .any(|&(r_va, r_len)| addr < r_va + r_len && end > r_va)
+                || guard
+                    .compact_high_allocs
+                    .iter()
+                    .any(|&(c_va, c_len)| addr < c_va + c_len && end > c_va)
             {
                 return Err(ENOSPC);
             }
+            // `mappings` is sorted and non-overlapping: locate the first entry
+            // with `m.end() > addr` in O(log N).
+            let first_ov = guard.mappings.partition_point(|m| m.end() <= addr);
             // Treat a repeated map of the exact same BO, offset, and permissions
             // covering [addr, end) as a no-op (Honeykrisp rebinds its RO shadow).
-            if guard.mappings.iter().any(|m| {
-                m.va <= addr
+            if let Some(m) = guard.mappings.get(first_ov) {
+                if m.va <= addr
                     && end <= m.end()
                     && m.iommu_prot == iommu_prot
                     && m.single_page == single_page
                     && m.bo_offset + (if m.single_page { 0 } else { addr - m.va }) == bo_offset
                     && core::ptr::eq(&*m.bo, &*bo)
-            }) {
-                return Ok(());
+                {
+                    return Ok(());
+                }
             }
-            let overlaps_live_or_deferred = guard
-                .deferred_unmaps
-                .iter()
-                .any(|d| addr < d.va + d.range && end > d.va)
+            let overlaps_live = guard
+                .mappings
+                .get(first_ov)
+                .is_some_and(|m| m.va < end);
+            let overlaps_live_or_deferred = overlaps_live
                 || guard
-                    .mappings
+                    .deferred_unmaps
                     .iter()
-                    .any(|m| addr < m.end() && end > m.va);
+                    .any(|d| addr < d.va + d.range && end > d.va);
             if guard.in_flight_works == 0 || !overlaps_live_or_deferred {
                 if guard.in_flight_works == 0 {
                     guard.drain_deferred(asid)?;
@@ -1185,6 +1280,7 @@ impl<'drm> Vm<'drm> {
             return Err(e);
         }
 
+        inner.dmabuf_gen = 0;
         inner.rebuild_pinned_bos()?;
         Ok(())
     }
@@ -1226,29 +1322,16 @@ impl<'drm> Vm<'drm> {
         self.inner.lock().pinned_bos.clone()
     }
 
-    /// Snapshot all non-VM-private (shared / PRIME-exportable / imported) BOs
-    /// currently mapped in this VM, deduplicated by `dma_resv` pointer with a
-    /// flag indicating whether any mapping grants GPU write access.
-    pub(crate) fn snapshot_shared_bos(&self) -> Result<KVec<(ARef<Bo>, bool)>> {
-        let inner = self.inner.lock();
-        let mut out: KVec<(ARef<Bo>, bool)> = KVec::new();
-        for m in inner.mappings.iter() {
-            if m.bo.private_vm_id().is_some() {
-                continue;
-            }
-            let writable = (m.iommu_prot & bindings::IOMMU_WRITE) != 0;
-            // SAFETY: `m.bo` is a valid live GEM object.
-            let resv = unsafe { (*m.bo.as_raw()).resv };
-            if let Some(existing) = out
-                .iter_mut()
-                .find(|(b, _)| unsafe { (*b.as_raw()).resv } == resv)
-            {
-                existing.1 |= writable;
-            } else {
-                out.push((m.bo.clone(), writable), GFP_KERNEL)?;
-            }
+    /// Fast O(1) snapshot of PRIME-exported/imported `dma_buf` BOs currently
+    /// mapped in this VM, refreshed lazily via O(K log K) dedup only after a
+    /// bind/unbind or PRIME export.
+    pub(crate) fn snapshot_dmabuf_bos(&self) -> Result<Arc<KVec<(ARef<Bo>, bool)>>> {
+        let cur_gen = crate::gem::export_generation();
+        let mut inner = self.inner.lock();
+        if inner.dmabuf_gen != cur_gen {
+            inner.rebuild_dmabuf_bos(cur_gen)?;
         }
-        Ok(out)
+        Ok(inner.dmabuf_bos.clone())
     }
 
     /// Root L0 physical address of this VM's live page table.
@@ -1278,6 +1361,65 @@ impl<'drm> Vm<'drm> {
             .lock()
             .kernel_va
             .alloc(size, align, AllocOrder::HighFirst)
+    }
+
+    /// Return a kernel-window VA range previously allocated from `kernel_va`.
+    pub(crate) fn free_kernel_va(&self, va: u64, size: u64) {
+        if size == 0 || va < self.kernel_start || va.saturating_add(size) > self.kernel_end {
+            return;
+        }
+        let _ = self.inner.lock().kernel_va.free(va, size);
+    }
+
+    /// Unmap and release a kernel-window region previously created by
+    /// [`Self::alloc_and_map_kernel_region`].
+    pub(crate) fn unmap_and_free_kernel_region(&self, va: u64, size: usize) {
+        if size == 0 || (va & uat::PAGE_OFFSET_MASK) != 0 || (size & (uat::PAGE_SIZE - 1)) != 0 {
+            return;
+        }
+        let Some(end) = va.checked_add(size as u64) else {
+            return;
+        };
+        if va < self.kernel_start || end > self.kernel_end {
+            return;
+        }
+        let asid = self.slots.lookup_vm_asid(self.vm_id);
+        let mut inner = self.inner.lock();
+        if let Some(pos) = inner
+            .kernel_regions
+            .iter()
+            .position(|r| r.va == va && r.size == size as u64)
+        {
+            let _ = inner.pgtable.unmap_range(va, size as u64);
+            if let Some(a) = asid {
+                crate::mem::tlbi_va_range(a, va, size as u64);
+            }
+            let _ = inner.kernel_regions.remove(pos);
+        }
+    }
+
+    /// Check that the non-empty half-open user GPU VA range `[start, end)` lies
+    /// entirely inside user space and does not straddle kernel/compact windows.
+    #[inline]
+    pub(crate) fn is_valid_user_range(&self, start: u64, end: u64) -> bool {
+        if end <= start || !self.is_valid_user_va(start) || !self.is_valid_user_va(end - 1) {
+            return false;
+        }
+        if start < self.kernel_end && end > self.kernel_start {
+            return false;
+        }
+        if self.reserves_low_compact_window()
+            && start < self.compact_reserved_end
+            && end > COMPACT_RESERVED_START
+        {
+            return false;
+        }
+        if let Some((rva, rlen)) = self.uat_cfg.reserved_user_va {
+            if start < rva.saturating_add(rlen) && end > rva {
+                return false;
+            }
+        }
+        true
     }
 
     /// Reserve a fixed offset inside this VM's `[kernel_start, kernel_end)` window
@@ -1604,13 +1746,22 @@ impl<'drm> Vm<'drm> {
         if let Some(ref mut high) = inner.compact_high_va {
             let va = high.alloc(size, align, AllocOrder::HighFirst)?;
             let end = va.checked_add(size).ok_or(ENOSPC)?;
-            if inner
-                .mappings
-                .iter()
-                .any(|m| va < m.end() && end > m.va)
-            {
+            let overlaps = inner.mappings.iter().any(|m| va < m.end() && end > m.va)
+                || inner
+                    .kernel_regions
+                    .iter()
+                    .any(|r| va < r.va + r.size && end > r.va)
+                || inner
+                    .aliased_render_ranges
+                    .iter()
+                    .any(|&(r_va, r_len)| va < r_va + r_len && end > r_va);
+            if overlaps {
                 let _ = high.free(va, size);
                 return Err(ENOSPC);
+            }
+            if inner.compact_high_allocs.push((va, size), GFP_KERNEL).is_err() {
+                let _ = high.free(va, size);
+                return Err(ENOMEM);
             }
             return Ok(va);
         }
@@ -1625,6 +1776,13 @@ impl<'drm> Vm<'drm> {
         } else if va >= self.kernel_start && va < self.kernel_end {
             let _ = inner.kernel_va.free(va, size);
         } else if va >= COMPACT_HIGH_OVERFLOW_BASE && va < TVB_CONTEXT_LIMIT {
+            if let Some(pos) = inner
+                .compact_high_allocs
+                .iter()
+                .position(|&(c_va, c_len)| c_va == va && c_len == size)
+            {
+                let _ = inner.compact_high_allocs.remove(pos);
+            }
             if let Some(ref mut high) = inner.compact_high_va {
                 let _ = high.free(va, size);
             }
@@ -1870,23 +2028,30 @@ impl<'drm> Vm<'drm> {
         self.inner.lock().operand_pool = Some(pool);
     }
 
-    /// Increment `in_flight_works` and take an O(1) pinned snapshot of all
-    /// currently bound user BOs for the duration of a GPU submission.
-    pub(crate) fn begin_work(&self) -> Result<Arc<KVec<ARef<Bo>>>> {
+    /// Increment `in_flight_works`, register a monotonic work epoch, and take
+    /// an O(1) pinned snapshot of all currently bound user BOs.
+    pub(crate) fn begin_work(&self) -> Result<(u64, Arc<KVec<ARef<Bo>>>)> {
         let mut inner = self.inner.lock();
-        inner.in_flight_works = inner.in_flight_works.checked_add(1).ok_or(EOVERFLOW)?;
-        Ok(inner.pinned_bos.clone())
+        let next_works = inner.in_flight_works.checked_add(1).ok_or(EOVERFLOW)?;
+        let seq = inner.work_seq.wrapping_add(1).max(1);
+        inner.active_work_seqs.push(seq, GFP_KERNEL)?;
+        inner.work_seq = seq;
+        inner.in_flight_works = next_works;
+        Ok((seq, inner.pinned_bos.clone()))
     }
 
-    /// Decrement `in_flight_works` after GPU retirement and flush any deferred
-    /// unmaps once the VM reaches quiescence (`in_flight_works == 0`).
-    pub(crate) fn end_work(&self) -> Result {
+    /// Decrement `in_flight_works` after GPU retirement and drain any deferred
+    /// unmaps whose epoch precedes every remaining in-flight work on this VM.
+    pub(crate) fn end_work(&self, seq: u64) -> Result {
         let asid = self.slots.lookup_vm_asid(self.vm_id);
         let mut inner = self.inner.lock();
         if inner.in_flight_works == 0 {
             return Err(EINVAL);
         }
         inner.in_flight_works -= 1;
+        if let Some(pos) = inner.active_work_seqs.iter().position(|&s| s == seq) {
+            let _ = inner.active_work_seqs.remove(pos);
+        }
         inner.drain_deferred(asid)
     }
 
@@ -1899,29 +2064,14 @@ impl<'drm> Vm<'drm> {
 #[pinned_drop]
 impl PinnedDrop for Vm<'_> {
     fn drop(self: Pin<&mut Self>) {
-        let mut inner = self.inner.lock();
-        let render_pools = inner.render_pools.take();
-        let operand_pool = inner.operand_pool.take();
-        let asid = self.slots.lookup_vm_asid(self.vm_id);
-        while let Some((va, len)) = inner.aliased_render_ranges.pop() {
-            let _ = inner.pgtable.unmap_range(va, len);
-            if let Some(a) = asid {
-                crate::mem::tlbi_va_range(a, va, len);
-            }
-        }
-        while let Some((va, len)) = inner.upper_aliased_ranges.pop() {
-            if let Some(ref mut upper) = inner.upper_pgtable {
-                let _ = upper.unmap_range(va, len);
-            }
-            if let Some(a) = asid {
-                crate::mem::tlbi_va_range(a, va, len);
-            }
-        }
-        inner.upper_regions.clear();
-        drop(inner);
+        let (render_pools, operand_pool) = {
+            let mut inner = self.inner.lock();
+            (inner.render_pools.take(), inner.operand_pool.take())
+        };
 
-        // Clear `TTBAT[asid]` only if this VM still owns its hardware ASID
-        // (never wipe an ASID already evicted and reassigned to another live VM).
+        // Clear `TTBAT[asid]` + shoot down ASID TLB FIRST while holding
+        // `firmware.lock()` so hardware UAT can never walk partially unmapped
+        // page tables or observe freed pages, and never wipe a reassigned ASID.
         {
             let mut fw = self.slots.firmware().lock();
             if let Ok(Some(rel_asid)) = self.slots.release_vm_asid(self.vm_id) {
@@ -1943,6 +2093,20 @@ impl PinnedDrop for Vm<'_> {
                     let _ = self.slots.operand_banks().lock().free(pool.operand_bank);
                 }
             }
+        }
+
+        {
+            let mut inner = self.inner.lock();
+            while let Some((va, len)) = inner.aliased_render_ranges.pop() {
+                let _ = inner.pgtable.unmap_range(va, len);
+            }
+            while let Some((va, len)) = inner.upper_aliased_ranges.pop() {
+                if let Some(ref mut upper) = inner.upper_pgtable {
+                    let _ = upper.unmap_range(va, len);
+                }
+            }
+            inner.compact_high_allocs.clear();
+            inner.upper_regions.clear();
         }
         self.unmap_all();
     }

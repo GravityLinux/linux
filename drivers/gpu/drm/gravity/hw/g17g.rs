@@ -509,9 +509,10 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
     framing: ScheduledFraming::DirectWithEventSignal,
     completion_mode: ScheduledCompletionMode::DirectRingAndStatus,
     grid_alloc: GridAllocSpec {
-        render_max_grid: 32,
+        render_max_grid: 48,
         render_reserved_mask: 1u32 << 4,
-        compute_min_grid: 32,
+        compute_min_grid: 48,
+        compute_max_grid: 96,
     },
     save_span: 0x0800_0000,
     save_stride: 0x8_0000,

@@ -252,6 +252,41 @@ impl EventGridAllocator {
     /// Lease two adjacent even-aligned idle, unpinned event grids `[G, G+1]`
     /// strictly below `max_grid` (skipping bits set in `reserved_mask`), wrapping
     /// round-robin within `0..max_grid`.
+    /// Allocate a single free event grid, preferring `[min_grid, max_grid)` and
+    /// falling back to `[0, min_grid)` (skipping any grid in a reserved pair).
+    pub(crate) fn alloc_single_in_range(
+        &mut self,
+        min_grid: u8,
+        max_grid: u8,
+        reserved_mask: u32,
+    ) -> Result<u8> {
+        let lo = usize::from(min_grid);
+        let hi = usize::from(max_grid).min(layout::MAX_EVENT_GRIDS);
+        if lo >= hi {
+            return Err(EINVAL);
+        }
+        let is_reserved = |cand: usize| {
+            let pair_base = cand & !1usize;
+            pair_base < 32 && ((reserved_mask >> pair_base) & 1) != 0
+        };
+        let span = hi - lo;
+        let start = if self.next_single >= lo && self.next_single < hi {
+            self.next_single - lo
+        } else {
+            0
+        };
+        for off in 0..span {
+            let cand = lo + ((start + off) % span);
+            if !is_reserved(cand) && !self.grids[cand].leased && self.grids[cand].consumer_pins == 0
+            {
+                self.grids[cand].leased = true;
+                self.next_single = lo + ((start + off + 1) % span);
+                return Ok(cand as u8);
+            }
+        }
+        Err(ENOSPC)
+    }
+
     pub(crate) fn alloc_pair_below(
         &mut self,
         max_grid: u8,

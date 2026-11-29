@@ -53,7 +53,7 @@ const IDLE_RELEASE_MS: i64 = 450;
 const PMP_KEEPALIVE_MS: u32 = 2;
 const BOOST_SUBMIT_THRESHOLD: u32 = 2;
 const PSTATE_IDLE: u32 = 1;
-const PSTATE_MAX: u32 = 10;
+const PSTATE_MAX_DEFAULT: u32 = 10;
 
 struct PtdIo {
     read_base: *mut c_void,
@@ -145,6 +145,7 @@ struct PowerState {
 pub(crate) struct PowerController {
     chip: &'static ChipConfig,
     spec: PowerSpec,
+    max_pstate: u32,
     firmware: Arc<Mutex<KBox<FirmwareSession>>>,
     boosted_fast: AtomicBool,
     boost_pending: AtomicBool,
@@ -224,17 +225,17 @@ impl WorkItem for PowerController {
                         st.boost_start = now;
                         st.last_pmp_refresh = now;
                         st.steady_logged = false;
-                        this.boost_pmp_locked(&prof, &mut st, PSTATE_MAX);
+                        this.boost_pmp_locked(&prof, &mut st, this.max_pstate);
                         this.boosted_fast.store(true, Ordering::Release);
-                        need_hwdata = st.target_pstate != PSTATE_MAX;
+                        need_hwdata = st.target_pstate != this.max_pstate;
                     }
                 }
                 if need_hwdata {
                     let mut fw = this.firmware.lock();
                     let mut st = this.state.lock();
                     if !st.stopped && !fw.has_crashed() {
-                        if apply_hwdata_pstate(&prof, &mut fw, PSTATE_MAX).is_ok() {
-                            st.target_pstate = PSTATE_MAX;
+                        if apply_hwdata_pstate(&prof, &mut fw, this.max_pstate, this.max_pstate).is_ok() {
+                            st.target_pstate = this.max_pstate;
                         }
                     }
                 }
@@ -297,7 +298,7 @@ impl WorkItem for PowerController {
             return;
         }
         if !fw.has_crashed() && st.target_pstate != PSTATE_IDLE {
-            let _ = apply_hwdata_pstate(&prof, &mut fw, PSTATE_IDLE);
+            let _ = apply_hwdata_pstate(&prof, &mut fw, PSTATE_IDLE, this.max_pstate);
         }
         this.boosted_fast.store(false, Ordering::Release);
         this.submit_count.store(0, Ordering::Relaxed);
@@ -308,9 +309,15 @@ impl WorkItem for PowerController {
 impl PowerController {
     pub(crate) fn new(
         chip: &'static ChipConfig,
+        opp_count: usize,
         firmware: Arc<Mutex<KBox<FirmwareSession>>>,
     ) -> Result<Arc<Self>> {
         let spec = chip.boot_profile.power_spec;
+        let max_pstate = if opp_count > 1 {
+            (opp_count - 1) as u32
+        } else {
+            PSTATE_MAX_DEFAULT
+        };
         let io = match spec {
             PowerSpec::HostDvfsAndPmpPtd(ref prof) => PtdIo::map(prof),
             PowerSpec::FirmwareAutonomous | PowerSpec::PmpActivityVoteOnly => None,
@@ -320,6 +327,7 @@ impl PowerController {
             try_pin_init!(PowerController {
                 chip,
                 spec,
+                max_pstate,
                 firmware,
                 boosted_fast: AtomicBool::new(false),
                 boost_pending: AtomicBool::new(false),
@@ -363,6 +371,21 @@ impl PowerController {
         }
     }
 
+    /// Synchronously stop and cancel `idle_work` BEFORE acquiring `firmware.lock()`.
+    pub(crate) fn stop_work(&self) {
+        self.state.lock().stopped = true;
+        // SAFETY: `self.idle_work` is initialized and pinned inside `Arc<Self>`,
+        // and no lock taken by `PowerController::run` is held here.
+        unsafe {
+            let work = <Self as kernel::workqueue::HasWork<Self>>::raw_get_work(
+                core::ptr::from_ref(self) as *mut Self,
+            )
+            .cast::<bindings::work_struct>();
+            let dwork = kernel::container_of!(work, bindings::delayed_work, work);
+            bindings::cancel_delayed_work_sync(dwork);
+        }
+    }
+
     /// Release PMP bandwidth vote & restore GPU base pstate on driver teardown.
     pub(crate) fn shutdown(&self, fw: Option<&mut FirmwareSession>) {
         let mut st = self.state.lock();
@@ -377,7 +400,7 @@ impl PowerController {
             }
             PowerSpec::HostDvfsAndPmpPtd(prof) => {
                 if let Some(fw) = fw {
-                    let _ = apply_hwdata_pstate(&prof, fw, PSTATE_IDLE);
+                    let _ = apply_hwdata_pstate(&prof, fw, PSTATE_IDLE, self.max_pstate);
                 }
                 st.target_pstate = PSTATE_IDLE;
                 self.release_pmp_locked(&prof, &mut st);
@@ -443,12 +466,17 @@ impl PowerController {
 }
 
 /// Update live GPU firmware `HwData` DVFS base/target pstate inputs.
-fn apply_hwdata_pstate(prof: &DvfsPmpProfile, fw: &mut FirmwareSession, pstate: u32) -> Result {
+fn apply_hwdata_pstate(
+    prof: &DvfsPmpProfile,
+    fw: &mut FirmwareSession,
+    pstate: u32,
+    max_pstate: u32,
+) -> Result {
     let bundle_va = fw.hwdata_bundle_va();
     if bundle_va == 0 {
         return Ok(());
     }
-    let scaled = pstate.clamp(PSTATE_IDLE, PSTATE_MAX) * 100;
+    let scaled = pstate.clamp(PSTATE_IDLE, max_pstate) * 100;
     if prof.hwdata_scale_offset != 0 {
         let scale = SoftF32::from_u32(1000u32.saturating_sub(scaled)) / SoftF32::from_u32(95);
         fw.write_fw_u32(bundle_va + prof.hwdata_scale_offset as u64, scale.to_bits())?;

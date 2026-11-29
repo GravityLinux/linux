@@ -5,12 +5,22 @@
 //! / `DRM_IOCTL_ASAHI_QUEUE_DESTROY`) supporting both Scheduled
 //! (`G16S`/`G16C`/`G17P`/`G17G`) and Microsequence (`G13`/`G14`/`G16G`) chips.
 
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering, //
+};
+
 use kernel::{
     device::{
         Bound,
         Device, //
     },
-    dma_fence::Fence,
+    dma_fence::{
+        Fence,
+        FenceContexts,
+        RawDmaFence,
+        UniqueFence, //
+    },
     drm::sched,
     prelude::*,
     sync::{
@@ -39,9 +49,13 @@ use crate::{
         MmuSlots,
         Vm, //
     },
-    sched::GravityJob,
+    sched::{
+        GravityJob,
+        SCHED_TIMEOUT_MS, //
+    },
     sync::{
         DrmExecGuard,
+        GravityHwFence,
         OutSync, //
     },
     transport::{
@@ -93,10 +107,12 @@ pub(crate) struct RenderLaneState {
     pub(crate) next_slot_id: usize,
     pub(crate) in_flight: usize,
     pub(crate) ordinal: u32,
+    pub(crate) local_submits: u32,
     pub(crate) ta_inner_write: u32,
     pub(crate) fr_inner_write: u32,
     pub(crate) first_on_queue: bool,
     pub(crate) sksm_bound: bool,
+    pub(crate) opening_in_flight: bool,
 }
 
 impl RenderLaneState {
@@ -110,7 +126,7 @@ impl RenderLaneState {
     ) -> Result<(usize, RenderWorkSlot)> {
         const MAX_RENDER_INFLIGHT: usize = 4;
         const RENDER_SLOT_POOL: usize = 8;
-        if self.in_flight >= MAX_RENDER_INFLIGHT {
+        if self.opening_in_flight || self.in_flight >= MAX_RENDER_INFLIGHT {
             return Err(EBUSY);
         }
         if self.next_slot_id < RENDER_SLOT_POOL {
@@ -118,12 +134,18 @@ impl RenderLaneState {
             let slot = self.storage.get_or_alloc_slot(dev, slots, fw, idx)?;
             self.next_slot_id += 1;
             self.in_flight += 1;
+            if self.first_on_queue {
+                self.opening_in_flight = true;
+            }
             return Ok((idx, slot));
         }
         if !self.free_slots.is_empty() {
             let idx = self.free_slots.remove(0).map_err(|_| EBUSY)?;
             let slot = self.storage.slots[idx];
             self.in_flight += 1;
+            if self.first_on_queue {
+                self.opening_in_flight = true;
+            }
             return Ok((idx, slot));
         }
         Err(EBUSY)
@@ -132,6 +154,7 @@ impl RenderLaneState {
     /// Return a quiescent render work slot index to the back of the FIFO ring.
     pub(crate) fn release_slot(&mut self, idx: usize) {
         self.in_flight = self.in_flight.saturating_sub(1);
+        self.opening_in_flight = false;
         let _ = self.free_slots.push(idx, GFP_KERNEL);
     }
 }
@@ -143,9 +166,11 @@ pub(crate) struct ScheduledQueueState {
     pub(crate) next_slot_id: usize,
     pub(crate) in_flight: usize,
     pub(crate) ordinal: u32,
+    pub(crate) local_submits: u32,
     pub(crate) inner_write: u32,
     pub(crate) first_on_queue: bool,
     pub(crate) sksm_bound: bool,
+    pub(crate) opening_in_flight: bool,
     pub(crate) render: Option<RenderLaneState>,
 }
 
@@ -161,7 +186,7 @@ impl ScheduledQueueState {
     ) -> Result<(usize, ComputeWorkSlot)> {
         const MAX_COMPUTE_INFLIGHT: usize = 4;
         const COMPUTE_SLOT_POOL: usize = 8;
-        if self.in_flight >= MAX_COMPUTE_INFLIGHT {
+        if self.opening_in_flight || self.in_flight >= MAX_COMPUTE_INFLIGHT {
             return Err(EBUSY);
         }
         if self.next_slot_id < COMPUTE_SLOT_POOL {
@@ -169,12 +194,18 @@ impl ScheduledQueueState {
             let slot = self.storage.get_or_alloc_slot(dev, slots, vm, fw, idx)?;
             self.next_slot_id += 1;
             self.in_flight += 1;
+            if self.first_on_queue {
+                self.opening_in_flight = true;
+            }
             return Ok((idx, slot));
         }
         if !self.free_slots.is_empty() {
             let idx = self.free_slots.remove(0).map_err(|_| EBUSY)?;
             let slot = self.storage.slots[idx];
             self.in_flight += 1;
+            if self.first_on_queue {
+                self.opening_in_flight = true;
+            }
             return Ok((idx, slot));
         }
         Err(EBUSY)
@@ -182,6 +213,7 @@ impl ScheduledQueueState {
 
     pub(crate) fn release_slot(&mut self, idx: usize) {
         self.in_flight = self.in_flight.saturating_sub(1);
+        self.opening_in_flight = false;
         let _ = self.free_slots.push(idx, GFP_KERNEL);
     }
 
@@ -227,10 +259,12 @@ impl ScheduledQueueState {
                 next_slot_id: 0,
                 in_flight: 0,
                 ordinal: init_ordinal,
+                local_submits: 0,
                 ta_inner_write: 0,
                 fr_inner_write: 0,
                 first_on_queue: true,
                 sksm_bound: false,
+                opening_in_flight: false,
             });
         }
         self.render.as_mut().ok_or(EINVAL)
@@ -262,8 +296,15 @@ pub(crate) struct Queue<'drm> {
     usc_exec_base: u64,
     uuid: u16,
     event_grid: u8,
+    hw_fence_ctx: FenceContexts,
+    sched_fence_ctx: AtomicU64,
     #[pin]
     entity: Mutex<Option<sched::Entity<GravityJob<'drm>>>>,
+    /// Per-queue `drm_gpu_scheduler`: ensures independent per-queue credits
+    /// and guarantees cross-queue / cross-process explicit `in_sync` fences
+    /// always wait for `s_fence->finished` instead of being downgraded to
+    /// `s_fence->scheduled` by `drm_sched_entity_add_dependency_cb()`.
+    _sched: sched::Scheduler<GravityJob<'drm>>,
     #[pin]
     inner: Mutex<QueueInner>,
 }
@@ -277,7 +318,6 @@ impl<'drm> Queue<'drm> {
         id: u32,
         vm: Arc<Vm<'drm>>,
         slots: Arc<MmuSlots>,
-        scheduler: &sched::Scheduler<GravityJob<'drm>>,
         fw: &mut FirmwareSession,
         uapi_priority: u32,
         usc_exec_base: u64,
@@ -300,18 +340,17 @@ impl<'drm> Queue<'drm> {
         }
         let priority = uapi_priority_to_fw(uapi_priority)?;
         let sched_priority = uapi_priority_to_sched(uapi_priority)?;
-        let entity = sched::Entity::new(scheduler, sched_priority)?;
+        let scheduler = sched::Scheduler::new(dev, 4, 64, 0, SCHED_TIMEOUT_MS, c"gravity_q")?;
+        let entity = sched::Entity::new(&scheduler, sched_priority)?;
+        let fence_key = kernel::static_lock_class!();
+        let hw_fence_ctx = FenceContexts::new(1, c"gravity_hw_q", fence_key)?;
         let channel_idx = ChannelIndex::for_work(priority, Stage::Compute);
 
         let (event_grid, init_ordinal) = match chip.submission {
             SubmissionModel::Scheduled => {
-                let min_grid = chip
-                    .scheduled_profile()
-                    .ok_or(EINVAL)?
-                    .grid_alloc
-                    .compute_min_grid;
+                let ga = chip.scheduled_profile().ok_or(EINVAL)?.grid_alloc;
                 let mut grids = slots.grids().lock();
-                let g = grids.alloc_contiguous(1, min_grid)?;
+                let g = grids.alloc_single_in_range(ga.compute_min_grid, ga.compute_max_grid, ga.render_reserved_mask)?;
                 (g, grids.milestone(g))
             }
             SubmissionModel::Microsequence => {
@@ -338,9 +377,11 @@ impl<'drm> Queue<'drm> {
                     next_slot_id: 0,
                     in_flight: 0,
                     ordinal: init_ordinal,
+                    local_submits: 0,
                     inner_write: 0,
                     first_on_queue: true,
                     sksm_bound: false,
+                    opening_in_flight: false,
                     render: None,
                 })
             }
@@ -380,7 +421,10 @@ impl<'drm> Queue<'drm> {
                 usc_exec_base,
                 uuid,
                 event_grid,
+                hw_fence_ctx,
+                sched_fence_ctx: AtomicU64::new(0),
                 entity <- new_mutex!(Some(entity)),
+                _sched: scheduler,
                 inner <- new_mutex!(inner),
             }),
             GFP_KERNEL,
@@ -423,6 +467,11 @@ impl<'drm> Queue<'drm> {
     }
 
     #[inline]
+    pub(crate) fn new_hw_fence(&self) -> Result<UniqueFence<GravityHwFence>> {
+        self.hw_fence_ctx.new_fence(0, GravityHwFence)
+    }
+
+    #[inline]
     pub(crate) fn lock_inner(
         &self,
     ) -> kernel::sync::lock::Guard<'_, QueueInner, kernel::sync::lock::mutex::MutexBackend> {
@@ -430,22 +479,19 @@ impl<'drm> Queue<'drm> {
     }
 
     /// Enqueue a [`GravityJob`] onto this queue's `drm_gpu_scheduler` entity,
-    /// synchronizing implicit `dma_resv` fences on all shared/PRIME BOs via
-    /// `drm_exec`, attaching all `in_fences` as async dependencies, and
-    /// installing `s_fence->finished` onto every shared `dma_resv` and `out_sync`.
+    /// attaching all explicit `in_fences` as async dependencies and installing
+    /// `s_fence->finished` onto every `out_sync`.
     pub(crate) fn submit_job(
         &self,
         job: GravityJob<'drm>,
-        shared_bos: KVec<(ARef<Bo>, bool)>,
+        dmabuf_bos: &[(ARef<Bo>, bool)],
         in_fences: KVec<Fence>,
         out_syncs: KVec<OutSync>,
     ) -> Result {
-        // Lock all shared BO `dma_resv` objects via `drm_exec` before taking
-        // `entity` lock so implicit sync across concurrent submits is atomic
-        // and deadlock-free.
-        let exec_guard = DrmExecGuard::prepare_shared_bos(&shared_bos)?;
+        let own_ctx = self.sched_fence_ctx.load(Ordering::Relaxed);
+        let exec_guard = DrmExecGuard::prepare_dmabuf_bos(dmabuf_bos)?;
         let resv_dep = match &exec_guard {
-            Some(g) => g.collect_implicit_dep_fence(&shared_bos)?,
+            Some(g) => g.collect_foreign_dep_fence(dmabuf_bos, own_ctx)?,
             None => None,
         };
 
@@ -460,8 +506,13 @@ impl<'drm> Queue<'drm> {
         }
         let mut armed = pending.arm();
         let finished = armed.fences().finished();
+        if own_ctx == 0 {
+            // SAFETY: `finished.raw()` is a live `dma_fence` on this entity's context.
+            let ctx = unsafe { (*finished.raw()).context };
+            self.sched_fence_ctx.store(ctx, Ordering::Relaxed);
+        }
         if let Some(ref g) = exec_guard {
-            g.attach_finished_fence(&shared_bos, &finished);
+            g.attach_finished_fence(dmabuf_bos, &finished);
         }
         for out in out_syncs {
             out.install_fence(&finished);
@@ -486,8 +537,9 @@ impl PinnedDrop for Queue<'_> {
         drop(entity);
 
         let inner = self.inner.lock();
-        let (is_microseq, cl_ordinal, render_release) = {
+        let (is_microseq, cl_ordinal, render_release, sched_prof) = {
             let mut fw = self.slots.firmware().lock();
+            let prof = fw.chip().scheduled_profile();
             match &inner.backend {
                 QueueBackend::Scheduled(s) => {
                     s.storage.release_fw(&self.slots, &mut fw);
@@ -495,14 +547,17 @@ impl PinnedDrop for Queue<'_> {
                         r.storage.release_fw(&self.slots, &mut fw);
                         (r.ta_grid, r.ordinal)
                     });
-                    (false, s.ordinal, r_rel)
+                    (false, s.ordinal, r_rel, prof)
                 }
                 QueueBackend::Microsequence(ms) => {
                     ms.release_fw(&self.slots, &mut fw);
-                    (true, 0, None)
+                    (true, 0, None, None)
                 }
             }
         };
+        if let (QueueBackend::Scheduled(s), Some(prof)) = (&inner.backend, sched_prof) {
+            s.storage.release_vm(&self.vm, prof);
+        }
         drop(inner);
 
         let mut grids = self.slots.grids().lock();

@@ -48,6 +48,9 @@ impl BoundTimestamp {
             return Err(EINVAL);
         }
         self.vmap.as_view().try_write(off, value)?;
+        // Ensure timestamp store is visible to coherent GPU shaders (e.g.
+        // vkCmdCopyQueryPoolResults) and userspace before kicking follow-up work.
+        crate::mem::dsb_sy();
         Ok(())
     }
 }
@@ -93,7 +96,7 @@ pub(crate) struct ComputeFlight {
     /// Target inner ring head (`0..INNER_RING_CAPACITY`).
     pub(crate) inner_target_head: u32,
     /// Target outer TX channel producer (`0..256`).
-    pub(crate) outer_target_prod: u8,
+    pub(crate) outer_target_total: u64,
     /// Data-driven completion detection strategy from [`crate::hw::ScheduledProfile`].
     pub(crate) completion_mode: ScheduledCompletionMode,
     /// Optional user timestamp BO targets written back upon completion.
@@ -117,6 +120,24 @@ impl ComputeFlight {
         let q = ticks / 3;
         let r = ticks % 3;
         q.saturating_mul(125).saturating_add((r * 125) / 3)
+    }
+
+    /// Convert a raw 24 MHz GPU hardware tick counter to nanoseconds for
+    /// userspace query writeback, falling back to live `CNTVCT_EL0` ns when
+    /// firmware omits a writeback (`0`, e.g. empty compute stream or OOM) or
+    /// produces an out-of-range value, so userspace never observes `0` or
+    /// `u64::MAX` (`LIBAGX_QUERY_UNAVAILABLE`).
+    #[inline]
+    pub(crate) fn resolve_user_timestamp_ns(ticks: u64) -> u64 {
+        if ticks == 0 || ticks >= (1u64 << 56) {
+            return crate::mem::gpu_timestamp_ns();
+        }
+        let ns = Self::ticks_to_ns(ticks);
+        if ns == 0 || ns == u64::MAX {
+            crate::mem::gpu_timestamp_ns()
+        } else {
+            ns
+        }
     }
 }
 
@@ -148,8 +169,8 @@ pub(crate) struct RenderFlight {
     pub(crate) ta_inner_target_head: u32,
     pub(crate) fr_inner_target_head: u32,
     /// Target outer TX channel producers (`0..256`).
-    pub(crate) ta_outer_target_prod: u8,
-    pub(crate) fr_outer_target_prod: u8,
+    pub(crate) ta_outer_target_total: u64,
+    pub(crate) fr_outer_target_total: u64,
     /// Data-driven completion detection strategy from [`crate::hw::ScheduledProfile`].
     pub(crate) completion_mode: ScheduledCompletionMode,
     /// `true` for the very first opening render on chips tracking global render ordinal.

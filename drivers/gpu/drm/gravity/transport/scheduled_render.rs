@@ -385,6 +385,7 @@ pub(crate) struct RenderKickInput<'a, 'drm> {
     pub(crate) slot: RenderWorkSlot,
     pub(crate) slot_idx: usize,
     pub(crate) ordinal: u32,
+    pub(crate) wrap_reuse: bool,
     pub(crate) ta_inner_write: u32,
     pub(crate) fr_inner_write: u32,
     pub(crate) first_on_queue: bool,
@@ -406,16 +407,16 @@ pub(crate) struct RenderKickResult {
 }
 
 /// Preserve firmware-owned runtime bytes when reusing a 512-byte `WorkRecord`
-/// slot after wrap (`ordinal >= 255`).
+/// slot after this queue storage wraps (`local_submits >= 256`).
 fn write_work_record_with_wrap(
     fw: &mut FirmwareSession,
     rec_va: u64,
     rec: &WorkRecord,
-    ordinal: u32,
+    wrap_reuse: bool,
     is_fragment: bool,
     framing: ScheduledFraming,
 ) -> Result {
-    if ordinal >= (layout::WORK_RECORD_SLOTS as u32) - 1 {
+    if wrap_reuse {
         let mut prev = [0u8; layout::WORK_RECORD_SIZE];
         fw.read_fw_bytes(rec_va, &mut prev)?;
         let cur = rec.as_bytes();
@@ -964,11 +965,10 @@ pub(crate) fn stage_and_kick_render(
             .map_err(|_| EINVAL)?;
             fw.write_fw_bytes(ta_end_va, ta_evt.as_bytes())?;
             fw.write_fw_bytes(fr_end_va, fr_evt.as_bytes())?;
-            let zeros = [0u8; 64];
-            for off in (EventSignalItem::SIZE..0x400).step_by(zeros.len()) {
-                fw.write_fw_bytes(ta_end_va + off as u64, &zeros)?;
-                fw.write_fw_bytes(fr_end_va + off as u64, &zeros)?;
-            }
+            const TAIL_ZERO_LEN: usize = 0x400 - EventSignalItem::SIZE;
+            static ZEROS: [u8; TAIL_ZERO_LEN] = [0u8; TAIL_ZERO_LEN];
+            fw.write_fw_bytes(ta_end_va + EventSignalItem::SIZE as u64, &ZEROS)?;
+            fw.write_fw_bytes(fr_end_va + EventSignalItem::SIZE as u64, &ZEROS)?;
         }
         ScheduledFraming::WrappedWithEndMarker => {
             let ta_end = EndMarker::new(u16::from(input.ta_grid), ordinal).map_err(|_| EINVAL)?;
@@ -1025,8 +1025,8 @@ pub(crate) fn stage_and_kick_render(
     )
     .map_err(|_| EINVAL)?;
 
-    write_work_record_with_wrap(fw, ta_rec_va, &ta_rec, ordinal, false, prof.framing)?;
-    write_work_record_with_wrap(fw, fr_rec_va, &fr_rec, ordinal, true, prof.framing)?;
+    write_work_record_with_wrap(fw, ta_rec_va, &ta_rec, input.wrap_reuse, false, prof.framing)?;
+    write_work_record_with_wrap(fw, fr_rec_va, &fr_rec, input.wrap_reuse, true, prof.framing)?;
 
     // 7. Push inner ring pointers for FR and TA.
     let cap = layout::INNER_RING_CAPACITY;
@@ -1095,8 +1095,8 @@ pub(crate) fn stage_and_kick_render(
         Stage::Tiling,
     );
 
-    let fr_outer_prod = fw.push_work_tx(input.fr_channel_idx, &fr_outer)?;
-    let ta_outer_prod = fw.push_work_tx(input.ta_channel_idx, &ta_outer)?;
+    let fr_outer_total = fw.push_work_tx(input.fr_channel_idx, &fr_outer)?;
+    let ta_outer_total = fw.push_work_tx(input.ta_channel_idx, &ta_outer)?;
     dsb_sy();
 
     match prof.kick_mode {
@@ -1132,8 +1132,8 @@ pub(crate) fn stage_and_kick_render(
         fr_ts_end_va,
         ta_inner_target_head: new_ta_inner_write,
         fr_inner_target_head: new_fr_inner_write,
-        ta_outer_target_prod: ta_outer_prod,
-        fr_outer_target_prod: fr_outer_prod,
+        ta_outer_target_total: ta_outer_total,
+        fr_outer_target_total: fr_outer_total,
         completion_mode: prof.completion_mode,
         is_first_opening,
         user_ts_vtx_start: input.user_ts_vtx_start,
@@ -1181,8 +1181,8 @@ pub(crate) fn poll_render_flight_no_rx(
     let ta_read = fw.read_fw_u32(flight.ta_pointers_va + POINTER_READ_OFFSET)?;
     let fr_done = fw.read_fw_u32(flight.fr_pointers_va + POINTER_DONE_OFFSET)?;
     let fr_read = fw.read_fw_u32(flight.fr_pointers_va + POINTER_READ_OFFSET)?;
-    let ta_ch = fw.work_tx_cursors(flight.ta_channel_idx)?;
-    let fr_ch = fw.work_tx_cursors(flight.fr_channel_idx)?;
+    let (ta_outer_read_total, ta_outer_done_total) = fw.work_tx_totals(flight.ta_channel_idx)?;
+    let (fr_outer_read_total, fr_outer_done_total) = fw.work_tx_totals(flight.fr_channel_idx)?;
 
     let ta_inner_done = ring_reached(
         ta_done,
@@ -1204,26 +1204,10 @@ pub(crate) fn poll_render_flight_no_rx(
         flight.fr_inner_target_head,
         layout::INNER_RING_CAPACITY,
     );
-    let ta_outer_done = ring_reached(
-        u32::from(ta_ch.done),
-        u32::from(flight.ta_outer_target_prod),
-        layout::OUTER_RING_SLOTS as u32,
-    );
-    let ta_outer_read = ring_reached(
-        u32::from(ta_ch.read),
-        u32::from(flight.ta_outer_target_prod),
-        layout::OUTER_RING_SLOTS as u32,
-    );
-    let fr_outer_done = ring_reached(
-        u32::from(fr_ch.done),
-        u32::from(flight.fr_outer_target_prod),
-        layout::OUTER_RING_SLOTS as u32,
-    );
-    let fr_outer_read = ring_reached(
-        u32::from(fr_ch.read),
-        u32::from(flight.fr_outer_target_prod),
-        layout::OUTER_RING_SLOTS as u32,
-    );
+    let ta_outer_done = ta_outer_done_total >= flight.ta_outer_target_total;
+    let ta_outer_read = ta_outer_read_total >= flight.ta_outer_target_total;
+    let fr_outer_done = fr_outer_done_total >= flight.fr_outer_target_total;
+    let fr_outer_read = fr_outer_read_total >= flight.fr_outer_target_total;
 
     flight.near_complete = matches!(flight.completion_mode, ScheduledCompletionMode::DirectRingAndStatus) && fr_inner_done;
 
@@ -1275,16 +1259,16 @@ pub(crate) fn poll_render_flight_no_rx(
             let fr_end = fw.read_fw_u64(flight.fr_ts_end_va)?;
 
             if let Some(ref ts) = flight.user_ts_vtx_start {
-                ts.write_u64(ComputeFlight::ticks_to_ns(ta_start))?;
+                ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(ta_start))?;
             }
             if let Some(ref ts) = flight.user_ts_vtx_end {
-                ts.write_u64(ComputeFlight::ticks_to_ns(ta_end))?;
+                ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(ta_end))?;
             }
             if let Some(ref ts) = flight.user_ts_frag_start {
-                ts.write_u64(ComputeFlight::ticks_to_ns(fr_start))?;
+                ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(fr_start))?;
             }
             if let Some(ref ts) = flight.user_ts_frag_end {
-                ts.write_u64(ComputeFlight::ticks_to_ns(fr_end))?;
+                ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(fr_end))?;
             }
         }
     }

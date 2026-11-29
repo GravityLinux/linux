@@ -449,6 +449,13 @@ pub(crate) struct FirmwareSession {
     pub(super) core_mask: u64,
     pub(super) state: BootState,
     installed_user_roots: [(u64, u64); 64],
+    outer_prod_total: [u64; ChannelIndex::WORK_TX_COUNT],
+    outer_read_total: [u64; ChannelIndex::WORK_TX_COUNT],
+    outer_done_total: [u64; ChannelIndex::WORK_TX_COUNT],
+    outer_last_read: [u8; ChannelIndex::WORK_TX_COUNT],
+    outer_last_done: [u8; ChannelIndex::WORK_TX_COUNT],
+    compute_aux_counter: u32,
+    pending_work_reports: KVec<RxReport>,
 }
 
 impl FirmwareSession {
@@ -716,6 +723,7 @@ impl FirmwareSession {
         asid: u16,
         user_ttbr0_pa: u64,
         vm_upper_ttbr1_pa: Option<u64>,
+        force_update: bool,
     ) -> Result {
         let resolved_ttbr1 = match self.chip.uat.upper_root {
             UpperRootPolicy::None => None,
@@ -727,7 +735,8 @@ impl FirmwareSession {
         };
         let key = (user_ttbr0_pa, resolved_ttbr1.unwrap_or(0));
         let idx = usize::from(asid);
-        if idx < self.installed_user_roots.len()
+        if !force_update
+            && idx < self.installed_user_roots.len()
             && self.installed_user_roots[idx] == key
             && user_ttbr0_pa != 0
         {
@@ -957,7 +966,18 @@ impl FirmwareSession {
             let retired = {
                 let mem = self.mem.as_mut().ok_or(ENODEV)?;
                 let pt = self.pt.as_ref().ok_or(ENODEV)?;
-                let mut defer = |_r: RxReport| Ok(false);
+                let buffered = &mut self.pending_work_reports;
+                let mut defer = |report: RxReport| -> Result<bool> {
+                    if matches!(
+                        report,
+                        RxReport::TvbGrowth(_)
+                            | RxReport::TvbOutOfMemory(_)
+                            | RxReport::Timeout { .. }
+                    ) {
+                        let _ = buffered.push(report, GFP_KERNEL);
+                    }
+                    Ok(true)
+                };
                 self.rx.drain(mem, pt, None, Some(&mut defer))?;
                 ctrl.is_retired(mem, pt, target)?
             };
@@ -1025,8 +1045,23 @@ impl FirmwareSession {
     }
 
     /// Push one outer work TX entry onto channel `ch_idx` (`0..12`).
-    pub(crate) fn push_work_tx(&mut self, ch_idx: usize, slot: &OuterRingSlot) -> Result<u8> {
-        self.push_work_tx_with_sgx(ch_idx, None, slot.as_bytes())
+    #[inline]
+    pub(crate) fn next_compute_aux_counter(&mut self) -> u32 {
+        self.compute_aux_counter = self.compute_aux_counter.wrapping_add(1).max(1);
+        self.compute_aux_counter
+    }
+
+    /// Take any RX work reports (`TvbGrowth`/`Oom`/`Timeout`) buffered while a
+    /// synchronous control-channel operation was polling RX.
+    pub(crate) fn take_pending_work_reports(&mut self) -> KVec<RxReport> {
+        core::mem::take(&mut self.pending_work_reports)
+    }
+
+    /// Push one outer work TX entry and return its monotonic 64-bit cumulative
+    /// producer sequence (immune to 8-bit ring wraparound under heavy load).
+    pub(crate) fn push_work_tx(&mut self, ch_idx: usize, slot: &OuterRingSlot) -> Result<u64> {
+        let _ = self.push_work_tx_with_sgx(ch_idx, None, slot.as_bytes())?;
+        Ok(self.outer_prod_total[ch_idx])
     }
 
     /// Push one raw outer work TX entry onto channel `ch_idx` (`0..12`), using
@@ -1041,7 +1076,23 @@ impl FirmwareSession {
         let mem = self.mem.as_mut().ok_or(ENODEV)?;
         let pt = self.pt.as_ref().ok_or(ENODEV)?;
         let prod = ch.push_entry_with_sgx(mem, pt, sgx_io, entry)?;
+        self.outer_prod_total[ch_idx] = self.outer_prod_total[ch_idx].wrapping_add(1);
         Ok(prod as u8)
+    }
+
+    /// Advance and return cumulative 64-bit `(read_total, done_total)` for
+    /// outer work TX channel `ch_idx` so >128 concurrent submits never wrap.
+    pub(crate) fn work_tx_totals(&mut self, ch_idx: usize) -> Result<(u64, u64)> {
+        let cur = self.work_tx_cursors_with_sgx(ch_idx, None)?;
+        let r = (cur.read & 0xff) as u8;
+        let d = (cur.done & 0xff) as u8;
+        let dr = u64::from(r.wrapping_sub(self.outer_last_read[ch_idx]));
+        let dd = u64::from(d.wrapping_sub(self.outer_last_done[ch_idx]));
+        self.outer_last_read[ch_idx] = r;
+        self.outer_last_done[ch_idx] = d;
+        self.outer_read_total[ch_idx] = self.outer_read_total[ch_idx].wrapping_add(dr);
+        self.outer_done_total[ch_idx] = self.outer_done_total[ch_idx].wrapping_add(dd);
+        Ok((self.outer_read_total[ch_idx], self.outer_done_total[ch_idx]))
     }
 
     /// Read live `[read, done, producer]` cursors of outer work TX channel `ch_idx`.
@@ -1092,7 +1143,19 @@ impl FirmwareSession {
                 } else {
                     Some((expected, &mut matched))
                 };
-                self.rx.drain(mem, pt, receipt_opt, None)?;
+                let buffered = &mut self.pending_work_reports;
+                let mut defer_work = |report: RxReport| -> Result<bool> {
+                    if matches!(
+                        report,
+                        RxReport::TvbGrowth(_)
+                            | RxReport::TvbOutOfMemory(_)
+                            | RxReport::Timeout { .. }
+                    ) {
+                        let _ = buffered.push(report, GFP_KERNEL);
+                    }
+                    Ok(true)
+                };
+                self.rx.drain(mem, pt, receipt_opt, Some(&mut defer_work))?;
                 ctrl.is_retired(mem, pt, target)?
             };
             if retired && matched {
@@ -1146,6 +1209,13 @@ impl FirmwareSession {
                 core_mask: 0,
                 state,
                 installed_user_roots: [(0, 0); 64],
+                outer_prod_total: [0; ChannelIndex::WORK_TX_COUNT],
+                outer_read_total: [0; ChannelIndex::WORK_TX_COUNT],
+                outer_done_total: [0; ChannelIndex::WORK_TX_COUNT],
+                outer_last_read: [0; ChannelIndex::WORK_TX_COUNT],
+                outer_last_done: [0; ChannelIndex::WORK_TX_COUNT],
+                compute_aux_counter: 1,
+                pending_work_reports: KVec::new(),
             },
             GFP_KERNEL,
         )

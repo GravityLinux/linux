@@ -1683,7 +1683,7 @@ pub(crate) const CHIP_T8132_G16G: ChipConfig = ChipConfig {
         oas: 42,
         vm_start: uat::PAGE_SIZE as u64,
         vm_end: (1u64 << 42) - 2 * (uat::PAGE_SIZE as u64),
-        vm_kernel_min_size: 0x2000_0000, // 512 MiB
+        vm_kernel_min_size: 0x5000_0000, // 1.25 GiB (fits full 6579 TVB blocks)
         fw_arena_base: 0xffff_fc22_0000_0000,
         fw_arena_size: 58u64 << 30,
         dummy_unk_page_va: None,

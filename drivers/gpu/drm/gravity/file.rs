@@ -272,10 +272,9 @@ impl GravityFile {
         }
         reg_data.reap_closed_files(dev);
         let removed = reg_data.mmu.remove_vm(file.inner().file_id, data.vm_id)?;
-        if let Some(asid) = reg_data.mmu.slots().release_vm_asid(removed.id())? {
-            let _ = reg_data.firmware.lock().clear_user_context(asid);
-        }
-        removed.unmap_all();
+        // Defer TTBAT clear, pool release, and page-table teardown to `Vm::drop`
+        // so teardown only executes atomically under `firmware.lock()` once the
+        // final `Arc<Vm>` reference drops.
         drop(removed);
         Ok(0)
     }
@@ -420,8 +419,21 @@ impl GravityFile {
                     return Err(ENOSPC);
                 }
                 let vmap = Arc::new(bo.owned_vmap::<0>()?, GFP_KERNEL)?;
-                let handle = inner.next_object_handle.fetch_add(1, Ordering::Relaxed);
-                if handle == 0 || handle == u32::MAX {
+                let mut handle = 0u32;
+                for _ in 0..=MAX_BOUND_OBJECTS_PER_FILE {
+                    let cand = inner
+                        .next_object_handle
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                            let next = cur.wrapping_add(1);
+                            Some(if next == 0 { 1 } else { next })
+                        })
+                        .unwrap_or(0);
+                    if cand != 0 && !objs.iter().any(|o| o.handle == cand) {
+                        handle = cand;
+                        break;
+                    }
+                }
+                if handle == 0 {
                     return Err(ENOSPC);
                 }
                 objs.push(
@@ -468,21 +480,17 @@ impl GravityFile {
         let vm = reg_data.mmu.find_vm(file_id, data.vm_id)?;
         let queue_id = reg_data.mmu.slots().alloc_queue_id()?;
 
-        let sched_guard = reg_data.sched.lock();
-        let scheduler = sched_guard.as_ref().ok_or(ENODEV)?;
         let mut fw = reg_data.firmware.lock();
         let queue = Queue::new(
             reg_data.pdev.as_ref(),
             queue_id,
             vm,
             reg_data.mmu.slots().clone(),
-            scheduler,
             &mut fw,
             data.priority,
             data.usc_exec_base,
         )?;
         drop(fw);
-        drop(sched_guard);
 
         reg_data.mmu.register_queue(file_id, queue)?;
         data.queue_id = queue_id;
@@ -510,7 +518,7 @@ impl GravityFile {
 
     /// `DRM_IOCTL_ASAHI_SUBMIT` (`10`) — enqueue GPU commands onto `drm_gpu_scheduler`.
     pub(crate) fn submit(
-        dev: &drm::Device<GravityDrmDriver, drm::Registered>,
+        _dev: &drm::Device<GravityDrmDriver, drm::Registered>,
         reg_data: &GravityRegistrationData<'_>,
         data: &mut uapi::drm_asahi_submit,
         file: &drm::File<Self>,
@@ -518,7 +526,6 @@ impl GravityFile {
         if data.flags != 0 || data.pad != 0 {
             return Err(EINVAL);
         }
-        reg_data.reap_closed_files(dev);
         let inner = file.inner();
         let queue = reg_data.mmu.find_queue(inner.file_id, data.queue_id)?;
 
@@ -531,7 +538,7 @@ impl GravityFile {
         let cmds = parse_submit_cmdbuf(
             &inner,
             queue.vm(),
-            &reg_data.chip.uat,
+            reg_data.chip,
             data.cmdbuf,
             data.cmdbuf_size,
         )?;

@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (c) The Gravity Linux Contributors
 
-//! DRM sync-object and `dma_fence` helpers for asynchronous `drm_gpu_scheduler`
-//! submission (`DRM_IOCTL_ASAHI_SUBMIT`).
+//! DRM sync-object, explicit `dma_fence`, and targeted PRIME `dma_buf`
+//! `dma_resv` synchronization helpers for `DRM_IOCTL_ASAHI_SUBMIT`.
 //!
-//! Uses `kernel::drm::syncobj::SyncObj` and `kernel::dma_fence` directly to:
-//! - resolve binary (`DRM_ASAHI_SYNC_SYNCOBJ`) and timeline
-//!   (`DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ`) incoming dependency [`Fence`]s,
-//! - pre-validate and attach outgoing [`Fence`]s (from `drm_sched`'s
-//!   `s_fence->finished`) to binary or timeline syncobjs, and
-//! - back hardware completion fences with [`GravityHwFence`].
+//! Only BOs genuinely exported or imported via PRIME `dma_buf` participate in
+//! `dma_resv` synchronization (never internal `VM_PRIVATE` or unexported BOs),
+//! and fences from the submitting queue's own `drm_sched` entity context are
+//! skipped so same-queue frames pipeline freely while `apple-drm` scanout and
+//! cross-process Wayland surfaces stay 100% synchronized.
 
 use core::marker::PhantomPinned;
 use core::sync::atomic::{
@@ -78,8 +77,6 @@ pub(crate) struct OutSync {
 }
 
 impl OutSync {
-    /// Look up and validate an out-sync before arming a `drm_sched` job so
-    /// invalid handles or allocation failures abort cleanly with no side effects.
     pub(crate) fn prepare(
         file: &drm::File<GravityFile>,
         item: &uapi::drm_asahi_sync,
@@ -114,7 +111,6 @@ impl OutSync {
         })
     }
 
-    /// Install the armed `drm_sched` finished [`Fence`] onto this outgoing syncobj.
     pub(crate) fn install_fence(self, fence: &Fence) {
         match (self.timeline_point, self.chain) {
             (None, _) => self.syncobj.replace_fence(Some(fence)),
@@ -152,14 +148,8 @@ pub(crate) fn lookup_in_sync(
     }
 }
 
-/// Multi-fence implicit `dma_resv` dependency aggregator.
-///
-/// Combines any number of unsignaled `dma_resv` fences from shared/PRIME BOs
-/// into a single `Fence` allocated on its own globally unique `dma_fence`
-/// context (preventing `drm_sched_job_add_dependency` context deduplication
-/// and preserving same-context monotonic signaling order). When the final
-/// upstream `dma_fence` signals, completion is deferred to `system_highpri_wq`
-/// so `proxy.signal()` never nests inside an upstream `dma_fence->lock`.
+/// Cross-process PRIME `dma_resv` dependency aggregator (only allocated when
+/// an actual foreign unsignaled `dma_buf` fence is present).
 #[pin_data]
 struct ResvMultiBridge {
     remaining: AtomicUsize,
@@ -174,8 +164,6 @@ struct ResvMultiBridge {
     _pin: PhantomPinned,
 }
 
-// SAFETY: Every field is atomic or synchronized under `Mutex`/`SpinLockIrq`,
-// and `signal_work` stays pinned via `self_ref` until `signal_work_cb` finishes.
 unsafe impl Send for ResvMultiBridge {}
 unsafe impl Sync for ResvMultiBridge {}
 
@@ -187,8 +175,6 @@ struct ResvCbNode {
 
 impl ResvMultiBridge {
     fn queue_signal(&self) {
-        // SAFETY: `self.signal_work` is initialized and kept pinned by `self.self_ref`
-        // until `signal_work_cb` completes and drops `self_ref`.
         unsafe {
             bindings::queue_work_on(
                 bindings::wq_misc_consts_WORK_CPU_UNBOUND as core::ffi::c_int,
@@ -213,13 +199,10 @@ impl ResvMultiBridge {
         fence: *mut bindings::dma_fence,
         cb: *mut bindings::dma_fence_cb,
     ) {
-        // SAFETY: `cb` was registered from a leaked `KBox<ResvCbNode>` and fires once.
         let ptr: *mut ResvCbNode = unsafe { kernel::container_of!(cb, ResvCbNode, cb) };
         let node = unsafe { KBox::from_raw(ptr) };
-        // SAFETY: `fence` is valid during callback invocation.
         let err = unsafe { (*fence).error };
         node.bridge.record_error(err);
-        // SAFETY: `node.raw` holds the single owned reference from `dma_resv_get_singleton`.
         unsafe { bindings::dma_fence_put(node.raw) };
         if node.bridge.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             node.bridge.queue_signal();
@@ -228,8 +211,6 @@ impl ResvMultiBridge {
 
     unsafe extern "C" fn signal_work_cb(work: *mut bindings::work_struct) {
         let opaque_ptr: *const Opaque<bindings::work_struct> = work.cast();
-        // SAFETY: `work` is the pinned `signal_work` field of `Self`, kept alive
-        // by `self_ref` until we take it at the end of this function.
         let bridge_ptr: *const Self =
             unsafe { kernel::container_of!(opaque_ptr, Self, signal_work) };
         let bridge = unsafe { &*bridge_ptr };
@@ -244,8 +225,6 @@ impl ResvMultiBridge {
         drop(held_self);
     }
 
-    /// Consume `raw_fences` (each carrying 1 owned `dma_fence` reference) and
-    /// return a single combined [`Fence`] on a globally unique context.
     unsafe fn combine(raw_fences: KVec<*mut bindings::dma_fence>) -> Result<Fence> {
         let count = raw_fences.len();
         let fence_key = kernel::static_lock_class!();
@@ -277,7 +256,6 @@ impl ResvMultiBridge {
                 proxy <- new_mutex!(Some(proxy)),
                 self_ref <- new_spinlock_irq!(None, "gravity_resv_bridge"),
                 signal_work <- Opaque::ffi_init(|slot: *mut bindings::work_struct| {
-                    // SAFETY: `slot` is pinned inside `Arc<Self>` and kept alive by `self_ref`.
                     unsafe {
                         bindings::init_work_with_key(
                             slot,
@@ -301,8 +279,6 @@ impl ResvMultiBridge {
             }
         };
 
-        // Pre-allocate every callback node BEFORE registering any callback so
-        // mid-loop OOM is impossible.
         let mut nodes: KVec<KBox<ResvCbNode>> = match KVec::with_capacity(count, GFP_KERNEL) {
             Ok(v) => v,
             Err(e) => {
@@ -315,7 +291,6 @@ impl ResvMultiBridge {
         for &raw in raw_fences.iter() {
             let node = match KBox::new(
                 ResvCbNode {
-                    // SAFETY: `dma_fence_cb` is initialized by `dma_fence_add_callback`.
                     cb: unsafe { core::mem::zeroed() },
                     raw,
                     bridge: bridge.clone(),
@@ -334,13 +309,11 @@ impl ResvMultiBridge {
             let _ = nodes.push(node, GFP_KERNEL);
         }
 
-        // Pin `bridge` alive until `signal_work_cb` finishes.
         *bridge.self_ref.lock() = Some(bridge.clone());
 
         for node in nodes {
             let raw = node.raw;
             let ptr = KBox::into_raw(node);
-            // SAFETY: `raw` and `(*ptr).cb` are valid; `fence_cb` reclaims `ptr` on 0.
             let rc = unsafe {
                 bindings::dma_fence_add_callback(
                     raw,
@@ -349,7 +322,6 @@ impl ResvMultiBridge {
                 )
             };
             if rc != 0 {
-                // Already signaled (`-ENOENT`) or error: reclaim `ptr` and decrement.
                 let node = unsafe { KBox::from_raw(ptr) };
                 let err = unsafe { (*raw).error };
                 if err < 0 {
@@ -368,32 +340,27 @@ impl ResvMultiBridge {
     }
 }
 
-/// RAII wrapper around `struct drm_exec` holding `dma_resv` locks and 1 reserved
-/// fence slot on every shared GEM BO mapped in a submitting VM.
+/// RAII wrapper around `struct drm_exec` locking ONLY PRIME `dma_buf` BOs.
 pub(crate) struct DrmExecGuard {
     exec: KBox<Opaque<bindings::drm_exec>>,
 }
 
 impl DrmExecGuard {
-    /// Lock every BO in `shared_bos` with deadlock-free `ww_mutex` contention
-    /// resolution and reserve 1 `dma_resv` fence slot on each.
-    pub(crate) fn prepare_shared_bos(shared_bos: &[(ARef<Bo>, bool)]) -> Result<Option<Self>> {
-        if shared_bos.is_empty() {
+    pub(crate) fn prepare_dmabuf_bos(dmabuf_bos: &[(ARef<Bo>, bool)]) -> Result<Option<Self>> {
+        if dmabuf_bos.is_empty() {
             return Ok(None);
         }
         let exec = KBox::new(Opaque::zeroed(), GFP_KERNEL)?;
-        // SAFETY: `exec` is heap-allocated and valid until `drm_exec_fini` in `Drop`.
         unsafe {
             bindings::drm_exec_init(
                 exec.get(),
                 bindings::DRM_EXEC_INTERRUPTIBLE_WAIT,
-                shared_bos.len() as core::ffi::c_uint,
+                dmabuf_bos.len() as core::ffi::c_uint,
             );
         }
         let guard = Self { exec };
-        // Mirrors Linux's `drm_exec_until_all_locked(&exec)` loop.
         while unsafe { bindings::drm_exec_cleanup(guard.exec.get()) } {
-            for (bo, _) in shared_bos.iter() {
+            for (bo, _) in dmabuf_bos.iter() {
                 let rc = unsafe {
                     bindings::drm_exec_prepare_obj(guard.exec.get(), bo.as_raw(), 1)
                 };
@@ -408,44 +375,42 @@ impl DrmExecGuard {
         Ok(Some(guard))
     }
 
-    /// Collect all unsignaled implicit `dma_resv` dependency fences from every
-    /// locked shared BO into a single unique-context [`Fence`] (or `None` when
-    /// every shared BO is already signaled).
-    pub(crate) fn collect_implicit_dep_fence(
+    /// Collect unsignaled cross-queue / cross-process `dma_resv` fences from
+    /// locked PRIME `dma_buf` BOs, skipping fences belonging to `own_sched_ctx`
+    /// so same-queue frames pipeline freely without self-serialization.
+    pub(crate) fn collect_foreign_dep_fence(
         &self,
-        shared_bos: &[(ARef<Bo>, bool)],
+        dmabuf_bos: &[(ARef<Bo>, bool)],
+        own_sched_ctx: u64,
     ) -> Result<Option<Fence>> {
         let mut unsignaled: KVec<*mut bindings::dma_fence> = KVec::new();
-        for (bo, writable) in shared_bos.iter() {
+        for (bo, writable) in dmabuf_bos.iter() {
             let wait_usage = if *writable {
                 bindings::dma_resv_usage_DMA_RESV_USAGE_READ
             } else {
                 bindings::dma_resv_usage_DMA_RESV_USAGE_WRITE
             };
-            let mut raw_fence: *mut bindings::dma_fence = core::ptr::null_mut();
-            // SAFETY: `(*bo.as_raw()).resv` is locked by `self` and `raw_fence` is valid out-ptr.
-            let rc = unsafe {
-                bindings::dma_resv_get_singleton((*bo.as_raw()).resv, wait_usage, &mut raw_fence)
-            };
-            if rc != 0 {
-                for r in unsignaled {
-                    unsafe { bindings::dma_fence_put(r) };
+            let mut cursor = bindings::dma_resv_iter::default();
+            // SAFETY: `(*bo.as_raw()).resv` is locked by `self`.
+            cursor.obj = unsafe { (*bo.as_raw()).resv };
+            cursor.usage = wait_usage;
+            let mut f = unsafe { bindings::dma_resv_iter_first(&mut cursor) };
+            while !f.is_null() {
+                let is_self = own_sched_ctx != 0 && unsafe { (*f).context } == own_sched_ctx;
+                if !is_self
+                    && !unsafe { bindings::dma_fence_is_signaled(f) }
+                    && !unsignaled.iter().any(|&p| p == f)
+                {
+                    unsafe { bindings::dma_fence_get(f) };
+                    if let Err(e) = unsignaled.push(f, GFP_KERNEL) {
+                        unsafe { bindings::dma_fence_put(f) };
+                        for r in unsignaled {
+                            unsafe { bindings::dma_fence_put(r) };
+                        }
+                        return Err(e.into());
+                    }
                 }
-                return Err(Error::from_errno(rc));
-            }
-            if raw_fence.is_null() {
-                continue;
-            }
-            if unsafe { bindings::dma_fence_is_signaled(raw_fence) } {
-                unsafe { bindings::dma_fence_put(raw_fence) };
-                continue;
-            }
-            if let Err(e) = unsignaled.push(raw_fence, GFP_KERNEL) {
-                unsafe { bindings::dma_fence_put(raw_fence) };
-                for r in unsignaled {
-                    unsafe { bindings::dma_fence_put(r) };
-                }
-                return Err(e.into());
+                f = unsafe { bindings::dma_resv_iter_next(&mut cursor) };
             }
         }
         if unsignaled.is_empty() {
@@ -455,17 +420,16 @@ impl DrmExecGuard {
         Ok(Some(unsafe { ResvMultiBridge::combine(unsignaled)? }))
     }
 
-    /// Attach `finished` to every locked shared BO's `dma_resv` using the
-    /// pre-reserved fence slots.
-    pub(crate) fn attach_finished_fence(&self, shared_bos: &[(ARef<Bo>, bool)], finished: &Fence) {
-        for (bo, writable) in shared_bos.iter() {
+    /// Attach `finished` to every locked PRIME `dma_buf` BO's `dma_resv` so
+    /// `apple-drm` (`drm_gem_plane_helper_prepare_fb`) and Wayland compositors
+    /// wait for GPU completion before scanning out or compositing.
+    pub(crate) fn attach_finished_fence(&self, dmabuf_bos: &[(ARef<Bo>, bool)], finished: &Fence) {
+        for (bo, writable) in dmabuf_bos.iter() {
             let usage = if *writable {
                 bindings::dma_resv_usage_DMA_RESV_USAGE_WRITE
             } else {
                 bindings::dma_resv_usage_DMA_RESV_USAGE_READ
             };
-            // SAFETY: `(*bo.as_raw()).resv` is locked with 1 reserved slot by `prepare_shared_bos`,
-            // and `finished.raw()` is a valid `dma_fence`.
             unsafe {
                 bindings::dma_resv_add_fence((*bo.as_raw()).resv, finished.raw(), usage);
             }
@@ -475,7 +439,6 @@ impl DrmExecGuard {
 
 impl Drop for DrmExecGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.exec` was initialized with `drm_exec_init` and is finalized once here.
         unsafe { bindings::drm_exec_fini(self.exec.get()) };
     }
 }
