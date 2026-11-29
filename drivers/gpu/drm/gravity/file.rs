@@ -175,9 +175,9 @@ impl GravityFile {
         // SAFETY: `drm_asahi_params_global` is a plain C UAPI POD struct; zero
         // initialization guarantees all padding bytes are zeroed.
         let mut params: uapi::drm_asahi_params_global = unsafe { core::mem::zeroed() };
-        params.features = 0;
-        if matches!(chip.submission, crate::hw::SubmissionModel::Scheduled) {
-            params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIER as u64;
+        params.features = u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIER);
+        if chip.abi == crate::hw::ChipAbi::G16G {
+            params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SOFT_FAULTS);
         }
         params.gpu_generation = chip.gpu_gen.number();
         params.gpu_variant = chip.gpu_variant.ascii();

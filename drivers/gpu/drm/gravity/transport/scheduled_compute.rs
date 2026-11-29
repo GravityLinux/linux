@@ -486,24 +486,27 @@ pub(crate) fn ensure_vm_operand_pool(
                 cleanup(slots, fw);
                 return Err(e);
             }
-            let support = crate::fw::render::OperandSupport::for_banked_compute(
-                1,
-                flist_slot,
-                directory_va,
-                table_va,
-                aux_va,
-                num_buffers,
-                buf_size,
-                dir_size,
-            );
+            let total_4k_pages = num_buffers * ((buf_size / 0x1000) as u32);
+            let dir_cap = (dir_size / 8) as u32;
             if let Err(e) = fw
-                .fw_mut(crate::fw::FwPtr::<crate::fw::render::OperandSupport>::from_va(support_va))
-                .map(|mut dst| *dst = support)
+                .fw_mut(crate::fw::FwPtr::<crate::fw::render::OperandSupportDirectFList>::from_va(
+                    support_va,
+                ))
+                .map(|mut sup| {
+                    *sup = crate::fw::render::OperandSupportDirectFList::default();
+                    sup.slot_hi = u64::from(flist_slot).into();
+                    sup.slot = flist_slot.into();
+                    sup.directory = directory_va.into();
+                    sup.dir_capacity = dir_cap.into();
+                    sup.registered_pages = (total_4k_pages % dir_cap).into();
+                    sup.total_pages = total_4k_pages.into();
+                    sup.auxiliary = crate::fw::FwPtr::from_va(aux_va);
+                })
             {
                 cleanup(slots, fw);
                 return Err(e);
             }
-            if let Err(e) = fw.write_fw_u32(aux_va, 1) {
+            if let Err(e) = fw.write_fw_u32(aux_va, 0) {
                 cleanup(slots, fw);
                 return Err(e);
             }

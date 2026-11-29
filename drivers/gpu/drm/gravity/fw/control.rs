@@ -171,9 +171,8 @@ pub(crate) struct TvbGrowthReply {
     pub(crate) asid: [u8; 4],
     pub(crate) token: [u8; 4],
     pub(crate) context_word: [u8; 4],
-    pub(crate) pad_18: [u8; 8],
     pub(crate) halt_count: [u8; 8],
-    pub(crate) pad_28: [u8; 24],
+    pub(crate) pad_20: [u8; 32],
 }
 
 impl TvbGrowthReply {
@@ -195,13 +194,12 @@ impl TvbGrowthReply {
             asid: req.asid.to_le_bytes(),
             token: req.token.to_le_bytes(),
             context_word: req.context_word.to_le_bytes(),
-            pad_18: [0; 8],
             halt_count: if echo_halt_count {
                 req.halt_count.to_le_bytes()
             } else {
                 [0; 8]
             },
-            pad_28: [0; 24],
+            pad_20: [0; 32],
         }
     }
 
@@ -469,7 +467,7 @@ impl RxReport {
                     pb_slot,
                     token: get_u32(raw, 0x0c),
                     context_word: get_u32(raw, 0x10),
-                    halt_count: get_u64(raw, 0x18),
+                    halt_count: get_u64(raw, 0x14),
                 }))
             }
             Some(RxReportKind::TvbOutOfMemory) => {

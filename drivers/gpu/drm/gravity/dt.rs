@@ -96,6 +96,8 @@ pub(crate) struct PowerConfig {
     pub(crate) csafr_min_sram_uv: Option<u32>,
     pub(crate) firmware_sw_interrupt: Option<u64>,
     pub(crate) perf_tgt_utilization: Option<u32>,
+    pub(crate) perf_base_pstate: Option<u32>,
+    pub(crate) turbo_controller_input: Option<u32>,
     pub(crate) fast_die0_release_temp: Option<u32>,
 }
 
@@ -183,36 +185,92 @@ impl DeviceTreeConfig {
         let core_opps = parse_core_opps(dev, fwnode)?;
         let cs_opps = parse_cs_opps(dev, fwnode)?;
 
+        let read_le_u32 = |name: &CStr| -> Option<u32> {
+            let len = fwnode.property_count_elem::<u8>(name).ok()?;
+            if len < 4 {
+                return None;
+            }
+            let bytes = fwnode.property_read_array_vec::<u8>(name, len).ok()?.optional()?;
+            Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        };
+        let sw_interrupt = fwnode
+            .property_read::<u64>(c"apple,firmware-sw-interrupt")
+            .optional()
+            .or_else(|| {
+                let len = fwnode
+                    .property_count_elem::<u8>(c"apple,sgx-meta-sw-interrupt")
+                    .ok()?;
+                if len != 20 && len != 40 {
+                    return None;
+                }
+                let bytes = fwnode
+                    .property_read_array_vec::<u8>(c"apple,sgx-meta-sw-interrupt", len)
+                    .ok()?
+                    .optional()?;
+                let off = len - 20;
+                Some(u64::from_le_bytes([
+                    bytes[off],
+                    bytes[off + 1],
+                    bytes[off + 2],
+                    bytes[off + 3],
+                    bytes[off + 4],
+                    bytes[off + 5],
+                    bytes[off + 6],
+                    bytes[off + 7],
+                ]))
+            });
+        let gpc_enabled = match fwnode.property_read::<u32>(c"apple,gpc-enabled").optional() {
+            Some(v) => v != 0,
+            None => match read_le_u32(c"apple,sgx-no-gpc") {
+                Some(no_gpc) => no_gpc == 0,
+                None => chip.abi == crate::hw::ChipAbi::G16G,
+            },
+        };
         let power = PowerConfig {
             chip_revision: fwnode
                 .property_read::<u32>(c"apple,chip-revision")
                 .optional(),
             max_power_mw: fwnode
                 .property_read::<u32>(c"apple,max-power-milliwatt")
-                .optional(),
+                .optional()
+                .or_else(|| fwnode.property_read::<u32>(c"apple,m4-max-power-mw").optional()),
             power_sample_period_ms: fwnode
                 .property_read::<u32>(c"apple,power-sample-period")
-                .optional(),
+                .optional()
+                .or_else(|| read_le_u32(c"apple,sgx-gpu-power-sample-period")),
             power_sample_period_aic_clks: fwnode
                 .property_read::<u32>(c"apple,pwr-sample-period-aic-clks")
-                .optional(),
-            gpc_enabled: fwnode.property_read::<u32>(c"apple,gpc-enabled").or(0) != 0,
-            core_mask: fwnode.property_read::<u32>(c"apple,core-mask").optional(),
+                .optional()
+                .or_else(|| read_le_u32(c"apple,sgx-gpu-pwr-sample-period-aic-clks")),
+            gpc_enabled,
+            core_mask: fwnode
+                .property_read::<u32>(c"apple,core-mask")
+                .optional()
+                .or_else(|| fwnode.property_read::<u32>(c"apple,m4-core-mask").optional()),
             active_mcc_mask: fwnode
                 .property_read::<u32>(c"apple,active-mcc-mask")
-                .optional(),
+                .optional()
+                .or_else(|| read_le_u32(c"apple,sgx-active-mcc-bit-vector")),
             csafr_min_sram_uv: fwnode
                 .property_read::<u32>(c"apple,csafr-min-sram-microvolt")
                 .optional(),
-            firmware_sw_interrupt: fwnode
-                .property_read::<u64>(c"apple,firmware-sw-interrupt")
-                .optional(),
+            firmware_sw_interrupt: sw_interrupt,
             perf_tgt_utilization: fwnode
                 .property_read::<u32>(c"apple,perf-tgt-utilization")
-                .optional(),
+                .optional()
+                .or_else(|| read_le_u32(c"apple,sgx-gpu-perf-tgt-utilization")),
+            perf_base_pstate: fwnode
+                .property_read::<u32>(c"apple,perf-base-pstate")
+                .optional()
+                .or_else(|| read_le_u32(c"apple,sgx-gpu-perf-base-pstate")),
+            turbo_controller_input: fwnode
+                .property_read::<u32>(c"apple,turbo-controller-input")
+                .optional()
+                .or_else(|| read_le_u32(c"apple,sgx-gpu-turbo-controller-input")),
             fast_die0_release_temp: fwnode
                 .property_read::<u32>(c"apple,fast-die0-release-temp")
-                .optional(),
+                .optional()
+                .or_else(|| read_le_u32(c"apple,sgx-gpu-fast-die0-release-temp")),
         };
 
         Ok(Self {
@@ -404,10 +462,63 @@ fn parse_core_opps_from_sgx_perf_states(dev: &Device, fwnode: &FwNode) -> Result
     Ok(opps)
 }
 
+fn parse_core_opps_from_m4_ladders(dev: &Device, fwnode: &FwNode) -> Result<KVec<CoreOpp>> {
+    let freq_a = read_u32_vec_optional(fwnode, c"apple,m4-freq-a")?;
+    if freq_a.len() < 2 || freq_a.len() > 16 {
+        return Err(ENOENT);
+    }
+    let states = freq_a.len();
+    let freq_b = read_u32_vec_optional(fwnode, c"apple,m4-freq-b")?;
+    let core_v = read_u32_vec_optional(fwnode, c"apple,m4-core-voltage")?;
+    let mem_v = read_u32_vec_optional(fwnode, c"apple,m4-memory-voltage")?;
+    let idx_a = read_u32_vec_optional(fwnode, c"apple,m4-index-a")?;
+    let idx_b = read_u32_vec_optional(fwnode, c"apple,m4-index-b")?;
+    let rel_a = read_u32_vec_optional(fwnode, c"apple,m4-relative-a")?;
+    let rel_b = read_u32_vec_optional(fwnode, c"apple,m4-relative-b")?;
+    if freq_b.len() != states
+        || core_v.len() != states
+        || mem_v.len() != states
+        || idx_a.len() != states
+        || idx_b.len() != states
+        || rel_a.len() != states
+        || rel_b.len() != states
+    {
+        return Err(EINVAL);
+    }
+
+    let mut opps = KVec::with_capacity(states, GFP_KERNEL)?;
+    for s in 0..states {
+        let mut core_microvolts = KVec::new();
+        core_microvolts.push(core_v[s].saturating_mul(1000), GFP_KERNEL)?;
+        let mut sram_microvolts = KVec::new();
+        sram_microvolts.push(mem_v[s].saturating_mul(1000), GFP_KERNEL)?;
+        let _ = opps.push_within_capacity(CoreOpp {
+            freq_hz: u64::from(freq_a[s]).saturating_mul(1_000_000),
+            alternate_freq_hz: Some(u64::from(freq_b[s]).saturating_mul(1_000_000)),
+            core_microvolts,
+            sram_microvolts,
+            perf_index: Some([idx_a[s], idx_b[s]]),
+            relative_power: Some([rel_a[s], rel_b[s]]),
+            power_microwatts: None,
+        });
+    }
+    dev_info!(
+        dev,
+        "operating-points-v2 absent; parsed {} OPPs from apple,m4-* ladders\n",
+        opps.len()
+    );
+    Ok(opps)
+}
+
 fn parse_core_opps(dev: &Device, fwnode: &FwNode) -> Result<KVec<CoreOpp>> {
     let args = match fwnode.property_get_reference_args(c"operating-points-v2", NArgs::N(0), 0) {
         Ok(args) => args,
         Err(err) => {
+            match parse_core_opps_from_m4_ladders(dev, fwnode) {
+                Ok(opps) => return Ok(opps),
+                Err(e) if e == ENOENT => {}
+                Err(e) => return Err(e),
+            }
             if let Ok(opps) = parse_core_opps_from_sgx_perf_states(dev, fwnode) {
                 return Ok(opps);
             }

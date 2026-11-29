@@ -1976,6 +1976,75 @@ impl<'drm> Vm<'drm> {
         Ok(())
     }
 
+    /// Alias firmware physical 16 KiB pages (such as a G16G microsequence
+    /// register-alias window at `0x71_xxxx_xxxx`) read-only into this VM's low page table.
+    pub(crate) fn map_fw_alias_pages(&self, va: u64, phys_pages: &[u64]) -> Result {
+        if phys_pages.is_empty() || (va & uat::PAGE_OFFSET_MASK) != 0 {
+            return Err(EINVAL);
+        }
+        let page_u64 = uat::PAGE_SIZE as u64;
+        let total = (phys_pages.len() as u64)
+            .checked_mul(page_u64)
+            .ok_or(EINVAL)?;
+        let end = va.checked_add(total).ok_or(EINVAL)?;
+        let iommu_prot = user_leaf_iommu_prot(true, false).ok_or(EINVAL)?;
+        let asid = self.slots.lookup_vm_asid(self.vm_id);
+        let mut inner = self.inner.lock();
+        if inner.mappings.iter().any(|m| va < m.end() && end > m.va)
+            || inner
+                .aliased_render_ranges
+                .iter()
+                .any(|&(r_va, r_len)| va < r_va + r_len && end > r_va)
+        {
+            return Err(ENOSPC);
+        }
+        inner.aliased_render_ranges.reserve(1, GFP_KERNEL)?;
+        let mut cur_va = va;
+        for &phys in phys_pages {
+            if (phys & uat::PAGE_OFFSET_MASK) != 0 || (phys & !uat::PTE_ADDR_MASK) != 0 {
+                if cur_va > va {
+                    let _ = inner.pgtable.unmap_range(va, cur_va - va);
+                    if let Some(a) = asid {
+                        crate::mem::tlbi_va_range(a, va, cur_va - va);
+                    }
+                }
+                return Err(EINVAL);
+            }
+            if let Err(e) = inner.pgtable.map_range(cur_va, phys, page_u64, iommu_prot) {
+                if cur_va > va {
+                    let _ = inner.pgtable.unmap_range(va, cur_va - va);
+                    if let Some(a) = asid {
+                        crate::mem::tlbi_va_range(a, va, cur_va - va);
+                    }
+                }
+                return Err(e);
+            }
+            cur_va += page_u64;
+        }
+        if let Some(a) = asid {
+            crate::mem::tlbi_va_range(a, va, total);
+        }
+        inner.aliased_render_ranges.push((va, total), GFP_KERNEL)?;
+        Ok(())
+    }
+
+    /// Remove an alias range previously installed by [`Self::map_fw_alias_pages`].
+    pub(crate) fn unmap_fw_alias_pages(&self, va: u64, size: u64) {
+        let asid = self.slots.lookup_vm_asid(self.vm_id);
+        let mut inner = self.inner.lock();
+        if let Some(pos) = inner
+            .aliased_render_ranges
+            .iter()
+            .position(|&(r_va, r_len)| r_va == va && r_len == size)
+        {
+            let _ = inner.aliased_render_ranges.swap_remove(pos);
+            let _ = inner.pgtable.unmap_range(va, size);
+            if let Some(a) = asid {
+                crate::mem::tlbi_va_range(a, va, size);
+            }
+        }
+    }
+
     /// Write bytes into an already-mapped kernel region inside this VM's low
     /// address space and clean/invalidate the modified cache lines.
     pub(crate) fn write_kernel_bytes(&self, va: u64, src: &[u8]) -> Result {

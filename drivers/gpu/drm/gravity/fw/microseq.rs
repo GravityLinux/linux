@@ -50,6 +50,7 @@ pub(crate) struct MicroseqQueueParams {
     pub(crate) context_va: u64,
     pub(crate) uuid: u32,
     pub(crate) priority: u32,
+    pub(crate) is_compute: bool,
 }
 
 /// Parameters for encoding one outer TX work-channel entry (`PipeMsg` / `Channel`).

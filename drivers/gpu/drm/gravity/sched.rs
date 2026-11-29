@@ -82,6 +82,7 @@ use crate::{
     gem::Bo,
     hw::{
         regs::sgx,
+        ChipAbi,
         ChipConfig,
         TvbSpec,
     },
@@ -135,13 +136,42 @@ pub(crate) const SCHED_TIMEOUT_MS: u32 = 10_000;
 const RENDER_FLAG_VDM_BARRIER_FRAGMENT: u32 =
     uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT;
 
-/// Allowed bits in `drm_asahi_cmd_render::flags`.
-const ALLOWED_RENDER_FLAGS: u32 =
+/// All recognized `drm_asahi_cmd_render::flags` bits in the UAPI header.
+const KNOWN_RENDER_FLAGS: u32 =
     uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
         | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES
         | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
-        | RENDER_FLAG_VDM_BARRIER_FRAGMENT
-        | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT;
+        | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT
+        | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES
+        | RENDER_FLAG_VDM_BARRIER_FRAGMENT;
+
+/// Return the subset of `KNOWN_RENDER_FLAGS` implemented on `chip`.
+#[inline]
+const fn supported_render_flags(chip: &ChipConfig) -> u32 {
+    let common = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES
+        | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT
+        | RENDER_FLAG_VDM_BARRIER_FRAGMENT;
+    match chip.abi {
+        ChipAbi::G13G
+        | ChipAbi::G13S
+        | ChipAbi::G13C
+        | ChipAbi::G13D
+        | ChipAbi::G14G
+        | ChipAbi::G14S
+        | ChipAbi::G14C
+        | ChipAbi::G14D => {
+            common
+                | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
+                | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
+        }
+        ChipAbi::G16G => common,
+        ChipAbi::G16S | ChipAbi::G16C | ChipAbi::G17P | ChipAbi::G17G => {
+            common
+                | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
+                | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
+        }
+    }
+}
 
 /// One validated compute command extracted from a UAPI command buffer.
 pub(crate) struct ParsedComputeCmd {
@@ -245,6 +275,7 @@ pub(crate) fn parse_submit_cmdbuf(
     cmdbuf_size: u32,
 ) -> Result<KVec<ParsedCmd>> {
     let uat_cfg = &chip.uat;
+    let supported_rflags = supported_render_flags(chip);
     const HDR_SIZE: usize = core::mem::size_of::<uapi::drm_asahi_cmd_header>();
     const COMPUTE_SIZE: usize = core::mem::size_of::<uapi::drm_asahi_cmd_compute>();
     const RENDER_SIZE: usize = core::mem::size_of::<uapi::drm_asahi_cmd_render>();
@@ -333,6 +364,12 @@ pub(crate) fn parse_submit_cmdbuf(
                     return Err(EINVAL);
                 }
 
+                if chip.abi == ChipAbi::G16G
+                    && (cmd.helper.binary != 0 || cmd.helper.cfg != 0 || cmd.helper.data != 0)
+                {
+                    return Err(EOPNOTSUPP);
+                }
+
                 let ts_start = resolve_timestamp(file, &cmd.ts.start)?;
                 let ts_end = resolve_timestamp(file, &cmd.ts.end)?;
 
@@ -375,14 +412,29 @@ pub(crate) fn parse_submit_cmdbuf(
                 let cmd: uapi::drm_asahi_cmd_render =
                     unsafe { core::ptr::read_unaligned(cmd_bytes.as_ptr().cast()) };
 
+                if (cmd.flags & !KNOWN_RENDER_FLAGS) != 0 {
+                    return Err(EINVAL);
+                }
+                if (cmd.flags & !supported_rflags) != 0 {
+                    return Err(EOPNOTSUPP);
+                }
+                if chip.abi == ChipAbi::G16G
+                    && (cmd.vertex_helper.binary != 0
+                        || cmd.vertex_helper.cfg != 0
+                        || cmd.vertex_helper.data != 0
+                        || cmd.fragment_helper.binary != 0
+                        || cmd.fragment_helper.cfg != 0
+                        || cmd.fragment_helper.data != 0)
+                {
+                    return Err(EOPNOTSUPP);
+                }
                 let vdm_va_ok = match uat_cfg.vdm_va_window {
                     Some((lo, hi)) => {
                         cmd.vdm_ctrl_stream_base >= lo && cmd.vdm_ctrl_stream_base < hi
                     }
                     None => cmd.vdm_ctrl_stream_base != 0,
                 };
-                if (cmd.flags & !ALLOWED_RENDER_FLAGS) != 0
-                    || !vdm_va_ok
+                if !vdm_va_ok
                     || !vm.is_valid_user_va(cmd.vdm_ctrl_stream_base)
                     || (cmd.vdm_ctrl_stream_base & 3) != 0
                     || (cmd.sampler_heap == 0) != (cmd.sampler_count == 0)
@@ -1031,6 +1083,7 @@ impl<'drm> GravityExecShared<'drm> {
             job.pools_initialized = true;
         }
 
+        let mut loop_err: Option<Error> = None;
         while let Some(cmd) = job.remaining_cmds.pop() {
             match self.kick_one_cmd(dev, job, &mut q_inner, &mut fw, cmd) {
                 Ok(None) => {
@@ -1044,8 +1097,21 @@ impl<'drm> GravityExecShared<'drm> {
                     let _ = job.remaining_cmds.push(deferred_cmd, GFP_KERNEL);
                     break;
                 }
+                Err(e) => {
+                    loop_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let QueueBackend::Microsequence(ref mut ms_q) = q_inner.backend {
+            match ms_q.flush_staged(&mut fw, &self.sgx, job.queue.priority()) {
+                Ok(()) => {}
+                Err(e) if e == EBUSY => {}
                 Err(e) => return Err(e),
             }
+        }
+        if let Some(e) = loop_err {
+            return Err(e);
         }
         Ok(())
     }
@@ -1170,7 +1236,7 @@ impl<'drm> GravityExecShared<'drm> {
                     }
                     QueueBackend::Microsequence(ms_q) => {
                         let (work_slot_idx, work_slot) =
-                            match ms_q.acquire_work_slot(dev, &self.slots, fw, false) {
+                            match ms_q.acquire_work_slot(dev, &self.slots, vm, fw, false) {
                                 Ok(s) => s,
                                 Err(e) if e == EBUSY => {
                                     return Ok(Some(ParsedCmd::Compute(parsed)));
@@ -1188,7 +1254,6 @@ impl<'drm> GravityExecShared<'drm> {
                         }
                         let kicked = stage_and_kick_microseq_compute(
                             fw,
-                            &self.sgx,
                             ms_q,
                             MicroseqComputeKickInput {
                                 dev,
@@ -1197,7 +1262,6 @@ impl<'drm> GravityExecShared<'drm> {
                                 cmd: &parsed.cmd,
                                 attachments: &parsed.attachments,
                                 asid: job.asid,
-                                priority: job.queue.priority(),
                                 channel_idx: job.queue.channel_idx(),
                                 usc_exec_base: job.queue.usc_exec_base(),
                                 deps: &dep_slice[..dep_n],
@@ -1357,6 +1421,7 @@ impl<'drm> GravityExecShared<'drm> {
                         let (work_slot_idx, work_slot) = match ms_q.acquire_work_slot(
                             dev,
                             &self.slots,
+                            vm,
                             fw,
                             !ms_q.bm_initialized,
                         ) {
@@ -1371,25 +1436,37 @@ impl<'drm> GravityExecShared<'drm> {
                             return Err(EINVAL);
                         };
                         let mut pools = pools_arc.lock();
-                        let mut dep_slice = [DepToken::Grid(GridDependency {
+                        let mut ta_deps = [DepToken::Grid(GridDependency {
                             grid: 0,
                             milestone: 0,
                         }); 2];
-                        let mut dep_n = 0usize;
+                        let mut ta_n = 0usize;
+                        let mut fr_deps = [DepToken::Grid(GridDependency {
+                            grid: 0,
+                            milestone: 0,
+                        }); 2];
+                        let mut fr_n = 0usize;
+                        let vdm_on_fr =
+                            (parsed.cmd.flags & RENDER_FLAG_VDM_BARRIER_FRAGMENT) != 0;
                         if let Some(d) = vdm_dep {
-                            dep_slice[dep_n] = d;
-                            dep_n += 1;
+                            if vdm_on_fr {
+                                fr_deps[fr_n] = d;
+                                fr_n += 1;
+                            } else {
+                                ta_deps[ta_n] = d;
+                                ta_n += 1;
+                            }
                         }
                         if let Some(d) = cdm_dep {
-                            dep_slice[dep_n] = d;
-                            dep_n += 1;
+                            ta_deps[ta_n] = d;
+                            ta_n += 1;
                         }
                         let ta_ch = ChannelIndex::for_work(job.queue.priority(), Stage::Tiling);
                         let fr_ch =
                             ChannelIndex::for_work(job.queue.priority(), Stage::Fragment);
+                        job.last_render_cmd = Some((ms_q.ta.ordinal, parsed.cmd));
                         let (fl, done_dep) = match stage_and_kick_microseq_render(
                             fw,
-                            &self.sgx,
                             ms_q,
                             MicroseqRenderKickInput {
                                 vm,
@@ -1398,11 +1475,11 @@ impl<'drm> GravityExecShared<'drm> {
                                 vtx_attachments: &parsed.vtx_attachments,
                                 frag_attachments: &parsed.frag_attachments,
                                 asid: job.asid,
-                                priority: job.queue.priority(),
                                 ta_channel_idx: ta_ch,
                                 fr_channel_idx: fr_ch,
                                 usc_exec_base: job.queue.usc_exec_base(),
-                                deps: &dep_slice[..dep_n],
+                                ta_deps: &ta_deps[..ta_n],
+                                fr_deps: &fr_deps[..fr_n],
                                 user_ts_vtx_start: parsed.ts_vtx_start.clone(),
                                 user_ts_vtx_end: parsed.ts_vtx_end.clone(),
                                 user_ts_frag_start: parsed.ts_frag_start.clone(),
@@ -1439,6 +1516,7 @@ impl<'drm> GravityExecShared<'drm> {
     /// `TvbGrowth` / `TvbOutOfMemory` notifications to the matching active VM.
     fn drain_and_dispatch_rx(
         fw: &mut FirmwareSession,
+        sgx_io: &SgxIoMem<'_>,
         active: &mut [ActiveJob<'drm>],
     ) -> Result<bool> {
         let mut pending: [Option<RxReport>; 32] = [None; 32];
@@ -1482,6 +1560,11 @@ impl<'drm> GravityExecShared<'drm> {
             TvbSpec::Compact(c) => c.oom_echoes_cookie,
             TvbSpec::BufferManager { .. } => false,
         };
+        let sgx_opt = fw
+            .chip()
+            .microseq_profile()
+            .is_some_and(|p| p.uses_sgx_mmio_cursors)
+            .then_some(sgx_io);
 
         for report in pending[..count].iter().flatten() {
             match report {
@@ -1494,10 +1577,11 @@ impl<'drm> GravityExecShared<'drm> {
                         if let Some(ref pools_arc) = job.render_pools {
                             let mut pools = pools_arc.lock();
                             if pools.tvb.pb_slot == req.pb_slot {
-                                if pools.tvb.grow_mid_render(
+                                if pools.tvb.grow_mid_render_with_sgx(
                                     job.queue.vm(),
                                     job.asid,
                                     fw,
+                                    sgx_opt,
                                     req,
                                 )? {
                                     matched = true;
@@ -1530,7 +1614,11 @@ impl<'drm> GravityExecShared<'drm> {
                         job.any_oom = true;
                     }
                     if let Ok(reply) = oom.build_reply_for_spec(oom_echoes_cookie) {
-                        let _ = fw.send_control_sync(reply.as_bytes(), render_ctrl_waits_rx);
+                        let _ = fw.send_control_sync_with_sgx(
+                            sgx_opt,
+                            reply.as_bytes(),
+                            render_ctrl_waits_rx,
+                        );
                     }
                 }
                 RxReport::Timeout {
@@ -1658,7 +1746,7 @@ impl<'drm> GravityExecShared<'drm> {
                     let _ = job_errors.push((job.job_id, EIO), GFP_KERNEL);
                 }
             } else {
-                match Self::drain_and_dispatch_rx(&mut fw, &mut st.active) {
+                match Self::drain_and_dispatch_rx(&mut fw, &self.sgx, &mut st.active) {
                     Err(e) => {
                         for job in st.active.iter() {
                             let _ = job_errors.push((job.job_id, e), GFP_KERNEL);
@@ -1740,28 +1828,9 @@ impl<'drm> GravityExecShared<'drm> {
 
                     // 3. Poll all in-flight microsequence commands (M1/M2 & Base M4).
                     if failed_err.is_none() {
-                        let vm = job.queue.vm();
                         let mut k = 0usize;
                         while k < job.microseq_flights.len() {
-                            let poll_res = if let Some(ref pools_arc) = job.render_pools {
-                                let mut pools = pools_arc.lock();
-                                poll_microseq_flight(
-                                    vm,
-                                    job.asid,
-                                    Some(&mut pools),
-                                    &mut fw,
-                                    &mut job.microseq_flights[k],
-                                )
-                            } else {
-                                poll_microseq_flight(
-                                    vm,
-                                    job.asid,
-                                    None,
-                                    &mut fw,
-                                    &mut job.microseq_flights[k],
-                                )
-                            };
-                            match poll_res {
+                            match poll_microseq_flight(&mut fw, &mut job.microseq_flights[k]) {
                                 Ok(true) => {
                                     if let Ok(done_fl) = job.microseq_flights.remove(k) {
                                         if done_fl.scratch_ring_va != 0 {
@@ -1846,6 +1915,23 @@ impl<'drm> GravityExecShared<'drm> {
                     continue;
                 }
                 if job.remaining_cmds.is_empty() {
+                    if !job.microseq_flights.is_empty() {
+                        let mut q_inner = job.queue.lock_inner();
+                        if let QueueBackend::Microsequence(ref mut ms_q) = q_inner.backend {
+                            if ms_q.has_pending_flush() {
+                                let mut fw = self.firmware.lock();
+                                match ms_q.flush_staged(&mut fw, &self.sgx, job.queue.priority()) {
+                                    Ok(()) => {}
+                                    Err(e) if e == EBUSY => {}
+                                    Err(e) => {
+                                        if job.pending_error.is_none() {
+                                            job.pending_error = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 if blocked_queues.iter().any(|&b| b == qid) {
@@ -2198,22 +2284,25 @@ impl<'drm> GravityExecShared<'drm> {
         asid: u16,
         err: Error,
     ) {
-        let info_lo = self
-            .sgx
-            .try_read(sgx::UAT_FAULT_INFO_LO)
-            .map_or(0u32, |r| r.into_raw());
-        let info_hi = self
-            .sgx
-            .try_read(sgx::UAT_FAULT_INFO_HI)
-            .map_or(0u32, |r| r.into_raw());
-        let addr_lo = self
-            .sgx
-            .try_read(sgx::UAT_FAULT_ADDR_LO)
-            .map_or(0u32, |r| r.into_raw());
-        let addr_hi = self
-            .sgx
-            .try_read(sgx::UAT_FAULT_ADDR_HI)
-            .map_or(0u32, |r| r.into_raw());
+        let (info_lo, info_hi, addr_lo, addr_hi) =
+            if self.chip.is_dual_asc() || self.chip.abi == crate::hw::ChipAbi::G16G {
+                (0u32, 0u32, 0u32, 0u32)
+            } else {
+                (
+                    self.sgx
+                        .try_read(sgx::UAT_FAULT_INFO_LO)
+                        .map_or(0u32, |r| r.into_raw()),
+                    self.sgx
+                        .try_read(sgx::UAT_FAULT_INFO_HI)
+                        .map_or(0u32, |r| r.into_raw()),
+                    self.sgx
+                        .try_read(sgx::UAT_FAULT_ADDR_LO)
+                        .map_or(0u32, |r| r.into_raw()),
+                    self.sgx
+                        .try_read(sgx::UAT_FAULT_ADDR_HI)
+                        .map_or(0u32, |r| r.into_raw()),
+                )
+            };
         let fault_info = (u64::from(info_hi) << 32) | u64::from(info_lo);
         let fault_addr = (u64::from(addr_hi) << 32) | u64::from(addr_lo);
         let fault_va = fault_addr << 6;
@@ -2300,7 +2389,7 @@ impl<'drm> GravityExecShared<'drm> {
     }
 
     fn check_post_submit_uat_fault(&self, dev: &Device<Bound>, _vm: &Vm<'_>) {
-        if self.chip.is_dual_asc() {
+        if self.chip.is_dual_asc() || self.chip.abi == crate::hw::ChipAbi::G16G {
             return;
         }
         let info_lo = self

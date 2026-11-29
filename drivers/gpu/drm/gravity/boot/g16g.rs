@@ -161,7 +161,8 @@ pub(super) fn boot_g16g(
         GFP_KERNEL,
     )?;
     let rtkit = KBox::pin(
-        rtkit::RtKit::<AscRtkitOps>::new(dev, Some(c"primary"), 0, peer_data.clone())?,
+        rtkit::RtKit::<AscRtkitOps>::new(dev, Some(c"primary"), 0, peer_data.clone())
+            .or_else(|_| rtkit::RtKit::<AscRtkitOps>::new(dev, None, 0, peer_data.clone()))?,
         GFP_KERNEL,
     )?;
     session.mem = Some(mem);
@@ -440,6 +441,7 @@ pub(super) fn boot_g16g(
                 context_va: BOOT_CONTEXT,
                 uuid: 1,
                 priority: 0,
+                is_compute: false,
             },
             &mut qbuf,
         )
@@ -518,16 +520,20 @@ pub(super) fn boot_g16g(
             pt.write_ctx_bytes(mem, 1, 0x70_0000_0000 + (first * 8) as u64, &dir_page)?;
         }
 
-        pt.publish_boot_context(mem, 0)?;
+        pt.publish_boot_context_fw_high(mem, 0)?;
         pt.publish_boot_context(mem, 1)?;
     }
 
-    // Bind exact WORK_STATES SGX MMIO cursors for channels 0..12, control ch12, and RX ch13/14.
+    // Bind exact WORK_STATES SGX MMIO cursors for channels 0..12, control ch12, and RX ch13/14,
+    // and initialize SGX cursor SRAM before publishing InitRoot.
     for i in 0..ChannelIndex::WORK_TX_COUNT {
         let desc = g16g::channel_desc(bundle_va, i);
         let (cons_rel, prod_rel) = g16g::WORK_STATES[i];
         let cons = sgx::CHANNEL_CONS_BASE + cons_rel;
         let prod = sgx::CHANNEL_PROD_BASE + prod_rel;
+        sgx_io.try_write32(0, cons)?;
+        sgx_io.try_write32(0, cons + 8)?;
+        sgx_io.try_write32(0, prod)?;
         session.work_tx[i] = OuterTxChannel::with_backing(
             desc,
             CursorBacking::ThreePtrSgxMmio {
@@ -536,14 +542,27 @@ pub(super) fn boot_g16g(
             layout::OUTER_TX_ENTRY_SIZE,
         );
     }
-    session.control = ControlChannel::new(g16g::channel_desc(bundle_va, 12));
+    sgx_io.try_write32(0, sgx::CHANNEL_CONS_BASE + 0xc0)?;
+    sgx_io.try_write32(0, sgx::CHANNEL_CONS_BASE + 0xc8)?;
+    sgx_io.try_write32(1, sgx::CHANNEL_PROD_BASE + 0x60)?;
+    dsb_sy();
+    session.control = ControlChannel::with_backing(
+        g16g::channel_desc(bundle_va, 12),
+        CursorBacking::ThreePtrSgxMmio {
+            offsets: [
+                sgx::CHANNEL_CONS_BASE + 0xc0,
+                sgx::CHANNEL_CONS_BASE + 0xc8,
+                sgx::CHANNEL_PROD_BASE + 0x60,
+            ],
+        },
+    );
     session.rx = RxDrainer::new_single(
         g16g::channel_desc(bundle_va, 13),
         g16g::channel_desc(bundle_va, 14),
         &[],
     );
 
-    // 9. Publish InitRoot and await InitDataAck (0x0009).
+    // 9. Publish InitRoot and await G16G firmware ready signal (`G16gStatusAHeader::ready == 1`).
     session.send_rtkit(
         0,
         RtkitEndpoint::Firmware as u8,
@@ -554,7 +573,14 @@ pub(super) fn boot_g16g(
         if session.has_crashed() {
             return Err(EIO);
         }
-        if session.peers[0].data.acknowledged.load(Ordering::Acquire) {
+        if session
+            .fw_ref(crate::fw::FwPtr::<crate::fw::initdata::G16gStatusAHeader>::from_va(
+                status_a_va,
+            ))?
+            .ready
+            .get()
+            == 1
+        {
             break;
         }
         if start.elapsed().as_millis() >= BOOT_TIMEOUT_MS {
@@ -667,13 +693,33 @@ pub(super) fn boot_g16g(
     }
     session.send_rtkit(0, RtkitEndpoint::Doorbell as u8, 0x0083_0000_0000_0001)?;
 
+    let opening_receipt = crate::fw::control::ExpectedOperandReceipt {
+        asid: 1,
+        bank_id: 0,
+        support_va: g16g::CONTROL_DATA_VA,
+        table_va: g16g::OPERAND_TABLE_VA,
+        previous_end_va: g16g::OPERAND_TABLE_VA,
+        added_bytes: 20 * 8,
+    };
+    let mut opening_receipt_matched = false;
     let ret_start = Instant::<Monotonic>::now();
     loop {
         if session.has_crashed() {
             return Err(EIO);
         }
-        let _ = session.drain_rx()?;
-        if sgx_io.try_read32(sgx::CHANNEL_CONS_BASE + 0x40)? == 1
+        {
+            let s = &mut *session;
+            let mem = s.mem.as_mut().ok_or(ENODEV)?;
+            let pt = s.pt.as_ref().ok_or(ENODEV)?;
+            let expected = if !opening_receipt_matched {
+                Some((&opening_receipt, &mut opening_receipt_matched))
+            } else {
+                None
+            };
+            let _ = s.rx.drain(mem, pt, expected, None)?;
+        }
+        if opening_receipt_matched
+            && sgx_io.try_read32(sgx::CHANNEL_CONS_BASE + 0x40)? == 1
             && sgx_io.try_read32(sgx::CHANNEL_CONS_BASE + 0x48)? == 1
             && session.read_fw_u32(BOOT_POINTERS + 0x30)? == 2
         {

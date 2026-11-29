@@ -86,6 +86,8 @@ pub(crate) struct TvbPool {
     pub(crate) fr_status_fw_va: u64,
     /// Firmware `(va, size)` ranges owned by this pool, reclaimed on VM drop.
     fw_allocs: KVec<(u64, usize)>,
+    pub(crate) initialized: bool,
+    pub(crate) submissions: u32,
     first_grow_maint_sent: bool,
     next_ordinal: u32,
 }
@@ -274,6 +276,8 @@ impl TvbPool {
             ta_status_fw_va: 0,
             fr_status_fw_va: 0,
             fw_allocs,
+            initialized: false,
+            submissions: 0,
             first_grow_maint_sent: false,
             next_ordinal: 0,
         })
@@ -408,14 +412,22 @@ impl TvbPool {
                 scenes_buf[off..off + SceneRecord::SIZE].copy_from_slice(rec.as_bytes());
             }
         } else {
+            let is_g16g = fw.chip().abi == crate::hw::ChipAbi::G16G;
             for i in 0..=c.scene_table_slots.min(79) {
-                let compact_scene = c.cycle_base + ((i % 36) as u64) * c.cycle_stride;
-                let rec = SceneRecord::new(
+                let compact_scene = if is_g16g {
+                    c.cycle_base + (i as u64) * c.cycle_stride
+                } else {
+                    c.cycle_base + ((i % 36) as u64) * c.cycle_stride
+                };
+                let mut rec = SceneRecord::new(
                     upper_slot_bit | (c.gpu_scene_slots_va + (i as u64) * c.scene_slot_stride),
                     scene_list_va + (i as u64) * c.scene_slot_stride,
                     upper_rel_bit | compact_scene,
                     block_control_va + 0x40,
                 );
+                if is_g16g {
+                    rec.active = 1u32.into();
+                }
                 let off = i * SceneRecord::SIZE;
                 scenes_buf[off..off + SceneRecord::SIZE].copy_from_slice(rec.as_bytes());
             }
@@ -508,9 +520,19 @@ impl TvbPool {
             ta_status_fw_va,
             fr_status_fw_va,
             fw_allocs,
+            initialized: false,
+            submissions: 0,
             first_grow_maint_sent: false,
             next_ordinal: 0,
         })
+    }
+
+    /// Monotonically advance `counter_va` for each submitted G16G render.
+    pub(crate) fn increment_submissions(&mut self, fw: &mut FirmwareSession) -> Result {
+        let next = self.submissions.wrapping_add(1);
+        fw.write_fw_u32(self.counter_va, next)?;
+        self.submissions = next;
+        Ok(())
     }
 
     /// Allocate a monotonically increasing per-VM TVB/scene/status ordinal so
@@ -537,11 +559,25 @@ impl TvbPool {
     }
 
     /// Service a live mid-render [`TvbGrowthRequest`] according to `self.spec`.
+    #[expect(dead_code)]
     pub(crate) fn grow_mid_render(
         &mut self,
         vm: &Vm<'_>,
         asid: u16,
         fw: &mut FirmwareSession,
+        req: &TvbGrowthRequest,
+    ) -> Result<bool> {
+        self.grow_mid_render_with_sgx(vm, asid, fw, None, req)
+    }
+
+    /// Service a live mid-render [`TvbGrowthRequest`] with optional SGX MMIO
+    /// control-channel backing.
+    pub(crate) fn grow_mid_render_with_sgx(
+        &mut self,
+        vm: &Vm<'_>,
+        asid: u16,
+        fw: &mut FirmwareSession,
+        sgx_io: Option<&crate::driver::SgxIoMem<'_>>,
         req: &TvbGrowthRequest,
     ) -> Result<bool> {
         if req.asid != u32::from(asid) || req.pb_slot != self.pb_slot {
@@ -639,7 +675,7 @@ impl TvbPool {
             );
         }
         let reply = TvbGrowthReply::new_with_halt(&reply_req, success, c.reply_echoes_halt_count);
-        fw.send_control_sync(reply.as_bytes(), c.reply_waits_rx)?;
+        fw.send_control_sync_with_sgx(sgx_io, reply.as_bytes(), c.reply_waits_rx)?;
 
         if c.wait_manager_convergence && success {
             let expected_blocks = self.blocks;
