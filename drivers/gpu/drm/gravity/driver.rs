@@ -458,7 +458,7 @@ impl drm::Driver for GravityDrmDriver {
         major: 0,
         minor: 1,
         patchlevel: 0,
-        name: c"gravity",
+        name: c"asahi",
         desc: c"Apple AGX GPU (Gravity)",
     };
 

@@ -669,6 +669,19 @@ pub(crate) struct G17gAddressTableEntry {
 }
 unsafe impl WireStruct for G17gAddressTableEntry {}
 
+/// 24-byte (`0x18`) `G16G` `status_a` boot-handshake header (`state`, `enable`,
+/// firmware-written `ready` flag at `+0x14`).
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+pub(crate) struct G16gStatusAHeader {
+    pub(crate) state: Le32,
+    pub(crate) enable: Le32,
+    pub(crate) pad_08: [u8; 0x0c],
+    pub(crate) ready: Le32,
+}
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/byte arrays.
+unsafe impl WireStruct for G16gStatusAHeader {}
+
 /// `G16G` runtime pointer & enable block at `0xffff_fc20_0003_4f88`.
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -934,6 +947,9 @@ const _: () = {
     assert!(core::mem::offset_of!(G17gStatusAHeader, flag_10) == 0x10);
     assert!(core::mem::offset_of!(G17gStatusAHeader, flag_14) == 0x14);
     assert!(core::mem::size_of::<G17gAddressTableEntry>() == 0x100);
+    assert!(core::mem::size_of::<G16gStatusAHeader>() == 0x18);
+    assert!(core::mem::offset_of!(G16gStatusAHeader, enable) == 0x04);
+    assert!(core::mem::offset_of!(G16gStatusAHeader, ready) == 0x14);
     assert!(core::mem::offset_of!(G16gRuntimePointers, ring_b) == 0x08);
     assert!(core::mem::offset_of!(G16gRuntimePointers, enable) == 0x4c);
     assert!(core::mem::offset_of!(G16gBootBarrierStatus, slot_b) == 0x08);

@@ -417,7 +417,9 @@ pub(crate) struct PowerControllerG16 {
     pub(crate) pad_2762: [u8; 0x4],
     pub(crate) turbo_ref_f: Le32,
     pub(crate) turbo_limit: Le32,
-    pub(crate) pad_276e: [u8; 0x30],
+    pub(crate) pad_276e: [u8; 0x4],
+    pub(crate) turbo_delta: Le32,
+    pub(crate) pad_2776: [u8; 0x28],
     pub(crate) turbo_max_c: Le32,
     pub(crate) pad_27a2: [u8; 0x18],
     pub(crate) turbo_release: Le32,
@@ -823,6 +825,7 @@ const _: () = {
     assert!(core::mem::offset_of!(PowerControllerG16, turbo_max_b) == 0x275e);
     assert!(core::mem::offset_of!(PowerControllerG16, turbo_ref_f) == 0x2766);
     assert!(core::mem::offset_of!(PowerControllerG16, turbo_limit) == 0x276a);
+    assert!(core::mem::offset_of!(PowerControllerG16, turbo_delta) == 0x2772);
     assert!(core::mem::offset_of!(PowerControllerG16, turbo_max_c) == 0x279e);
     assert!(core::mem::offset_of!(PowerControllerG16, turbo_release) == 0x27ba);
     assert!(core::mem::offset_of!(PowerControllerG16, turbo_cfg_27d2) == 0x27d2);
@@ -2033,7 +2036,6 @@ pub(crate) fn encode_bundle_g16g(
         return Err(WireError::InvalidSize);
     }
     out[..g16g::BUNDLE_SIZE].fill(0);
-    apply_byte_runs(out, COMMON_PREFIX)?;
 
     let states = dt.core_opps.len().clamp(2, 16);
     let max_pstate = (states - 1) as u32;
@@ -2116,12 +2118,29 @@ pub(crate) fn encode_bundle_g16g(
     // Power & thermal controllers (0x5380..0xb758).
     let pc = PowerControllerG16::wire_from_bytes_mut(&mut out[0x5380..])?;
     pc.thermal_context = FwPtr::from_va(0xffff_fc20_000f_3440 + 0x80);
+    // Complete T8132 GPU metrology thermal sensor mask for MTR alarm handling.
+    let mtr_sensor_mask = (1u64 << 0)
+        | (1 << 3)
+        | (1 << 4)
+        | (1 << 5)
+        | (1 << 6)
+        | (1 << 8)
+        | (1 << 9)
+        | (1 << 11)
+        | (1 << 13)
+        | (1 << 14);
+    pc.thermal_sensor_mask = mtr_sensor_mask.into();
     pc.auxiliary = FwPtr::from_va(0xffff_fc20_c050_0000);
     pc.magic_or_entropy = entropy.into();
 
     let max_scaled = 100 * max_pstate;
     let duty = 40u32.min(max_scaled);
-    let base_scaled = 100u32;
+    let base_pstate = dt
+        .power
+        .perf_base_pstate
+        .unwrap_or(1)
+        .clamp(1, max_pstate.max(1));
+    let base_scaled = 100 * base_pstate;
     let maximum_f = SoftF32::from_u32(max_power);
     let f65536 = SoftF32::from_bits(0x4780_0000);
     let f100 = SoftF32::from_bits(0x42c8_0000);
@@ -2309,11 +2328,31 @@ pub(crate) fn encode_bundle_g16g(
     pc.fast_die_kp = f32_le(SoftF32::from_u32(120))?;
 
     // Turbo controller
+    let turbo_input = dt.power.turbo_controller_input;
+    let turbo_mode = turbo_input.unwrap_or(2);
+    let (turbo_kp, turbo_ki, turbo_target, turbo_delta, turbo_threshold) = if turbo_mode == 0 {
+        (
+            SoftF32::from_u32(300),
+            SoftF32::from_bits(0x3fa6_6666), // 1.3f
+            9600u32,
+            300u32,
+            0u32,
+        )
+    } else {
+        (
+            SoftF32::from_u32(250),
+            SoftF32::from_bits(0x3f93_3333), // 1.15f
+            if turbo_mode == 1 { 0u32 } else { 10_150u32 },
+            0u32,
+            700u32,
+        )
+    };
+    pc.turbo_clear_bytes = [u8::from(turbo_input.is_some()), u8::from(turbo_mode == 1)];
     pc.turbo_a200 = f32_le(p2a)?;
     pc.turbo_inv200 = f32_le(p2inv)?;
-    pc.turbo_kp = f32_le(SoftF32::from_bits(0x3f93_3333))?; // 1.15f
+    pc.turbo_kp = f32_le(turbo_ki)?;
     pc.turbo_scale_65536 = f32_le(f65536)?;
-    pc.turbo_ki = f32_le(SoftF32::from_u32(250))?;
+    pc.turbo_ki = f32_le(turbo_kp)?;
     pc.turbo_neg_slope = f32_le(-f100 / f65536)?;
     pc.turbo_ref_f = f32_le(SoftF32::from_u32(3000))?;
     pc.turbo_f64 = f32_le(SoftF32::from_u32(64))?;
@@ -2321,10 +2360,11 @@ pub(crate) fn encode_bundle_g16g(
     pc.turbo_min_scaled = 900u32.into();
     pc.turbo_max_a = 1000u32.into();
     pc.turbo_max_b = 1000u32.into();
-    pc.turbo_limit = 10_150u32.into();
+    pc.turbo_limit = turbo_target.into();
+    pc.turbo_delta = turbo_delta.into();
     pc.turbo_max_c = 1000u32.into();
     pc.turbo_release = 200u32.into();
-    pc.turbo_cfg_27d2 = 700u32.into();
+    pc.turbo_cfg_27d2 = turbo_threshold.into();
 
     // Secondary ceiling controller + 4CC sensor keys
     let (a32, inv32) = filter_coeffs(32)?;
