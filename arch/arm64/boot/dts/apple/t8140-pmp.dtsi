@@ -58,6 +58,30 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
+
+		pmp_report_ane: report@a {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <10>;
+			label = "pmp-ane";
+			#power-domain-cells = <0>;
+		};
+
+		pmp_report_ave: report@f {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <15>;
+			label = "pmp-ave";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_venc0_sys>;
+		};
+
+		pmp_report_avd: report@11 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <17>;
+			label = "pmp-avd";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_avd_sys>;
+		};
+
 		pmp_report_isp: report@b {
 			compatible = "apple,t6000-pmp-v2-report-entry";
 			reg = <11>;

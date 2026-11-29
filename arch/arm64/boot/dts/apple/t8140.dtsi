@@ -11,7 +11,6 @@
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/pinctrl/apple.h>
 #include <dt-bindings/spmi/spmi.h>
-#include "t8140-neo-gpu-memory.dtsi"
 
 / {
 	compatible = "apple,t8140", "apple,arm-platform";
@@ -151,6 +150,14 @@
 		clock-output-names = "clkref";
 	};
 
+	gpu_opp: opp-table-gpu {
+		compatible = "operating-points-v2";
+	};
+
+	gpu_cs_opp: opp-table-gpu-cs {
+		compatible = "operating-points-v2";
+	};
+
 	soc: soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
@@ -170,10 +177,11 @@
 			mboxes = <&agx_mbox>, <&agx1_mbox>;
 			mbox-names = "primary", "secondary";
 			memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_l2>,
-					<&uat_handoff>, <&gpu_firmware>, <&gpu_firmware_secondary>,
-					<NEO_GPU_SOURCE_REGIONS>;
+					<&uat_handoff>, <&gpu_firmware>, <&gpu_firmware_secondary>;
 			memory-region-names = "ttbs", "pagetables", "l2", "handoff",
-					      "firmware", "firmware-secondary", NEO_GPU_SOURCE_NAMES;
+					      "firmware", "firmware-secondary";
+			operating-points-v2 = <&gpu_opp>;
+			apple,cs-opp = <&gpu_cs_opp>;
 		};
 
 		agx_mbox: mailbox@482608000 {

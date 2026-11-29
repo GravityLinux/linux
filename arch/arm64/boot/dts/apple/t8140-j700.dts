@@ -14,6 +14,9 @@
 #include "t8140-dcp-reference.dtsi"
 #include "t8140-dcpext.dtsi"
 #include "t8140-pmp.dtsi"
+#include "t8140-avd.dtsi"
+#include "t8140-ave.dtsi"
+#include "t8140-ane.dtsi"
 
 / {
 	compatible = "apple,j700", "apple,t8140", "apple,arm-platform";

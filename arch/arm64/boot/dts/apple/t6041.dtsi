@@ -325,13 +325,14 @@
             reg-names = "sgx", "asc";
             mboxes = <&agx_mbox>;
             mbox-names = "primary";
-            /* m1n1 enables this after reserving firmware memory, populating
-             * board configuration and powering the GPU and ASC. */
+            /* m1n1 enables this after reserving firmware memory and
+             * populating board configuration; Linux powers the GPU. */
             status = "disabled";
         };
         agx_mbox: mailbox@28a608000 {
             compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
             reg = <2 0x8a608000 0 0x4000>;
+            power-domains = <&ps_gfx>;
             #mbox-cells = <0>;
             interrupt-parent = <&aic>;
             interrupts = <AIC_IRQ 1501 IRQ_TYPE_LEVEL_HIGH>,

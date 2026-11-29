@@ -13,6 +13,47 @@
 		power-domains = <&ps_pms_sram>;
 		#address-cells = <1>;
 		#size-cells = <0>;
+		apple,pmp = <&pmp>;
+
+		pmp_report_gfx: report@d {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <13>;
+			label = "pmp-gfx";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_gfx>;
+		};
+
+
+		pmp_report_ane: report@e {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <14>;
+			label = "pmp-ane";
+			#power-domain-cells = <0>;
+		};
+
+		pmp_report_ave0: report@15 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <21>;
+			label = "pmp-ave0";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_venc0_sys>;
+		};
+
+		pmp_report_ave1: report@16 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <22>;
+			label = "pmp-ave1";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_venc1_sys>;
+		};
+
+		pmp_report_avd: report@17 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <23>;
+			label = "pmp-avd";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_avd_sys>;
+		};
 
 		pmp_report_isp_sys: report@f {
 			compatible = "apple,t6000-pmp-v2-report-entry";
@@ -68,4 +109,12 @@
 		power-domains = <&ps_pmp>;
 		status = "disabled";
 	};
+};
+
+&gpu {
+	power-domains = <&pmp_report_gfx>;
+};
+
+&agx_mbox {
+	power-domains = <&pmp_report_gfx>;
 };
