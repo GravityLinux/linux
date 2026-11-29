@@ -545,7 +545,16 @@ pub(super) fn boot_g16g(
     sgx_io.try_write32(0, sgx::CHANNEL_CONS_BASE + 0xc8)?;
     sgx_io.try_write32(1, sgx::CHANNEL_PROD_BASE + 0x60)?;
     dsb_sy();
-    session.control = ControlChannel::new(g16g::channel_desc(bundle_va, 12));
+    session.control = ControlChannel::with_backing(
+        g16g::channel_desc(bundle_va, 12),
+        CursorBacking::ThreePtrSgxMmio {
+            offsets: [
+                sgx::CHANNEL_CONS_BASE + 0xc0,
+                sgx::CHANNEL_CONS_BASE + 0xc8,
+                sgx::CHANNEL_PROD_BASE + 0x60,
+            ],
+        },
+    );
     session.rx = RxDrainer::new_single(
         g16g::channel_desc(bundle_va, 13),
         g16g::channel_desc(bundle_va, 14),
