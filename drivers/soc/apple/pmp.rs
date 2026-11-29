@@ -101,6 +101,7 @@ struct PmpHwConfig {
     pmc_bootstrap: bool,
     shared_request_handles: bool,
     display_monitor_defaults: bool,
+    mem_enable: Option<(u64, usize)>,
 }
 
 const PMP_HW_T6000: PmpHwConfig = PmpHwConfig {
@@ -108,6 +109,7 @@ const PMP_HW_T6000: PmpHwConfig = PmpHwConfig {
     pmc_bootstrap: false,
     shared_request_handles: false,
     display_monitor_defaults: true,
+    mem_enable: None,
 };
 
 const PMP_HW_T8132: PmpHwConfig = PmpHwConfig {
@@ -115,6 +117,7 @@ const PMP_HW_T8132: PmpHwConfig = PmpHwConfig {
     pmc_bootstrap: false,
     shared_request_handles: false,
     display_monitor_defaults: true,
+    mem_enable: None,
 };
 
 const PMP_HW_T8142: PmpHwConfig = PmpHwConfig {
@@ -122,6 +125,23 @@ const PMP_HW_T8142: PmpHwConfig = PmpHwConfig {
     pmc_bootstrap: true,
     shared_request_handles: true,
     display_monitor_defaults: false,
+    mem_enable: None,
+};
+
+const PMP_HW_T8140: PmpHwConfig = PmpHwConfig {
+    advertise_reply_index: false,
+    pmc_bootstrap: false,
+    shared_request_handles: false,
+    display_monitor_defaults: true,
+    mem_enable: Some((0x3_028a_c000, 4)),
+};
+
+const PMP_HW_T6041: PmpHwConfig = PmpHwConfig {
+    advertise_reply_index: false,
+    pmc_bootstrap: false,
+    shared_request_handles: false,
+    display_monitor_defaults: true,
+    mem_enable: Some((0x5_048a_c000, 3)),
 };
 
 impl PmpState {
@@ -577,7 +597,8 @@ kernel::of_device_table!(
     [
         (of::DeviceId::new(c"apple,t8142-pmp-v2"), &PMP_HW_T8142),
         (of::DeviceId::new(c"apple,t8132-pmp-v2"), &PMP_HW_T8132),
-        (of::DeviceId::new(c"apple,t6041-pmp-v2"), &PMP_HW_T8132),
+        (of::DeviceId::new(c"apple,t8140-pmp-v2"), &PMP_HW_T8140),
+        (of::DeviceId::new(c"apple,t6041-pmp-v2"), &PMP_HW_T6041),
         (of::DeviceId::new(c"apple,t6000-pmp-v2"), &PMP_HW_T6000),
     ]
 );
@@ -636,6 +657,28 @@ impl platform::Driver for PmpDriver {
                 (from_fourcc(b"PMCB"), 1),
                 (from_fourcc(b"PMCM"), 1_000_000),
             ])?;
+        }
+        if let Some((base, channels)) = cfg.mem_enable {
+            // Apply memory-performance enable prefix before starting PMP.
+            // SAFETY: Validated SoC event-log-handler MMIO bank (0x40 bytes),
+            // mapped strictly for the duration of the 32-bit enable writes.
+            unsafe {
+                let raw = kernel::bindings::ioremap(base as kernel::bindings::phys_addr_t, 0x40);
+                if !raw.is_null() {
+                    let base_ptr = raw.cast::<u8>();
+                    for val in [1u32, 3, 11] {
+                        for ch in 0..channels {
+                            kernel::bindings::writel(val, base_ptr.add(ch * 4).cast());
+                        }
+                    }
+                    kernel::bindings::writel(3u32, base_ptr.add(0x24).cast());
+                    let _ = kernel::bindings::readl(base_ptr.add(0x24).cast());
+                    kernel::bindings::iounmap(raw);
+                    dev_info!(dev, "PMP: memory-enable prefix applied at {:#x} ({} ch)\n", base, channels);
+                } else {
+                    dev_warn!(dev, "PMP: failed to ioremap memory-enable bank {:#x}\n", base);
+                }
+            }
         }
         let rtkit = rtkit::RtKit::<PmpData>::new(&dev, None, 0, data.clone())?;
         data.rtkit.lock().as_mut().set(Some(rtkit));
