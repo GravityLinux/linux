@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/interrupt-controller/apple-aic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&pmgr {
+	ps_ane_cpu: power-controller@c000 {
+		compatible = "apple,t8140-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc000 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ane_cpu";
+		power-domains = <&ps_ane_sys>;
+	};
+
+	ps_ane_tdbase: power-controller@c008 {
+		compatible = "apple,t8140-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc008 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ane_tdbase";
+		power-domains = <&ps_ane_sys>;
+	};
+
+	ps_ane_mpm: power-controller@c010 {
+		compatible = "apple,t8140-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xc010 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ane_mpm";
+		power-domains = <&ps_ane_sys>;
+	};
+};
+
+/ {
+	aliases {
+		ane = &ane;
+	};
+
+	reserved-memory {
+		ane_iova: ane-iova {
+			iommu-addresses = <&ane 0x100 0x0036c000 0 0x0fc94000>;
+		};
+	};
+};
+
+&soc {
+	ane: neural-accelerator@400000000 {
+		compatible = "apple,t8140-ane";
+		reg = <0x4 0x00000000 0x0 0x2000000>;
+		reg-names = "engine";
+		memory-region = <&ane_iova>;
+		memory-region-names = "ipc-iova";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 655 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "ipc";
+		iommus = <&ane_dart0 0 0x100 0 0x300 0>,
+			 <&ane_dart1 0 0x100 0 0x300 0>,
+			 <&ane_dart2 0 0x100 0 0x300 0>;
+		power-domains = <&ps_ane_cpu>, <&ps_ane_tdbase>,
+				<&ps_ane_mpm>, <&pmp_report_ane>;
+		power-domain-names = "cpu", "task", "memory", "system";
+		resets = <&ps_ane_cpu>, <&ps_ane_tdbase>;
+		reset-names = "cpu", "task";
+	};
+
+	ane_dart0: iommu@401800000 {
+		compatible = "apple,t8140-dart", "apple,t8110-dart";
+		reg = <0x4 0x01800000 0x0 0xc000>;
+		#iommu-cells = <5>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 656 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ane_sys>;
+		apple,bypass-sids = <10 13>;
+	};
+
+	ane_dart1: iommu@401820000 {
+		compatible = "apple,t8140-dart", "apple,t8110-dart";
+		reg = <0x4 0x01820000 0x0 0x20000>;
+		#iommu-cells = <5>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 656 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ane_sys>;
+		apple,bypass-sids = <10 13>;
+	};
+
+	ane_dart2: iommu@401840000 {
+		compatible = "apple,t8140-dart", "apple,t8110-dart";
+		reg = <0x4 0x01840000 0x0 0x20000>;
+		#iommu-cells = <5>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 656 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ane_sys>;
+		apple,bypass-sids = <10 13>;
+	};
+};
