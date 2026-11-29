@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) The Gravity Linux Contributors
+
+//! Per-VM Parameter Buffer / Tiled Vertex Buffer (TVB) pool parameterized by
+//! [`crate::hw::TvbSpec`] across M1/M2 (`BufferManager`) and
+//! Apple9/10 (`CompactParameterManager`: `G16G`, `G16S`/`G16C`, `G17P`, `G17G`).
+
+use kernel::{
+    device::{
+        Bound,
+        Device, //
+    },
+    prelude::*,
+    time::{
+        delay::fsleep,
+        Delta,
+        Instant,
+        Monotonic, //
+    }, //
+};
+
+use crate::{
+    boot::{
+        FirmwareSession,
+        FwLifecycleHook, //
+    },
+    fw::{
+        control::{
+            TvbGrowthReply,
+            TvbGrowthRequest, //
+        },
+        microseq::{
+            BufferInfoG13,
+            BufferInfoG14X,
+            BufferSceneG13,
+            BufferSceneG14X, //
+        },
+        put_u32,
+        put_u64,
+        render::{
+            ParameterBufferParams,
+            ParameterDescriptor,
+            ParameterManager,
+            ParameterManagerGeometry,
+            SceneRecord,
+            TVB_CONTEXT_BASE, //
+        }, //
+    },
+    hw::{
+        regs::uat,
+        CompactTvbSpec,
+        TvbGrowthMode,
+        TvbSpec, //
+    },
+    mem::dsb_sy,
+    mmu::{
+        MmuSlots,
+        Vm, //
+    }, //
+};
+
+/// Maximum hardware PB slots usable concurrently on compact-aperture chips
+/// (`16 KiB PB_TABLE / 16 B = 1024`, matching the 10-bit WorkRecord `pb_slot` field).
+pub(crate) const MAX_ACTIVE_PB_SLOTS: u32 = crate::fw::proto::layout::MAX_PB_SLOTS as u32;
+/// Relative TVB block/page ID flag selecting the per-VM upper translation root (`ttb1`).
+const TVB_UPPER_ROOT_ID_TAG: u32 = 1u32 << 24;
+/// Timeout waiting for firmware to converge `ParameterManager` after `TvbGrowthReply`.
+const TVB_GROWTH_TIMEOUT_MS: i64 = 5_000;
+
+/// Per-VM Parameter Buffer / TVB state.
+pub(crate) struct TvbPool {
+    spec: TvbSpec,
+    pub(crate) pb_slot: u32,
+    pub(crate) owns_pb_slot: bool,
+    pub(crate) blocks: u32,
+    pub(crate) max_blocks: u32,
+    pub(crate) manager_va: u64,
+    pub(crate) block_list_va: u64,
+    pub(crate) block_control_va: u64,
+    pub(crate) counter_va: u64,
+    pub(crate) scenes_va: u64,
+    pub(crate) empty_scene_va: u64,
+    pub(crate) pool_a_va: u64,
+    pub(crate) pool_a_slots_va: u64,
+    pub(crate) ta_status_fw_va: u64,
+    pub(crate) fr_status_fw_va: u64,
+    /// Firmware `(va, size)` ranges owned by this pool, reclaimed on VM drop.
+    fw_allocs: KVec<(u64, usize)>,
+    first_grow_maint_sent: bool,
+    next_ordinal: u32,
+}
+
+impl TvbPool {
+    /// Allocate a PB slot, firmware PB structures, aliased VM page-list/scene-list,
+    /// and initial TVB backing blocks driven entirely by `fw.chip().tvb`.
+    pub(crate) fn create(
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        vm: &Vm<'_>,
+        fw: &mut FirmwareSession,
+    ) -> Result<Self> {
+        let spec = fw.chip().tvb;
+        let max_slot = match spec {
+            TvbSpec::BufferManager { max_slots, .. } => max_slots,
+            TvbSpec::Compact(_) => MAX_ACTIVE_PB_SLOTS,
+        };
+        let pb_slot = slots.pb_slots().lock().alloc_below(max_slot)?;
+
+        let res = match spec {
+            TvbSpec::BufferManager {
+                block_size,
+                init_blocks,
+                ..
+            } => Self::create_buffer_manager(dev, slots, vm, fw, spec, pb_slot, block_size, init_blocks),
+            TvbSpec::Compact(compact) => {
+                Self::create_compact(dev, slots, vm, fw, spec, &compact, pb_slot)
+            }
+        };
+        if res.is_err() {
+            let _ = slots.pb_slots().lock().free(pb_slot);
+        }
+        res
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn create_buffer_manager(
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        vm: &Vm<'_>,
+        fw: &mut FirmwareSession,
+        spec: TvbSpec,
+        pb_slot: u32,
+        block_size: u64,
+        init_blocks: u32,
+    ) -> Result<Self> {
+        let page = uat::PAGE_SIZE;
+        let has_control_word = matches!(
+            fw.chip().scratch,
+            crate::hw::ScratchSpec::PerScene {
+                has_control_word: true,
+                ..
+            }
+        );
+        const PAGES_PER_BLOCK: u32 = 4;
+        const MAX_BLOCKS: u32 = 4096;
+        const MAX_BLOCKS_NOMEMLESS: u32 = MAX_BLOCKS / 3;
+        let max_pages = MAX_BLOCKS * PAGES_PER_BLOCK;
+        let max_pages_nomemless = MAX_BLOCKS_NOMEMLESS * PAGES_PER_BLOCK;
+        let page_list_bytes = (((max_pages as usize) * 4) + page - 1) & !(page - 1);
+        let block_list_bytes = (((MAX_BLOCKS as usize) * 8) + page - 1) & !(page - 1);
+
+        let manager_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let block_control_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let counter_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let stats_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let kernel_buf_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let scenes_va = slots.alloc_fw_va(4 * (page as u64), page as u64)?;
+
+        let mut fw_allocs = KVec::new();
+        for (va, sz, flags) in [
+            (manager_va, page, uat::PTE_FW_PRIVATE_RW),
+            (block_control_va, page, uat::PTE_FW_SHARED_RW),
+            (counter_va, page, uat::PTE_FW_SHARED_RW),
+            (stats_va, page, uat::PTE_FW_SHARED_RW),
+            (kernel_buf_va, page, uat::PTE_FW_SHARED_RW),
+            (scenes_va, 4 * page, uat::PTE_FW_SHARED_RW),
+        ] {
+            fw.alloc_and_map_fw(dev, va, sz, flags)?;
+            fw_allocs.push((va, sz), GFP_KERNEL)?;
+        }
+
+        // Allocate `page_list`, `block_list`, and per-scene `user_buffer` (+ `control_word` on G14X)
+        // in the VM's kernel VA space.
+        let page_list_va = vm.alloc_kernel_va(page_list_bytes as u64, page as u64)?;
+        vm.alloc_and_map_kernel_region(dev, page_list_va, page_list_bytes, None)?;
+        let block_list_va = vm.alloc_kernel_va(block_list_bytes as u64, page as u64)?;
+        vm.alloc_and_map_kernel_region(dev, block_list_va, block_list_bytes, None)?;
+
+        let user_buf_va = vm.alloc_kernel_va(page as u64, page as u64)?;
+        vm.alloc_and_map_kernel_region(dev, user_buf_va, page, None)?;
+        let ctrl_word_va = if has_control_word {
+            let va = vm.alloc_kernel_va(page as u64, page as u64)?;
+            vm.alloc_and_map_kernel_region(dev, va, page, None)?;
+            va
+        } else {
+            0
+        };
+
+        // Allocate initial 128 KiB TVB blocks in VM kernel VA space and seed `block_list` + `page_list`.
+        let mut blist_init = KVVec::new();
+        blist_init.extend_with((init_blocks as usize) * 8, 0u8, GFP_KERNEL)?;
+        let mut plist_init = KVVec::new();
+        plist_init.extend_with((init_blocks * PAGES_PER_BLOCK) as usize * 4, 0u8, GFP_KERNEL)?;
+        for i in 0..init_blocks {
+            let block_va = vm.alloc_kernel_va(block_size, 0x8000)?;
+            vm.alloc_and_map_kernel_region(dev, block_va, block_size as usize, None)?;
+            let page_num = (block_va >> 15) as u32;
+            put_u32(&mut blist_init, (i as usize) * 8, page_num);
+            for pg in 0..PAGES_PER_BLOCK {
+                let idx = (i * PAGES_PER_BLOCK + pg) as usize;
+                put_u32(&mut plist_init, idx * 4, page_num + pg);
+            }
+        }
+        vm.write_kernel_bytes(block_list_va, &blist_init)?;
+        vm.write_kernel_bytes(page_list_va, &plist_init)?;
+
+        // Seed BlockControl (`total`, `wptr`), Counter, and Stats (`reset = 1`).
+        {
+            let mut ctrl = fw.fw_mut(crate::fw::FwPtr::<crate::fw::initdata::TvbBlockControlHeader>::from_va(
+                block_control_va,
+            ))?;
+            ctrl.total = init_blocks.into();
+            ctrl.wptr = init_blocks.into();
+            ctrl.reserved = 0u32.into();
+        }
+        fw.write_fw_u32(counter_va, 1)?;
+        fw.fw_mut(crate::fw::FwPtr::<crate::fw::initdata::TvbStatsHeader>::from_va(stats_va))?
+            .reset = 1u32.into();
+
+        // Encode `BufferInfo` into `manager_va` and 80 `BufferScene` slots (stride `0x80`).
+        let mut scene_rec = [0u8; 0x80];
+        if has_control_word {
+            let info = BufferInfoG14X::new(
+                page_list_va,
+                block_list_va,
+                block_control_va,
+                counter_va,
+                block_size as u32,
+                init_blocks,
+                init_blocks * PAGES_PER_BLOCK,
+                MAX_BLOCKS,
+                max_pages,
+                max_pages_nomemless,
+            );
+            fw.write_fw_bytes(manager_va, info.as_bytes())?;
+            let scene = BufferSceneG14X::new(ctrl_word_va, user_buf_va, stats_va);
+            scene_rec[..scene.as_bytes().len()].copy_from_slice(scene.as_bytes());
+        } else {
+            let info = BufferInfoG13::new(
+                page_list_va,
+                block_list_va,
+                block_control_va,
+                counter_va,
+                block_size as u32,
+                init_blocks,
+                init_blocks * PAGES_PER_BLOCK,
+                MAX_BLOCKS,
+                max_pages,
+                max_pages_nomemless,
+            );
+            fw.write_fw_bytes(manager_va, info.as_bytes())?;
+            let scene = BufferSceneG13::new(user_buf_va, stats_va);
+            scene_rec[..scene.as_bytes().len()].copy_from_slice(scene.as_bytes());
+        }
+        for slot in 0..80u64 {
+            fw.write_fw_bytes(scenes_va + slot * 0x80, &scene_rec)?;
+        }
+        dsb_sy();
+
+        Ok(Self {
+            spec,
+            pb_slot,
+            owns_pb_slot: true,
+            blocks: init_blocks,
+            max_blocks: MAX_BLOCKS,
+            manager_va,
+            block_list_va,
+            block_control_va,
+            counter_va,
+            scenes_va,
+            empty_scene_va: kernel_buf_va,
+            pool_a_va: 0,
+            pool_a_slots_va: 0,
+            ta_status_fw_va: 0,
+            fr_status_fw_va: 0,
+            fw_allocs,
+            first_grow_maint_sent: false,
+            next_ordinal: 0,
+        })
+    }
+
+    fn create_compact(
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        vm: &Vm<'_>,
+        fw: &mut FirmwareSession,
+        spec: TvbSpec,
+        c: &CompactTvbSpec,
+        pb_slot: u32,
+    ) -> Result<Self> {
+        let page = uat::PAGE_SIZE;
+        let init_blocks = c.init_blocks;
+
+        let manager_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let page_list_va = slots.alloc_fw_va(c.page_list_size as u64, page as u64)?;
+        let block_list_va = slots.alloc_fw_va(c.block_list_size as u64, page as u64)?;
+        let block_control_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let counter_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let scenes_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let empty_scene_va = scenes_va + 0x2800;
+        let scene_list_va = slots.alloc_fw_va(page as u64, page as u64)?;
+
+        let mut fw_allocs = KVec::new();
+        for (va, sz) in [
+            (manager_va, page),
+            (page_list_va, c.page_list_size),
+            (block_list_va, c.block_list_size),
+            (block_control_va, page),
+            (counter_va, page),
+            (scenes_va, page),
+            (scene_list_va, page),
+        ] {
+            fw.alloc_and_map_fw(dev, va, sz, uat::PTE_FW_SHARED_RW)?;
+            fw_allocs.push((va, sz), GFP_KERNEL)?;
+        }
+
+        // Hardware TVB Parameter Manager (UAT unit 0xe0) writes `gpu_page_list_va`
+        // through the VM UAT context during tiling/fragment execution, so it must
+        // remain writable in the VM render aperture.
+        alias_fw_pages_to_vm(
+            fw,
+            vm,
+            page_list_va,
+            c.gpu_page_list_va,
+            c.page_list_size,
+            true,
+        )?;
+        alias_fw_pages_to_vm(fw, vm, scene_list_va, c.gpu_scene_slots_va, page, true)?;
+
+        vm.alloc_and_map_render_region(c.gpu_aux_va, c.gpu_aux_size, None)?;
+        vm.alloc_and_map_render_region(c.gpu_scene_base_va, c.gpu_scene_base_size, None)?;
+
+        let mut page_list_buf = KVVec::new();
+        page_list_buf.extend_with((init_blocks * c.pages_per_block * 4) as usize, 0, GFP_KERNEL)?;
+        let mut block_list_buf = KVVec::new();
+        block_list_buf.extend_with((init_blocks * 8) as usize, 0, GFP_KERNEL)?;
+        let id_root_tag = if c.uses_upper_root {
+            TVB_UPPER_ROOT_ID_TAG
+        } else {
+            0
+        };
+
+        let fixed_cap: u32 = if c.block_id_skip_6 { 32 } else { 23 };
+        for i in 0..init_blocks {
+            let (block_va, block_id) = if i < fixed_cap {
+                let bid = if c.block_id_skip_6 && i >= 6 {
+                    0x3c + (i - 6) * (c.pages_per_block + 1)
+                } else {
+                    c.initial_block_id + i * (c.pages_per_block + 1)
+                };
+                (TVB_CONTEXT_BASE + u64::from(bid) * c.page_size, bid)
+            } else {
+                let va = vm.alloc_compact_va(c.block_stride, c.page_size)?;
+                let bid = ((va - TVB_CONTEXT_BASE) / c.page_size) as u32;
+                (va, bid)
+            };
+            vm.alloc_and_map_render_region(block_va, c.block_size as usize, None)?;
+            let wire_id = block_id | id_root_tag;
+            put_u64(&mut block_list_buf, (i as usize) * 8, u64::from(wire_id));
+            for pg in 0..c.pages_per_block {
+                let idx = (i * c.pages_per_block + pg) as usize;
+                put_u32(&mut page_list_buf, idx * 4, wire_id + pg);
+            }
+        }
+        fw.write_fw_bytes(page_list_va, &page_list_buf)?;
+        fw.write_fw_bytes(block_list_va, &block_list_buf)?;
+
+        *fw.fw_mut(crate::fw::FwPtr::<crate::fw::render::TvbBlockControl>::from_va(
+            block_control_va,
+        ))? = crate::fw::render::TvbBlockControl::new(init_blocks);
+        fw.write_fw_u32(counter_va, 1)?;
+
+        let mut scenes_buf = KVVec::new();
+        scenes_buf.extend_with(page, 0, GFP_KERNEL)?;
+        let upper_slot_bit = if c.uses_upper_root {
+            uat::G17G_UPPER_ROOT_BIT
+        } else {
+            0
+        };
+        let upper_rel_bit = if c.uses_upper_root {
+            uat::G17G_REL_UPPER_ROOT_BIT
+        } else {
+            0
+        };
+        if c.scene_slot0_separate {
+            let slot0 = SceneRecord::new(
+                upper_slot_bit | c.gpu_scene_slots_va,
+                scene_list_va,
+                upper_rel_bit | c.cycle_base,
+                block_control_va + 0x40,
+            );
+            scenes_buf[..SceneRecord::SIZE].copy_from_slice(slot0.as_bytes());
+            for i in 0..c.scene_table_slots {
+                let phase = i % 36;
+                let compact_scene = if phase == 35 {
+                    c.cycle_base
+                } else {
+                    c.cycle_base + c.cycle_stride + (phase as u64) * c.cycle_stride
+                };
+                let rec = SceneRecord::new(
+                    upper_slot_bit
+                        | (c.gpu_scene_slots_va + ((i as u64) + 1) * c.scene_slot_stride),
+                    scene_list_va + ((i as u64) + 1) * c.scene_slot_stride,
+                    upper_rel_bit | compact_scene,
+                    block_control_va + 0x40,
+                );
+                let off = (i + 1) * SceneRecord::SIZE;
+                scenes_buf[off..off + SceneRecord::SIZE].copy_from_slice(rec.as_bytes());
+            }
+        } else {
+            for i in 0..=c.scene_table_slots.min(79) {
+                let compact_scene = c.cycle_base + ((i % 36) as u64) * c.cycle_stride;
+                let rec = SceneRecord::new(
+                    upper_slot_bit | (c.gpu_scene_slots_va + (i as u64) * c.scene_slot_stride),
+                    scene_list_va + (i as u64) * c.scene_slot_stride,
+                    upper_rel_bit | compact_scene,
+                    block_control_va + 0x40,
+                );
+                let off = i * SceneRecord::SIZE;
+                scenes_buf[off..off + SceneRecord::SIZE].copy_from_slice(rec.as_bytes());
+            }
+        }
+        fw.write_fw_bytes(scenes_va, &scenes_buf)?;
+
+        let mut mgr_buf = KVVec::new();
+        mgr_buf.extend_with(ParameterManager::SIZE, 0, GFP_KERNEL)?;
+        let geom = ParameterManagerGeometry::from_spec(c);
+        ParameterManager::encode_with_geometry(
+            &mut mgr_buf,
+            &ParameterBufferParams {
+                slot: pb_slot,
+                blocks: init_blocks,
+                page_list_va,
+                block_list_va,
+                block_control_va,
+                counter_va,
+            },
+            &geom,
+        )
+        .map_err(|_| EINVAL)?;
+        if c.uses_upper_root {
+            let gpu_aux_off = (c.gpu_aux_va - TVB_CONTEXT_BASE) | uat::G17G_REL_UPPER_ROOT_BIT;
+            ParameterManager::set_upper_root_va(
+                &mut mgr_buf,
+                uat::G17G_UPPER_ROOT_BIT | c.gpu_page_list_va,
+                gpu_aux_off,
+            )
+            .map_err(|_| EINVAL)?;
+        }
+        fw.write_fw_bytes(manager_va, &mgr_buf)?;
+
+        let pb_desc = ParameterDescriptor::new_with_upper(
+            c.gpu_page_list_va,
+            init_blocks * c.pages_per_block,
+            c.uses_upper_root,
+        )
+        .map_err(|_| EINVAL)?;
+        fw.write_pb_table_entry(pb_slot, &pb_desc)?;
+
+        let (pool_a_va, pool_a_slots_va, ta_status_fw_va, fr_status_fw_va) =
+            if c.pool_a_entries > 0 {
+                let pa_va = slots.alloc_fw_va(page as u64, page as u64)?;
+                let pa_slots_va = slots.alloc_fw_va(page as u64, page as u64)?;
+                let ta_st_va = slots.alloc_fw_va(page as u64, page as u64)?;
+                let fr_st_va = slots.alloc_fw_va(page as u64, page as u64)?;
+
+                for va in [pa_va, pa_slots_va, ta_st_va, fr_st_va] {
+                    fw.alloc_and_map_fw(dev, va, page, uat::PTE_FW_SHARED_RW)?;
+                    fw_allocs.push((va, page), GFP_KERNEL)?;
+                }
+
+                use crate::fw::{render::PoolADirectoryEntry, WireStruct};
+                let mut pa_buf = KVVec::new();
+                pa_buf.extend_with(page, 0, GFP_KERNEL)?;
+                let e0 = PoolADirectoryEntry::new(pa_slots_va);
+                pa_buf[..PoolADirectoryEntry::WIRE_SIZE].copy_from_slice(e0.wire_as_bytes());
+                for i in 0..c.pool_a_entries {
+                    let e = PoolADirectoryEntry::new(pa_slots_va + 4 + (i as u64) * 4);
+                    let off = (i + 1) * PoolADirectoryEntry::WIRE_SIZE;
+                    pa_buf[off..off + PoolADirectoryEntry::WIRE_SIZE]
+                        .copy_from_slice(e.wire_as_bytes());
+                }
+                fw.write_fw_bytes(pa_va, &pa_buf)?;
+
+                alias_fw_pages_to_vm(fw, vm, ta_st_va, c.ta_status_low_va, page, true)?;
+                alias_fw_pages_to_vm(fw, vm, fr_st_va, c.fr_status_low_va, page, true)?;
+
+                (pa_va, pa_slots_va, ta_st_va, fr_st_va)
+            } else {
+                (0, 0, 0, 0)
+            };
+
+        dsb_sy();
+        Ok(Self {
+            spec,
+            pb_slot,
+            owns_pb_slot: true,
+            blocks: init_blocks,
+            max_blocks: c.max_blocks,
+            manager_va,
+            block_list_va,
+            block_control_va,
+            counter_va,
+            scenes_va,
+            empty_scene_va,
+            pool_a_va,
+            pool_a_slots_va,
+            ta_status_fw_va,
+            fr_status_fw_va,
+            fw_allocs,
+            first_grow_maint_sent: false,
+            next_ordinal: 0,
+        })
+    }
+
+    /// Allocate a monotonically increasing per-VM TVB/scene/status ordinal so
+    /// concurrent render queues on the same VM never collide on scene slots,
+    /// pool-A entries, or status offsets.
+    #[inline]
+    pub(crate) fn next_tvb_ordinal(&mut self) -> u32 {
+        let ord = self.next_ordinal;
+        self.next_ordinal = self.next_ordinal.wrapping_add(1);
+        ord
+    }
+
+    /// Release PB slot and reclaim all firmware DMA pages + `fw_arena` VAs.
+    pub(crate) fn release(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+        let mut deferred_pas = KVec::new();
+        for &(va, sz) in self.fw_allocs.iter() {
+            fw.unmap_fw_deferred(va, sz, &mut deferred_pas);
+            let _ = slots.free_fw_va(va, sz as u64);
+        }
+        fw.finish_fw_unmap_batch(deferred_pas);
+        if self.owns_pb_slot {
+            let _ = slots.pb_slots().lock().free(self.pb_slot);
+        }
+    }
+
+    /// Service a live mid-render [`TvbGrowthRequest`] according to `self.spec`.
+    pub(crate) fn grow_mid_render(
+        &mut self,
+        vm: &Vm<'_>,
+        asid: u16,
+        fw: &mut FirmwareSession,
+        req: &TvbGrowthRequest,
+    ) -> Result<bool> {
+        if req.asid != u32::from(asid) || req.pb_slot != self.pb_slot {
+            return Ok(false);
+        }
+
+        let TvbSpec::Compact(c) = self.spec else {
+            return Ok(true);
+        };
+
+        if c.first_grow_maint && !self.first_grow_maint_sent {
+            fw.lifecycle_hook(FwLifecycleHook::BeforeTvbFirstGrow)?;
+            self.first_grow_maint_sent = true;
+        }
+
+        let old_blocks = self.blocks;
+        let target_blocks = match c.growth_mode {
+            TvbGrowthMode::FixedStep(step) => old_blocks.saturating_add(step).min(self.max_blocks),
+            TvbGrowthMode::Geometric3x => old_blocks.saturating_mul(3).min(self.max_blocks),
+        };
+        let additional = target_blocks.saturating_sub(old_blocks);
+
+        let mut granted = 0u32;
+        if additional > 0 {
+            let mut new_ids = KVec::new();
+            for _ in 0..additional {
+                let Ok(block_va) = vm.alloc_compact_va(c.block_stride, c.page_size) else {
+                    break;
+                };
+                if vm
+                    .alloc_and_map_render_region(block_va, c.block_size as usize, None)
+                    .is_err()
+                {
+                    vm.free_compact_va(block_va, c.block_stride);
+                    break;
+                }
+                let id_root_tag = if c.uses_upper_root {
+                    TVB_UPPER_ROOT_ID_TAG
+                } else {
+                    0
+                };
+                let block_id = (((block_va - TVB_CONTEXT_BASE) / c.page_size) as u32) | id_root_tag;
+                if new_ids.push(block_id, GFP_KERNEL).is_err() {
+                    break;
+                }
+                granted += 1;
+            }
+            if granted > 0 {
+                crate::mem::tlbi_aside1os(asid);
+                let mut append_bytes = KVVec::new();
+                append_bytes.extend_with((granted as usize) * 8, 0, GFP_KERNEL)?;
+                for (i, &bid) in new_ids.iter().enumerate() {
+                    put_u64(&mut append_bytes, i * 8, u64::from(bid));
+                }
+                fw.write_fw_bytes(
+                    self.block_list_va + u64::from(old_blocks) * 8,
+                    &append_bytes,
+                )?;
+                dsb_sy();
+                let new_total = old_blocks + granted;
+                {
+                    let mut ctrl = fw.fw_mut(crate::fw::FwPtr::<crate::fw::render::TvbBlockControl>::from_va(
+                        self.block_control_va,
+                    ))?;
+                    ctrl.blocks = new_total.into();
+                    ctrl.blocks_mirror = new_total.into();
+                }
+                dsb_sy();
+                self.blocks = new_total;
+            }
+        }
+
+        let success = granted > 0;
+        let mut reply_req = *req;
+        if c.reply_clears_context_word {
+            reply_req.context_word = 0;
+        }
+        if !success {
+            pr_warn!(
+                "gravity: TVB grow exhausted asid={} pb={} blocks={} tok={}\n",
+                asid,
+                self.pb_slot,
+                self.blocks,
+                req.token
+            );
+        } else {
+            pr_debug!(
+                "gravity: TVB grow asid={} pb={} {}->{} (granted={}) tok={}\n",
+                asid,
+                self.pb_slot,
+                old_blocks,
+                self.blocks,
+                granted,
+                req.token
+            );
+        }
+        let reply = TvbGrowthReply::new_with_halt(&reply_req, success, c.reply_echoes_halt_count);
+        fw.send_control_sync(reply.as_bytes(), c.reply_waits_rx)?;
+
+        if c.wait_manager_convergence && success {
+            let expected_blocks = self.blocks;
+            let expected_pages = expected_blocks * c.pages_per_block;
+            let start = Instant::<Monotonic>::now();
+            loop {
+                let fw_pages = fw.read_fw_u32(self.manager_va + 0x34)?;
+                let fw_blocks = fw.read_fw_u32(self.manager_va + 0x3c)?;
+                if fw_pages == expected_pages && fw_blocks == expected_blocks {
+                    break;
+                }
+                if start.elapsed().as_millis() >= TVB_GROWTH_TIMEOUT_MS {
+                    return Err(ETIMEDOUT);
+                }
+                fsleep(Delta::from_micros(100));
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn alias_fw_pages_to_vm(
+    fw: &FirmwareSession,
+    vm: &Vm<'_>,
+    fw_va: u64,
+    vm_va: u64,
+    len: usize,
+    writable: bool,
+) -> Result {
+    let page = uat::PAGE_SIZE;
+    let count = len / page;
+    let mut phys = KVVec::with_capacity(count, GFP_KERNEL)?;
+    for i in 0..count {
+        let pa = fw.translate_fw(fw_va + (i * page) as u64)?;
+        phys.push(pa, GFP_KERNEL)?;
+    }
+    vm.map_existing_render_pages(vm_va, &phys, writable)
+}

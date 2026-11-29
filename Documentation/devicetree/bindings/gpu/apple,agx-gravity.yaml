@@ -1,0 +1,191 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/gpu/apple,agx-gravity.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Silicon AGX GPU (Gravity DRM driver)
+
+maintainers:
+  - Cody Ho <codyho@stanford.edu>
+
+description: |
+  Apple Silicon AGX GPU complex controlled by one or two RTKit-based ASC
+  firmware coprocessors. Hardware resources are described in the SoC DTSI,
+  while bootloader-provided carveouts, firmware compatibility versions, and
+  per-chip OPP/power tables are populated by m1n1 in standard big-endian
+  Device Tree properties.
+
+properties:
+  compatible:
+    oneOf:
+      - items:
+          - const: apple,agx-t6040
+          - const: apple,agx-g16s
+      - items:
+          - const: apple,agx-t6041
+          - const: apple,agx-g16c
+      - items:
+          - const: apple,agx-t8140
+          - const: apple,agx-g17p
+      - items:
+          - const: apple,agx-t8142
+          - const: apple,agx-g17g
+
+  reg:
+    minItems: 2
+    maxItems: 3
+
+  reg-names:
+    oneOf:
+      - items:
+          - const: sgx
+          - const: asc
+      - items:
+          - const: sgx
+          - const: asc
+          - const: asc-secondary
+
+  mboxes:
+    minItems: 1
+    maxItems: 2
+
+  mbox-names:
+    oneOf:
+      - items:
+          - const: primary
+      - items:
+          - const: primary
+          - const: secondary
+
+  power-domains:
+    minItems: 1
+    maxItems: 4
+
+  memory-region:
+    minItems: 5
+    maxItems: 6
+    description: |
+      Reserved memory carveouts populated by the bootloader. All entries are
+      matched exclusively by memory-region-names.
+
+  memory-region-names:
+    oneOf:
+      - items:
+          - const: ttbs
+          - const: pagetables
+          - const: l2
+          - const: handoff
+          - const: firmware
+      - items:
+          - const: ttbs
+          - const: pagetables
+          - const: l2
+          - const: handoff
+          - const: firmware
+          - const: firmware-secondary
+
+  operating-points-v2:
+    description: |
+      Core GPU operating performance points table populated by the bootloader.
+      Each opp subnode provides opp-hz, opp-microvolt, and optional Apple
+      DVFS metadata (apple,alternate-opp-hz, apple,sram-microvolt,
+      apple,perf-index, apple,relative-power, opp-microwatt).
+
+  apple,cs-opp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optional CS/AFR auxiliary operating performance points table.
+
+  apple,firmware-compat:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 3
+    maxItems: 3
+    description: Firmware wire-ABI compatibility version [major, minor, patch].
+
+  apple,firmware-version:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 3
+    maxItems: 4
+    description: OS firmware version reported by the bootloader.
+
+  apple,firmware-build:
+    $ref: /schemas/types.yaml#/definitions/string
+    description: Optional informational firmware build identifier string.
+
+  apple,rtkit-private-vm-region:
+    $ref: /schemas/types.yaml#/definitions/uint64-array
+    minItems: 2
+    maxItems: 2
+    description: Firmware private virtual address aperture [base, size].
+
+  apple,chip-revision:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: SoC silicon revision value passed to firmware initdata.
+
+  apple,max-power-milliwatt:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Sustained GPU power budget in milliwatts.
+
+  apple,power-sample-period:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Firmware power telemetry sampling period in milliseconds.
+
+  apple,pwr-sample-period-aic-clks:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Firmware power telemetry sampling period in 24 MHz AIC ticks.
+
+  apple,gpc-enabled:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1]
+    description: Whether GPU power controller (GPC) telemetry is enabled.
+
+  apple,core-mask:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Active GPU shader core mask from fuses / ADT.
+
+  apple,active-mcc-mask:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Active memory controller cluster (MCC) bitmask.
+
+  apple,csafr-min-sram-microvolt:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Minimum SRAM voltage in microvolts for CS/AFR rail.
+
+  apple,firmware-sw-interrupt:
+    $ref: /schemas/types.yaml#/definitions/uint64
+    description: Software interrupt address used by firmware handoff.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - mboxes
+  - mbox-names
+  - power-domains
+  - memory-region
+  - memory-region-names
+  - operating-points-v2
+  - apple,firmware-compat
+  - apple,rtkit-private-vm-region
+
+additionalProperties: true
+
+examples:
+  - |
+    gpu@480000000 {
+        compatible = "apple,agx-t8140", "apple,agx-g17p";
+        reg = <0x4 0x80000000 0x0 0x4000000>,
+              <0x4 0x82600000 0x0 0x88000>,
+              <0x4 0x82e00000 0x0 0x88000>;
+        reg-names = "sgx", "asc", "asc-secondary";
+        power-domains = <&ps_gfx>;
+        mboxes = <&agx_mbox>, <&agx1_mbox>;
+        mbox-names = "primary", "secondary";
+        memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_l2>,
+                        <&uat_handoff>, <&gpu_firmware>, <&gpu_firmware_secondary>;
+        memory-region-names = "ttbs", "pagetables", "l2",
+                              "handoff", "firmware", "firmware-secondary";
+        operating-points-v2 = <&gpu_opp>;
+        apple,firmware-compat = <15 0 0>;
+        apple,rtkit-private-vm-region = /bits/ 64 <0xfffffc2000000000 0x2000000000>;
+    };

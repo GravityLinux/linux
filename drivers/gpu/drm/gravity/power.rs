@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) The Gravity Linux Contributors
+
+//! Cross-generation GPU power/DVFS and PMP DRAM-bandwidth controller
+//! parameterized via [`crate::hw::PowerSpec`] with zero chip-name branches:
+//! - [`PowerSpec::FirmwareAutonomous`]: M1/M2 (firmware-autonomous DVFS)
+//! - [`PowerSpec::PmpActivityVoteOnly`]: Base M4 (`G16G`, PMP activity vote only)
+//! - [`PowerSpec::HostDvfsAndPmpPtd`]: M4 Pro/Max, Neo, M5 (`HwData` floor + PMP PTD + DCS)
+
+use core::ffi::c_void;
+use core::sync::atomic::{
+    AtomicBool,
+    AtomicU32,
+    AtomicU64,
+    Ordering, //
+};
+
+use kernel::{
+    bindings,
+    prelude::*,
+    sync::{
+        new_mutex,
+        Arc,
+        Mutex, //
+    },
+    time::{
+        delay::fsleep,
+        Delta,
+        Instant,
+        Monotonic, //
+    },
+    workqueue::{
+        self,
+        impl_has_delayed_work,
+        new_delayed_work,
+        DelayedWork,
+        WorkItem, //
+    }, //
+};
+
+use crate::{
+    boot::FirmwareSession,
+    fw::softfp::SoftF32,
+    hw::{
+        ChipConfig,
+        DvfsPmpProfile,
+        PowerSpec, //
+    }, //
+};
+
+const PMP_DVFS_TAG_BIT61: u64 = 1u64 << 61;
+const IDLE_RELEASE_MS: i64 = 450;
+const PMP_KEEPALIVE_MS: u32 = 2;
+const BOOST_SUBMIT_THRESHOLD: u32 = 2;
+const PSTATE_IDLE: u32 = 1;
+const PSTATE_MAX_DEFAULT: u32 = 10;
+
+struct PtdIo {
+    read_base: *mut c_void,
+    update_base: *mut c_void,
+    dcs_base: *mut c_void,
+}
+
+// SAFETY: MMIO pointers are only accessed under `PowerController::state` mutex.
+unsafe impl Send for PtdIo {}
+
+impl PtdIo {
+    fn map(prof: &DvfsPmpProfile) -> Option<Self> {
+        if prof.ptd_read_base == 0 || prof.ptd_update_base == 0 || prof.dcs_base == 0 {
+            return None;
+        }
+        // SAFETY: Validated chip PTD read/update and DCS MMIO bases.
+        unsafe {
+            let read_base = bindings::ioremap(prof.ptd_read_base as bindings::phys_addr_t, 0x4000);
+            if read_base.is_null() {
+                return None;
+            }
+            let update_base =
+                bindings::ioremap(prof.ptd_update_base as bindings::phys_addr_t, 0x4000);
+            if update_base.is_null() {
+                bindings::iounmap(read_base);
+                return None;
+            }
+            let dcs_base = bindings::ioremap(prof.dcs_base as bindings::phys_addr_t, 0x1000);
+            if dcs_base.is_null() {
+                bindings::iounmap(update_base);
+                bindings::iounmap(read_base);
+                return None;
+            }
+            Some(Self {
+                read_base,
+                update_base,
+                dcs_base,
+            })
+        }
+    }
+
+    #[inline]
+    fn pmp_ready(&self) -> bool {
+        // SAFETY: `read_base + 0x10` is within the 0x4000-byte PTD read bank.
+        unsafe { (bindings::readq(self.read_base.cast::<u8>().add(0x10).cast()) & 1) != 0 }
+    }
+
+    #[inline]
+    fn read_ptd(&self, index: u32) -> u64 {
+        let off = (index as usize) * 16;
+        // SAFETY: PTD read entries have 16-byte stride within 0x4000 bytes.
+        unsafe { bindings::readq(self.read_base.cast::<u8>().add(off).cast()) }
+    }
+
+    #[inline]
+    fn write_ptd(&self, index: u32, val: u64) {
+        let off = (index as usize) * 8;
+        // SAFETY: PTD update entries have 8-byte stride within 0x4000 bytes.
+        unsafe {
+            bindings::writeq(val, self.update_base.cast::<u8>().add(off).cast());
+        }
+    }
+
+}
+
+impl Drop for PtdIo {
+    fn drop(&mut self) {
+        // SAFETY: All three pointers were mapped in `PtdIo::map`.
+        unsafe {
+            bindings::iounmap(self.dcs_base);
+            bindings::iounmap(self.update_base);
+            bindings::iounmap(self.read_base);
+        }
+    }
+}
+
+struct PowerState {
+    io: Option<PtdIo>,
+    boosted: bool,
+    steady_logged: bool,
+    we_asserted_ps_req: bool,
+    target_pstate: u32,
+    boost_start: Instant<Monotonic>,
+    last_pmp_refresh: Instant<Monotonic>,
+    stopped: bool,
+}
+
+#[pin_data]
+pub(crate) struct PowerController {
+    chip: &'static ChipConfig,
+    spec: PowerSpec,
+    max_pstate: u32,
+    firmware: Arc<Mutex<KBox<FirmwareSession>>>,
+    boosted_fast: AtomicBool,
+    boost_pending: AtomicBool,
+    last_submit_ns: AtomicU64,
+    submit_count: AtomicU32,
+    #[pin]
+    state: Mutex<PowerState>,
+    #[pin]
+    idle_work: DelayedWork<PowerController>,
+}
+
+impl_has_delayed_work! {
+    impl HasDelayedWork<Self> for PowerController { self.idle_work }
+}
+
+impl PowerController {
+    #[inline]
+    fn idle_ms_since_submit(&self) -> i64 {
+        let now_ns = crate::mem::gpu_timestamp_ns();
+        let last_ns = self.last_submit_ns.load(Ordering::Relaxed);
+        (now_ns.saturating_sub(last_ns) / 1_000_000) as i64
+    }
+}
+
+impl WorkItem for PowerController {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        let PowerSpec::HostDvfsAndPmpPtd(prof) = this.spec else {
+            let mut st = this.state.lock();
+            if st.stopped {
+                return;
+            }
+            let idle_ms = this.idle_ms_since_submit();
+            if this.boost_pending.swap(false, Ordering::AcqRel) && !st.boosted && idle_ms < IDLE_RELEASE_MS {
+                st.boosted = true;
+                this.boosted_fast.store(true, Ordering::Release);
+                if matches!(this.spec, PowerSpec::PmpActivityVoteOnly) {
+                    unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(1) };
+                }
+                drop(st);
+                let _ = workqueue::system_highpri()
+                    .enqueue_delayed(this, kernel::time::msecs_to_jiffies(50));
+                return;
+            }
+            if !st.boosted {
+                return;
+            }
+            if idle_ms < IDLE_RELEASE_MS {
+                let rem_ms = (IDLE_RELEASE_MS - idle_ms).clamp(1, 50) as u32;
+                drop(st);
+                let _ = workqueue::system_highpri()
+                    .enqueue_delayed(this, kernel::time::msecs_to_jiffies(rem_ms));
+                return;
+            }
+            st.boosted = false;
+            this.boosted_fast.store(false, Ordering::Release);
+            this.submit_count.store(0, Ordering::Relaxed);
+            if matches!(this.spec, PowerSpec::PmpActivityVoteOnly) {
+                unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(0) };
+            }
+            return;
+        };
+
+        // Async boost path: runs off the submit hot path (never blocks submitters).
+        if this.boost_pending.swap(false, Ordering::AcqRel) {
+            let idle_ms = this.idle_ms_since_submit();
+            if idle_ms < IDLE_RELEASE_MS {
+                let mut need_hwdata = false;
+                {
+                    let mut st = this.state.lock();
+                    if st.stopped {
+                        return;
+                    }
+                    if !st.boosted {
+                        let now = Instant::<Monotonic>::now();
+                        st.boost_start = now;
+                        st.last_pmp_refresh = now;
+                        st.steady_logged = false;
+                        this.boost_pmp_locked(&prof, &mut st, this.max_pstate);
+                        this.boosted_fast.store(true, Ordering::Release);
+                        need_hwdata = st.target_pstate != this.max_pstate;
+                    }
+                }
+                if need_hwdata {
+                    let mut fw = this.firmware.lock();
+                    let mut st = this.state.lock();
+                    if !st.stopped && !fw.has_crashed() {
+                        if apply_hwdata_pstate(&prof, &mut fw, this.max_pstate, this.max_pstate).is_ok() {
+                            st.target_pstate = this.max_pstate;
+                        }
+                    }
+                }
+                let jiffies = kernel::time::msecs_to_jiffies(PMP_KEEPALIVE_MS);
+                let _ = workqueue::system_highpri().enqueue_delayed(this, jiffies);
+                return;
+            }
+        }
+
+        // Fast keepalive path: keep PTD DVFS slot locked without contending on `firmware` mutex.
+        {
+            let mut st = this.state.lock();
+            if st.stopped || !st.boosted {
+                return;
+            }
+            let idle_ms = this.idle_ms_since_submit();
+            if idle_ms < IDLE_RELEASE_MS {
+                unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(1) };
+                let target_ps = st.target_pstate;
+                let mut asserted = false;
+                if let Some(ref io) = st.io {
+                    if io.pmp_ready() {
+                        let bit = 1u64 << prof.pmp_power_report_bit;
+                        let cur_req = io.read_ptd(prof.ptd_ps_req_index);
+                        if (cur_req & bit) == 0 {
+                            io.write_ptd(prof.ptd_ps_req_index, cur_req | bit);
+                            asserted = true;
+                        }
+                        let dvfs_idx = prof.ptd_dvfs_index + prof.pmp_dvfs_slot;
+                        let dvfs_val = PMP_DVFS_TAG_BIT61 | u64::from(target_ps);
+                        io.write_ptd(dvfs_idx, dvfs_val);
+                    }
+                }
+                if asserted {
+                    st.we_asserted_ps_req = true;
+                }
+                st.last_pmp_refresh = Instant::<Monotonic>::now();
+                let rem_ms =
+                    (IDLE_RELEASE_MS - idle_ms).clamp(1, i64::from(PMP_KEEPALIVE_MS)) as u32;
+                drop(st);
+                let jiffies = kernel::time::msecs_to_jiffies(rem_ms);
+                let _ = workqueue::system_highpri().enqueue_delayed(this, jiffies);
+                return;
+            }
+        }
+
+        // Idle release path: acquire `firmware` before `state` (strict lock ordering).
+        let mut fw = this.firmware.lock();
+        let mut st = this.state.lock();
+        if st.stopped || !st.boosted {
+            return;
+        }
+        let idle_ms = this.idle_ms_since_submit();
+        if idle_ms < IDLE_RELEASE_MS {
+            let rem_ms = (IDLE_RELEASE_MS - idle_ms).clamp(1, i64::from(PMP_KEEPALIVE_MS)) as u32;
+            drop(st);
+            drop(fw);
+            let jiffies = kernel::time::msecs_to_jiffies(rem_ms);
+            let _ = workqueue::system_highpri().enqueue_delayed(this, jiffies);
+            return;
+        }
+        if !fw.has_crashed() && st.target_pstate != PSTATE_IDLE {
+            let _ = apply_hwdata_pstate(&prof, &mut fw, PSTATE_IDLE, this.max_pstate);
+        }
+        this.boosted_fast.store(false, Ordering::Release);
+        this.submit_count.store(0, Ordering::Relaxed);
+        this.release_pmp_locked(&prof, &mut st);
+    }
+}
+
+impl PowerController {
+    pub(crate) fn new(
+        chip: &'static ChipConfig,
+        opp_count: usize,
+        firmware: Arc<Mutex<KBox<FirmwareSession>>>,
+    ) -> Result<Arc<Self>> {
+        let spec = chip.boot_profile.power_spec;
+        let max_pstate = if opp_count > 1 {
+            (opp_count - 1) as u32
+        } else {
+            PSTATE_MAX_DEFAULT
+        };
+        let io = match spec {
+            PowerSpec::HostDvfsAndPmpPtd(ref prof) => PtdIo::map(prof),
+            PowerSpec::FirmwareAutonomous | PowerSpec::PmpActivityVoteOnly => None,
+        };
+        let now = Instant::<Monotonic>::now();
+        Arc::pin_init(
+            try_pin_init!(PowerController {
+                chip,
+                spec,
+                max_pstate,
+                firmware,
+                boosted_fast: AtomicBool::new(false),
+                boost_pending: AtomicBool::new(false),
+                last_submit_ns: AtomicU64::new(0),
+                submit_count: AtomicU32::new(0),
+                state <- new_mutex!(PowerState {
+                    io,
+                    boosted: false,
+                    steady_logged: false,
+                    we_asserted_ps_req: false,
+                    target_pstate: PSTATE_IDLE,
+                    boost_start: now,
+                    last_pmp_refresh: now,
+                    stopped: false,
+                }),
+                idle_work <- new_delayed_work!("gravity_dvfs_idle"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// Record GPU activity lock-free on the submission hot path; async boost,
+    /// keepalive, and idle release run on `system_highpri()`.
+    pub(crate) fn on_submit(self: &Arc<Self>) {
+        if matches!(self.spec, PowerSpec::FirmwareAutonomous) {
+            return;
+        }
+        self.last_submit_ns
+            .store(crate::mem::gpu_timestamp_ns(), Ordering::Relaxed);
+        if self.boosted_fast.load(Ordering::Acquire) {
+            return;
+        }
+        let threshold = match self.spec {
+            PowerSpec::PmpActivityVoteOnly => 1,
+            PowerSpec::HostDvfsAndPmpPtd(_) => BOOST_SUBMIT_THRESHOLD,
+            PowerSpec::FirmwareAutonomous => return,
+        };
+        let cnt = self.submit_count.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if cnt >= threshold && !self.boost_pending.swap(true, Ordering::AcqRel) {
+            let _ = workqueue::system_highpri().enqueue_delayed(self.clone(), 0);
+        }
+    }
+
+    /// Synchronously stop and cancel `idle_work` BEFORE acquiring `firmware.lock()`.
+    pub(crate) fn stop_work(&self) {
+        self.state.lock().stopped = true;
+        // SAFETY: `self.idle_work` is initialized and pinned inside `Arc<Self>`,
+        // and no lock taken by `PowerController::run` is held here.
+        unsafe {
+            let work = <Self as kernel::workqueue::HasWork<Self>>::raw_get_work(
+                core::ptr::from_ref(self) as *mut Self,
+            )
+            .cast::<bindings::work_struct>();
+            let dwork = kernel::container_of!(work, bindings::delayed_work, work);
+            bindings::cancel_delayed_work_sync(dwork);
+        }
+    }
+
+    /// Release PMP bandwidth vote & restore GPU base pstate on driver teardown.
+    pub(crate) fn shutdown(&self, fw: Option<&mut FirmwareSession>) {
+        let mut st = self.state.lock();
+        st.stopped = true;
+        match self.spec {
+            PowerSpec::FirmwareAutonomous => {}
+            PowerSpec::PmpActivityVoteOnly => {
+                if st.boosted {
+                    st.boosted = false;
+                    unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(0) };
+                }
+            }
+            PowerSpec::HostDvfsAndPmpPtd(prof) => {
+                if let Some(fw) = fw {
+                    let _ = apply_hwdata_pstate(&prof, fw, PSTATE_IDLE, self.max_pstate);
+                }
+                st.target_pstate = PSTATE_IDLE;
+                self.release_pmp_locked(&prof, &mut st);
+            }
+        }
+    }
+
+    fn boost_pmp_locked(
+        &self,
+        prof: &DvfsPmpProfile,
+        st: &mut PowerState,
+        pstate: u32,
+    ) {
+        unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(1) };
+        let Some(ref io) = st.io else {
+            st.boosted = true;
+            return;
+        };
+        if !io.pmp_ready() {
+            st.boosted = true;
+            return;
+        }
+
+        let bit = 1u64 << prof.pmp_power_report_bit;
+        let cur_req = io.read_ptd(prof.ptd_ps_req_index);
+        if (cur_req & bit) == 0 {
+            io.write_ptd(prof.ptd_ps_req_index, cur_req | bit);
+            st.we_asserted_ps_req = true;
+            for _ in 0..200 {
+                if (io.read_ptd(prof.ptd_ps_ack_index) & bit) != 0 {
+                    break;
+                }
+                fsleep(Delta::from_micros(50));
+            }
+        }
+
+        let dvfs_idx = prof.ptd_dvfs_index + prof.pmp_dvfs_slot;
+        let dvfs_val = PMP_DVFS_TAG_BIT61 | u64::from(pstate);
+        io.write_ptd(dvfs_idx, dvfs_val);
+        st.boosted = true;
+    }
+
+    fn release_pmp_locked(&self, prof: &DvfsPmpProfile, st: &mut PowerState) {
+        unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(0) };
+        if !st.boosted {
+            return;
+        }
+        st.boosted = false;
+        st.target_pstate = PSTATE_IDLE;
+        if let Some(ref io) = st.io {
+            if io.pmp_ready() {
+                let dvfs_idx = prof.ptd_dvfs_index + prof.pmp_dvfs_slot;
+                io.write_ptd(dvfs_idx, PMP_DVFS_TAG_BIT61);
+                if st.we_asserted_ps_req {
+                    let bit = 1u64 << prof.pmp_power_report_bit;
+                    let cur_req = io.read_ptd(prof.ptd_ps_req_index);
+                    io.write_ptd(prof.ptd_ps_req_index, cur_req & !bit);
+                    st.we_asserted_ps_req = false;
+                }
+            }
+        }
+    }
+}
+
+/// Update live GPU firmware `HwData` DVFS base/target pstate inputs.
+fn apply_hwdata_pstate(
+    prof: &DvfsPmpProfile,
+    fw: &mut FirmwareSession,
+    pstate: u32,
+    max_pstate: u32,
+) -> Result {
+    let bundle_va = fw.hwdata_bundle_va();
+    if bundle_va == 0 {
+        return Ok(());
+    }
+    let scaled = pstate.clamp(PSTATE_IDLE, max_pstate) * 100;
+    if prof.hwdata_scale_offset != 0 {
+        let scale = SoftF32::from_u32(1000u32.saturating_sub(scaled)) / SoftF32::from_u32(95);
+        let mut ctl = fw.fw_mut(crate::fw::FwPtr::<crate::fw::hwdata::DvfsPstateControls>::from_va(
+            bundle_va + prof.hwdata_scale_offset as u64,
+        ))?;
+        ctl.slope_scale = scale.to_bits().into();
+        ctl.base_pstate = scaled.into();
+        ctl.target_pstate = scaled.into();
+        ctl.active_pstate = scaled.into();
+    }
+    Ok(())
+}
+
