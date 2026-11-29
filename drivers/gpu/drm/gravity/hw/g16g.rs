@@ -622,17 +622,34 @@ unsafe impl WireStruct for OpeningControlPairG16G {}
 /// `G16G` microsequence queue notifier (`0x100` bytes).
 #[derive(Copy, Clone)]
 #[repr(C)]
-struct NotifierG16G {
-    threshold: FwPtr<u8>,
-    event_gen: Le32,
-    count: Le32,
-    scheduler_enable: Le32,
-    pad_14: [u8; 0x10],
-    asid: Le32,
-    pad_28: [u8; 0xd8],
+pub(crate) struct NotifierG16G {
+    pub(crate) threshold: FwPtr<u8>,
+    pub(crate) event_gen: Le32,
+    pub(crate) count: Le32,
+    pub(crate) scheduler_enable: Le32,
+    pub(crate) fw_links_14: [u8; 0x10],
+    pub(crate) asid: Le32,
+    pub(crate) fw_links_28: [u8; 0x6c],
+    pub(crate) active_links: Le32,
+    pub(crate) fw_links_98: [u8; 0x68],
 }
 // SAFETY: `#[repr(C)]`, `align == 1`, plain `Le*`/`FwPtr`/byte arrays.
 unsafe impl WireStruct for NotifierG16G {}
+
+impl NotifierG16G {
+    /// Update only host-owned header fields (`+0x00..+0x14` and `+0x24`),
+    /// preserving firmware-owned retained notifier list links (`+0x14..+0x24`,
+    /// `+0x28..+0x100`).
+    pub(crate) fn write_header(&mut self, threshold_va: u64, event_gen: u32, asid: u32) {
+        self.threshold = FwPtr::from_va(threshold_va);
+        self.event_gen = event_gen.into();
+        // `+0x0c` is firmware's completed-work counter and MUST start at 0;
+        // the expected target count lives in `threshold_va`.
+        self.count = 0u32.into();
+        self.scheduler_enable = 0x50u32.into();
+        self.asid = asid.into();
+    }
+}
 
 /// `G16G` microsequence barrier work item (`0x40` bytes).
 #[derive(Copy, Clone)]
@@ -1124,6 +1141,7 @@ const _: () = {
     assert!(core::mem::offset_of!(NotifierG16G, count) == 0xc);
     assert!(core::mem::offset_of!(NotifierG16G, scheduler_enable) == 0x10);
     assert!(core::mem::offset_of!(NotifierG16G, asid) == 0x24);
+    assert!(core::mem::offset_of!(NotifierG16G, active_links) == 0x94);
     assert!(core::mem::size_of::<BarrierG16G>() == 0x40);
     assert!(core::mem::offset_of!(BarrierG16G, opcode) == 0x0);
     assert!(core::mem::offset_of!(BarrierG16G, wait_stamp_a) == 0x4);
@@ -1423,7 +1441,7 @@ fn tagged_page_g16g(address: u64) -> u64 {
 
 fn encode_queue_info_g16g(p: &MicroseqQueueParams, out: &mut [u8]) -> Result<usize, WireError> {
     let priority = QueuePriority::from_raw(p.priority).ok_or(WireError::Invalid)?;
-    let rec = QueueRecordG16G::new_with_private(
+    let mut rec = QueueRecordG16G::new_with_private(
         QueueParameters {
             pointers_va: p.pointers_va,
             ring_va: p.ring_va,
@@ -1435,6 +1453,10 @@ fn encode_queue_info_g16g(p: &MicroseqQueueParams, out: &mut [u8]) -> Result<usi
         },
         p.private_va,
     );
+    if p.is_compute {
+        rec.priority = 0u32.to_le_bytes();
+        rec.weight_class = 1u32.to_le_bytes();
+    }
     let src = rec.as_bytes();
     if out.len() < src.len() {
         return Err(WireError::InvalidSize);
@@ -1475,13 +1497,7 @@ fn encode_notifier_g16g(
     out: &mut [u8],
 ) -> Result<usize, WireError> {
     let n = NotifierG16G::wire_init_in_slice(out)?;
-    n.threshold = FwPtr::from_va(threshold_va);
-    n.event_gen = event_gen.into();
-    // `+0x0c` is firmware's completed-work counter and MUST start at 0;
-    // the expected target count lives in `threshold_va`.
-    n.count = 0u32.into();
-    n.scheduler_enable = 0x50u32.into();
-    n.asid = asid.into();
+    n.write_header(threshold_va, event_gen, asid);
     Ok(NotifierG16G::WIRE_SIZE)
 }
 

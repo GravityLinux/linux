@@ -121,7 +121,7 @@ wire_struct_variants! {
         },
         QueueRecordG16G => G16G {
             size: 0xb0,
-            offsets: [pointers == 0x00, ring == 0x08, jobs == 0x10, gpu_buf == 0x18, priority == 0x30, uuid == 0x50, context == 0xa4],
+            offsets: [pointers == 0x00, ring == 0x08, jobs == 0x10, gpu_buf == 0x18, priority == 0x30, weight_class == 0x48, uuid == 0x50, context == 0xa4],
         },
         QueueRecordG16C => G16C {
             size: 0xa8,
