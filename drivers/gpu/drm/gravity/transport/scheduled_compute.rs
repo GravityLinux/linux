@@ -52,7 +52,6 @@ use crate::{
         },
         render::OPERAND_TABLE_SIZE,
         work::{
-            ComputeScheduler,
             EndMarker,
             GridDependency,
             ScheduledComputeRecordParams,
@@ -947,8 +946,15 @@ pub(crate) fn stage_and_kick_compute(
     .map_err(|_| EINVAL)?;
     fw.write_fw_bytes(desc_va, &desc_buf)?;
 
-    // 3. Write ComputeScheduler (`slot_va` + `work_id` + `control = 0x50`) & clear status/timestamps.
-    let sched = ComputeScheduler::minimal(sched_slot_va, ordinal);
+    // 3. Write ComputeScheduler via chip codec (binds `job_list` on direct-mode chips) & clear status/timestamps.
+    let sched = (prof.codec.encode_compute_scheduler)(
+        sched_slot_va,
+        ordinal,
+        0,
+        input.storage.queue_va + QUEUE_JOB_LIST_OFFSET,
+        0,
+        0,
+    );
     fw.write_fw_bytes(sched_va, sched.as_bytes())?;
     fw.write_fw_u32(sched_slot_va, 1)?;
     fw.write_fw_u64(ts_start_va, 0)?;
@@ -1131,10 +1137,10 @@ pub(crate) fn stage_and_kick_compute(
     })
 }
 
-/// Poll a single [`ComputeFlight`], draining RX reports/credits on every call,
-/// and updating `flight.completed` and `flight.quiescent`.
-pub(crate) fn poll_compute_flight(
-    fw: &mut FirmwareSession,
+/// Poll a [`ComputeFlight`] assuming the caller already drained RX once for
+/// this wakeup pass.
+pub(crate) fn poll_compute_flight_no_rx(
+    fw: &FirmwareSession,
     flight: &mut ComputeFlight,
 ) -> Result<bool> {
     if flight.quiescent {
@@ -1143,8 +1149,6 @@ pub(crate) fn poll_compute_flight(
     if fw.has_crashed() {
         return Err(EIO);
     }
-
-    fw.drain_rx()?;
 
     let q_done = fw.read_fw_u32(flight.pointers_va + POINTER_DONE_OFFSET)?;
     let q_read = fw.read_fw_u32(flight.pointers_va + POINTER_READ_OFFSET)?;
@@ -1173,7 +1177,10 @@ pub(crate) fn poll_compute_flight(
 
     if !flight.completed {
         let done_now = match flight.completion_mode {
-            ScheduledCompletionMode::DirectRingAndStatus => inner_done && outer_read && outer_done,
+            ScheduledCompletionMode::DirectRingAndStatus => {
+                let phase = fw.read_fw_u32(flight.scheduler_va + 0x0c)?;
+                inner_done && outer_read && outer_done && phase >= 1
+            }
             ScheduledCompletionMode::DriverStampAndPhase => {
                 let drv = fw.read_fw_u32(flight.driver_stamp_va)?;
                 let phase = fw.read_fw_u32(flight.scheduler_va + 0x0c)?;

@@ -528,6 +528,8 @@ pub(crate) fn stage_and_kick_microseq_compute(
         _pinned_bos: input.pinned_bos,
         completed: false,
         quiescent: false,
+        scratch_ring_va: 0,
+        scratch_slot_idx: 0,
     };
     Ok((flight, token))
 }
@@ -816,6 +818,8 @@ pub(crate) fn stage_and_kick_microseq_render(
         _pinned_bos: input.pinned_bos,
         completed: false,
         quiescent: false,
+        scratch_ring_va: scratch.ring_va,
+        scratch_slot_idx: scratch.slot_idx,
     };
     Ok((flight, token))
 }

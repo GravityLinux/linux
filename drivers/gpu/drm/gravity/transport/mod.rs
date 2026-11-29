@@ -38,16 +38,16 @@ pub(crate) use microseq::{
 };
 pub(crate) use scheduled_compute::{
     ensure_vm_operand_pool,
-    poll_compute_flight,
+    poll_compute_flight_no_rx,
     stage_and_kick_compute,
     ComputeKickInput,
     ComputeWorkSlot,
     QueueStorage, //
 };
 pub(crate) use scheduled_render::{
-    poll_render_flight,
+    ensure_vm_render_pools,
+    poll_render_flight_no_rx,
     stage_and_kick_render,
-    take_or_init_vm_render_pools,
     RenderKickInput,
     RenderQueueStorage,
     RenderWorkSlot, //

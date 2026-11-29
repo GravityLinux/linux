@@ -87,6 +87,7 @@ pub(crate) struct TvbPool {
     fw_allocs: KVec<(u64, usize)>,
     last_growth_token: Option<u32>,
     first_grow_maint_sent: bool,
+    next_ordinal: u32,
 }
 
 impl TvbPool {
@@ -270,6 +271,7 @@ impl TvbPool {
             fw_allocs,
             last_growth_token: None,
             first_grow_maint_sent: false,
+            next_ordinal: 0,
         })
     }
 
@@ -480,7 +482,18 @@ impl TvbPool {
             fw_allocs,
             last_growth_token: None,
             first_grow_maint_sent: false,
+            next_ordinal: 0,
         })
+    }
+
+    /// Allocate a monotonically increasing per-VM TVB/scene/status ordinal so
+    /// concurrent render queues on the same VM never collide on scene slots,
+    /// pool-A entries, or status offsets.
+    #[inline]
+    pub(crate) fn next_tvb_ordinal(&mut self) -> u32 {
+        let ord = self.next_ordinal;
+        self.next_ordinal = self.next_ordinal.wrapping_add(1);
+        ord
     }
 
     /// Release PB slot and reclaim all firmware DMA pages + `fw_arena` VAs.

@@ -216,12 +216,28 @@ impl RxDrainer {
                                 event_grid,
                                 stamp,
                             } => {
+                                let w = |off: usize| -> u32 {
+                                    u32::from_le_bytes([
+                                        raw[off],
+                                        raw[off + 1],
+                                        raw[off + 2],
+                                        raw[off + 3],
+                                    ])
+                                };
                                 pr_err!(
-                                    "gravity: peer{} firmware fault/timeout (asid={} grid={} stamp={:#x})\n",
+                                    "gravity: peer{} firmware fault/timeout (asid={} grid={} stamp={:#x} w08={:#x} w14..2c=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}])\n",
                                     peer_idx,
                                     asid,
                                     event_grid,
                                     stamp,
+                                    w(0x08),
+                                    w(0x14),
+                                    w(0x18),
+                                    w(0x1c),
+                                    w(0x20),
+                                    w(0x24),
+                                    w(0x28),
+                                    w(0x2c),
                                 );
                                 host = (host + 1) & 255;
                                 pt.write_fw_u32(mem, ev_state0, host)?;

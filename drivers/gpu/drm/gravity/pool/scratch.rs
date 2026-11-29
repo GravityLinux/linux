@@ -37,16 +37,22 @@ struct CachedGeometry {
     ring_alloc_bytes: usize,
     tpc_va: u64,
     tpc_alloc_bytes: usize,
+    tpc_stride: usize,
+    slot_count: usize,
     scratch_stride: usize,
     heap_offset: usize,
     tpc_size_reg: u64,
     sequence: u64,
+    in_use_mask: u8,
+    dirty_mask: u8,
     last_used: u64,
 }
 
 /// Active per-render scratch & deflake/status VA binding returned by [`RenderScratchCache::acquire`].
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ScratchBinding {
+    pub(crate) ring_va: u64,
+    pub(crate) slot_idx: u8,
     pub(crate) tilemap_va: u64,
     pub(crate) heapmeta_va: u64,
     pub(crate) layermeta_va: u64,
@@ -152,6 +158,7 @@ impl RenderScratchCache {
                     .entries
                     .iter()
                     .enumerate()
+                    .filter(|(_, e)| e.in_use_mask == 0)
                     .min_by_key(|(_, e)| e.last_used)
                 {
                     if let Ok(old) = self.entries.remove(evict_idx) {
@@ -170,16 +177,22 @@ impl RenderScratchCache {
             }
 
             let page = uat::PAGE_SIZE;
-            let ring_raw = geom
-                .scratch_stride
-                .checked_mul(layout::RENDER_SCRATCH_SLOTS)
-                .ok_or(ENOMEM)?;
-            let ring_alloc_bytes = (ring_raw + page - 1) & !(page - 1);
             let tpc_size_reg = (geom.tpc_bytes as u64)
                 .checked_mul(tpc_mult)
                 .ok_or(ENOMEM)?;
-            let tpc_alloc_bytes =
+            let tpc_stride =
                 ((tpc_size_reg as usize).checked_add(page - 1).ok_or(ENOMEM)?) & !(page - 1);
+            let slot_count = if tpc_stride > 256 * 1024 {
+                4usize.min(layout::RENDER_SCRATCH_SLOTS)
+            } else {
+                layout::RENDER_SCRATCH_SLOTS
+            };
+            let ring_raw = geom
+                .scratch_stride
+                .checked_mul(slot_count)
+                .ok_or(ENOMEM)?;
+            let ring_alloc_bytes = (ring_raw + page - 1) & !(page - 1);
+            let tpc_alloc_bytes = tpc_stride.checked_mul(slot_count).ok_or(ENOMEM)?;
 
             let ring_span = (ring_alloc_bytes as u64) + (page as u64);
             let tpc_span = (tpc_alloc_bytes as u64) + (page as u64);
@@ -219,10 +232,14 @@ impl RenderScratchCache {
                     ring_alloc_bytes,
                     tpc_va,
                     tpc_alloc_bytes,
+                    tpc_stride,
+                    slot_count,
                     scratch_stride: geom.scratch_stride,
                     heap_offset: geom.heap_offset,
                     tpc_size_reg,
                     sequence: 0,
+                    in_use_mask: 0,
+                    dirty_mask: 0,
                     last_used: now,
                 },
                 GFP_KERNEL,
@@ -232,14 +249,30 @@ impl RenderScratchCache {
 
         let entry = &mut self.entries[idx];
         entry.last_used = now;
-        let seq = entry.sequence;
-        entry.sequence = entry.sequence.wrapping_add(1);
 
-        let slot = (seq as usize) % layout::RENDER_SCRATCH_SLOTS;
+        let nslots = entry.slot_count;
+        let start = (entry.sequence as usize) % nslots;
+        let mut chosen = None;
+        for off in 0..nslots {
+            let cand = (start + off) % nslots;
+            if (entry.in_use_mask & (1u8 << cand)) == 0 {
+                chosen = Some(cand);
+                break;
+            }
+        }
+        let Some(slot) = chosen else {
+            return Err(EAGAIN);
+        };
+        let slot_bit = 1u8 << slot;
         let tilemap_va = entry.ring_va + (slot * entry.scratch_stride) as u64;
-        if seq >= (layout::RENDER_SCRATCH_SLOTS as u64) {
+        let tpc_slot_va = entry.tpc_va + (slot * entry.tpc_stride) as u64;
+        if (entry.dirty_mask & slot_bit) != 0 {
             vm.zero_kernel_region(tilemap_va, entry.scratch_stride)?;
         }
+        entry.in_use_mask |= slot_bit;
+        entry.dirty_mask |= slot_bit;
+        entry.sequence = ((slot + 1) % nslots) as u64;
+
         let layermeta_va = tilemap_va + (entry.heap_offset as u64);
         let heapmeta_va = if layered_heap_off != 0 && geom.layers > 1 {
             layermeta_va + layered_heap_off
@@ -248,10 +281,12 @@ impl RenderScratchCache {
         };
 
         Ok(ScratchBinding {
+            ring_va: entry.ring_va,
+            slot_idx: slot as u8,
             tilemap_va,
             heapmeta_va,
             layermeta_va,
-            tpc_va: entry.tpc_va,
+            tpc_va: tpc_slot_va,
             tpc_size_reg: entry.tpc_size_reg,
             deflake_1_va: self.deflake_1_va,
             deflake_2_va: self.deflake_2_va,
@@ -260,5 +295,15 @@ impl RenderScratchCache {
             fr_status_va: self.fr_status_va,
             aux_fb_va: self.aux_fb_va,
         })
+    }
+
+    /// Release a previously acquired scratch slot back to its geometry ring.
+    pub(crate) fn release(&mut self, ring_va: u64, slot_idx: u8) {
+        if ring_va == 0 || usize::from(slot_idx) >= layout::RENDER_SCRATCH_SLOTS {
+            return;
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.ring_va == ring_va) {
+            entry.in_use_mask &= !(1u8 << slot_idx);
+        }
     }
 }

@@ -7,6 +7,10 @@
 //! backends with IRQ-driven completion and `dma_fence` signaling.
 
 use core::marker::PhantomPinned;
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering, //
+};
 
 use kernel::{
     bindings,
@@ -60,6 +64,7 @@ use crate::{
         RenderFlight, //
     },
     fw::{
+        control::RxReport,
         microseq::{
             MicroseqAttachment,
             MICROSEQ_MAX_ATTACHMENTS, //
@@ -75,6 +80,7 @@ use crate::{
     hw::{
         regs::sgx,
         ChipConfig,
+        TvbSpec,
         UatConfig, //
     },
     mmu::{
@@ -97,14 +103,14 @@ use crate::{
     },
     transport::{
         ensure_vm_operand_pool,
-        poll_compute_flight,
+        ensure_vm_render_pools,
+        poll_compute_flight_no_rx,
         poll_microseq_flight,
-        poll_render_flight,
+        poll_render_flight_no_rx,
         stage_and_kick_compute,
         stage_and_kick_microseq_compute,
         stage_and_kick_microseq_render,
         stage_and_kick_render,
-        take_or_init_vm_render_pools,
         ComputeKickInput,
         DepToken,
         MicroseqComputeKickInput,
@@ -541,38 +547,82 @@ impl Drop for VmWorkGuard<'_> {
 }
 
 /// Active GPU submission currently executing on hardware, driven to quiescence
-/// by [`GravityExecShared::poll_active_job`] on ASC `Notify` IRQs.
+/// by [`GravityExecShared::poll_active_jobs`] on ASC `Notify` IRQs.
+///
+/// On Scheduled chips (`G16S`/`G16C`/`G17P`/`G17G`), multiple [`ActiveJob`]s
+/// across processes, queues, priorities, and stages (render + compute) execute
+/// concurrently, and every command within a batch is staged and kicked
+/// immediately using hardware `EventGrid` dependencies.
 struct ActiveJob<'drm> {
+    job_id: u64,
     queue: Arc<Queue<'drm>>,
     asid: u16,
     pinned_bos: Arc<KVec<ARef<Bo>>>,
     _work_guard: VmWorkGuard<'drm>,
     hw_fence: UniqueFence<GravityHwFence>,
     has_compute: bool,
+    has_render: bool,
+    is_microseq: bool,
+    pools_initialized: bool,
     batch_len: usize,
-    /// Remaining commands in this batch stored in reverse order for O(1) `.pop()`.
+    /// Remaining un-kicked commands stored in reverse order for O(1) `.pop()`.
     remaining_cmds: KVec<ParsedCmd>,
     compute_pool: Option<VmOperandPool>,
-    render_pools: Option<KBox<VmRenderPools>>,
+    render_pools: Option<Arc<Mutex<VmRenderPools>>>,
     prior_cdm_dep: Option<DepToken>,
     prior_vdm_dep: Option<DepToken>,
     batch_cdm_deps: KVec<DepToken>,
     batch_vdm_deps: KVec<DepToken>,
-    compute_flight: Option<ComputeFlight>,
-    render_flight: Option<RenderFlight>,
+    /// All concurrently in-flight scheduled compute flights belonging to this job.
+    compute_flights: KVec<ComputeFlight>,
+    /// All concurrently in-flight scheduled render flights belonging to this job.
+    render_flights: KVec<RenderFlight>,
+    /// Serialized microsequence flight (M1/M2 `G13`/`G14` & Base M4 `G16G`).
     microseq_flight: Option<MicroseqFlight>,
     last_render_cmd: Option<(u32, uapi::drm_asahi_cmd_render)>,
     any_oom: bool,
 }
 
+impl ActiveJob<'_> {
+    #[inline]
+    fn has_active_flights(&self) -> bool {
+        !self.compute_flights.is_empty()
+            || !self.render_flights.is_empty()
+            || self.microseq_flight.is_some()
+    }
+
+    #[inline]
+    fn is_complete(&self) -> bool {
+        self.remaining_cmds.is_empty() && !self.has_active_flights()
+    }
+}
+
+/// Permanently quarantined GPU job state retained after a hardware timeout so
+/// hung shaders/firmware can never DMA into freed pages or recycled ASIDs.
+struct QuarantinedJob<'drm> {
+    _asid: u16,
+    _pinned_bos: Arc<KVec<ARef<Bo>>>,
+    _work_guard: VmWorkGuard<'drm>,
+    _queue: Arc<Queue<'drm>>,
+}
+
 struct CompletionState<'drm> {
     stopped: bool,
-    active: Option<ActiveJob<'drm>>,
+    next_job_id: u64,
+    active: KVec<ActiveJob<'drm>>,
+    quarantined: KVec<QuarantinedJob<'drm>>,
 }
+
+/// Minimum interval between error/fault log lines (`250 ms`) to prevent log
+/// flooding from misbehaving userspace workloads.
+const ERR_LOG_RATELIMIT_NS: u64 = 250_000_000;
 
 /// Shared execution context and IRQ-driven completion engine owned by
 /// [`crate::driver::GravityRegistrationData`] and referenced by every queued
 /// [`GravityJob`].
+///
+/// Strict lock order (never violated):
+///   `state` -> `queue.inner` -> `firmware` -> `render_pools` -> `vm.inner`
 ///
 /// Teardown invariant: [`Self::stop`] MUST be called before `drm_sched` drops
 /// and before `firmware`, `sgx`, `pdev`, or `mmu` drop.
@@ -586,6 +636,7 @@ pub(crate) struct GravityExecShared<'drm> {
     slots: Arc<MmuSlots>,
     notify_hub: Arc<AscNotifyHub>,
     fence_ctx: FenceContexts,
+    last_err_log_ns: AtomicU64,
     #[pin]
     state: Mutex<CompletionState<'drm>>,
     #[pin]
@@ -613,7 +664,7 @@ impl<'drm> GravityExecShared<'drm> {
         // SAFETY: `Self` remains pinned and valid until after
         // `cancel_delayed_work_sync()` completes.
         let shared = unsafe { &*shared_ptr };
-        shared.poll_active_job();
+        shared.poll_active_jobs();
     }
 
     /// Allocate, initialize, and wire the IRQ-driven completion work item into
@@ -642,9 +693,12 @@ impl<'drm> GravityExecShared<'drm> {
                 slots,
                 notify_hub,
                 fence_ctx,
+                last_err_log_ns: AtomicU64::new(0),
                 state <- new_mutex!(CompletionState {
                     stopped: false,
-                    active: None,
+                    next_job_id: 1,
+                    active: KVec::new(),
+                    quarantined: KVec::new(),
                 }),
                 dwork <- Opaque::ffi_init(|slot: *mut bindings::delayed_work| {
                     // SAFETY: `slot` is valid for the pinned lifetime of `Self`,
@@ -682,11 +736,38 @@ impl<'drm> GravityExecShared<'drm> {
     }
 
     #[inline]
-    fn schedule_poll(&self, delay_jiffies: usize) {
-        // SAFETY: `self.dwork` is initialized and pinned, and `mod_delayed_work_on`
-        // is safe from any context (and preempts longer fallback delays with 0).
+    fn allow_err_log(&self) -> bool {
+        let now = crate::mem::gpu_timestamp_ns();
+        let prev = self.last_err_log_ns.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < ERR_LOG_RATELIMIT_NS {
+            return false;
+        }
+        self.last_err_log_ns
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Preempt any pending fallback timer and run `poll_active_jobs` immediately.
+    #[inline]
+    fn schedule_poll_now(&self) {
+        // SAFETY: `self.dwork` is initialized and pinned until `stop()`.
         unsafe {
             bindings::mod_delayed_work_on(
+                bindings::wq_misc_consts_WORK_CPU_UNBOUND as core::ffi::c_int,
+                bindings::system_highpri_wq,
+                self.dwork.get(),
+                0,
+            );
+        }
+    }
+
+    /// Arm a fallback watchdog poll ONLY if no completion poll is already queued,
+    /// so we never push back an IRQ-queued zero-delay wakeup.
+    #[inline]
+    fn schedule_poll_fallback(&self, delay_jiffies: usize) {
+        // SAFETY: `self.dwork` is initialized and pinned until `stop()`.
+        unsafe {
+            bindings::queue_delayed_work_on(
                 bindings::wq_misc_consts_WORK_CPU_UNBOUND as core::ffi::c_int,
                 bindings::system_highpri_wq,
                 self.dwork.get(),
@@ -696,7 +777,7 @@ impl<'drm> GravityExecShared<'drm> {
     }
 
     /// Stop IRQ callbacks, cancel pending completion work synchronously, and
-    /// fail any currently executing hardware job with `ECANCELED`.
+    /// fail any currently executing hardware jobs with `ECANCELED`.
     pub(crate) fn stop(&self) {
         {
             let mut st = self.state.lock();
@@ -708,34 +789,34 @@ impl<'drm> GravityExecShared<'drm> {
         unsafe {
             bindings::cancel_delayed_work_sync(self.dwork.get());
         }
-        let active = self.state.lock().active.take();
-        if let Some(job) = active {
+        let mut active = {
+            let mut st = self.state.lock();
+            core::mem::replace(&mut st.active, KVec::new())
+        };
+        while let Some(job) = active.pop() {
             self.finish_job(job, Err(ECANCELED), false);
         }
+        // Release quarantined references on final driver unbind once firmware is down.
+        self.state.lock().quarantined.clear();
     }
 
-    /// Stage and kick the first command of a scheduled job from `drm_sched`'s
-    /// `JobImpl::run()` callback, returning its hardware `Fence` immediately.
+    /// Stage and kick a scheduled job from `drm_sched`'s `JobImpl::run()`
+    /// callback without holding `self.state` across queue/firmware/staging I/O.
     fn start_job(
         &self,
         queue: Arc<Queue<'drm>>,
-        mut cmds: KVec<ParsedCmd>,
+        cmds: KVec<ParsedCmd>,
         pinned_bos: Arc<KVec<ARef<Bo>>>,
         work_guard: VmWorkGuard<'drm>,
         has_compute: bool,
         has_render: bool,
-    ) -> Result<Fence> {
-        let mut st = self.state.lock();
-        if st.stopped {
-            return Err(ENODEV);
-        }
-        if st.active.is_some() {
-            return Err(EBUSY);
-        }
-
+    ) -> Result<(u64, Fence)> {
         let dev = self.pdev.as_ref();
         let vm = queue.vm();
         let batch_len = cmds.len();
+        if batch_len == 0 {
+            return Err(EINVAL);
+        }
 
         let acq = self.slots.pin_vm_asid(vm.id())?;
         let asid = acq.asid;
@@ -749,21 +830,17 @@ impl<'drm> GravityExecShared<'drm> {
         };
         let ret_fence = Fence::from_fence(&hw_fence);
 
-        let first_cmd = match cmds.pop() {
-            Some(c) => c,
-            None => {
-                let _ = self.slots.unpin_vm_asid(asid, vm.id());
-                return Err(EINVAL);
-            }
-        };
-
         let mut job = ActiveJob {
+            job_id: 0,
             queue: queue.clone(),
             asid,
             pinned_bos,
             _work_guard: work_guard,
             hw_fence,
             has_compute,
+            has_render,
+            is_microseq: false,
+            pools_initialized: false,
             batch_len,
             remaining_cmds: cmds,
             compute_pool: None,
@@ -772,88 +849,141 @@ impl<'drm> GravityExecShared<'drm> {
             prior_vdm_dep: None,
             batch_cdm_deps: KVec::new(),
             batch_vdm_deps: KVec::new(),
-            compute_flight: None,
-            render_flight: None,
+            compute_flights: KVec::new(),
+            render_flights: KVec::new(),
             microseq_flight: None,
             last_render_cmd: None,
             any_oom: false,
         };
 
+        // Hold `state.lock()` across `queue_has_pending` check, initial kick,
+        // and insertion into `st.active` so `poll_active_jobs` can never race
+        // RX growth/OOM reports or per-queue FIFO ordering against a newly
+        // kicked job. (`state -> queue.inner -> firmware` matches lock order.)
         let seq_before = self.notify_hub.seq();
-        let kick_res = self.prepare_and_kick_first(dev, &mut job, has_compute, has_render, first_cmd);
-        if let Err(e) = kick_res {
-            self.cleanup_job_resources(&mut job, Err(e), true);
-            return Err(e);
-        }
-
-        st.active = Some(job);
-        drop(st);
-
-        let delay = if self.notify_hub.seq() != seq_before {
-            0usize
-        } else {
-            msecs_to_jiffies(2) as usize
+        let (job_id, queue_has_pending) = {
+            let mut st = self.state.lock();
+            if st.stopped {
+                drop(st);
+                self.cleanup_job_resources(&mut job, Err(ENODEV), false);
+                return Err(ENODEV);
+            }
+            let id = st.next_job_id;
+            st.next_job_id = st.next_job_id.wrapping_add(1).max(1);
+            job.job_id = id;
+            let pending = st
+                .active
+                .iter()
+                .any(|j| j.queue.id() == queue.id() && !j.remaining_cmds.is_empty());
+            if !pending {
+                if let Err(e) = self.kick_ready_cmds_for_job(dev, &mut job) {
+                    drop(st);
+                    self.cleanup_job_resources(&mut job, Err(e), true);
+                    return Err(e);
+                }
+            }
+            if let Err(e) = st.active.push(job, GFP_KERNEL) {
+                drop(st);
+                return Err(e.into());
+            }
+            (id, pending)
         };
-        self.schedule_poll(delay);
-        Ok(ret_fence)
+
+        if queue_has_pending || self.notify_hub.seq() != seq_before {
+            self.schedule_poll_now();
+        } else {
+            self.schedule_poll_fallback(msecs_to_jiffies(2) as usize);
+        }
+        Ok((job_id, ret_fence))
     }
 
-    fn prepare_and_kick_first(
-        &self,
-        dev: &Device<Bound>,
-        job: &mut ActiveJob<'drm>,
-        has_compute: bool,
-        has_render: bool,
-        first_cmd: ParsedCmd,
-    ) -> Result {
+    /// Initialize VM pools (once per job) and kick as many commands from
+    /// `job.remaining_cmds` as hardware/scratch slots permit:
+    /// - Scheduled backend: kicks ALL commands in the batch immediately with
+    ///   hardware `EventGrid` dependencies, stopping gracefully on `EBUSY`
+    ///   (all lane slots busy) or `EAGAIN` (all 8 geometry scratch slots busy).
+    /// - Microsequence backend: kicks 1 command when `microseq_flight.is_none()`.
+    fn kick_ready_cmds_for_job(&self, dev: &Device<Bound>, job: &mut ActiveJob<'drm>) -> Result {
+        if job.remaining_cmds.is_empty() {
+            return Ok(());
+        }
         let queue = job.queue.clone();
         let vm = queue.vm();
         let mut q_inner = queue.lock_inner();
         if q_inner.closed {
             return Err(ENOENT);
         }
+        let is_microseq = matches!(q_inner.backend, QueueBackend::Microsequence(_));
+        job.is_microseq = is_microseq;
+        if is_microseq && job.microseq_flight.is_some() {
+            return Ok(());
+        }
+
         let mut fw = self.firmware.lock();
         if fw.has_crashed() {
             return Err(EIO);
         }
-        self.power.on_submit();
-        fw.ensure_user_context(dev, job.asid, vm.root_phys(), vm.upper_root_phys())?;
 
-        let needs_compute_pool =
-            !matches!(fw.chip().operand_pool, crate::hw::OperandPoolSpec::None);
-        if has_compute && needs_compute_pool {
-            job.compute_pool = Some(ensure_vm_operand_pool(
-                dev,
-                &self.slots,
-                vm,
-                job.asid,
-                &mut fw,
-            )?);
-        }
-        if has_render {
-            if let QueueBackend::Scheduled(ref mut sched_q) = q_inner.backend {
-                let _ = sched_q.ensure_render_lane(
+        if !job.pools_initialized {
+            self.power.on_submit();
+            fw.ensure_user_context(dev, job.asid, vm.root_phys(), vm.upper_root_phys())?;
+
+            let needs_compute_pool =
+                !matches!(fw.chip().operand_pool, crate::hw::OperandPoolSpec::None);
+            if job.has_compute && needs_compute_pool {
+                job.compute_pool = Some(ensure_vm_operand_pool(
                     dev,
                     &self.slots,
+                    vm,
+                    job.asid,
                     &mut fw,
-                    queue.priority(),
-                )?;
+                )?);
             }
-            job.render_pools = Some(take_or_init_vm_render_pools(
-                dev,
-                &self.slots,
-                vm,
-                job.asid,
-                &mut fw,
-            )?);
+            if job.has_render {
+                if let QueueBackend::Scheduled(ref mut sched_q) = q_inner.backend {
+                    let _ = sched_q.ensure_render_lane(
+                        dev,
+                        &self.slots,
+                        &mut fw,
+                        queue.priority(),
+                    )?;
+                }
+                job.render_pools = Some(ensure_vm_render_pools(
+                    dev,
+                    &self.slots,
+                    vm,
+                    job.asid,
+                    &mut fw,
+                )?);
+            }
+
+            job.prior_cdm_dep = q_inner.last_compute_dep;
+            job.prior_vdm_dep = q_inner.last_render_dep;
+            job.pools_initialized = true;
         }
 
-        job.prior_cdm_dep = q_inner.last_compute_dep;
-        job.prior_vdm_dep = q_inner.last_render_dep;
-
-        self.kick_one_cmd(dev, job, &mut q_inner, &mut fw, first_cmd)
+        while let Some(cmd) = job.remaining_cmds.pop() {
+            match self.kick_one_cmd(dev, job, &mut q_inner, &mut fw, cmd) {
+                Ok(None) => {
+                    if is_microseq {
+                        break;
+                    }
+                }
+                Ok(Some(deferred_cmd)) => {
+                    // Temporary resource backpressure (all lane or scratch slots
+                    // in flight): re-push command and resume on next retirement.
+                    let _ = job.remaining_cmds.push(deferred_cmd, GFP_KERNEL);
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
+    /// Attempt to stage and kick one command. Returns `Ok(None)` on success,
+    /// `Ok(Some(cmd))` if temporarily deferred due to slot/scratch saturation,
+    /// or `Err(e)` on a hard error.
     fn kick_one_cmd(
         &self,
         dev: &Device<Bound>,
@@ -861,7 +991,7 @@ impl<'drm> GravityExecShared<'drm> {
         q_inner: &mut QueueInner,
         fw: &mut FirmwareSession,
         cmd: ParsedCmd,
-    ) -> Result {
+    ) -> Result<Option<ParsedCmd>> {
         let vm = job.queue.vm();
         match cmd {
             ParsedCmd::Compute(parsed) => {
@@ -889,8 +1019,12 @@ impl<'drm> GravityExecShared<'drm> {
                         if sched_q.ordinal >= layout::MAX_WORK_GENERATION {
                             return Err(EOVERFLOW);
                         }
-                        let (slot_idx, slot) =
-                            sched_q.acquire_slot(dev, &self.slots, vm, fw)?;
+                        let (slot_idx, slot) = match sched_q.acquire_slot(dev, &self.slots, vm, fw)
+                        {
+                            Ok(s) => s,
+                            Err(e) if e == EBUSY => return Ok(Some(ParsedCmd::Compute(parsed))),
+                            Err(e) => return Err(e),
+                        };
                         let ordinal = sched_q.ordinal;
                         let inner_write = sched_q.inner_write;
                         let first_on_queue = sched_q.first_on_queue;
@@ -910,7 +1044,10 @@ impl<'drm> GravityExecShared<'drm> {
                             }
                         }
 
-                        let pool = job.compute_pool.ok_or(EINVAL)?;
+                        let Some(pool) = job.compute_pool else {
+                            sched_q.release_slot(slot_idx);
+                            return Err(EINVAL);
+                        };
                         let kicked = stage_and_kick_compute(
                             fw,
                             &self.sgx,
@@ -949,8 +1086,8 @@ impl<'drm> GravityExecShared<'drm> {
                                 sched_q.sksm_bound = true;
                                 q_inner.last_compute_dep = Some(done_dep);
                                 let _ = job.batch_cdm_deps.push(done_dep, GFP_KERNEL);
-                                job.compute_flight = Some(res.flight);
-                                Ok(())
+                                job.compute_flights.push(res.flight, GFP_KERNEL)?;
+                                Ok(None)
                             }
                             Err(e) => {
                                 sched_q.release_slot(slot_idx);
@@ -991,11 +1128,11 @@ impl<'drm> GravityExecShared<'drm> {
                         q_inner.last_compute_dep = Some(done_dep);
                         let _ = job.batch_cdm_deps.push(done_dep, GFP_KERNEL);
                         job.microseq_flight = Some(fl);
-                        Ok(())
+                        Ok(None)
                     }
                 }
             }
-            ParsedCmd::Render(mut parsed) => {
+            ParsedCmd::Render(parsed) => {
                 let vdm_dep = resolve_barrier(
                     parsed.vdm_barrier,
                     job.prior_vdm_dep,
@@ -1013,7 +1150,11 @@ impl<'drm> GravityExecShared<'drm> {
                         if r_lane.ordinal >= layout::MAX_WORK_GENERATION {
                             return Err(EOVERFLOW);
                         }
-                        let (slot_idx, slot) = r_lane.acquire_slot(dev, &self.slots, fw)?;
+                        let (slot_idx, slot) = match r_lane.acquire_slot(dev, &self.slots, fw) {
+                            Ok(s) => s,
+                            Err(e) if e == EBUSY => return Ok(Some(ParsedCmd::Render(parsed))),
+                            Err(e) => return Err(e),
+                        };
                         let ordinal = r_lane.ordinal;
                         let ta_inner_write = r_lane.ta_inner_write;
                         let fr_inner_write = r_lane.fr_inner_write;
@@ -1051,15 +1192,11 @@ impl<'drm> GravityExecShared<'drm> {
                             ta_dep_count += 1;
                         }
 
-                        let Some(pools) = job.render_pools.as_mut() else {
+                        let Some(pools_arc) = job.render_pools.as_ref() else {
                             r_lane.release_slot(slot_idx);
                             return Err(EINVAL);
                         };
-
-                        let ts_vtx_start = parsed.ts_vtx_start.take();
-                        let ts_vtx_end = parsed.ts_vtx_end.take();
-                        let ts_frag_start = parsed.ts_frag_start.take();
-                        let ts_frag_end = parsed.ts_frag_end.take();
+                        let mut pools = pools_arc.lock();
 
                         job.last_render_cmd = Some((ordinal, parsed.cmd));
                         let kicked = stage_and_kick_render(
@@ -1067,7 +1204,7 @@ impl<'drm> GravityExecShared<'drm> {
                             &self.sgx,
                             RenderKickInput {
                                 vm,
-                                pools,
+                                pools: &mut pools,
                                 cmd: &parsed.cmd,
                                 fragment_attachment_count: parsed.fragment_attachment_count,
                                 asid: job.asid,
@@ -1087,13 +1224,14 @@ impl<'drm> GravityExecShared<'drm> {
                                 sksm_bound,
                                 ta_extra_deps: &ta_deps[..ta_dep_count],
                                 fr_extra_deps: &fr_deps[..fr_dep_count],
-                                user_ts_vtx_start: ts_vtx_start,
-                                user_ts_vtx_end: ts_vtx_end,
-                                user_ts_frag_start: ts_frag_start,
-                                user_ts_frag_end: ts_frag_end,
+                                user_ts_vtx_start: parsed.ts_vtx_start.clone(),
+                                user_ts_vtx_end: parsed.ts_vtx_end.clone(),
+                                user_ts_frag_start: parsed.ts_frag_start.clone(),
+                                user_ts_frag_end: parsed.ts_frag_end.clone(),
                                 pinned_bos: job.pinned_bos.clone(),
                             },
                         );
+                        drop(pools);
                         match kicked {
                             Ok(res) => {
                                 let done_dep = DepToken::Grid(GridDependency {
@@ -1107,8 +1245,12 @@ impl<'drm> GravityExecShared<'drm> {
                                 r_lane.sksm_bound = true;
                                 q_inner.last_render_dep = Some(done_dep);
                                 let _ = job.batch_vdm_deps.push(done_dep, GFP_KERNEL);
-                                job.render_flight = Some(res.flight);
-                                Ok(())
+                                job.render_flights.push(res.flight, GFP_KERNEL)?;
+                                Ok(None)
+                            }
+                            Err(e) if e == EAGAIN => {
+                                r_lane.release_slot(slot_idx);
+                                Ok(Some(ParsedCmd::Render(parsed)))
                             }
                             Err(e) => {
                                 r_lane.release_slot(slot_idx);
@@ -1117,7 +1259,10 @@ impl<'drm> GravityExecShared<'drm> {
                         }
                     }
                     QueueBackend::Microsequence(ms_q) => {
-                        let pools = job.render_pools.as_mut().ok_or(EINVAL)?;
+                        let Some(pools_arc) = job.render_pools.as_ref() else {
+                            return Err(EINVAL);
+                        };
+                        let mut pools = pools_arc.lock();
                         let mut dep_slice = [DepToken::Grid(GridDependency {
                             grid: 0,
                             milestone: 0,
@@ -1134,17 +1279,13 @@ impl<'drm> GravityExecShared<'drm> {
                         let ta_ch = ChannelIndex::for_work(job.queue.priority(), Stage::Tiling);
                         let fr_ch =
                             ChannelIndex::for_work(job.queue.priority(), Stage::Fragment);
-                        let ts_vtx_start = parsed.ts_vtx_start.take();
-                        let ts_vtx_end = parsed.ts_vtx_end.take();
-                        let ts_frag_start = parsed.ts_frag_start.take();
-                        let ts_frag_end = parsed.ts_frag_end.take();
-                        let (fl, done_dep) = stage_and_kick_microseq_render(
+                        let (fl, done_dep) = match stage_and_kick_microseq_render(
                             fw,
                             &self.sgx,
                             ms_q,
                             MicroseqRenderKickInput {
                                 vm,
-                                pools,
+                                pools: &mut pools,
                                 cmd: &parsed.cmd,
                                 vtx_attachments: &parsed.vtx_attachments,
                                 frag_attachments: &parsed.frag_attachments,
@@ -1154,122 +1295,353 @@ impl<'drm> GravityExecShared<'drm> {
                                 fr_channel_idx: fr_ch,
                                 usc_exec_base: job.queue.usc_exec_base(),
                                 deps: &dep_slice[..dep_n],
-                                user_ts_vtx_start: ts_vtx_start,
-                                user_ts_vtx_end: ts_vtx_end,
-                                user_ts_frag_start: ts_frag_start,
-                                user_ts_frag_end: ts_frag_end,
+                                user_ts_vtx_start: parsed.ts_vtx_start.clone(),
+                                user_ts_vtx_end: parsed.ts_vtx_end.clone(),
+                                user_ts_frag_start: parsed.ts_frag_start.clone(),
+                                user_ts_frag_end: parsed.ts_frag_end.clone(),
                                 pinned_bos: job.pinned_bos.clone(),
                             },
-                        )?;
+                        ) {
+                            Ok(r) => r,
+                            Err(e) if e == EAGAIN => {
+                                drop(pools);
+                                return Ok(Some(ParsedCmd::Render(parsed)));
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        drop(pools);
                         q_inner.last_render_dep = Some(done_dep);
                         let _ = job.batch_vdm_deps.push(done_dep, GFP_KERNEL);
                         job.microseq_flight = Some(fl);
-                        Ok(())
+                        Ok(None)
                     }
                 }
             }
         }
+    }
+
+    /// Drain all pending firmware RX reports once per wakeup pass and dispatch
+    /// `TvbGrowth` / `TvbOutOfMemory` notifications to the matching active VM.
+    fn drain_and_dispatch_rx(
+        fw: &mut FirmwareSession,
+        active: &mut [ActiveJob<'drm>],
+    ) -> Result {
+        let mut pending: [Option<RxReport>; 32] = [None; 32];
+        let mut count = 0usize;
+        {
+            let mut handler = |report: RxReport| -> Result<bool> {
+                if matches!(
+                    report,
+                    RxReport::TvbGrowth(_) | RxReport::TvbOutOfMemory(_)
+                ) {
+                    if count < pending.len() {
+                        pending[count] = Some(report);
+                        count += 1;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                Ok(true)
+            };
+            fw.drain_rx_with_handler(&mut handler)?;
+        }
+
+        if count == 0 {
+            return Ok(());
+        }
+
+        let render_ctrl_waits_rx = fw
+            .chip()
+            .scheduled_profile()
+            .map_or(false, |p| p.render_ctrl_waits_rx);
+        let oom_echoes_cookie = match fw.chip().tvb {
+            TvbSpec::Compact(c) => c.oom_echoes_cookie,
+            TvbSpec::BufferManager { .. } => false,
+        };
+
+        for report in pending[..count].iter().flatten() {
+            match report {
+                RxReport::TvbGrowth(req) => {
+                    let mut matched = false;
+                    for job in active.iter() {
+                        if u32::from(job.asid) != req.asid {
+                            continue;
+                        }
+                        if let Some(ref pools_arc) = job.render_pools {
+                            let mut pools = pools_arc.lock();
+                            if pools.tvb.pb_slot == req.pb_slot {
+                                if pools.tvb.grow_mid_render(
+                                    job.queue.vm(),
+                                    job.asid,
+                                    fw,
+                                    req,
+                                )? {
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !matched {
+                        pr_err!(
+                            "gravity: unmatched TvbGrowth req asid={} pb={} tok={}\n",
+                            req.asid,
+                            req.pb_slot,
+                            req.token
+                        );
+                    }
+                }
+                RxReport::TvbOutOfMemory(oom) => {
+                    for job in active.iter_mut() {
+                        if u32::from(job.asid) != oom.asid {
+                            continue;
+                        }
+                        for fl in job.render_flights.iter_mut() {
+                            if u32::from(fl.event_grid_ta) == oom.event_grid
+                                || u32::from(fl.event_grid_fr) == oom.event_grid
+                            {
+                                fl.oom_reported = true;
+                            }
+                        }
+                        job.any_oom = true;
+                    }
+                    if let Ok(reply) = oom.build_reply_for_spec(oom_echoes_cookie) {
+                        let _ = fw.send_control_sync(reply.as_bytes(), render_ctrl_waits_rx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// IRQ-driven completion pass executed on `system_highpri_wq`.
-    fn poll_active_job(&self) {
+    ///
+    /// Drains RX once, polls all in-flight compute and render flights across
+    /// every active job, releases retired work/scratch slots, kicks any pending
+    /// deferred commands, and signals completed `hw_fence`s off-lock.
+    fn poll_active_jobs(&self) {
         let mut st = self.state.lock();
-        if st.stopped {
+        if st.stopped || st.active.is_empty() {
             return;
         }
-        let Some(ref mut job) = st.active else {
-            return;
-        };
 
         let seq_before = self.notify_hub.seq();
-        let vm = job.queue.vm().clone();
+        let mut any_completed_not_quiescent = false;
+        let mut any_slot_freed = false;
 
-        let poll_outcome: Result<(bool, bool)> = {
+        // Track retired work slots to release after dropping `firmware.lock()`.
+        let mut retired_cl_slots: KVec<(Arc<Queue<'drm>>, usize)> = KVec::new();
+        let mut retired_rd_slots: KVec<(Arc<Queue<'drm>>, usize)> = KVec::new();
+        let mut retired_scratch: KVec<(Arc<Mutex<VmRenderPools>>, u64, u8)> = KVec::new();
+        let mut job_errors: KVec<(u64, Error)> = KVec::new();
+
+        {
             let mut fw = self.firmware.lock();
-            if let Some(ref mut fl) = job.render_flight {
-                match job.render_pools.as_deref_mut() {
-                    Some(pools) => {
-                        poll_render_flight(&vm, job.asid, pools, &mut fw, fl)
-                            .map(|q| (q, fl.completed))
-                    }
-                    None => Err(EINVAL),
+            if fw.has_crashed() {
+                for job in st.active.iter() {
+                    let _ = job_errors.push((job.job_id, EIO), GFP_KERNEL);
                 }
-            } else if let Some(ref mut fl) = job.compute_flight {
-                poll_compute_flight(&mut fw, fl).map(|q| (q, fl.completed))
-            } else if let Some(ref mut fl) = job.microseq_flight {
-                poll_microseq_flight(
-                    &vm,
-                    job.asid,
-                    job.render_pools.as_deref_mut(),
-                    &mut fw,
-                    fl,
-                )
-                .map(|q| (q, fl.completed))
+            } else if let Err(e) = Self::drain_and_dispatch_rx(&mut fw, &mut st.active) {
+                for job in st.active.iter() {
+                    let _ = job_errors.push((job.job_id, e), GFP_KERNEL);
+                }
             } else {
-                Ok((true, true))
-            }
-        };
+                for job in st.active.iter_mut() {
+                    let mut failed_err: Option<Error> = None;
 
-        match poll_outcome {
-            Err(e) => {
-                let finished = st.active.take().unwrap();
-                drop(st);
-                self.finish_job(finished, Err(e), true);
-            }
-            Ok((false, completed)) => {
-                let seq_after = self.notify_hub.seq();
-                drop(st);
-                let delay = if seq_after != seq_before {
-                    0usize
-                } else if completed {
-                    1usize
-                } else {
-                    msecs_to_jiffies(2) as usize
-                };
-                self.schedule_poll(delay);
-            }
-            Ok((true, _)) => {
-                // Current command reached quiescence: release its work slot.
-                self.release_completed_flights(job);
-
-                if let Some(next_cmd) = job.remaining_cmds.pop() {
-                    let dev = self.pdev.as_ref();
-                    let next_seq = self.notify_hub.seq();
-                    let queue = job.queue.clone();
-                    let kick_res = {
-                        let mut q_inner = queue.lock_inner();
-                        let mut fw = self.firmware.lock();
-                        if fw.has_crashed() {
-                            Err(EIO)
-                        } else {
-                            self.kick_one_cmd(dev, job, &mut q_inner, &mut fw, next_cmd)
+                    // 1. Poll all in-flight scheduled compute commands.
+                    let mut i = 0usize;
+                    while i < job.compute_flights.len() {
+                        match poll_compute_flight_no_rx(&fw, &mut job.compute_flights[i]) {
+                            Ok(true) => {
+                                if let Ok(fl) = job.compute_flights.remove(i) {
+                                    let _ = retired_cl_slots
+                                        .push((job.queue.clone(), fl.slot_idx), GFP_KERNEL);
+                                    any_slot_freed = true;
+                                }
+                            }
+                            Ok(false) => {
+                                if job.compute_flights[i].completed {
+                                    any_completed_not_quiescent = true;
+                                }
+                                i += 1;
+                            }
+                            Err(e) => {
+                                failed_err = Some(e);
+                                break;
+                            }
                         }
-                    };
-                    if let Err(e) = kick_res {
-                        let finished = st.active.take().unwrap();
-                        drop(st);
-                        self.finish_job(finished, Err(e), true);
-                        return;
                     }
-                    drop(st);
-                    let delay = if self.notify_hub.seq() != next_seq {
-                        0usize
-                    } else {
-                        msecs_to_jiffies(2) as usize
-                    };
-                    self.schedule_poll(delay);
-                } else {
-                    let finished = st.active.take().unwrap();
-                    drop(st);
-                    let res = if finished.any_oom { Err(ENOMEM) } else { Ok(()) };
-                    self.finish_job(finished, res, false);
+
+                    // 2. Poll all in-flight scheduled render commands.
+                    if failed_err.is_none() {
+                        let mut j = 0usize;
+                        while j < job.render_flights.len() {
+                            match poll_render_flight_no_rx(&mut fw, &mut job.render_flights[j]) {
+                                Ok(true) => {
+                                    if let Ok(fl) = job.render_flights.remove(j) {
+                                        if fl.oom_reported {
+                                            job.any_oom = true;
+                                        }
+                                        let _ = retired_rd_slots
+                                            .push((job.queue.clone(), fl.slot_idx), GFP_KERNEL);
+                                        if let Some(ref pools_arc) = job.render_pools {
+                                            let _ = retired_scratch.push(
+                                                (
+                                                    pools_arc.clone(),
+                                                    fl.scratch_ring_va,
+                                                    fl.scratch_slot_idx,
+                                                ),
+                                                GFP_KERNEL,
+                                            );
+                                        }
+                                        any_slot_freed = true;
+                                    }
+                                }
+                                Ok(false) => {
+                                    if job.render_flights[j].completed {
+                                        any_completed_not_quiescent = true;
+                                    }
+                                    j += 1;
+                                }
+                                Err(e) => {
+                                    failed_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Poll microsequence flight if present (M1/M2 & Base M4).
+                    if failed_err.is_none() {
+                        if let Some(ref mut fl) = job.microseq_flight {
+                            let vm = job.queue.vm();
+                            let poll_res = if let Some(ref pools_arc) = job.render_pools {
+                                let mut pools = pools_arc.lock();
+                                poll_microseq_flight(vm, job.asid, Some(&mut pools), &mut fw, fl)
+                            } else {
+                                poll_microseq_flight(vm, job.asid, None, &mut fw, fl)
+                            };
+                            match poll_res {
+                                Ok(true) => {
+                                    if let Some(done_fl) = job.microseq_flight.take() {
+                                        if done_fl.scratch_ring_va != 0 {
+                                            if let Some(ref pools_arc) = job.render_pools {
+                                                let _ = retired_scratch.push(
+                                                    (
+                                                        pools_arc.clone(),
+                                                        done_fl.scratch_ring_va,
+                                                        done_fl.scratch_slot_idx,
+                                                    ),
+                                                    GFP_KERNEL,
+                                                );
+                                            }
+                                        }
+                                        any_slot_freed = true;
+                                    }
+                                }
+                                Ok(false) => {
+                                    if fl.completed {
+                                        any_completed_not_quiescent = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    failed_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(e) = failed_err {
+                        let _ = job_errors.push((job.job_id, e), GFP_KERNEL);
+                    }
                 }
+            }
+        } // `firmware.lock()` released here before touching `queue.inner` or `render_pools`.
+
+        // Release retired scratch slots and queue work slots.
+        for (pools_arc, ring_va, slot_idx) in retired_scratch {
+            pools_arc.lock().release_scratch(ring_va, slot_idx);
+        }
+        for (queue, slot_idx) in retired_cl_slots {
+            let mut q_inner = queue.lock_inner();
+            if let QueueBackend::Scheduled(ref mut sched_q) = q_inner.backend {
+                sched_q.release_slot(slot_idx);
+            }
+        }
+        for (queue, slot_idx) in retired_rd_slots {
+            let mut q_inner = queue.lock_inner();
+            if let QueueBackend::Scheduled(ref mut sched_q) = q_inner.backend {
+                if let Some(r_lane) = sched_q.render.as_mut() {
+                    r_lane.release_slot(slot_idx);
+                }
+            }
+        }
+
+        // Kick any remaining commands on active jobs in strict per-queue FIFO order.
+        let any_pending_cmds = st.active.iter().any(|j| !j.remaining_cmds.is_empty());
+        if any_slot_freed || !job_errors.is_empty() || any_pending_cmds {
+            let dev = self.pdev.as_ref();
+            let mut blocked_queues: KVec<u32> = KVec::new();
+            for job in st.active.iter_mut() {
+                if job.remaining_cmds.is_empty()
+                    || job_errors.iter().any(|&(id, _)| id == job.job_id)
+                {
+                    continue;
+                }
+                let qid = job.queue.id();
+                if blocked_queues.iter().any(|&b| b == qid) {
+                    continue;
+                }
+                if let Err(e) = self.kick_ready_cmds_for_job(dev, job) {
+                    let _ = job_errors.push((job.job_id, e), GFP_KERNEL);
+                } else if !job.remaining_cmds.is_empty() {
+                    let _ = blocked_queues.push(qid, GFP_KERNEL);
+                }
+            }
+        }
+
+        // Extract finished or failed jobs to finalize off ALL locks.
+        let mut finished: KVec<(ActiveJob<'drm>, Result, bool)> = KVec::new();
+        let mut idx = 0usize;
+        while idx < st.active.len() {
+            let jid = st.active[idx].job_id;
+            if let Some(&(_, err)) = job_errors.iter().find(|&&(id, _)| id == jid) {
+                if let Ok(job) = st.active.remove(idx) {
+                    let _ = finished.push((job, Err(err), true), GFP_KERNEL);
+                }
+            } else if st.active[idx].is_complete() {
+                if let Ok(job) = st.active.remove(idx) {
+                    let res = if job.any_oom { Err(ENOMEM) } else { Ok(()) };
+                    let _ = finished.push((job, res, false), GFP_KERNEL);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+
+        let still_active = !st.active.is_empty();
+        drop(st);
+
+        // Finalize completed/failed jobs completely off `state` and `firmware` locks.
+        for (job, res, log_failure) in finished {
+            self.finish_job(job, res, log_failure);
+        }
+
+        if still_active {
+            if self.notify_hub.seq() != seq_before {
+                self.schedule_poll_now();
+            } else if any_completed_not_quiescent {
+                self.schedule_poll_fallback(1);
+            } else {
+                self.schedule_poll_fallback(msecs_to_jiffies(2) as usize);
             }
         }
     }
 
-    fn release_completed_flights(&self, job: &mut ActiveJob<'drm>) {
-        if let Some(fl) = job.compute_flight.take() {
+    fn release_job_flights(&self, job: &mut ActiveJob<'drm>) {
+        while let Some(fl) = job.compute_flights.pop() {
             if fl.quiescent {
                 let mut q_inner = job.queue.lock_inner();
                 if let QueueBackend::Scheduled(ref mut sched_q) = q_inner.backend {
@@ -1277,9 +1649,14 @@ impl<'drm> GravityExecShared<'drm> {
                 }
             }
         }
-        if let Some(fl) = job.render_flight.take() {
+        while let Some(fl) = job.render_flights.pop() {
             if fl.oom_reported {
                 job.any_oom = true;
+            }
+            if let Some(ref pools_arc) = job.render_pools {
+                pools_arc
+                    .lock()
+                    .release_scratch(fl.scratch_ring_va, fl.scratch_slot_idx);
             }
             if fl.quiescent {
                 let mut q_inner = job.queue.lock_inner();
@@ -1290,12 +1667,19 @@ impl<'drm> GravityExecShared<'drm> {
                 }
             }
         }
-        job.microseq_flight = None;
+        if let Some(fl) = job.microseq_flight.take() {
+            if fl.scratch_ring_va != 0 {
+                if let Some(ref pools_arc) = job.render_pools {
+                    pools_arc
+                        .lock()
+                        .release_scratch(fl.scratch_ring_va, fl.scratch_slot_idx);
+                }
+            }
+        }
     }
 
-    /// Release all per-job hardware resources (render pools, slots, ASID) and
-    /// optionally log failure diagnostics, without signaling `hw_fence` (used on
-    /// immediate `start_job` errors before `drm_sched` owns the fence).
+    /// Release all per-job hardware resources (slots, scratch, ASID) and
+    /// optionally log rate-limited failure diagnostics, without signaling `hw_fence`.
     fn cleanup_job_resources(
         &self,
         job: &mut ActiveJob<'drm>,
@@ -1306,38 +1690,57 @@ impl<'drm> GravityExecShared<'drm> {
         let vm = job.queue.vm().clone();
 
         if let Err(e) = result {
-            if log_failure {
+            if log_failure && self.allow_err_log() {
                 let q_inner = job.queue.lock_inner();
                 let fw = self.firmware.lock();
                 self.log_submit_failure(dev, &job.queue, &q_inner, &fw, job.asid, e);
-                if let Some((ord, c)) = job.last_render_cmd {
-                    let (ta_drv, fr_drv, ta_st, fr_st) = if let Some(ref fl) = job.render_flight {
-                        (
-                            fw.read_fw_u32(fl.ta_driver_stamp_va).unwrap_or(0),
-                            fw.read_fw_u32(fl.fr_driver_stamp_va).unwrap_or(0),
-                            fw.read_fw_u64(fl.ta_status_fw_va).unwrap_or(0),
-                            fw.read_fw_u64(fl.fr_status_fw_va).unwrap_or(0),
-                        )
-                    } else {
-                        (0, 0, 0, 0)
-                    };
+                if let Some(fl) = job.compute_flights.first() {
+                    let phase = fw.read_fw_u32(fl.scheduler_va + 0x0c).unwrap_or(0);
+                    let active = fw.read_fw_u32(fl.scheduler_va + 0x24).unwrap_or(0);
+                    let ts_end = fw.read_fw_u64(fl.ts_end_va).unwrap_or(0);
                     dev_err!(
                         dev,
-                        "gravity: FAIL render-vm mapped_pgs={}\n",
-                        vm.mapped_pages()
+                        "gravity: FAIL compute slot={} target_inner={} target_outer={} phase={} active={} ts_end={:#x} comp={} qui={}\n",
+                        fl.slot_idx,
+                        fl.inner_target_head,
+                        fl.outer_target_prod,
+                        phase,
+                        active,
+                        ts_end,
+                        fl.completed,
+                        fl.quiescent,
                     );
+                }
+                if let Some((ord, c)) = job.last_render_cmd {
+                    let (ta_drv, fr_drv, ta_st, fr_st) =
+                        if let Some(fl) = job.render_flights.last() {
+                            (
+                                fw.read_fw_u32(fl.ta_driver_stamp_va).unwrap_or(0),
+                                fw.read_fw_u32(fl.fr_driver_stamp_va).unwrap_or(0),
+                                fw.read_fw_u64(fl.ta_status_fw_va).unwrap_or(0),
+                                fw.read_fw_u64(fl.fr_status_fw_va).unwrap_or(0),
+                            )
+                        } else {
+                            (0, 0, 0, 0)
+                        };
                     dev_err!(
                         dev,
-                        "gravity: FAIL render ord={} batch={} has_cl={} {}x{} L={} S={} ut={}x{} ssz={} fl={:#x} zls={:#x} d={:#x} st={:#x} smp=({:#x},{}) vh=({:#x},{:#x},{:#x}) fh=({:#x},{:#x},{:#x}) bg=({:#x},{:#x}) eot=({:#x},{:#x}) scis={:#x} db={:#x} ocl={:#x} vdm={:#x} drv=[{:#x},{:#x}] st0=[{:#x},{:#x}]\n",
-                        ord, job.batch_len, job.has_compute, c.width_px, c.height_px, c.layers, c.samples,
-                        c.utile_width_px, c.utile_height_px, c.sample_size_B,
-                        c.flags, c.zls_ctrl, c.depth.base, c.stencil.base,
-                        c.sampler_heap, c.sampler_count,
-                        c.vertex_helper.binary, c.vertex_helper.data, c.vertex_helper.cfg,
-                        c.fragment_helper.binary, c.fragment_helper.data, c.fragment_helper.cfg,
-                        c.bg.usc, c.bg.rsrc_spec, c.eot.usc, c.eot.rsrc_spec,
-                        c.isp_scissor_base, c.isp_dbias_base, c.isp_oclqry_base, c.vdm_ctrl_stream_base,
-                        ta_drv, fr_drv, ta_st, fr_st
+                        "gravity: FAIL render ord={} batch={} has_cl={} {}x{} L={} S={} ut={}x{} ssz={} fl={:#x} drv=[{:#x},{:#x}] st0=[{:#x},{:#x}]\n",
+                        ord,
+                        job.batch_len,
+                        job.has_compute,
+                        c.width_px,
+                        c.height_px,
+                        c.layers,
+                        c.samples,
+                        c.utile_width_px,
+                        c.utile_height_px,
+                        c.sample_size_B,
+                        c.flags,
+                        ta_drv,
+                        fr_drv,
+                        ta_st,
+                        fr_st
                     );
                 }
             }
@@ -1345,10 +1748,7 @@ impl<'drm> GravityExecShared<'drm> {
             self.check_post_submit_uat_fault(dev, &vm);
         }
 
-        if let Some(pools) = job.render_pools.take() {
-            vm.put_render_pools(pools);
-        }
-        self.release_completed_flights(job);
+        self.release_job_flights(job);
         let _ = self.slots.unpin_vm_asid(job.asid, vm.id());
     }
 
@@ -1365,25 +1765,70 @@ impl<'drm> GravityExecShared<'drm> {
     }
 
     /// Invoked from `drm_gpu_scheduler`'s `timedout_job` watchdog callback.
-    fn handle_timeout(&self) -> sched::Status {
-        let active = self.state.lock().active.take();
-        if let Some(job) = active {
-            dev_err!(
-                self.pdev.as_ref(),
-                "{}: drm_sched job timed out (queue={} cl={} render={} ms={})\n",
-                self.chip.name,
-                job.queue.id(),
-                u8::from(job.compute_flight.is_some()),
-                u8::from(job.render_flight.is_some()),
-                u8::from(job.microseq_flight.is_some()),
+    ///
+    /// Security invariant: if a job truly timed out on live GPU hardware, mark
+    /// firmware crashed and QUARANTINE every active job's `(asid, pinned_bos,
+    /// work_guard)` instead of releasing its pages or recycling its ASID while
+    /// hung shaders/DMA may still be referencing them.
+    fn handle_timeout(&self, timed_out_id: u64) -> sched::Status {
+        // First run a fresh poll pass in case the job actually completed.
+        self.poll_active_jobs();
+
+        let timed_out_jobs = {
+            let mut st = self.state.lock();
+            if !st.active.iter().any(|j| j.job_id == timed_out_id) {
+                return sched::Status::Nominal;
+            }
+            core::mem::replace(&mut st.active, KVec::new())
+        };
+
+        // Mark firmware crashed so no new submissions can touch wedged HW.
+        {
+            let fw = self.firmware.lock();
+            fw.mark_crashed();
+        }
+
+        let dev = self.pdev.as_ref();
+        let mut to_quarantine: KVec<QuarantinedJob<'drm>> = KVec::new();
+        for job in timed_out_jobs {
+            if self.allow_err_log() {
+                let q_inner = job.queue.lock_inner();
+                let fw = self.firmware.lock();
+                dev_err!(
+                    dev,
+                    "{}: drm_sched job {} timed out (queue={} cl={} render={} ms={}); quarantining VM ASID {}\n",
+                    self.chip.name,
+                    job.job_id,
+                    job.queue.id(),
+                    job.compute_flights.len(),
+                    job.render_flights.len(),
+                    u8::from(job.microseq_flight.is_some()),
+                    job.asid,
+                );
+                self.log_submit_failure(dev, &job.queue, &q_inner, &fw, job.asid, ETIMEDOUT);
+            }
+            job.hw_fence.set_error(ETIMEDOUT);
+            job.hw_fence.signal();
+            // Move live DMA pins, ASID ownership, and VmWorkGuard into quarantine
+            // (never unpinning ASID or dropping pinned BOs while HW may still DMA).
+            let _ = to_quarantine.push(
+                QuarantinedJob {
+                    _asid: job.asid,
+                    _pinned_bos: job.pinned_bos,
+                    _work_guard: job._work_guard,
+                    _queue: job.queue,
+                },
+                GFP_KERNEL,
             );
-            self.finish_job(job, Err(ETIMEDOUT), true);
         }
-        if self.firmware.lock().has_crashed() {
-            sched::Status::NoDevice
-        } else {
-            sched::Status::Nominal
+
+        if !to_quarantine.is_empty() {
+            let mut st = self.state.lock();
+            for q in to_quarantine {
+                let _ = st.quarantined.push(q, GFP_KERNEL);
+            }
         }
+        sched::Status::NoDevice
     }
 
     fn log_submit_failure(
@@ -1395,7 +1840,6 @@ impl<'drm> GravityExecShared<'drm> {
         asid: u16,
         err: Error,
     ) {
-        let _vm = queue.vm();
         let info_lo = self
             .sgx
             .try_read(sgx::UAT_FAULT_INFO_LO)
@@ -1433,41 +1877,42 @@ impl<'drm> GravityExecShared<'drm> {
             fr_g,
         ) = match &q_inner.backend {
             QueueBackend::Scheduled(sched_q) => {
-                let cd = fw.read_fw_u32(sched_q.storage.pointers_va).unwrap_or(0);
-                let cr = fw
-                    .read_fw_u32(sched_q.storage.pointers_va + 0x30)
-                    .unwrap_or(0);
-                let cw = fw
-                    .read_fw_u32(sched_q.storage.pointers_va + 0x40)
-                    .unwrap_or(0);
-                let (td, tr, tw, fd, fr, fw_w, tg, fg) = if let Some(ref r) = sched_q.render {
+                let cl_p = sched_q.storage.pointers_va;
+                let cd = fw.read_fw_u32(cl_p + 0x00).unwrap_or(0);
+                let cr = fw.read_fw_u32(cl_p + 0x30).unwrap_or(0);
+                let cw = fw.read_fw_u32(cl_p + 0x40).unwrap_or(0);
+                if let Some(r_lane) = sched_q.render.as_ref() {
+                    let tp = r_lane.storage.ta_pointers_va;
+                    let fp = r_lane.storage.fr_pointers_va;
                     (
-                        fw.read_fw_u32(r.storage.ta_pointers_va).unwrap_or(0),
-                        fw.read_fw_u32(r.storage.ta_pointers_va + 0x30).unwrap_or(0),
-                        fw.read_fw_u32(r.storage.ta_pointers_va + 0x40).unwrap_or(0),
-                        fw.read_fw_u32(r.storage.fr_pointers_va).unwrap_or(0),
-                        fw.read_fw_u32(r.storage.fr_pointers_va + 0x30).unwrap_or(0),
-                        fw.read_fw_u32(r.storage.fr_pointers_va + 0x40).unwrap_or(0),
-                        r.ta_grid,
-                        r.fr_grid,
+                        cd,
+                        cr,
+                        cw,
+                        fw.read_fw_u32(tp + 0x00).unwrap_or(0),
+                        fw.read_fw_u32(tp + 0x30).unwrap_or(0),
+                        fw.read_fw_u32(tp + 0x40).unwrap_or(0),
+                        fw.read_fw_u32(fp + 0x00).unwrap_or(0),
+                        fw.read_fw_u32(fp + 0x30).unwrap_or(0),
+                        fw.read_fw_u32(fp + 0x40).unwrap_or(0),
+                        r_lane.ta_grid,
+                        r_lane.fr_grid,
                     )
                 } else {
-                    (0, 0, 0, 0, 0, 0, 255u8, 255u8)
-                };
-                (cd, cr, cw, td, tr, tw, fd, fr, fw_w, tg, fg)
+                    (cd, cr, cw, 0, 0, 0, 0, 0, 0, 0xff, 0xff)
+                }
             }
             QueueBackend::Microsequence(ms_q) => (
                 fw.read_fw_u32(ms_q.cl.driver_stamp_va).unwrap_or(0),
-                ms_q.cl.write_idx,
                 ms_q.cl.stamp_value,
+                ms_q.cl.counter as u32,
                 fw.read_fw_u32(ms_q.ta.driver_stamp_va).unwrap_or(0),
-                ms_q.ta.write_idx,
                 ms_q.ta.stamp_value,
+                ms_q.ta.counter as u32,
                 fw.read_fw_u32(ms_q.fr.driver_stamp_va).unwrap_or(0),
-                ms_q.fr.write_idx,
                 ms_q.fr.stamp_value,
-                ms_q.ta.event_slot as u8,
-                ms_q.fr.event_slot as u8,
+                ms_q.fr.counter as u32,
+                0xff,
+                0xff,
             ),
         };
         dev_err!(
@@ -1509,7 +1954,7 @@ impl<'drm> GravityExecShared<'drm> {
             .try_read(sgx::UAT_FAULT_INFO_HI)
             .map_or(0u32, |r| r.into_raw());
         let info = (u64::from(info_hi) << 32) | u64::from(info_lo);
-        if info != 0 {
+        if info != 0 && self.allow_err_log() {
             let addr_lo = self
                 .sgx
                 .try_read(sgx::UAT_FAULT_ADDR_LO)
@@ -1536,12 +1981,13 @@ impl<'drm> GravityExecShared<'drm> {
 pub(crate) struct GravityJob<'drm> {
     shared: Arc<GravityExecShared<'drm>>,
     queue: Option<Arc<Queue<'drm>>>,
-    /// Commands stored in reverse order so `start_job` / `poll_active_job` pop in O(1).
+    /// Commands stored in reverse order so `start_job` / `poll_active_jobs` pop in O(1).
     cmds: KVec<ParsedCmd>,
     pinned_bos: Option<Arc<KVec<ARef<Bo>>>>,
     work_guard: Option<VmWorkGuard<'drm>>,
     has_compute: bool,
     has_render: bool,
+    job_id: u64,
 }
 
 impl<'drm> GravityJob<'drm> {
@@ -1564,6 +2010,7 @@ impl<'drm> GravityJob<'drm> {
             work_guard: Some(work_guard),
             has_compute,
             has_render,
+            job_id: 0,
         })
     }
 }
@@ -1580,7 +2027,7 @@ impl<'drm> sched::JobImpl for GravityJob<'drm> {
             return Err(EINVAL);
         };
         let cmds = core::mem::replace(&mut job.cmds, KVec::new());
-        let fence = job.shared.start_job(
+        let (job_id, fence) = job.shared.start_job(
             queue,
             cmds,
             pinned_bos,
@@ -1588,11 +2035,12 @@ impl<'drm> sched::JobImpl for GravityJob<'drm> {
             job.has_compute,
             job.has_render,
         )?;
+        job.job_id = job_id;
         Ok(Some(fence))
     }
 
     fn timed_out(job: &mut sched::Job<Self>) -> sched::Status {
-        job.shared.handle_timeout()
+        job.shared.handle_timeout(job.job_id)
     }
 
     fn cancel(job: &mut sched::Job<Self>) {
