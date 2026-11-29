@@ -52,6 +52,7 @@
 
 #define APPLE_UAT_PTE_AP_FW		(1ULL << 6)
 #define APPLE_UAT_PTE_AP_USER		(2ULL << 6)
+#define APPLE_UAT_PTE_AP_RO		(3ULL << 6)
 
 #define APPLE_UAT_PTE_AF		BIT_ULL(10)
 #define APPLE_UAT_PTE_NG		BIT_ULL(11)
@@ -98,10 +99,14 @@ static uat_iopte uat_prot_to_pte(int prot)
 
 	/* All io-pgtable-apple-uat tables belong to ASID-tagged user VMs: always set nG. */
 	pte |= APPLE_UAT_PTE_NG;
-	if (prot & IOMMU_PRIV)
+	if (prot & IOMMU_PRIV) {
 		pte |= APPLE_UAT_PTE_AP_FW;
-	else
+	} else if (!(prot & IOMMU_WRITE) && (prot & IOMMU_NOEXEC)) {
+		/* Read-only, non-executable user GPU mapping (`AP = 3`, `UXN = 1`). */
+		pte |= APPLE_UAT_PTE_AP_RO;
+	} else {
 		pte |= APPLE_UAT_PTE_AP_USER;
+	}
 
 	if (prot & IOMMU_MMIO)
 		pte |= APPLE_UAT_PTE_ATTR_DEVICE;
@@ -111,10 +116,11 @@ static uat_iopte uat_prot_to_pte(int prot)
 		pte |= APPLE_UAT_PTE_ATTR_NORMAL;
 
 	/*
-	 * On Apple UAT leaf descriptors, bit 54 (UXN) is set on writable
-	 * data/MMIO mappings and clear on read-only / shader-executable pages.
+	 * On Apple UAT leaf descriptors, bit 54 (UXN) is set on writable or
+	 * explicitly non-executable mappings and clear on RO / shader-executable
+	 * pages (`PTE_GPU_SHARED_RO_EXEC`).
 	 */
-	if (prot & IOMMU_WRITE)
+	if (prot & (IOMMU_WRITE | IOMMU_NOEXEC))
 		pte |= APPLE_UAT_PTE_UXN;
 
 	return pte;

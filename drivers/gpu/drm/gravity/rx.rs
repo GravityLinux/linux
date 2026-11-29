@@ -239,9 +239,14 @@ impl RxDrainer {
                                     w(0x28),
                                     w(0x2c),
                                 );
-                                host = (host + 1) & 255;
-                                pt.write_fw_u32(mem, ev_state0, host)?;
-                                return Err(ETIMEDOUT);
+                                if let Some(handler) = work_handler.as_mut() {
+                                    let _ = handler(report);
+                                    stats.work_events += 1;
+                                } else {
+                                    host = (host + 1) & 255;
+                                    pt.write_fw_u32(mem, ev_state0, host)?;
+                                    return Err(ETIMEDOUT);
+                                }
                             }
                             RxReport::Unknown(kind) => {
                                 pr_err!(

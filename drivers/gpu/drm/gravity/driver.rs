@@ -20,8 +20,7 @@ use kernel::{
     },
     drm::{
         self,
-        ioctl,
-        sched, //
+        ioctl, //
     },
     io::Io,
     of,
@@ -57,11 +56,7 @@ use crate::{
         MmuManager,
         MmuSlots, //
     },
-    sched::{
-        GravityExecShared,
-        GravityJob,
-        SCHED_TIMEOUT_MS, //
-    }, //
+    sched::GravityExecShared, //
 };
 
 /// Mapped `"sgx"` MMIO bank for Apple AGX GPUs (runtime-sized to `16 MiB` on
@@ -163,8 +158,6 @@ impl GravityDriverData {
 /// and MMIO unmaps.
 #[pin_data(PinnedDrop)]
 pub(crate) struct GravityRegistrationData<'drm> {
-    #[pin]
-    pub(crate) sched: Mutex<Option<sched::Scheduler<GravityJob<'drm>>>>,
     pub(crate) exec: Arc<GravityExecShared<'drm>>,
     pub(crate) firmware: Arc<Mutex<KBox<FirmwareSession>>>,
     pub(crate) pdev: &'drm platform::Device<Bound>,
@@ -370,8 +363,8 @@ impl GravityPlatformDriver {
 
         let notify_hub = firmware.notify_hub();
         let firmware = Arc::pin_init(new_mutex!(firmware), GFP_KERNEL)?;
-        let slots = MmuSlots::new(&chip.uat, firmware.clone())?;
-        let power = PowerController::new(chip, firmware.clone())?;
+        let slots = MmuSlots::new(chip, firmware.clone())?;
+        let power = PowerController::new(chip, dt.core_opps.len(), firmware.clone())?;
         let exec = GravityExecShared::new(
             pdev,
             chip,
@@ -381,16 +374,12 @@ impl GravityPlatformDriver {
             slots.clone(),
             notify_hub,
         )?;
-        let scheduler =
-            sched::Scheduler::new(dev, 4, 64, 0, SCHED_TIMEOUT_MS, c"gravity_sched")?;
-
         let unreg_dev =
             drm::UnregisteredDevice::<GravityDrmDriver>::new(pdev, GravityDriverData::new())?;
         let drm_dev = ARef::from(&*unreg_dev);
         let reap_key = kernel::static_lock_class!();
 
         let reg_data = pin_init!(GravityRegistrationData {
-            sched <- new_mutex!(Some(scheduler)),
             exec,
             firmware,
             pdev,
@@ -506,14 +495,13 @@ impl PinnedDrop for GravityRegistrationData<'_> {
         //    before tearing down `drm_sched` entities and the scheduler.
         self.exec.stop();
         self.mmu.close_all_queues();
-        let sched = self.sched.lock().take();
-        drop(sched);
 
         // 3. Drain all remaining queues/VMs while `firmware` is still live so
         //    every DMA allocation and `TTBAT` slot is cleanly released.
         self.mmu.drain_all_resources();
 
-        // 4. Shut down power/DVFS before firmware RTKit stops.
+        // 4. Cancel power idle_work off-lock, then shut down power/DVFS before RTKit stops.
+        self.power.stop_work();
         let mut fw = self.firmware.lock();
         self.power.shutdown(Some(&mut fw));
     }

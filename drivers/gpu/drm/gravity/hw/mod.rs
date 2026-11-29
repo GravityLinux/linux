@@ -285,6 +285,7 @@ pub(crate) struct GridAllocSpec {
     pub(crate) render_max_grid: u8,
     pub(crate) render_reserved_mask: u32,
     pub(crate) compute_min_grid: u8,
+    pub(crate) compute_max_grid: u8,
 }
 
 use crate::fw::{

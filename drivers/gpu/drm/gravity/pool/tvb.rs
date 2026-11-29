@@ -59,8 +59,9 @@ use crate::{
     }, //
 };
 
-/// Maximum hardware PB slots usable concurrently on compact-aperture chips (`0..15`).
-pub(crate) const MAX_ACTIVE_PB_SLOTS: u32 = 15;
+/// Maximum hardware PB slots usable concurrently on compact-aperture chips
+/// (`16 KiB PB_TABLE / 16 B = 1024`, matching the 10-bit WorkRecord `pb_slot` field).
+pub(crate) const MAX_ACTIVE_PB_SLOTS: u32 = crate::fw::proto::layout::MAX_PB_SLOTS as u32;
 /// Relative TVB block/page ID flag selecting the per-VM upper translation root (`ttb1`).
 const TVB_UPPER_ROOT_ID_TAG: u32 = 1u32 << 24;
 /// Timeout waiting for firmware to converge `ParameterManager` after `TvbGrowthReply`.
@@ -85,7 +86,6 @@ pub(crate) struct TvbPool {
     pub(crate) fr_status_fw_va: u64,
     /// Firmware `(va, size)` ranges owned by this pool, reclaimed on VM drop.
     fw_allocs: KVec<(u64, usize)>,
-    last_growth_token: Option<u32>,
     first_grow_maint_sent: bool,
     next_ordinal: u32,
 }
@@ -269,7 +269,6 @@ impl TvbPool {
             ta_status_fw_va: 0,
             fr_status_fw_va: 0,
             fw_allocs,
-            last_growth_token: None,
             first_grow_maint_sent: false,
             next_ordinal: 0,
         })
@@ -326,13 +325,20 @@ impl TvbPool {
             0
         };
 
+        let fixed_cap: u32 = if c.block_id_skip_6 { 32 } else { 23 };
         for i in 0..init_blocks {
-            let block_id: u32 = if c.block_id_skip_6 && i >= 6 {
-                0x3c + (i - 6) * (c.pages_per_block + 1)
+            let (block_va, block_id) = if i < fixed_cap {
+                let bid = if c.block_id_skip_6 && i >= 6 {
+                    0x3c + (i - 6) * (c.pages_per_block + 1)
+                } else {
+                    c.initial_block_id + i * (c.pages_per_block + 1)
+                };
+                (TVB_CONTEXT_BASE + u64::from(bid) * c.page_size, bid)
             } else {
-                c.initial_block_id + i * (c.pages_per_block + 1)
+                let va = vm.alloc_compact_va(c.block_stride, c.page_size)?;
+                let bid = ((va - TVB_CONTEXT_BASE) / c.page_size) as u32;
+                (va, bid)
             };
-            let block_va = TVB_CONTEXT_BASE + u64::from(block_id) * c.page_size;
             vm.alloc_and_map_render_region(block_va, c.block_size as usize, None)?;
             let wire_id = block_id | id_root_tag;
             put_u64(&mut block_list_buf, (i as usize) * 8, u64::from(wire_id));
@@ -480,7 +486,6 @@ impl TvbPool {
             ta_status_fw_va,
             fr_status_fw_va,
             fw_allocs,
-            last_growth_token: None,
             first_grow_maint_sent: false,
             next_ordinal: 0,
         })
@@ -520,10 +525,6 @@ impl TvbPool {
         if req.asid != u32::from(asid) || req.pb_slot != self.pb_slot {
             return Ok(false);
         }
-        if self.last_growth_token == Some(req.token) {
-            return Ok(true);
-        }
-        self.last_growth_token = Some(req.token);
 
         let TvbSpec::Compact(c) = self.spec else {
             return Ok(true);
@@ -593,15 +594,25 @@ impl TvbPool {
         if c.reply_clears_context_word {
             reply_req.context_word = 0;
         }
-        pr_info!(
-            "gravity: TVB grow asid={} pb={} {}->{} (granted={}) tok={}\n",
-            asid,
-            self.pb_slot,
-            old_blocks,
-            self.blocks,
-            granted,
-            req.token
-        );
+        if !success {
+            pr_warn!(
+                "gravity: TVB grow exhausted asid={} pb={} blocks={} tok={}\n",
+                asid,
+                self.pb_slot,
+                self.blocks,
+                req.token
+            );
+        } else {
+            pr_debug!(
+                "gravity: TVB grow asid={} pb={} {}->{} (granted={}) tok={}\n",
+                asid,
+                self.pb_slot,
+                old_blocks,
+                self.blocks,
+                granted,
+                req.token
+            );
+        }
         let reply = TvbGrowthReply::new_with_halt(&reply_req, success, c.reply_echoes_halt_count);
         fw.send_control_sync(reply.as_bytes(), c.reply_waits_rx)?;
 

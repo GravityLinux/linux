@@ -895,7 +895,7 @@ pub(crate) fn poll_microseq_flight(
                 if let Some(ts) = dst {
                     if va != 0 {
                         let raw = fw.read_fw_u64(va)?;
-                        ts.write_u64(ComputeFlight::ticks_to_ns(raw))?;
+                        ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(raw))?;
                     }
                 }
             }
