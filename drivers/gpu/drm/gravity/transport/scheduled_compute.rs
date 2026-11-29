@@ -1,0 +1,1195 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) The Gravity Linux Contributors
+
+//! Data-driven Scheduled compute submission transport (`G16S`/`G16C`/`G17P`/`G17G`).
+//!
+//! All per-generation behavior is selected purely from [`crate::hw::ScheduledProfile`],
+//! [`crate::hw::OperandPoolSpec`], and [`crate::hw::ScheduledCodec`] — zero
+//! chip-name checks or `direct_mode` / `is_g17` branches.
+
+use kernel::{
+    device::{
+        Bound,
+        Device, //
+    },
+    prelude::*,
+    uapi, //
+};
+
+use crate::{
+    boot::FirmwareSession,
+    channel::sksm_kick_compute,
+    driver::SgxIoMem,
+    flight::{
+        ring_reached,
+        stamp_reached,
+        BoundTimestamp,
+        ComputeFlight, //
+    },
+    fw::{
+        compute::{
+            ComputeDescriptor,
+            ComputeDescriptorParams,
+            ComputeProgramParams,
+            COMPUTE_PIPELINE_MODE_INITIAL, //
+        },
+        proto::{
+            layout,
+            QueuePriority,
+            RtkitEndpoint,
+            Stage, //
+        },
+        put_u64,
+        queue::{
+            EventSignalItem,
+            JobListHeader,
+            OuterRingSlot,
+            QueueContext,
+            QueueParameters,
+            POINTER_DONE_OFFSET,
+            POINTER_READ_OFFSET,
+            POINTER_WRITE_OFFSET, //
+        },
+        render::OPERAND_TABLE_SIZE,
+        work::{
+            ComputeScheduler,
+            EndMarker,
+            GridDependency,
+            ScheduledComputeRecordParams,
+            WorkWrapper,
+            WorkWrapperParams, //
+        }, //
+    },
+    hw::{
+        regs::uat,
+        OperandPoolSpec,
+        ScheduledCompletionMode,
+        ScheduledFraming,
+        ScheduledKickMode, //
+    },
+    mem::dsb_sy,
+    mmu::{
+        MmuSlots,
+        SharedComputeBacking,
+        Vm,
+        VmOperandPool, //
+    },
+    transport::{
+        fw_va_to_ctx0_alias,
+        write_queue_pointers_for_abi,
+        write_queue_record_for_abi, //
+    }, //
+};
+
+/// Size of one reusable firmware compute work slot (`5 × 16 KiB = 80 KiB`).
+pub(crate) const COMPUTE_WORK_SLOT_SIZE: u64 = 5 * (uat::PAGE_SIZE as u64);
+
+const SLOT_DESC_OFFSET: u64 = 0x0000;
+const SLOT_PRELUDE_OFFSET: u64 = 0x4000;
+const SLOT_END_ITEM_OFFSET: u64 = 0x40c0;
+const SLOT_SCHEDULER_OFFSET: u64 = 0x8000;
+const SLOT_SHARED_OFFSET: u64 = 0xc000;
+const SLOT_DRIVER_STAMP_OFFSET: u64 = 0xc100;
+const SLOT_TS_START_OFFSET: u64 = 0xc120;
+const SLOT_TS_END_OFFSET: u64 = 0xc128;
+const SLOT_SCHED_SLOT_OFFSET: u64 = 0xc140;
+const SLOT_DISPATCH_A_OFFSET: u64 = 0xc148;
+const SLOT_DISPATCH_B_OFFSET: u64 = 0xc150;
+const SLOT_ZERO_PAGE_OFFSET: u64 = 0x1_0000;
+
+/// Offsets inside the persistent per-queue control page (`queue_va`, `16 KiB`).
+const QUEUE_FIRMWARE_STAMP_OFFSET: u64 = 0x1040;
+const QUEUE_JOB_LIST_OFFSET: u64 = 0x1100;
+const QUEUE_CONTEXT_OFFSET: u64 = 0x1200;
+
+/// Size of the per-queue 256-slot `WorkRecord` circular scratch array (`128 KiB`).
+const WORK_SCRATCH_ARRAY_SIZE: usize = layout::WORK_RECORD_SLOTS * layout::WORK_RECORD_SIZE;
+/// Guard gap separating VM kernel operand regions (`32 KiB`).
+const OPERAND_GUARD_GAP: u64 = 2 * (uat::PAGE_SIZE as u64);
+
+/// One reusable 5-page firmware compute work slot allocated from `MmuSlots`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ComputeWorkSlot {
+    pub(crate) base_va: u64,
+    pub(crate) desc_alias_va: u64,
+}
+
+impl ComputeWorkSlot {
+    /// Allocate and map a new 5-page compute work slot in firmware VA + `ctx0`.
+    pub(crate) fn allocate(
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        fw: &mut FirmwareSession,
+    ) -> Result<Self> {
+        let base_va = slots.alloc_fw_va(COMPUTE_WORK_SLOT_SIZE, uat::PAGE_SIZE as u64)?;
+        let desc_alias_va = fw_va_to_ctx0_alias(fw, base_va)?;
+        let page = uat::PAGE_SIZE;
+
+        fw.alloc_and_map_fw(dev, base_va + SLOT_DESC_OFFSET, page, uat::PTE_FW_SHARED_RW)?;
+        fw.alloc_and_map_fw(
+            dev,
+            base_va + SLOT_PRELUDE_OFFSET,
+            page,
+            uat::PTE_FW_SHARED_RW,
+        )?;
+        fw.alloc_and_map_fw(
+            dev,
+            base_va + SLOT_SCHEDULER_OFFSET,
+            page,
+            uat::PTE_FW_SHARED_RW,
+        )?;
+        fw.alloc_and_map_fw(
+            dev,
+            base_va + SLOT_SHARED_OFFSET,
+            page,
+            uat::PTE_FW_SHARED_RW,
+        )?;
+        fw.alloc_and_map_fw(
+            dev,
+            base_va + SLOT_ZERO_PAGE_OFFSET,
+            page,
+            uat::PTE_FW_SHARED_RW,
+        )?;
+
+        fw.alias_fw_to_ctx0(
+            dev,
+            desc_alias_va,
+            base_va,
+            page,
+            uat::PTE_GPU_SHARED_RO_EXEC,
+        )?;
+
+        Ok(Self {
+            base_va,
+            desc_alias_va,
+        })
+    }
+}
+
+/// Persistent firmware & VM-kernel storage owned by one Scheduled compute lane.
+pub(crate) struct QueueStorage {
+    pub(crate) queue_va: u64,
+    pub(crate) pointers_va: u64,
+    pub(crate) ring_va: u64,
+    pub(crate) scratch_high_va: u64,
+    pub(crate) scratch_low_va: u64,
+    pub(crate) save_area_va: u64,
+    pub(crate) robustness_va: u64,
+    pub(crate) slots: KVec<ComputeWorkSlot>,
+}
+
+impl QueueStorage {
+    /// Allocate and initialize persistent firmware queue structures and
+    /// VM-private preemption/robustness scratch pages driven by [`ScheduledProfile`].
+    pub(crate) fn create(
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        vm: &Vm<'_>,
+        fw: &mut FirmwareSession,
+        priority: QueuePriority,
+        uuid: u16,
+    ) -> Result<Self> {
+        let prof = fw.chip().scheduled_profile().ok_or(EINVAL)?;
+        let page = uat::PAGE_SIZE;
+        let queue_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let pointers_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let ring_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let scratch_high_va = slots.alloc_fw_va(WORK_SCRATCH_ARRAY_SIZE as u64, page as u64)?;
+        let scratch_low_va = fw_va_to_ctx0_alias(fw, scratch_high_va)?;
+
+        fw.alloc_and_map_fw(dev, queue_va, page, uat::PTE_FW_SHARED_RW)?;
+        fw.alloc_and_map_fw(dev, pointers_va, page, uat::PTE_FW_SHARED_RW)?;
+        fw.alloc_and_map_fw(dev, ring_va, page, uat::PTE_FW_SHARED_RW)?;
+        fw.alloc_and_map_fw(
+            dev,
+            scratch_high_va,
+            WORK_SCRATCH_ARRAY_SIZE,
+            uat::PTE_FW_SHARED_RW,
+        )?;
+        fw.alias_fw_to_ctx0(
+            dev,
+            scratch_low_va,
+            scratch_high_va,
+            WORK_SCRATCH_ARRAY_SIZE,
+            uat::PTE_GPU_SHARED_RO_EXEC,
+        )?;
+
+        let job_list_va = queue_va + QUEUE_JOB_LIST_OFFSET;
+        let context_va = queue_va + QUEUE_CONTEXT_OFFSET;
+
+        let jl = JobListHeader::new(job_list_va);
+        fw.write_fw_bytes(job_list_va, jl.as_bytes())?;
+        let qctx = QueueContext::default();
+        fw.write_fw_bytes(context_va, qctx.as_bytes())?;
+        write_queue_pointers_for_abi(fw, pointers_va)?;
+
+        write_queue_record_for_abi(
+            fw,
+            queue_va,
+            QueueParameters {
+                pointers_va,
+                ring_va,
+                job_list_va,
+                context_va,
+                uuid: u32::from(uuid),
+                priority,
+                aux_flags: 0,
+            },
+        )?;
+
+        let base_va = match prof.fixed_save_area_offset {
+            Some(off) => vm
+                .alloc_kernel_va_fixed(off, prof.save_span)
+                .or_else(|_| vm.alloc_kernel_va_high(prof.save_span, page as u64))?,
+            None => vm.alloc_kernel_va_high(prof.save_span, page as u64)?,
+        };
+        let robustness_va = base_va;
+        let save_area_va = base_va + 0x1_0000;
+        vm.alloc_and_map_kernel_region(dev, robustness_va, page, None)?;
+        if prof.robustness_extra_page {
+            vm.alloc_and_map_kernel_region(dev, robustness_va + 0x8000, page, None)?;
+        }
+
+        dsb_sy();
+        Ok(Self {
+            queue_va,
+            pointers_va,
+            ring_va,
+            scratch_high_va,
+            scratch_low_va,
+            save_area_va,
+            robustness_va,
+            slots: KVec::new(),
+        })
+    }
+
+    /// Ensure at least `slot_idx + 1` reusable work slots are allocated and
+    /// backed by per-slot VM preemption save areas.
+    pub(crate) fn get_or_alloc_slot(
+        &mut self,
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        vm: &Vm<'_>,
+        fw: &mut FirmwareSession,
+        slot_idx: usize,
+    ) -> Result<ComputeWorkSlot> {
+        let prof = fw.chip().scheduled_profile().ok_or(EINVAL)?;
+        while self.slots.len() <= slot_idx {
+            let idx = self.slots.len();
+            if idx < prof.save_slot_count {
+                let slot_save_va = self.save_area_va + (idx as u64) * prof.save_stride;
+                vm.alloc_and_map_kernel_region(dev, slot_save_va, prof.save_size, None)?;
+            }
+            let slot = ComputeWorkSlot::allocate(dev, slots, fw)?;
+            self.slots.push(slot, GFP_KERNEL)?;
+        }
+        Ok(self.slots[slot_idx])
+    }
+
+    /// Unmap and reclaim all firmware DMA pages, `ctx0` aliases, and `fw_arena`
+    /// VAs owned by this queue and its work slots.
+    pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+        let page = uat::PAGE_SIZE;
+        let ctx_closed = fw.close_queue_context(self.queue_va + QUEUE_CONTEXT_OFFSET);
+        for slot in self.slots.iter() {
+            fw.unmap_ctx0_alias(slot.desc_alias_va, page);
+            for off in [
+                SLOT_DESC_OFFSET,
+                SLOT_PRELUDE_OFFSET,
+                SLOT_SCHEDULER_OFFSET,
+                SLOT_SHARED_OFFSET,
+                SLOT_ZERO_PAGE_OFFSET,
+            ] {
+                fw.unmap_and_free_fw(slot.base_va + off, page);
+            }
+            let _ = slots.free_fw_va(slot.base_va, COMPUTE_WORK_SLOT_SIZE);
+        }
+        fw.unmap_ctx0_alias(self.scratch_low_va, WORK_SCRATCH_ARRAY_SIZE);
+        fw.unmap_and_free_fw(self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE);
+        let _ = slots.free_fw_va(self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE as u64);
+        if ctx_closed {
+            fw.unmap_and_free_fw(self.queue_va, page);
+            let _ = slots.free_fw_va(self.queue_va, page as u64);
+        }
+        for va in [self.pointers_va, self.ring_va] {
+            fw.unmap_and_free_fw(va, page);
+            let _ = slots.free_fw_va(va, page as u64);
+        }
+    }
+}
+
+/// Build the 1-page read-only native CDM STOP drain payload mapped at
+/// `reserved_user_va` on chips that require a compute retirement drain.
+fn build_cdm_stop_drain_page(drain_va: u64) -> Result<KVVec<u8>> {
+    const LAUNCH_OFFSET: usize = 0x400;
+    const CODE_OFFSET: usize = 0x800;
+    let launch = drain_va + LAUNCH_OFFSET as u64;
+    let code = drain_va + CODE_OFFSET as u64;
+    let packets: [u32; 14] = [
+        0,
+        0x0100_0000,
+        (launch >> 6) as u32,
+        0x4000_0000 | (launch >> 40) as u32,
+        1,
+        1,
+        1,
+        32,
+        1,
+        1,
+        0x6000_0160,
+        0x600f_ffff,
+        0x4000_0000,
+        0,
+    ];
+    let mut page = KVVec::new();
+    page.extend_with(uat::PAGE_SIZE, 0, GFP_KERNEL)?;
+    for (dst, word) in page[..56].chunks_exact_mut(4).zip(packets) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    let mut program = [0u8; 19];
+    program[..8].copy_from_slice(&[7, 0, 0, 0x0c, 0, 0, 0, 0]);
+    program[8..12].copy_from_slice(&[(code as u8) | 7, (code >> 8) as u8, 0x40, 0x0e]);
+    program[14..18].copy_from_slice(&((code >> 16) as u32).to_le_bytes());
+    program[18] = 0x0e;
+    page[LAUNCH_OFFSET..LAUNCH_OFFSET + program.len()].copy_from_slice(&program);
+    page[CODE_OFFSET..CODE_OFFSET + 4].copy_from_slice(&[0x0e, 0, 0, 0]);
+    Ok(page)
+}
+
+/// Lazily allocate and initialize a VM's compute operand pool (`FList`) inside
+/// `[vm.kernel_start, vm.kernel_end)` driven strictly by `chip.operand_pool`.
+pub(crate) fn ensure_vm_operand_pool(
+    dev: &Device<Bound>,
+    slots: &MmuSlots,
+    vm: &Vm<'_>,
+    asid: u16,
+    fw: &mut FirmwareSession,
+) -> Result<VmOperandPool> {
+    if let Some(pool) = vm.operand_pool() {
+        return Ok(pool);
+    }
+
+    let chip = fw.chip();
+    let (stage_spec, bank_format) = match chip.operand_pool {
+        OperandPoolSpec::BankedFList {
+            bank_format,
+            compute,
+            ..
+        } => (compute, bank_format),
+        OperandPoolSpec::DirectFList {
+            slot_start,
+            slot_end,
+            compute,
+            ..
+        } => {
+            // Base M4 (`G16G`) direct FList compute operand pool in `[kernel_start, kernel_end)`.
+            let page = uat::PAGE_SIZE;
+            let num_buffers = compute.alloc_buffers;
+            let buf_size = compute.buffer_size;
+            let buf_stride = compute.buffer_stride;
+            let dir_size = compute.directory_size;
+            let state_size = chip.boot_profile.operand_state_bytes as usize;
+            let state_span = (state_size as u64 + 0x1_ffff) & !0x1_ffff;
+            let table_size = OPERAND_TABLE_SIZE as usize;
+
+            let total_span = (dir_size as u64)
+                + OPERAND_GUARD_GAP
+                + (table_size as u64)
+                + OPERAND_GUARD_GAP
+                + state_span
+                + u64::from(num_buffers) * buf_stride;
+
+            let directory_va = vm.alloc_kernel_va(total_span, dir_size as u64)?;
+            let table_va = directory_va + (dir_size as u64) + OPERAND_GUARD_GAP;
+            let state_va = table_va + (table_size as u64) + OPERAND_GUARD_GAP;
+            let first_buf_va = state_va + state_span;
+
+            let pages_per_buf = buf_size / 0x1000;
+            let dir_populated_bytes =
+                ((num_buffers as usize) * pages_per_buf * 8 + (page - 1)) & !(page - 1);
+            let mut dir_bytes = KVVec::new();
+            dir_bytes.extend_with(dir_populated_bytes, 0, GFP_KERNEL)?;
+
+            let mut table_bytes = KVVec::new();
+            table_bytes.extend_with(page, 0, GFP_KERNEL)?;
+
+            for i in 0..(num_buffers as usize) {
+                let buf_va = first_buf_va + (i as u64) * buf_stride;
+                put_u64(&mut table_bytes, i * 0x40, buf_va | compute.table_flag);
+                for pg in 0..pages_per_buf {
+                    let entry_off = (i * pages_per_buf + pg) * 8;
+                    put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);
+                }
+            }
+
+            vm.alloc_and_map_kernel_region(dev, directory_va, dir_size, Some(&dir_bytes))?;
+            vm.alloc_and_map_kernel_region(dev, table_va, table_size, Some(&table_bytes))?;
+            vm.alloc_and_map_kernel_region(dev, state_va, state_size, None)?;
+            for i in 0..(num_buffers as usize) {
+                let buf_va = first_buf_va + (i as u64) * buf_stride;
+                vm.alloc_and_map_kernel_region(dev, buf_va, buf_size, None)?;
+            }
+
+            let max_slots = slot_end.saturating_sub(slot_start);
+            let bank = slots.operand_banks().lock().alloc_below(max_slots)?;
+            let flist_slot = slot_start + bank;
+            let support_va = match slots.alloc_fw_va(page as u64, page as u64) {
+                Ok(va) => va,
+                Err(e) => {
+                    let _ = slots.operand_banks().lock().free(bank);
+                    return Err(e);
+                }
+            };
+            let aux_va = match slots.alloc_fw_va(page as u64, page as u64) {
+                Ok(va) => va,
+                Err(e) => {
+                    let _ = slots.free_fw_va(support_va, page as u64);
+                    let _ = slots.operand_banks().lock().free(bank);
+                    return Err(e);
+                }
+            };
+            let cleanup = |slots: &MmuSlots, fw: &mut FirmwareSession| {
+                fw.unmap_and_free_fw(support_va, page);
+                fw.unmap_and_free_fw(aux_va, page);
+                let _ = slots.free_fw_va(support_va, page as u64);
+                let _ = slots.free_fw_va(aux_va, page as u64);
+                let _ = slots.operand_banks().lock().free(bank);
+            };
+            if let Err(e) = fw.alloc_and_map_fw(dev, support_va, page, uat::PTE_FW_SHARED_RW) {
+                cleanup(slots, fw);
+                return Err(e);
+            }
+            if let Err(e) = fw.alloc_and_map_fw(dev, aux_va, page, uat::PTE_FW_SHARED_RW) {
+                cleanup(slots, fw);
+                return Err(e);
+            }
+            let total_4k_pages = num_buffers * ((buf_size / 0x1000) as u32);
+            let mut support = [0u8; 0x64];
+            support[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
+            support[0x08..0x0c].copy_from_slice(&flist_slot.to_le_bytes());
+            support[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+            support[0x14..0x1c].copy_from_slice(&directory_va.to_le_bytes());
+            support[0x1c..0x20].copy_from_slice(&((dir_size / 8) as u32).to_le_bytes());
+            support[0x24..0x28].copy_from_slice(&total_4k_pages.to_le_bytes());
+            support[0x2c..0x30].copy_from_slice(&total_4k_pages.to_le_bytes());
+            support[0x30..0x38].copy_from_slice(&table_va.to_le_bytes());
+            support[0x40..0x44].copy_from_slice(&4u32.to_le_bytes());
+            support[0x48..0x4c].copy_from_slice(&(num_buffers * 8).to_le_bytes());
+            support[0x4c..0x54].copy_from_slice(&aux_va.to_le_bytes());
+            support[0x5c..0x60].copy_from_slice(&1u32.to_le_bytes());
+            support[0x60..0x64].copy_from_slice(&2u32.to_le_bytes());
+            if let Err(e) = fw.write_fw_bytes(support_va, &support) {
+                cleanup(slots, fw);
+                return Err(e);
+            }
+            if let Err(e) = fw.write_fw_u32(aux_va, 1) {
+                cleanup(slots, fw);
+                return Err(e);
+            }
+
+            let pool = VmOperandPool {
+                directory_va,
+                table_va,
+                state_va,
+                support_va,
+                aux_va,
+                num_buffers,
+                operand_bank: bank,
+                owns_operand_bank: true,
+                registered_asid: Some(asid),
+            };
+            vm.set_operand_pool(pool);
+            return Ok(pool);
+        }
+        OperandPoolSpec::SharedComputeAndUpperRender { compute, .. } => {
+            let prof = chip.scheduled_profile().ok_or(EINVAL)?;
+            let page = uat::PAGE_SIZE;
+            let num_buffers = compute.alloc_buffers;
+            let buf_size = compute.buffer_size;
+            let buf_stride = compute.buffer_stride;
+            let dir_size = compute.directory_size;
+            let state_size = chip.boot_profile.operand_state_bytes as usize;
+            let state_span = prof.compute_state_span;
+            let table_size = OPERAND_TABLE_SIZE as usize;
+
+            let total_span = (dir_size as u64)
+                + OPERAND_GUARD_GAP
+                + (table_size as u64)
+                + OPERAND_GUARD_GAP
+                + state_span
+                + u64::from(num_buffers) * buf_stride;
+
+            let mut shared_guard = slots.shared_compute().lock();
+            let created_here = shared_guard.is_none();
+            if created_here {
+                let directory_va = match compute.fixed_vm_offset {
+                    Some(off) => vm.alloc_kernel_va_fixed(off, total_span)?,
+                    None => vm.alloc_kernel_va(total_span, dir_size as u64)?,
+                };
+                let table_va = directory_va + (dir_size as u64) + 0x8000;
+                let state_va = directory_va + (dir_size as u64) + 0x2_0000;
+                let first_buf_va = directory_va + (dir_size as u64) + 0x4_8000;
+
+                let pages_per_buf = buf_size / 0x1000;
+                let dir_populated_bytes =
+                    ((num_buffers as usize) * pages_per_buf * 8 + (page - 1)) & !(page - 1);
+                let mut dir_bytes = KVVec::new();
+                dir_bytes.extend_with(dir_populated_bytes, 0, GFP_KERNEL)?;
+
+                let mut table_bytes = KVVec::new();
+                table_bytes.extend_with(page, 0, GFP_KERNEL)?;
+
+                for i in 0..(num_buffers as usize) {
+                    let buf_va = first_buf_va + (i as u64) * buf_stride;
+                    put_u64(&mut table_bytes, i * 0x40, buf_va | compute.table_flag);
+                    for pg in 0..pages_per_buf {
+                        let entry_off = (i * pages_per_buf + pg) * 8;
+                        put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);
+                    }
+                }
+
+                let mut pages_store = KVec::new();
+                let mut spans = KVec::new();
+                let dir_phys = SharedComputeBacking::alloc_span(
+                    &mut pages_store,
+                    dir_size,
+                    Some(&dir_bytes),
+                )?;
+                let tbl_phys = SharedComputeBacking::alloc_span(
+                    &mut pages_store,
+                    table_size,
+                    Some(&table_bytes),
+                )?;
+                let state_phys =
+                    SharedComputeBacking::alloc_span(&mut pages_store, state_size, None)?;
+
+                let mut upper_aliases = KVec::new();
+                if let Some(ctx0_base) = chip.uat.ctx0_alias_base {
+                    let mut dir_copy = KVVec::with_capacity(dir_phys.len(), GFP_KERNEL)?;
+                    dir_copy.extend_from_slice(&dir_phys, GFP_KERNEL)?;
+                    let mut tbl_copy = KVVec::with_capacity(1, GFP_KERNEL)?;
+                    tbl_copy.push(tbl_phys[0], GFP_KERNEL)?;
+                    upper_aliases.push((ctx0_base, dir_copy), GFP_KERNEL)?;
+                    upper_aliases.push((ctx0_base + (dir_size as u64) + 0x8000, tbl_copy), GFP_KERNEL)?;
+                }
+
+                spans.push((directory_va, dir_phys, true), GFP_KERNEL)?;
+                spans.push((table_va, tbl_phys, true), GFP_KERNEL)?;
+                spans.push((state_va, state_phys, true), GFP_KERNEL)?;
+                for i in 0..(num_buffers as usize) {
+                    let buf_va = first_buf_va + (i as u64) * buf_stride;
+                    let bp = SharedComputeBacking::alloc_span(&mut pages_store, buf_size, None)?;
+                    spans.push((buf_va, bp, true), GFP_KERNEL)?;
+                }
+                if let Some((drain_va, _)) = chip.uat.reserved_user_va {
+                    let drain_img = build_cdm_stop_drain_page(drain_va)?;
+                    let dp = SharedComputeBacking::alloc_span(
+                        &mut pages_store,
+                        page,
+                        Some(&drain_img),
+                    )?;
+                    spans.push((drain_va, dp, false), GFP_KERNEL)?;
+                }
+
+                let support_va = slots.alloc_fw_va(page as u64, page as u64)?;
+                let aux_va = slots.alloc_fw_va(page as u64, page as u64)?;
+                fw.alloc_and_map_fw(dev, support_va, page, uat::PTE_FW_SHARED_RW)?;
+                fw.alloc_and_map_fw(dev, aux_va, page, uat::PTE_FW_SHARED_RW)?;
+
+                let support = (prof.codec.encode_compute_operand_support)(
+                    u32::from(asid),
+                    0,
+                    directory_va,
+                    table_va,
+                    aux_va,
+                    num_buffers,
+                    buf_size,
+                    dir_size,
+                )
+                .map_err(|_| EINVAL)?;
+                fw.write_fw_bytes(support_va, &support)?;
+                fw.write_fw_u32(aux_va, 1)?;
+
+                *shared_guard = Some(SharedComputeBacking::new(
+                    directory_va,
+                    table_va,
+                    state_va,
+                    support_va,
+                    aux_va,
+                    num_buffers,
+                    spans,
+                    upper_aliases,
+                    pages_store,
+                ));
+            }
+
+            let backing = shared_guard.as_ref().ok_or(ENOMEM)?;
+            // Verify the shared device-wide compute operand VA range fits inside
+            // this VM's kernel window and reserve it so no subsequent allocation collides.
+            if backing.directory_va < vm.kernel_start()
+                || backing
+                    .directory_va
+                    .checked_add(total_span)
+                    .is_none_or(|end| end > vm.kernel_end())
+            {
+                return Err(EINVAL);
+            }
+            if !created_here {
+                vm.alloc_kernel_va_at(backing.directory_va, total_span)?;
+            }
+            for (va, phys, writable) in backing.spans.iter() {
+                vm.map_existing_kernel_pages(*va, phys, *writable)?;
+            }
+            for (va, phys) in backing.upper_aliases.iter() {
+                let _ = vm.map_existing_upper_pages(*va, phys, true);
+            }
+            let pool = VmOperandPool {
+                directory_va: backing.directory_va,
+                table_va: backing.table_va,
+                state_va: backing.state_va,
+                support_va: backing.support_va,
+                aux_va: backing.aux_va,
+                num_buffers: backing.num_buffers,
+                operand_bank: 0,
+                owns_operand_bank: false,
+                registered_asid: Some(asid),
+            };
+            drop(shared_guard);
+            vm.set_operand_pool(pool);
+            return Ok(pool);
+        }
+        OperandPoolSpec::None => return Err(EINVAL),
+    };
+
+    let prof = chip.scheduled_profile().ok_or(EINVAL)?;
+
+    let page = uat::PAGE_SIZE;
+    let num_buffers = stage_spec.alloc_buffers;
+    let buf_size = stage_spec.buffer_size;
+    let buf_stride = stage_spec.buffer_stride;
+    let dir_size = stage_spec.directory_size;
+    let state_size = chip.boot_profile.operand_state_bytes as usize;
+    let state_span = prof.compute_state_span;
+    let table_size = OPERAND_TABLE_SIZE as usize;
+
+    let total_span = (dir_size as u64)
+        + OPERAND_GUARD_GAP
+        + (table_size as u64)
+        + OPERAND_GUARD_GAP
+        + state_span
+        + u64::from(num_buffers) * buf_stride;
+
+    let directory_va = match stage_spec.fixed_vm_offset {
+        Some(off) => vm.alloc_kernel_va_fixed(off, total_span)?,
+        None => vm.alloc_kernel_va(total_span, dir_size as u64)?,
+    };
+    let table_va = directory_va + (dir_size as u64) + OPERAND_GUARD_GAP;
+    let state_va = table_va + (table_size as u64) + OPERAND_GUARD_GAP;
+    let first_buf_va = state_va + state_span;
+
+    let pages_per_buf = buf_size / 0x1000;
+    let dir_populated_bytes =
+        ((num_buffers as usize) * pages_per_buf * 8 + (page - 1)) & !(page - 1);
+    let mut dir_bytes = KVVec::new();
+    dir_bytes.extend_with(dir_populated_bytes, 0, GFP_KERNEL)?;
+
+    let mut table_bytes = KVVec::new();
+    table_bytes.extend_with(page, 0, GFP_KERNEL)?;
+
+    for i in 0..(num_buffers as usize) {
+        let buf_va = first_buf_va + (i as u64) * buf_stride;
+        put_u64(&mut table_bytes, i * 0x40, buf_va | stage_spec.table_flag);
+        for pg in 0..pages_per_buf {
+            let entry_off = (i * pages_per_buf + pg) * 8;
+            put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);
+        }
+    }
+
+    vm.alloc_and_map_kernel_region(dev, directory_va, dir_size, Some(&dir_bytes))?;
+    vm.alloc_and_map_kernel_region(dev, table_va, table_size, Some(&table_bytes))?;
+    vm.alloc_and_map_kernel_region(dev, state_va, state_size, None)?;
+    for i in 0..(num_buffers as usize) {
+        let buf_va = first_buf_va + (i as u64) * buf_stride;
+        vm.alloc_and_map_kernel_region(dev, buf_va, buf_size, None)?;
+    }
+
+    let operand_bank = slots.operand_banks().lock().alloc()?;
+    let owns_operand_bank = true;
+    let support_va = match slots.alloc_fw_va(page as u64, page as u64) {
+        Ok(va) => va,
+        Err(e) => {
+            let _ = slots.operand_banks().lock().free(operand_bank);
+            return Err(e);
+        }
+    };
+    let aux_va = match slots.alloc_fw_va(page as u64, page as u64) {
+        Ok(va) => va,
+        Err(e) => {
+            let _ = slots.free_fw_va(support_va, page as u64);
+            let _ = slots.operand_banks().lock().free(operand_bank);
+            return Err(e);
+        }
+    };
+    let cleanup = |slots: &MmuSlots, fw: &mut FirmwareSession| {
+        fw.unmap_and_free_fw(support_va, page);
+        fw.unmap_and_free_fw(aux_va, page);
+        let _ = slots.free_fw_va(support_va, page as u64);
+        let _ = slots.free_fw_va(aux_va, page as u64);
+        let _ = slots.operand_banks().lock().free(operand_bank);
+    };
+    if let Err(e) = fw.alloc_and_map_fw(dev, support_va, page, uat::PTE_FW_SHARED_RW) {
+        cleanup(slots, fw);
+        return Err(e);
+    }
+    if let Err(e) = fw.alloc_and_map_fw(dev, aux_va, page, uat::PTE_FW_SHARED_RW) {
+        cleanup(slots, fw);
+        return Err(e);
+    }
+
+    let support = match (prof.codec.encode_compute_operand_support)(
+        u32::from(asid),
+        operand_bank,
+        directory_va,
+        table_va,
+        aux_va,
+        num_buffers,
+        buf_size,
+        dir_size,
+    ) {
+        Ok(s) => s,
+        Err(_) => {
+            cleanup(slots, fw);
+            return Err(EINVAL);
+        }
+    };
+    if let Err(e) = fw.write_fw_bytes(support_va, &support) {
+        cleanup(slots, fw);
+        return Err(e);
+    }
+    if let Err(e) = fw.write_fw_u32(aux_va, 1) {
+        cleanup(slots, fw);
+        return Err(e);
+    }
+
+    if let Err(e) = fw.init_operand_bank(bank_format, operand_bank, directory_va, num_buffers) {
+        cleanup(slots, fw);
+        return Err(e);
+    }
+
+    let pool = VmOperandPool {
+        directory_va,
+        table_va,
+        state_va,
+        support_va,
+        aux_va,
+        num_buffers,
+        operand_bank,
+        owns_operand_bank,
+        registered_asid: Some(asid),
+    };
+    vm.set_operand_pool(pool);
+    Ok(pool)
+}
+
+/// Inputs required to stage and kick one compute command on a persistent queue.
+pub(crate) struct ComputeKickInput<'a, 'drm> {
+    pub(crate) vm: &'a Vm<'drm>,
+    pub(crate) cmd: &'a uapi::drm_asahi_cmd_compute,
+    pub(crate) asid: u16,
+    pub(crate) priority: QueuePriority,
+    pub(crate) channel_idx: usize,
+    pub(crate) uuid: u16,
+    pub(crate) event_grid: u16,
+    pub(crate) usc_exec_base: u64,
+    pub(crate) pool: VmOperandPool,
+    pub(crate) storage: &'a QueueStorage,
+    pub(crate) slot: ComputeWorkSlot,
+    pub(crate) slot_idx: usize,
+    pub(crate) ordinal: u32,
+    pub(crate) inner_write: u32,
+    pub(crate) first_on_queue: bool,
+    pub(crate) sksm_bound: bool,
+    pub(crate) user_ts_start: Option<BoundTimestamp>,
+    pub(crate) user_ts_end: Option<BoundTimestamp>,
+    pub(crate) extra_deps: &'a [GridDependency],
+    pub(crate) pinned_bos: kernel::sync::Arc<KVec<kernel::sync::aref::ARef<crate::gem::Bo>>>,
+}
+
+/// Outcome of staging and kicking one compute command.
+pub(crate) struct ComputeKickResult {
+    pub(crate) flight: ComputeFlight,
+    pub(crate) new_inner_write: u32,
+}
+
+/// Stage one compute work item into `input.slot` and `input.storage`, publish
+/// its inner ring entries + outer TX notice, and kick hardware according to
+/// `chip.scheduled_profile()`.
+pub(crate) fn stage_and_kick_compute(
+    fw: &mut FirmwareSession,
+    sgx_io: &SgxIoMem<'_>,
+    input: ComputeKickInput<'_, '_>,
+) -> Result<ComputeKickResult> {
+    let chip = fw.chip();
+    let prof = chip.scheduled_profile().ok_or(EINVAL)?;
+    let slot_base = input.slot.base_va;
+    let desc_va = slot_base + SLOT_DESC_OFFSET;
+    let prelude_va = slot_base + SLOT_PRELUDE_OFFSET;
+    let end_item_va = slot_base + SLOT_END_ITEM_OFFSET;
+    let sched_va = slot_base + SLOT_SCHEDULER_OFFSET;
+    let driver_stamp_va = slot_base + SLOT_DRIVER_STAMP_OFFSET;
+    let ts_start_va = slot_base + SLOT_TS_START_OFFSET;
+    let ts_end_va = slot_base + SLOT_TS_END_OFFSET;
+    let sched_slot_va = slot_base + SLOT_SCHED_SLOT_OFFSET;
+    let dispatch_a_va = slot_base + SLOT_DISPATCH_A_OFFSET;
+    let dispatch_b_va = slot_base + SLOT_DISPATCH_B_OFFSET;
+    let zero_page_va = slot_base + SLOT_ZERO_PAGE_OFFSET;
+
+    let ordinal = input.ordinal;
+    let stamp = (ordinal.wrapping_add(1)).wrapping_shl(8);
+    let prev_stamp = stamp.wrapping_sub(0x100);
+    let dispatch_identity = match prof.framing {
+        ScheduledFraming::DirectWithEventSignal => prof
+            .compute_identity_base
+            .wrapping_add(u64::from(ordinal).wrapping_mul(prof.compute_identity_step)),
+        ScheduledFraming::WrappedWithEndMarker => {
+            (u64::from(input.uuid) << 32) | 0xc0 | u64::from(input.asid)
+        }
+    };
+
+    let save_idx = input.slot_idx % prof.save_slot_count;
+    let slot_save_area_va = input.storage.save_area_va + (save_idx as u64) * prof.save_stride;
+    let slot_robustness_va = input.storage.robustness_va + (input.slot_idx as u64) * 0x40;
+
+    input.vm.zero_kernel_region(slot_save_area_va, prof.save_size)?;
+    input.vm.zero_kernel_region(slot_robustness_va, 64)?;
+
+    // 1. Build compute register program via chip's ScheduledCodec.
+    let prog = (prof.codec.build_compute_program)(
+        chip.boot_profile,
+        &ComputeProgramParams {
+            save_area_va: slot_save_area_va,
+            cdm_stream_va: input.cmd.cdm_ctrl_stream_base,
+            dispatch_identity,
+            asid: u32::from(input.asid),
+            work_ordinal: ordinal & 0xff,
+            robustness_buf_va: slot_robustness_va,
+            operand_state_va: input.pool.state_va,
+            usc_exec_base: Some(input.usc_exec_base),
+            helper_binary_va: if input.cmd.helper.binary == 0 {
+                0
+            } else {
+                input.usc_exec_base + u64::from(input.cmd.helper.binary)
+            },
+            helper_data_va: input.cmd.helper.data,
+            helper_config: u64::from(input.cmd.helper.cfg),
+            execution_gate: if prof.compute_gate_zero {
+                0
+            } else {
+                u64::from(input.pool.operand_bank)
+            },
+            pipeline_mode: COMPUTE_PIPELINE_MODE_INITIAL,
+        },
+    )
+    .map_err(|_| EINVAL)?;
+
+    // 2. Encode 4 KiB ComputeDescriptor directly in heap staging buffer.
+    let mut desc_buf = KVVec::new();
+    desc_buf.extend_with(ComputeDescriptor::SIZE, 0, GFP_KERNEL)?;
+    let dispatch_addrs = if prof.compute_dispatch_uses_slot_va {
+        [dispatch_a_va, dispatch_b_va]
+    } else {
+        [
+            driver_stamp_va,
+            input.storage.queue_va + QUEUE_FIRMWARE_STAMP_OFFSET,
+        ]
+    };
+    (prof.codec.encode_compute_descriptor)(
+        &mut desc_buf,
+        &ComputeDescriptorParams {
+            save_area_va: slot_save_area_va,
+            cdm_stream_va: input.cmd.cdm_ctrl_stream_base,
+            dispatch_identity,
+            sequence: u64::from(ordinal),
+            asid: u32::from(input.asid),
+            scheduler_va: sched_va,
+            descriptor_alias_va: input.slot.desc_alias_va,
+            cdm_terminator_va: input.cmd.cdm_ctrl_stream_end.checked_sub(4).ok_or(EINVAL)?,
+            sampler_array_va: input.cmd.sampler_heap,
+            sampler_count: input.cmd.sampler_count,
+            dispatch_addrs,
+            event_grid: u32::from(input.event_grid),
+            queue_submission: if prof.compute_queue_sub_from_ordinal {
+                ordinal + 1
+            } else {
+                stamp >> 8
+            },
+            queue_ordinal: 0,
+            submission_index: ordinal + 1,
+            work_ordinal: ordinal,
+            status_vas: [ts_start_va, ts_end_va],
+            timestamp_vas: [0, 0],
+            support_va: input.pool.support_va,
+            support_control: prof.compute_support_control,
+            support_flags: prof.compute_support_flags,
+            support_kind: prof.compute_support_kind,
+            support_phase: prof.compute_support_phase,
+            zero_page_va,
+        },
+        prog.as_slice(),
+    )
+    .map_err(|_| EINVAL)?;
+    fw.write_fw_bytes(desc_va, &desc_buf)?;
+
+    // 3. Write ComputeScheduler (`slot_va` + `work_id` + `control = 0x50`) & clear status/timestamps.
+    let sched = ComputeScheduler::minimal(sched_slot_va, ordinal);
+    fw.write_fw_bytes(sched_va, sched.as_bytes())?;
+    fw.write_fw_u32(sched_slot_va, 1)?;
+    fw.write_fw_u64(ts_start_va, 0)?;
+    fw.write_fw_u64(ts_end_va, 0)?;
+    fw.write_fw_bytes(zero_page_va, &[0u8; 0x40])?;
+    if prof.compute_dispatch_uses_slot_va {
+        fw.write_fw_u32(input.pool.aux_va, ordinal + 1)?;
+        fw.write_fw_u64(dispatch_a_va, 0)?;
+        fw.write_fw_u64(dispatch_b_va, 0)?;
+    } else {
+        fw.write_fw_u32(driver_stamp_va, prev_stamp)?;
+    }
+
+    // 4. Write WorkWrapper (`0xc0`) + terminal item (`EndMarker` or `EventSignalItem`).
+    let emit_wrapper =
+        matches!(prof.framing, ScheduledFraming::WrappedWithEndMarker) || input.first_on_queue;
+    if emit_wrapper {
+        let (wrap_ordinal, wrap_support_id, wrap_sched_id) = match prof.framing {
+            ScheduledFraming::DirectWithEventSignal => (0x29u16, 2u16, 2u16),
+            ScheduledFraming::WrappedWithEndMarker => (
+                (ordinal & 0xffff) as u16,
+                input.pool.operand_bank as u16,
+                input.priority as u16,
+            ),
+        };
+        let wrapper = WorkWrapper::for_compute(&WorkWrapperParams {
+            scratch_low_va: input.storage.scratch_low_va,
+            scratch_high_va: input.storage.scratch_high_va,
+            support_va: input.pool.support_va,
+            queue_control_va: input.storage.queue_va + QUEUE_CONTEXT_OFFSET,
+            event_grid: input.event_grid,
+            item_index: (ordinal & 0xff) as u16,
+            ordinal: wrap_ordinal,
+            asid: input.asid,
+            support_id: wrap_support_id,
+            uuid: input.uuid,
+            scheduler_id: wrap_sched_id,
+            scheduler_hint: 0,
+            first_on_queue: input.first_on_queue,
+            sched_tag_52: u16::from(input.first_on_queue),
+            sched_tag_5e: 2,
+            sched_tag_62: u16::from(input.first_on_queue),
+        })
+        .map_err(|_| EINVAL)?;
+        fw.write_fw_bytes(prelude_va, wrapper.as_bytes())?;
+    }
+
+    match prof.framing {
+        ScheduledFraming::DirectWithEventSignal => {
+            let evt = EventSignalItem::new(ordinal + 1, input.event_grid, Stage::Compute, 2)
+                .map_err(|_| EINVAL)?;
+            fw.write_fw_bytes(end_item_va, evt.as_bytes())?;
+            let zeros = [0u8; 64];
+            for off in (EventSignalItem::SIZE..0x400).step_by(zeros.len()) {
+                fw.write_fw_bytes(end_item_va + off as u64, &zeros)?;
+            }
+        }
+        ScheduledFraming::WrappedWithEndMarker => {
+            let end_mark = EndMarker::new(input.event_grid, ordinal).map_err(|_| EINVAL)?;
+            fw.write_fw_bytes(end_item_va, end_mark.as_bytes())?;
+        }
+    }
+
+    // 5. Write 512-byte WorkRecord via chip's ScheduledCodec.
+    let rec_va = input.storage.scratch_high_va
+        + u64::from((ordinal + 1) & 255) * (layout::WORK_RECORD_SIZE as u64);
+    let rec = (prof.codec.encode_compute_work_record)(&ScheduledComputeRecordParams {
+        descriptor_va: desc_va,
+        desc_low_va: input.slot.desc_alias_va,
+        queue_va: input.storage.queue_va,
+        event_grid: input.event_grid as u8,
+        operand_bank: input.pool.operand_bank as u16,
+        item_milestone: ordinal,
+        primary_reg_count: (prog.as_slice().len() - 2) as u16,
+        extra_deps: input.extra_deps,
+    })
+    .map_err(|_| EINVAL)?;
+
+    if ordinal >= (layout::WORK_RECORD_SLOTS as u32) - 1 {
+        let mut prev = [0u8; layout::WORK_RECORD_SIZE];
+        fw.read_fw_bytes(rec_va, &mut prev)?;
+        let cur = rec.as_bytes();
+        let dep_mask = u32::from_le_bytes([cur[0x20], cur[0x21], cur[0x22], cur[0x23]]);
+        let dep_end = if dep_mask == 0 {
+            0x28
+        } else {
+            0x28 + (32 - dep_mask.leading_zeros()) as usize * 8
+        };
+        for at in [0x00, 0x10, 0x18, 0x20, 0x28, 0x130, 0x138, 0x150, 0x158, 0x178] {
+            prev[at..at + 8].copy_from_slice(&cur[at..at + 8]);
+        }
+        prev[0x20..dep_end.min(0x130)].copy_from_slice(&cur[0x20..dep_end.min(0x130)]);
+        if matches!(prof.framing, ScheduledFraming::WrappedWithEndMarker) {
+            prev[0x144..0x148].copy_from_slice(&cur[0x144..0x148]);
+        }
+        fw.write_fw_bytes(rec_va, &prev)?;
+    } else {
+        fw.write_fw_bytes(rec_va, rec.as_bytes())?;
+    }
+
+    // 6. Push inner ring pointers & advance QueuePointers::write.
+    let cap = layout::INNER_RING_CAPACITY;
+    let (items, item_count): ([u64; 3], u32) = match prof.framing {
+        ScheduledFraming::DirectWithEventSignal => {
+            if input.first_on_queue {
+                ([desc_va, prelude_va, end_item_va], 3)
+            } else {
+                ([desc_va, end_item_va, 0], 2)
+            }
+        }
+        ScheduledFraming::WrappedWithEndMarker => ([prelude_va, end_item_va, 0], 2),
+    };
+    for i in 0..item_count {
+        let ring_slot = (input.inner_write + i) % cap;
+        fw.write_fw_u64(
+            input.storage.ring_va + u64::from(ring_slot) * 8,
+            items[i as usize],
+        )?;
+    }
+    let new_inner_write = (input.inner_write + item_count) % cap;
+
+    // 7. Kick hardware according to `prof.kick_mode`.
+    if matches!(prof.kick_mode, ScheduledKickMode::SksmAndDoorbell) {
+        sksm_kick_compute(
+            sgx_io,
+            u32::from(input.event_grid),
+            input.storage.scratch_low_va,
+            input.sksm_bound,
+        )?;
+    }
+
+    fw.write_fw_u32(
+        input.storage.pointers_va + POINTER_WRITE_OFFSET,
+        new_inner_write,
+    )?;
+    dsb_sy();
+
+    let outer_slot = OuterRingSlot::new(
+        0,
+        input.storage.queue_va,
+        new_inner_write as u16,
+        input.event_grid as u8,
+        input.first_on_queue,
+        Stage::Compute,
+    );
+    let outer_prod = fw.push_work_tx(input.channel_idx, &outer_slot)?;
+    dsb_sy();
+
+    fw.ring_work_doorbell(input.priority, Stage::Compute)?;
+    if matches!(prof.kick_mode, ScheduledKickMode::SksmAndDoorbell) {
+        fw.send_rtkit(
+            0,
+            RtkitEndpoint::Doorbell as u8,
+            chip.doorbells.control_kick_msg,
+        )?;
+    }
+
+    let flight = ComputeFlight {
+        slot_idx: input.slot_idx,
+        channel_idx: input.channel_idx,
+        pointers_va: input.storage.pointers_va,
+        scheduler_va: sched_va,
+        driver_stamp_va,
+        target_stamp: stamp,
+        ts_start_va,
+        ts_end_va,
+        inner_target_head: new_inner_write,
+        outer_target_prod: outer_prod,
+        completion_mode: prof.completion_mode,
+        user_ts_start: input.user_ts_start,
+        user_ts_end: input.user_ts_end,
+        _pinned_bos: input.pinned_bos,
+        completed: false,
+        quiescent: false,
+    };
+
+    Ok(ComputeKickResult {
+        flight,
+        new_inner_write,
+    })
+}
+
+/// Poll a single [`ComputeFlight`], draining RX reports/credits on every call,
+/// and updating `flight.completed` and `flight.quiescent`.
+pub(crate) fn poll_compute_flight(
+    fw: &mut FirmwareSession,
+    flight: &mut ComputeFlight,
+) -> Result<bool> {
+    if flight.quiescent {
+        return Ok(true);
+    }
+    if fw.has_crashed() {
+        return Err(EIO);
+    }
+
+    fw.drain_rx()?;
+
+    let q_done = fw.read_fw_u32(flight.pointers_va + POINTER_DONE_OFFSET)?;
+    let q_read = fw.read_fw_u32(flight.pointers_va + POINTER_READ_OFFSET)?;
+    let ch = fw.work_tx_cursors(flight.channel_idx)?;
+
+    let inner_done = ring_reached(
+        q_done,
+        flight.inner_target_head,
+        layout::INNER_RING_CAPACITY,
+    );
+    let inner_read = ring_reached(
+        q_read,
+        flight.inner_target_head,
+        layout::INNER_RING_CAPACITY,
+    );
+    let outer_done = ring_reached(
+        u32::from(ch.done),
+        u32::from(flight.outer_target_prod),
+        layout::OUTER_RING_SLOTS as u32,
+    );
+    let outer_read = ring_reached(
+        u32::from(ch.read),
+        u32::from(flight.outer_target_prod),
+        layout::OUTER_RING_SLOTS as u32,
+    );
+
+    if !flight.completed {
+        let done_now = match flight.completion_mode {
+            ScheduledCompletionMode::DirectRingAndStatus => inner_done && outer_read && outer_done,
+            ScheduledCompletionMode::DriverStampAndPhase => {
+                let drv = fw.read_fw_u32(flight.driver_stamp_va)?;
+                let phase = fw.read_fw_u32(flight.scheduler_va + 0x0c)?;
+                stamp_reached(drv, flight.target_stamp) && phase >= 1
+            }
+        };
+
+        if done_now {
+            flight.completed = true;
+            if let Some(ref ts) = flight.user_ts_start {
+                let raw_ticks = fw.read_fw_u64(flight.ts_start_va)?;
+                ts.write_u64(ComputeFlight::ticks_to_ns(raw_ticks))?;
+            }
+            if let Some(ref ts) = flight.user_ts_end {
+                let raw_ticks = fw.read_fw_u64(flight.ts_end_va)?;
+                ts.write_u64(ComputeFlight::ticks_to_ns(raw_ticks))?;
+            }
+        }
+    }
+
+    if flight.completed && inner_done && inner_read && outer_done && outer_read {
+        flight.quiescent = true;
+    }
+
+    Ok(flight.quiescent)
+}

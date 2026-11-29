@@ -1,0 +1,903 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (c) The Gravity Linux Contributors
+
+//! Unified Microsequence submission transport serving BOTH M1/M2
+//! (`G13`/`G14`, pinned `13.5.0`) and Base M4 (`G16G`), parameterized
+//! purely by [`crate::hw::MicroseqProfile`] and [`crate::hw::MicroseqCodec`].
+
+use kernel::{
+    device::{
+        Bound,
+        Device, //
+    },
+    prelude::*,
+    sync::{
+        aref::ARef,
+        Arc, //
+    },
+    uapi, //
+};
+
+use crate::{
+    boot::FirmwareSession,
+    driver::SgxIoMem,
+    flight::{
+        stamp_reached,
+        BoundTimestamp,
+        ComputeFlight,
+        MicroseqFlight, //
+    },
+    fw::{
+        control::RxReport,
+        microseq::{
+            encode_notifier_list,
+            MicroseqAttachment,
+            MicroseqBarrierParams,
+            MicroseqComputeParams,
+            MicroseqInitBmParams,
+            MicroseqOuterSlotParams,
+            MicroseqQueueParams,
+            MicroseqRenderParams,
+            MICROSEQ_MAX_BARRIER_BYTES,
+            MICROSEQ_MAX_COMPUTE_WORK_BYTES,
+            MICROSEQ_MAX_CONTEXT_BYTES,
+            MICROSEQ_MAX_FRAGMENT_WORK_BYTES,
+            MICROSEQ_MAX_INIT_BM_BYTES,
+            MICROSEQ_MAX_NOTIFIER_BYTES,
+            MICROSEQ_MAX_OUTER_SLOT_BYTES,
+            MICROSEQ_MAX_POINTERS_BYTES,
+            MICROSEQ_MAX_PROGRAM_BYTES,
+            MICROSEQ_MAX_QUEUE_BYTES,
+            MICROSEQ_MAX_TILING_WORK_BYTES, //
+        },
+        proto::{
+            QueuePriority,
+            Stage, //
+        },
+        render::RenderGeometry, //
+    },
+    gem::Bo,
+    hw::regs::uat,
+    mem::dsb_sy,
+    mmu::{
+        MmuSlots,
+        Vm,
+        VmOperandPool, //
+    },
+    pool::VmRenderPools,
+    transport::{
+        fw_va_to_ctx0_alias,
+        DepToken, //
+    }, //
+};
+
+/// One persistent microsequence inner-ring lane (compute, tiling, or fragment).
+#[derive(Copy, Clone)]
+pub(crate) struct MicroseqLane {
+    pub(crate) queue_va: u64,
+    pub(crate) pointers_va: u64,
+    pub(crate) ring_va: u64,
+    pub(crate) jobs_va: u64,
+    pub(crate) context_va: u64,
+    pub(crate) fw_stamp_va: u64,
+    pub(crate) driver_stamp_va: u64,
+    pub(crate) event_slot: u32,
+    pub(crate) ring_capacity: u32,
+    pub(crate) write_idx: u32,
+    pub(crate) counter: u64,
+    pub(crate) stamp_value: u32,
+    pub(crate) ordinal: u32,
+}
+
+impl MicroseqLane {
+    fn create(
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        fw: &mut FirmwareSession,
+        priority: QueuePriority,
+        uuid: u32,
+        event_slot: u32,
+    ) -> Result<Self> {
+        let prof = fw.chip().microseq_profile().ok_or(EINVAL)?;
+        let codec = prof.codec;
+        let page = uat::PAGE_SIZE;
+        let ring_bytes =
+            ((codec.ring_capacity as usize) * 8 + page - 1) & !(page - 1);
+
+        let queue_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let pointers_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let ring_va = slots.alloc_fw_va(ring_bytes as u64, page as u64)?;
+        let jobs_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let context_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let stamp_va = slots.alloc_fw_va(page as u64, page as u64)?;
+
+        for (va, sz, flags) in [
+            (queue_va, page, uat::PTE_FW_PRIVATE_RW),
+            (pointers_va, page, uat::PTE_FW_SHARED_RW),
+            (ring_va, ring_bytes, uat::PTE_FW_PRIVATE_RW),
+            (jobs_va, page, uat::PTE_FW_SHARED_RW),
+            (context_va, page, uat::PTE_FW_SHARED_RW),
+            (stamp_va, page, uat::PTE_FW_SHARED_RW),
+        ] {
+            fw.alloc_and_map_fw(dev, va, sz, flags)?;
+        }
+
+        let mut qbuf = [0u8; MICROSEQ_MAX_QUEUE_BYTES];
+        let mut pbuf = [0u8; MICROSEQ_MAX_POINTERS_BYTES];
+        let mut cbuf = [0u8; MICROSEQ_MAX_CONTEXT_BYTES];
+        let mut jbuf = [0u8; 0x18];
+
+        let qlen = (codec.encode_queue_info)(
+            &MicroseqQueueParams {
+                pointers_va,
+                ring_va,
+                jobs_va,
+                private_va: queue_va + 0x100,
+                context_va,
+                uuid,
+                priority: priority as u32,
+            },
+            &mut qbuf,
+        )
+        .map_err(|_| EINVAL)?;
+        let plen = (codec.encode_ring_state)(codec.ring_capacity, 0, &mut pbuf)
+            .map_err(|_| EINVAL)?;
+        let clen = (codec.encode_context)(&mut cbuf).map_err(|_| EINVAL)?;
+        let jlen = encode_notifier_list(jobs_va, &mut jbuf).map_err(|_| EINVAL)?;
+
+        fw.write_fw_bytes(queue_va, &qbuf[..qlen])?;
+        fw.write_fw_bytes(pointers_va, &pbuf[..plen])?;
+        fw.write_fw_bytes(context_va, &cbuf[..clen])?;
+        fw.write_fw_bytes(jobs_va, &jbuf[..jlen])?;
+
+        Ok(Self {
+            queue_va,
+            pointers_va,
+            ring_va,
+            jobs_va,
+            context_va,
+            fw_stamp_va: stamp_va,
+            driver_stamp_va: stamp_va + 0x80,
+            event_slot,
+            ring_capacity: codec.ring_capacity,
+            write_idx: 0,
+            counter: 0,
+            stamp_value: 0,
+            ordinal: 0,
+        })
+    }
+
+    fn push_inner_item(&mut self, fw: &mut FirmwareSession, item_va: u64) -> Result<u32> {
+        let idx = self.write_idx % self.ring_capacity;
+        fw.write_fw_u64(self.ring_va + u64::from(idx) * 8, item_va)?;
+        self.write_idx = (self.write_idx + 1) % self.ring_capacity;
+        fw.write_fw_u32(self.pointers_va + 0x40, self.write_idx)?;
+        Ok(self.write_idx)
+    }
+}
+
+/// Persistent firmware queue state for one microsequence client queue, owning
+/// dedicated compute, tiling, and fragment inner-ring lanes plus scratch/work pages.
+pub(crate) struct MicroseqQueueStorage {
+    pub(crate) cl: MicroseqLane,
+    pub(crate) ta: MicroseqLane,
+    pub(crate) fr: MicroseqLane,
+    pub(crate) work_va: u64,
+    pub(crate) work_alias_va: u64,
+    pub(crate) shared_tail_ta_va: u64,
+    pub(crate) shared_tail_fr_va: u64,
+    pub(crate) cl_save_va: u64,
+    pub(crate) cl_scratch_va: u64,
+    pub(crate) cl_marker_va: u64,
+    pub(crate) cl_trampoline_va: u64,
+    pub(crate) cl_vm_scratch_init: bool,
+    pub(crate) bm_initialized: bool,
+    pub(crate) scene_cursor: u64,
+    pub(crate) base_uuid: u32,
+}
+
+impl MicroseqQueueStorage {
+    pub(crate) fn create(
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        fw: &mut FirmwareSession,
+        priority: QueuePriority,
+        uuid: u16,
+        event_slot: u32,
+    ) -> Result<Self> {
+        let prof = fw.chip().microseq_profile().ok_or(EINVAL)?;
+        let page = uat::PAGE_SIZE;
+        let base_uuid = u32::from(uuid);
+        let ta_slot = event_slot;
+        let fr_slot = (event_slot + 1) % prof.max_event_slots;
+        let cl_slot = (event_slot + 2) % prof.max_event_slots;
+
+        let cl = MicroseqLane::create(dev, slots, fw, priority, base_uuid, cl_slot)?;
+        let ta = MicroseqLane::create(dev, slots, fw, priority, base_uuid.wrapping_add(1), ta_slot)?;
+        let fr = MicroseqLane::create(dev, slots, fw, priority, base_uuid.wrapping_add(2), fr_slot)?;
+
+        // 4-page firmware work/microseq/barrier/notifier/timestamp staging block.
+        let work_span = 4 * page;
+        let work_va = slots.alloc_fw_va(work_span as u64, page as u64)?;
+        fw.alloc_and_map_fw(dev, work_va, work_span, uat::PTE_FW_SHARED_RW)?;
+
+        let work_alias_va = if prof.dual_alias_work_slots {
+            let alias = fw_va_to_ctx0_alias(fw, work_va)?;
+            fw.alias_fw_to_ctx0(dev, alias, work_va, work_span, uat::PTE_GPU_SHARED_RW)?;
+            alias
+        } else {
+            work_va
+        };
+
+        let shared_tail_ta_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let shared_tail_fr_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        fw.alloc_and_map_fw(dev, shared_tail_ta_va, page, uat::PTE_FW_SHARED_RW)?;
+        fw.alloc_and_map_fw(dev, shared_tail_fr_va, page, uat::PTE_FW_SHARED_RW)?;
+        dsb_sy();
+
+        Ok(Self {
+            cl,
+            ta,
+            fr,
+            work_va,
+            work_alias_va,
+            shared_tail_ta_va,
+            shared_tail_fr_va,
+            cl_save_va: 0,
+            cl_scratch_va: 0,
+            cl_marker_va: 0,
+            cl_trampoline_va: 0,
+            cl_vm_scratch_init: false,
+            bm_initialized: false,
+            scene_cursor: 0,
+            base_uuid,
+        })
+    }
+
+    /// Unmap and reclaim all firmware DMA pages, `ctx0` aliases, and `fw_arena`
+    /// VAs owned by this microsequence queue.
+    pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+        let page = uat::PAGE_SIZE;
+        let work_span = 4 * page;
+        if self.work_alias_va != self.work_va {
+            fw.unmap_ctx0_alias(self.work_alias_va, work_span);
+        }
+        fw.unmap_and_free_fw(self.work_va, work_span);
+        let _ = slots.free_fw_va(self.work_va, work_span as u64);
+        for va in [self.shared_tail_ta_va, self.shared_tail_fr_va] {
+            fw.unmap_and_free_fw(va, page);
+            let _ = slots.free_fw_va(va, page as u64);
+        }
+        for lane in [&self.cl, &self.ta, &self.fr] {
+            for (va, sz) in [
+                (lane.queue_va, page),
+                (lane.pointers_va, page),
+                (
+                    lane.ring_va,
+                    (lane.ring_capacity as usize * 8 + page - 1) & !(page - 1),
+                ),
+                (lane.jobs_va, page),
+                (lane.context_va, page),
+                (lane.fw_stamp_va, page),
+            ] {
+                fw.unmap_and_free_fw(va, sz);
+                let _ = slots.free_fw_va(va, sz as u64);
+            }
+        }
+    }
+
+    fn ensure_compute_vm_scratch(
+        &mut self,
+        dev: &Device<Bound>,
+        vm: &Vm<'_>,
+        fw: &FirmwareSession,
+    ) -> Result {
+        if self.cl_vm_scratch_init {
+            return Ok(());
+        }
+        let prof = fw.chip().microseq_profile().ok_or(EINVAL)?;
+        let page = uat::PAGE_SIZE;
+        let save_sz = (prof.cdm_save_size + page - 1) & !(page - 1);
+        let save_va = vm.alloc_kernel_va(save_sz as u64, page as u64)?;
+        vm.alloc_and_map_kernel_region(dev, save_va, save_sz, None)?;
+
+        let scratch_sz = 0x2_0000usize;
+        let scratch_va = vm.alloc_kernel_va(scratch_sz as u64, page as u64)?;
+        vm.alloc_and_map_kernel_region(dev, scratch_va, scratch_sz, None)?;
+
+        let marker_va = vm.alloc_kernel_va(page as u64, page as u64)?;
+        vm.alloc_and_map_kernel_region(dev, marker_va, page, None)?;
+
+        let trampoline_va = if prof.has_cdm_trampoline {
+            let va = vm.alloc_kernel_va(page as u64, page as u64)?;
+            vm.alloc_and_map_kernel_region(dev, va, page, None)?;
+            va
+        } else {
+            0
+        };
+
+        self.cl_save_va = save_va;
+        self.cl_scratch_va = scratch_va;
+        self.cl_marker_va = marker_va;
+        self.cl_trampoline_va = trampoline_va;
+        self.cl_vm_scratch_init = true;
+        Ok(())
+    }
+}
+
+/// Input bundle for staging one compute command on the Microsequence backend.
+pub(crate) struct MicroseqComputeKickInput<'a, 'drm> {
+    pub(crate) dev: &'a Device<Bound>,
+    pub(crate) vm: &'a Vm<'drm>,
+    pub(crate) compute_pool: Option<VmOperandPool>,
+    pub(crate) cmd: &'a uapi::drm_asahi_cmd_compute,
+    pub(crate) attachments: &'a [MicroseqAttachment],
+    pub(crate) asid: u16,
+    pub(crate) priority: QueuePriority,
+    pub(crate) channel_idx: usize,
+    pub(crate) usc_exec_base: u64,
+    pub(crate) deps: &'a [DepToken],
+    pub(crate) user_ts_start: Option<BoundTimestamp>,
+    pub(crate) user_ts_end: Option<BoundTimestamp>,
+    pub(crate) pinned_bos: Arc<KVec<ARef<Bo>>>,
+}
+
+/// Input bundle for staging one 3D render command on the Microsequence backend.
+pub(crate) struct MicroseqRenderKickInput<'a, 'drm> {
+    pub(crate) vm: &'a Vm<'drm>,
+    pub(crate) pools: &'a mut VmRenderPools,
+    pub(crate) cmd: &'a uapi::drm_asahi_cmd_render,
+    pub(crate) vtx_attachments: &'a [MicroseqAttachment],
+    pub(crate) frag_attachments: &'a [MicroseqAttachment],
+    pub(crate) asid: u16,
+    pub(crate) priority: QueuePriority,
+    pub(crate) ta_channel_idx: usize,
+    pub(crate) fr_channel_idx: usize,
+    pub(crate) usc_exec_base: u64,
+    pub(crate) deps: &'a [DepToken],
+    pub(crate) user_ts_vtx_start: Option<BoundTimestamp>,
+    pub(crate) user_ts_vtx_end: Option<BoundTimestamp>,
+    pub(crate) user_ts_frag_start: Option<BoundTimestamp>,
+    pub(crate) user_ts_frag_end: Option<BoundTimestamp>,
+    pub(crate) pinned_bos: Arc<KVec<ARef<Bo>>>,
+}
+
+/// Stage and kick one compute command through the unified Microsequence backend.
+pub(crate) fn stage_and_kick_microseq_compute(
+    fw: &mut FirmwareSession,
+    sgx_io: &SgxIoMem<'_>,
+    storage: &mut MicroseqQueueStorage,
+    input: MicroseqComputeKickInput<'_, '_>,
+) -> Result<(MicroseqFlight, DepToken)> {
+    let prof = fw.chip().microseq_profile().ok_or(EINVAL)?;
+    let codec = prof.codec;
+    storage.ensure_compute_vm_scratch(input.dev, input.vm, fw)?;
+
+    let work_va = storage.work_va;
+    let alias_va = storage.work_alias_va;
+    let microseq_va = work_va + 0x1000;
+    let notifier_va = work_va + 0x1400;
+    let threshold_va = work_va + 0x1800;
+    let ts_start_va = work_va + 0x1700;
+    let ts_end_va = work_va + 0x1708;
+    let barrier_base_va = work_va + 0x2000;
+
+    let next_stamp = storage.cl.stamp_value.wrapping_add(0x100);
+    let next_counter = storage.cl.counter.wrapping_add(1);
+    let ordinal = storage.cl.ordinal.wrapping_add(1);
+    let uuid = storage.base_uuid.wrapping_add(ordinal);
+
+    // 1. Emit external WaitBarrier items for any upstream Stamp dependencies.
+    let mut bar_off = 0u64;
+    let mut bbuf = [0u8; MICROSEQ_MAX_BARRIER_BYTES];
+    for dep in input.deps {
+        if let DepToken::Stamp {
+            fw_stamp_va,
+            value,
+            event_slot,
+            ..
+        } = *dep
+        {
+            let blen = (codec.encode_barrier)(
+                &MicroseqBarrierParams {
+                    wait_stamp_va: fw_stamp_va,
+                    wait_value: value,
+                    wait_event_slot: event_slot,
+                    stamp_self: next_stamp,
+                    uuid,
+                    external: true,
+                    internal_barrier_type: 0,
+                },
+                &mut bbuf,
+            )
+            .map_err(|_| EINVAL)?;
+            let bva = barrier_base_va + bar_off;
+            fw.write_fw_bytes(bva, &bbuf[..blen])?;
+            storage.cl.push_inner_item(fw, bva)?;
+            bar_off += 0x40;
+        }
+    }
+
+    // 2. Write optional CDM cache-drain trampoline into VM kernel carveout.
+    let cdm_entry_va = if let Some(encode_tramp) = codec.encode_cdm_trampoline {
+        let mut tramp = [0u8; 12];
+        encode_tramp(input.cmd.cdm_ctrl_stream_base, &mut tramp);
+        input.vm.write_kernel_bytes(storage.cl_trampoline_va, &tramp)?;
+        Some(storage.cl_trampoline_va)
+    } else {
+        None
+    };
+
+    // 3. Encode Notifier + Threshold + Compute Work + Microsequence program.
+    let mut nbuf = [0u8; MICROSEQ_MAX_NOTIFIER_BYTES];
+    let nlen = (codec.encode_notifier)(
+        threshold_va,
+        next_counter as u32,
+        1,
+        u32::from(input.asid),
+        &mut nbuf,
+    )
+    .map_err(|_| EINVAL)?;
+    fw.write_fw_u64(threshold_va, 1)?;
+    fw.write_fw_bytes(notifier_va, &nbuf[..nlen])?;
+    fw.write_fw_u64(ts_start_va, 0)?;
+    fw.write_fw_u64(ts_end_va, 0)?;
+
+    let params = MicroseqComputeParams {
+        cmd: input.cmd,
+        usc_exec_base: input.usc_exec_base,
+        asid: u32::from(input.asid),
+        counter: next_counter,
+        ordinal,
+        uuid,
+        event_slot: storage.cl.event_slot,
+        event_generation: next_counter as u32,
+        stamp_value: next_stamp,
+        work_va,
+        register_alias_va: alias_va + 0x20,
+        microseq_va,
+        queue_va: storage.cl.queue_va,
+        stats_va: fw.stage_stats_va(Stage::Compute),
+        notifier_va,
+        support_va: input.compute_pool.map_or(0, |p| p.support_va),
+        driver_stamp_va: storage.cl.driver_stamp_va,
+        fw_stamp_va: storage.cl.fw_stamp_va,
+        ts_start_va,
+        ts_end_va,
+        user_ts_start_va: 0,
+        user_ts_end_va: 0,
+        save_area_va: storage.cl_save_va,
+        scratch_va: storage.cl_scratch_va,
+        marker_va: storage.cl_marker_va,
+        cdm_entry_va,
+        attachments: input.attachments,
+    };
+
+    let mut wbuf = KVVec::new();
+    wbuf.extend_with(MICROSEQ_MAX_COMPUTE_WORK_BYTES, 0u8, GFP_KERNEL)?;
+    let wlen = (codec.encode_compute_work)(&params, &mut wbuf).map_err(|_| EINVAL)?;
+    let mut mbuf = KVVec::new();
+    mbuf.extend_with(MICROSEQ_MAX_PROGRAM_BYTES, 0u8, GFP_KERNEL)?;
+    let mlen = (codec.encode_compute_microseq)(&params, &mut mbuf).map_err(|_| EINVAL)?;
+
+    fw.write_fw_bytes(work_va, &wbuf[..wlen])?;
+    fw.write_fw_bytes(microseq_va, &mbuf[..mlen])?;
+    let head = storage.cl.push_inner_item(fw, work_va)?;
+    dsb_sy();
+
+    // 4. Push outer TX slot and ring doorbell.
+    let mut obuf = [0u8; MICROSEQ_MAX_OUTER_SLOT_BYTES];
+    let olen = (codec.encode_outer_slot)(
+        &MicroseqOuterSlotParams {
+            stage: Stage::Compute,
+            queue_va: storage.cl.queue_va,
+            head: head as u16,
+            event_slot: storage.cl.event_slot,
+            is_first: storage.cl.stamp_value == 0,
+            tag: next_counter,
+        },
+        &mut obuf,
+    )
+    .map_err(|_| EINVAL)?;
+    let sgx_opt = prof.uses_sgx_mmio_cursors.then_some(sgx_io);
+    let _ = fw.push_work_tx_with_sgx(input.channel_idx, sgx_opt, &obuf[..olen])?;
+    fw.ring_work_doorbell(input.priority, Stage::Compute)?;
+
+    storage.cl.stamp_value = next_stamp;
+    storage.cl.counter = next_counter;
+    storage.cl.ordinal = ordinal;
+
+    let token = DepToken::Stamp {
+        fw_stamp_va: storage.cl.fw_stamp_va,
+        value: next_stamp,
+        event_slot: storage.cl.event_slot,
+        stage: Stage::Compute,
+    };
+    let flight = MicroseqFlight {
+        fw_stamp_va: storage.cl.fw_stamp_va,
+        driver_stamp_va: storage.cl.driver_stamp_va,
+        target_stamp: next_stamp,
+        ts_start_va,
+        ts_end_va,
+        ts_secondary_start_va: 0,
+        ts_secondary_end_va: 0,
+        user_ts_start: input.user_ts_start,
+        user_ts_end: input.user_ts_end,
+        user_ts_secondary_start: None,
+        user_ts_secondary_end: None,
+        _pinned_bos: input.pinned_bos,
+        completed: false,
+        quiescent: false,
+    };
+    Ok((flight, token))
+}
+
+/// Stage and kick one 3D render command (`InitBM` once + `RunVertex` +
+/// TA->FR barrier + `RunFragment`) through the unified Microsequence backend.
+pub(crate) fn stage_and_kick_microseq_render(
+    fw: &mut FirmwareSession,
+    sgx_io: &SgxIoMem<'_>,
+    storage: &mut MicroseqQueueStorage,
+    input: MicroseqRenderKickInput<'_, '_>,
+) -> Result<(MicroseqFlight, DepToken)> {
+    let prof = fw.chip().microseq_profile().ok_or(EINVAL)?;
+    let codec = prof.codec;
+    let geom = RenderGeometry::from_cmd(input.cmd, false, 9).map_err(|_| EINVAL)?;
+    let scratch = input.pools.scratch.acquire(input.vm, &geom)?;
+
+    let ta_work_va = storage.work_va;
+    let ta_alias_va = storage.work_alias_va;
+    let fr_work_va = storage.work_va + 0x1000;
+    let fr_alias_va = storage.work_alias_va + 0x1000;
+    let ta_ms_va = storage.work_va + 0x2000;
+    let fr_ms_va = storage.work_va + 0x2400;
+    let notifier_va = storage.work_va + 0x2800;
+    let threshold_va = storage.work_va + 0x2900;
+    let ts_ta_start_va = storage.work_va + 0x2a00;
+    let ts_ta_end_va = storage.work_va + 0x2a08;
+    let ts_fr_start_va = storage.work_va + 0x2a10;
+    let ts_fr_end_va = storage.work_va + 0x2a18;
+    let item_base_va = storage.work_va + 0x3000;
+
+    let next_ta_stamp = storage.ta.stamp_value.wrapping_add(0x100);
+    let next_fr_stamp = storage.fr.stamp_value.wrapping_add(0x100);
+    let next_ta_cnt = storage.ta.counter.wrapping_add(1);
+    let next_fr_cnt = storage.fr.counter.wrapping_add(1);
+    let ta_ord = storage.ta.ordinal.wrapping_add(1);
+    let fr_ord = storage.fr.ordinal.wrapping_add(1);
+    let ta_uuid = storage.base_uuid.wrapping_add(ta_ord * 2);
+    let fr_uuid = ta_uuid.wrapping_add(1);
+
+    let mut item_off = 0u64;
+
+    // 1. Emit InitBuffer / tiling_prelude on first render on this queue.
+    if !storage.bm_initialized {
+        let mut ibuf = [0u8; MICROSEQ_MAX_INIT_BM_BYTES];
+        let ilen = (codec.encode_init_bm)(
+            &MicroseqInitBmParams {
+                asid: u32::from(input.asid),
+                pb_slot: input.pools.tvb.pb_slot,
+                block_count: input.pools.tvb.blocks,
+                manager_va: input.pools.tvb.manager_va,
+                stamp_value: next_ta_stamp,
+            },
+            &mut ibuf,
+        )
+        .map_err(|_| EINVAL)?;
+        let iva = item_base_va + item_off;
+        fw.write_fw_bytes(iva, &ibuf[..ilen])?;
+        storage.ta.push_inner_item(fw, iva)?;
+        item_off += 0x40;
+        storage.bm_initialized = true;
+    }
+
+    // 2. Emit external WaitBarrier items on TA for any upstream Stamp dependencies.
+    let mut bbuf = [0u8; MICROSEQ_MAX_BARRIER_BYTES];
+    for dep in input.deps {
+        if let DepToken::Stamp {
+            fw_stamp_va,
+            value,
+            event_slot,
+            ..
+        } = *dep
+        {
+            let blen = (codec.encode_barrier)(
+                &MicroseqBarrierParams {
+                    wait_stamp_va: fw_stamp_va,
+                    wait_value: value,
+                    wait_event_slot: event_slot,
+                    stamp_self: next_ta_stamp,
+                    uuid: ta_uuid,
+                    external: true,
+                    internal_barrier_type: 0,
+                },
+                &mut bbuf,
+            )
+            .map_err(|_| EINVAL)?;
+            let bva = item_base_va + item_off;
+            fw.write_fw_bytes(bva, &bbuf[..blen])?;
+            storage.ta.push_inner_item(fw, bva)?;
+            item_off += 0x40;
+        }
+    }
+
+    // 3. Emit internal TA -> FR WaitBarrier on FR lane before RunFragment.
+    let fr_pre_len = (codec.encode_barrier)(
+        &MicroseqBarrierParams {
+            wait_stamp_va: storage.ta.fw_stamp_va,
+            wait_value: next_ta_stamp,
+            wait_event_slot: storage.ta.event_slot,
+            stamp_self: next_fr_stamp,
+            uuid: fr_uuid,
+            external: false,
+            internal_barrier_type: 0,
+        },
+        &mut bbuf,
+    )
+    .map_err(|_| EINVAL)?;
+    let fr_pre_va = item_base_va + item_off;
+    fw.write_fw_bytes(fr_pre_va, &bbuf[..fr_pre_len])?;
+    storage.fr.push_inner_item(fw, fr_pre_va)?;
+
+    // 4. Encode shared Notifier + Threshold + TA & FR work descriptors & microsequences.
+    let mut nbuf = [0u8; MICROSEQ_MAX_NOTIFIER_BYTES];
+    let nlen = (codec.encode_notifier)(
+        threshold_va,
+        next_ta_cnt as u32,
+        2,
+        u32::from(input.asid),
+        &mut nbuf,
+    )
+    .map_err(|_| EINVAL)?;
+    fw.write_fw_u64(threshold_va, 2)?;
+    fw.write_fw_bytes(notifier_va, &nbuf[..nlen])?;
+    fw.write_fw_u64(ts_ta_start_va, 0)?;
+    fw.write_fw_u64(ts_ta_end_va, 0)?;
+    fw.write_fw_u64(ts_fr_start_va, 0)?;
+    fw.write_fw_u64(ts_fr_end_va, 0)?;
+
+    let scene_slot = storage.scene_cursor % 80;
+    let scene_va = if input.pools.tvb.scenes_va != 0 {
+        input.pools.tvb.scenes_va + scene_slot * 0x80
+    } else {
+        input.pools.tvb.manager_va
+    };
+    let cycle = 0x24_0000 + scene_slot * 0x30;
+
+    let params = MicroseqRenderParams {
+        cmd: input.cmd,
+        usc_exec_base: input.usc_exec_base,
+        asid: u32::from(input.asid),
+        ta_counter: next_ta_cnt,
+        fr_counter: next_fr_cnt,
+        ta_uuid,
+        fr_uuid,
+        ta_event_slot: storage.ta.event_slot,
+        fr_event_slot: storage.fr.event_slot,
+        ta_event_gen: next_ta_cnt as u32,
+        fr_event_gen: next_fr_cnt as u32,
+        ta_stamp: next_ta_stamp,
+        fr_stamp: next_fr_stamp,
+        ta_work_va,
+        ta_register_alias_va: ta_alias_va + 0x40,
+        ta_microseq_va: ta_ms_va,
+        ta_queue_va: storage.ta.queue_va,
+        ta_stats_va: fw.stage_stats_va(Stage::Tiling),
+        fr_work_va,
+        fr_register_alias_va: fr_alias_va + 0x80,
+        fr_microseq_va: fr_ms_va,
+        fr_queue_va: storage.fr.queue_va,
+        fr_stats_va: fw.stage_stats_va(Stage::Fragment),
+        notifier_va,
+        support_va: input.pools.operand.support_va,
+        shared_tail_ta_va: storage.shared_tail_ta_va,
+        shared_tail_fr_va: storage.shared_tail_fr_va,
+        ta_driver_stamp_va: storage.ta.driver_stamp_va,
+        ta_fw_stamp_va: storage.ta.fw_stamp_va,
+        fr_driver_stamp_va: storage.fr.driver_stamp_va,
+        fr_fw_stamp_va: storage.fr.fw_stamp_va,
+        ta_ts_start_va: ts_ta_start_va,
+        ta_ts_end_va: ts_ta_end_va,
+        fr_ts_start_va: ts_fr_start_va,
+        fr_ts_end_va: ts_fr_end_va,
+        user_ts_vtx_start_va: 0,
+        user_ts_vtx_end_va: 0,
+        user_ts_frag_start_va: 0,
+        user_ts_frag_end_va: 0,
+        pb_slot: input.pools.tvb.pb_slot,
+        manager_va: input.pools.tvb.manager_va,
+        scene_va,
+        empty_buffer_va: input.pools.tvb.empty_scene_va,
+        scene_slot,
+        cycle,
+        tilemap_va: scratch.tilemap_va,
+        heapmeta_va: scratch.heapmeta_va,
+        layermeta_va: scratch.layermeta_va,
+        tpc_va: scratch.tpc_va,
+        tpc_size: scratch.tpc_size_reg,
+        deflake_1_va: scratch.deflake_1_va,
+        deflake_2_va: scratch.deflake_2_va,
+        deflake_3_va: scratch.deflake_3_va,
+        ta_status_va: scratch.ta_status_va,
+        fr_status_va: scratch.fr_status_va,
+        aux_fb_va: scratch.aux_fb_va,
+        vtx_attachments: input.vtx_attachments,
+        frag_attachments: input.frag_attachments,
+        core_mask: fw.core_mask(),
+        tiling_control: prof.tiling_control,
+    };
+
+    let mut ta_wbuf = KVVec::new();
+    ta_wbuf.extend_with(MICROSEQ_MAX_TILING_WORK_BYTES, 0u8, GFP_KERNEL)?;
+    let ta_wlen = (codec.encode_tiling_work)(&params, &mut ta_wbuf).map_err(|_| EINVAL)?;
+    let mut ta_mbuf = KVVec::new();
+    ta_mbuf.extend_with(MICROSEQ_MAX_PROGRAM_BYTES, 0u8, GFP_KERNEL)?;
+    let ta_mlen = (codec.encode_tiling_microseq)(&params, &mut ta_mbuf).map_err(|_| EINVAL)?;
+
+    let mut fr_wbuf = KVVec::new();
+    fr_wbuf.extend_with(MICROSEQ_MAX_FRAGMENT_WORK_BYTES, 0u8, GFP_KERNEL)?;
+    let fr_wlen = (codec.encode_fragment_work)(&params, &mut fr_wbuf).map_err(|_| EINVAL)?;
+    let mut fr_mbuf = KVVec::new();
+    fr_mbuf.extend_with(MICROSEQ_MAX_PROGRAM_BYTES, 0u8, GFP_KERNEL)?;
+    let fr_mlen = (codec.encode_fragment_microseq)(&params, &mut fr_mbuf).map_err(|_| EINVAL)?;
+
+    fw.write_fw_bytes(ta_work_va, &ta_wbuf[..ta_wlen])?;
+    fw.write_fw_bytes(ta_ms_va, &ta_mbuf[..ta_mlen])?;
+    fw.write_fw_bytes(fr_work_va, &fr_wbuf[..fr_wlen])?;
+    fw.write_fw_bytes(fr_ms_va, &fr_mbuf[..fr_mlen])?;
+
+    let ta_head = storage.ta.push_inner_item(fw, ta_work_va)?;
+    let fr_head = storage.fr.push_inner_item(fw, fr_work_va)?;
+    dsb_sy();
+
+    // 5. Push outer TX slots and ring TA (+ FR if distinct) doorbell(s).
+    let mut obuf = [0u8; MICROSEQ_MAX_OUTER_SLOT_BYTES];
+    let sgx_opt = prof.uses_sgx_mmio_cursors.then_some(sgx_io);
+
+    let ta_olen = (codec.encode_outer_slot)(
+        &MicroseqOuterSlotParams {
+            stage: Stage::Tiling,
+            queue_va: storage.ta.queue_va,
+            head: ta_head as u16,
+            event_slot: storage.ta.event_slot,
+            is_first: storage.ta.stamp_value == 0,
+            tag: next_ta_cnt,
+        },
+        &mut obuf,
+    )
+    .map_err(|_| EINVAL)?;
+    let _ = fw.push_work_tx_with_sgx(input.ta_channel_idx, sgx_opt, &obuf[..ta_olen])?;
+
+    let fr_olen = (codec.encode_outer_slot)(
+        &MicroseqOuterSlotParams {
+            stage: Stage::Fragment,
+            queue_va: storage.fr.queue_va,
+            head: fr_head as u16,
+            event_slot: storage.fr.event_slot,
+            is_first: storage.fr.stamp_value == 0,
+            tag: next_fr_cnt,
+        },
+        &mut obuf,
+    )
+    .map_err(|_| EINVAL)?;
+    let _ = fw.push_work_tx_with_sgx(input.fr_channel_idx, sgx_opt, &obuf[..fr_olen])?;
+
+    fw.ring_work_doorbell(input.priority, Stage::Tiling)?;
+    if !fw.chip().doorbells.share_ta_fr_doorbell {
+        fw.ring_work_doorbell(input.priority, Stage::Fragment)?;
+    }
+
+    storage.ta.stamp_value = next_ta_stamp;
+    storage.ta.counter = next_ta_cnt;
+    storage.ta.ordinal = ta_ord;
+    storage.fr.stamp_value = next_fr_stamp;
+    storage.fr.counter = next_fr_cnt;
+    storage.fr.ordinal = fr_ord;
+    storage.scene_cursor = storage.scene_cursor.wrapping_add(1);
+
+    let token = DepToken::Stamp {
+        fw_stamp_va: storage.fr.fw_stamp_va,
+        value: next_fr_stamp,
+        event_slot: storage.fr.event_slot,
+        stage: Stage::Fragment,
+    };
+    let flight = MicroseqFlight {
+        fw_stamp_va: storage.fr.fw_stamp_va,
+        driver_stamp_va: storage.fr.driver_stamp_va,
+        target_stamp: next_fr_stamp,
+        ts_start_va: ts_ta_start_va,
+        ts_end_va: ts_ta_end_va,
+        ts_secondary_start_va: ts_fr_start_va,
+        ts_secondary_end_va: ts_fr_end_va,
+        user_ts_start: input.user_ts_vtx_start,
+        user_ts_end: input.user_ts_vtx_end,
+        user_ts_secondary_start: input.user_ts_frag_start,
+        user_ts_secondary_end: input.user_ts_frag_end,
+        _pinned_bos: input.pinned_bos,
+        completed: false,
+        quiescent: false,
+    };
+    Ok((flight, token))
+}
+
+/// Poll one [`MicroseqFlight`] for firmware stamp retirement, servicing live
+/// TVB growth / OOM RX reports (for Base M4 `G16G` and M1/M2 `G13`/`G14`) and
+/// writing back any requested userspace start/end timestamps converted to 1 GHz ns.
+pub(crate) fn poll_microseq_flight(
+    vm: &Vm<'_>,
+    asid: u16,
+    mut render_pools: Option<&mut VmRenderPools>,
+    fw: &mut FirmwareSession,
+    flight: &mut MicroseqFlight,
+) -> Result<bool> {
+    if flight.quiescent {
+        return Ok(true);
+    }
+    if fw.has_crashed() {
+        return Err(EIO);
+    }
+
+    // Drain RX ring and capture any TVB growth / OOM reports so they are
+    // serviced live instead of aborting with `EIO`.
+    let mut pending: [Option<RxReport>; 16] = [None; 16];
+    let mut count = 0usize;
+    {
+        let mut handler = |report: RxReport| -> Result<bool> {
+            if matches!(
+                report,
+                RxReport::TvbGrowth(_) | RxReport::TvbOutOfMemory(_)
+            ) {
+                if count < pending.len() {
+                    pending[count] = Some(report);
+                    count += 1;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            Ok(true)
+        };
+        fw.drain_rx_with_handler(&mut handler)?;
+    }
+
+    let oom_echoes_cookie = match fw.chip().tvb {
+        crate::hw::TvbSpec::Compact(c) => c.oom_echoes_cookie,
+        crate::hw::TvbSpec::BufferManager { .. } => false,
+    };
+    for report in pending[..count].iter().flatten() {
+        match report {
+            RxReport::TvbGrowth(req) => {
+                if let Some(ref mut pools) = render_pools {
+                    let _ = pools.tvb.grow_mid_render(vm, asid, fw, req)?;
+                }
+            }
+            RxReport::TvbOutOfMemory(oom) => {
+                if let Ok(reply) = oom.build_reply_for_spec(oom_echoes_cookie) {
+                    let _ = fw.send_control_sync(reply.as_bytes(), false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let cur = fw.read_fw_u32(flight.driver_stamp_va)?;
+    if stamp_reached(cur, flight.target_stamp) {
+        if !flight.completed {
+            for (dst, va) in [
+                (&flight.user_ts_start, flight.ts_start_va),
+                (&flight.user_ts_end, flight.ts_end_va),
+                (&flight.user_ts_secondary_start, flight.ts_secondary_start_va),
+                (&flight.user_ts_secondary_end, flight.ts_secondary_end_va),
+            ] {
+                if let Some(ts) = dst {
+                    if va != 0 {
+                        let raw = fw.read_fw_u64(va)?;
+                        ts.write_u64(ComputeFlight::ticks_to_ns(raw))?;
+                    }
+                }
+            }
+            flight.completed = true;
+        }
+        flight.quiescent = true;
+    }
+    Ok(flight.quiescent)
+}

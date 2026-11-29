@@ -81,6 +81,17 @@ config IOMMU_IO_PGTABLE_DART
 
 	  If unsure, say N here.
 
+config IOMMU_IO_PGTABLE_APPLE_UAT
+	bool "Apple UAT Format"
+	select IOMMU_IO_PGTABLE
+	depends on ARM64 || COMPILE_TEST
+	depends on !GENERIC_ATOMIC64	# for cmpxchg64()
+	help
+	  Enable support for the Apple Unified Address Translator (UAT)
+	  16 KiB 3-level pagetable format used by Apple Silicon AGX GPUs.
+
+	  If unsure, say N here.
+
 endmenu
 
 config IOMMU_DEBUGFS
