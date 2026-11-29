@@ -202,40 +202,50 @@ const G17P_SEC_EXTRA1_RUNS: &[(usize, &[u8])] = &[
 ];
 
 /// Publish a `G17P`/`G17G` `LifetimeTick` (`0x2e`) control housekeeping message
-/// and wait for firmware to consume the control ring entry before work publication.
+/// asynchronously on the 256-slot control ring without stalling the render hot path.
+/// Only backpressures if the control ring has <= 16 free slots remaining.
 pub(super) fn send_lifetime_tick(fw: &mut FirmwareSession, sequence: u32) -> Result {
-    let msg = LifetimeTickMsg::new(sequence);
+    if fw.has_crashed() {
+        return Err(EIO);
+    }
     let ctrl = fw.control;
-    let target = {
+    let need_wait = {
+        let mem = fw.mem.as_ref().ok_or(ENODEV)?;
+        let pt = fw.pt.as_ref().ok_or(ENODEV)?;
+        ctrl.cursors(mem, pt)?.available() <= 16
+    };
+    if need_wait {
+        let start = Instant::<Monotonic>::now();
+        loop {
+            if fw.has_crashed() {
+                return Err(EIO);
+            }
+            let avail = {
+                let mem = fw.mem.as_ref().ok_or(ENODEV)?;
+                let pt = fw.pt.as_ref().ok_or(ENODEV)?;
+                ctrl.cursors(mem, pt)?.available()
+            };
+            if avail > 16 {
+                break;
+            }
+            if start.elapsed().as_millis() >= 250 {
+                pr_err!(
+                    "gravity: lifetime_tick(seq={}) backpressure timeout\n",
+                    sequence
+                );
+                return Err(ETIMEDOUT);
+            }
+            fsleep(Delta::from_micros(50));
+        }
+    }
+    let msg = LifetimeTickMsg::new(sequence);
+    {
         let mem = fw.mem.as_mut().ok_or(ENODEV)?;
         let pt = fw.pt.as_ref().ok_or(ENODEV)?;
-        ctrl.publish(mem, pt, msg.as_bytes())?
-    };
-    fw.send_rtkit(0, RtkitEndpoint::Doorbell as u8, encode_enable_processing())?;
-    let start = Instant::<Monotonic>::now();
-    loop {
-        if fw.has_crashed() {
-            return Err(EIO);
-        }
-        let consumed = {
-            let mem = fw.mem.as_mut().ok_or(ENODEV)?;
-            let pt = fw.pt.as_ref().ok_or(ENODEV)?;
-            let c = ctrl.cursors(mem, pt)?;
-            c.read == target && c.producer == target
-        };
-        if consumed {
-            return Ok(());
-        }
-        if start.elapsed().as_millis() >= 250 {
-            pr_err!(
-                "gravity: lifetime_tick(seq={}) timed out waiting for target={}\n",
-                sequence,
-                target
-            );
-            return Err(ETIMEDOUT);
-        }
-        fsleep(Delta::from_micros(200));
+        let _ = ctrl.publish(mem, pt, msg.as_bytes())?;
     }
+    crate::mem::dmb_oshst();
+    fw.send_rtkit(0, RtkitEndpoint::Doorbell as u8, encode_enable_processing())
 }
 
 /// Dual-ASC cold boot for A18 Pro / MacBook Neo (`G17P`).

@@ -96,10 +96,12 @@ static uat_iopte uat_prot_to_pte(int prot)
 	uat_iopte pte = APPLE_UAT_PTE_OS | APPLE_UAT_PTE_AF |
 			APPLE_UAT_PTE_TYPE_PAGE;
 
+	/* All io-pgtable-apple-uat tables belong to ASID-tagged user VMs: always set nG. */
+	pte |= APPLE_UAT_PTE_NG;
 	if (prot & IOMMU_PRIV)
 		pte |= APPLE_UAT_PTE_AP_FW;
 	else
-		pte |= APPLE_UAT_PTE_AP_USER | APPLE_UAT_PTE_NG;
+		pte |= APPLE_UAT_PTE_AP_USER;
 
 	if (prot & IOMMU_MMIO)
 		pte |= APPLE_UAT_PTE_ATTR_DEVICE;

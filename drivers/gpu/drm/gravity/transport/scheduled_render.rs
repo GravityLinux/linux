@@ -300,25 +300,26 @@ impl RenderQueueStorage {
     pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
         let page = uat::PAGE_SIZE;
         let ctx_closed = fw.close_queue_context(self.context_va);
+        let mut deferred_pas = KVec::new();
         for slot in self.slots.iter() {
-            fw.unmap_ctx0_alias(slot.ta_desc_alias_va - SLOT_TA_DESC_OFFSET, page);
-            fw.unmap_ctx0_alias(
+            fw.unmap_ctx0_alias_deferred(slot.ta_desc_alias_va - SLOT_TA_DESC_OFFSET, page);
+            fw.unmap_ctx0_alias_deferred(
                 slot.fr_desc_alias_va - (SLOT_FR_DESC_OFFSET - SLOT_FR_PAGE_OFFSET),
                 page,
             );
-            fw.unmap_and_free_fw(slot.base_va, RENDER_WORK_SLOT_SIZE as usize);
+            fw.unmap_fw_deferred(slot.base_va, RENDER_WORK_SLOT_SIZE as usize, &mut deferred_pas);
             let _ = slots.free_fw_va(slot.base_va, RENDER_WORK_SLOT_STRIDE);
         }
         for (high, low) in [
             (self.ta_scratch_high_va, self.ta_scratch_low_va),
             (self.fr_scratch_high_va, self.fr_scratch_low_va),
         ] {
-            fw.unmap_ctx0_alias(low, WORK_SCRATCH_ARRAY_SIZE);
-            fw.unmap_and_free_fw(high, WORK_SCRATCH_ARRAY_SIZE);
+            fw.unmap_ctx0_alias_deferred(low, WORK_SCRATCH_ARRAY_SIZE);
+            fw.unmap_fw_deferred(high, WORK_SCRATCH_ARRAY_SIZE, &mut deferred_pas);
             let _ = slots.free_fw_va(high, WORK_SCRATCH_ARRAY_SIZE as u64);
         }
         if ctx_closed {
-            fw.unmap_and_free_fw(self.ta_queue_va, page);
+            fw.unmap_fw_deferred(self.ta_queue_va, page, &mut deferred_pas);
             let _ = slots.free_fw_va(self.ta_queue_va, page as u64);
         }
         for va in [
@@ -328,9 +329,10 @@ impl RenderQueueStorage {
             self.fr_pointers_va,
             self.fr_ring_va,
         ] {
-            fw.unmap_and_free_fw(va, page);
+            fw.unmap_fw_deferred(va, page, &mut deferred_pas);
             let _ = slots.free_fw_va(va, page as u64);
         }
+        fw.finish_fw_unmap_batch(deferred_pas);
     }
 }
 

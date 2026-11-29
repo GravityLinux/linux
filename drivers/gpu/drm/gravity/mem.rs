@@ -48,6 +48,26 @@ pub(crate) fn dsb_sy() {
     }
 }
 
+/// Outer-shareable store-ordering barrier (`dmb oshst`) for coherent DMA publication.
+#[inline]
+pub(crate) fn dmb_oshst() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `dmb oshst` is a pure memory-ordering barrier.
+    unsafe {
+        core::arch::asm!("dmb oshst", options(nostack, preserves_flags));
+    }
+}
+
+/// Outer-shareable load-ordering barrier (`dmb oshld`) for coherent DMA observation.
+#[inline]
+pub(crate) fn dmb_oshld() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `dmb oshld` is a pure memory-ordering barrier.
+    unsafe {
+        core::arch::asm!("dmb oshld", options(nostack, preserves_flags));
+    }
+}
+
 /// Broadcast inner-shareable EL1 TLB invalidation (`tlbi vmalle1os`) bracketed
 /// by `dsb sy` and `isb` so the GPU UAT observes updated TTBAT / boot tables.
 #[inline]
@@ -92,23 +112,24 @@ pub(crate) fn tlbi_aside1os(asid: u16) {
 }
 
 /// Broadcast outer-shareable VA+ASID TLB invalidation (`tlbi vae1os, x0`) over
-/// `[va, va + len)` in 16 KiB UAT page steps, followed by `tlbi aside1os` and
-/// `dsb sy; isb` (matches Apple M4/G16C + A18/G17P UAT shootdown requirements).
+/// `[va, va + len)` in 16 KiB UAT page steps, falling back to ASID-scoped
+/// `tlbi aside1os` for large ranges. Never issues system-wide `tlbi vmalle1os`.
 #[inline]
 pub(crate) fn tlbi_va_range(asid: u16, va: u64, len: u64) {
     #[cfg(target_arch = "aarch64")]
     {
         let page = uat::PAGE_SIZE as u64;
         let pages = len / page;
-        // For bounded ranges (<= 256 pages = 4 MiB), issue per-page `TLBI VAE1OS`
-        // before the full-ASID `TLBI ASIDE1OS` + `TLBI VMALLE1OS` barrier.
-        if pages <= 256 {
+        if pages == 0 {
+            return;
+        }
+        if pages <= 64 {
             let asid_bits = u64::from(asid) << 48;
             let mut cur = va & !uat::PAGE_OFFSET_MASK;
             let end = cur.saturating_add(pages * page);
             // SAFETY: Architectural `TLBI VAE1OS, X0` (`op1=0, CRn=8, CRm=1, op2=1, Rt=0`).
             unsafe {
-                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+                core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
                 while cur < end {
                     let arg = asid_bits | ((cur >> 12) & 0x0000_0fff_ffff_fffc);
                     core::arch::asm!(
@@ -118,10 +139,11 @@ pub(crate) fn tlbi_va_range(asid: u16, va: u64, len: u64) {
                     );
                     cur += page;
                 }
+                core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
             }
+        } else {
+            tlbi_aside1os(asid);
         }
-        tlbi_aside1os(asid);
-        tlbi_vmalle1os();
     }
     #[cfg(not(target_arch = "aarch64"))]
     let _ = (asid, va, len);
@@ -301,7 +323,7 @@ impl DmaBuffer {
         self.inner.len()
     }
 
-    /// Write `src` at `offset` and clean the touched cachelines to PoC.
+    /// Write `src` at `offset` into coherent DMA memory.
     pub(crate) fn write_bytes(&mut self, offset: usize, src: &[u8]) -> Result {
         let end = offset.checked_add(src.len()).ok_or(EINVAL)?;
         if end > self.size() {
@@ -311,9 +333,7 @@ impl DmaBuffer {
         // SAFETY: `offset + src.len() <= self.size()` and `&mut self` guarantees
         // exclusive CPU write access while staging.
         unsafe {
-            let target = dst.add(offset);
-            core::ptr::copy_nonoverlapping(src.as_ptr(), target, src.len());
-            clean_invalidate_dcache_range(target, src.len());
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(offset), src.len());
         }
         Ok(())
     }
@@ -344,7 +364,7 @@ impl DmaBuffer {
         Ok(u64::from_le_bytes(raw))
     }
 
-    /// Zero `[offset, offset + len)` and clean its cachelines to PoC.
+    /// Zero `[offset, offset + len)` in coherent DMA memory.
     pub(crate) fn zero_range(&mut self, offset: usize, len: usize) -> Result {
         let end = offset.checked_add(len).ok_or(EINVAL)?;
         if end > self.size() {
@@ -353,9 +373,7 @@ impl DmaBuffer {
         let dst = self.inner.as_mut_ptr().cast::<u8>();
         // SAFETY: `offset + len <= self.size()` and `&mut self` is exclusive.
         unsafe {
-            let target = dst.add(offset);
-            core::ptr::write_bytes(target, 0, len);
-            clean_invalidate_dcache_range(target, len);
+            core::ptr::write_bytes(dst.add(offset), 0, len);
         }
         Ok(())
     }
@@ -385,35 +403,37 @@ impl DmaBuffer {
         Ok(())
     }
 
-    /// Read one firmware-updated little-endian `u32` at `offset` (with `dc ivac`).
+    /// Read one firmware-updated little-endian `u32` from coherent DMA memory.
     pub(crate) fn read_fw_u32(&self, offset: usize) -> Result<u32> {
         let end = offset.checked_add(4).ok_or(EINVAL)?;
         if end > self.size() || (offset & 3) != 0 {
             return Err(EINVAL);
         }
-        self.invalidate_range(offset, 4)?;
         let ptr = self.inner.as_ptr().cast::<u8>();
         // SAFETY: Bounds and 4-byte alignment verified above.
-        Ok(u32::from_le(unsafe {
+        let val = u32::from_le(unsafe {
             core::ptr::read_volatile(ptr.add(offset).cast::<u32>())
-        }))
+        });
+        dmb_oshld();
+        Ok(val)
     }
 
-    /// Read one firmware-updated little-endian `u64` at `offset` (with `dc ivac`).
+    /// Read one firmware-updated little-endian `u64` from coherent DMA memory.
     pub(crate) fn read_fw_u64(&self, offset: usize) -> Result<u64> {
         let end = offset.checked_add(8).ok_or(EINVAL)?;
         if end > self.size() || (offset & 7) != 0 {
             return Err(EINVAL);
         }
-        self.invalidate_range(offset, 8)?;
         let ptr = self.inner.as_ptr().cast::<u8>();
         // SAFETY: Bounds and 8-byte alignment verified above.
-        Ok(u64::from_le(unsafe {
+        let val = u64::from_le(unsafe {
             core::ptr::read_volatile(ptr.add(offset).cast::<u64>())
-        }))
+        });
+        dmb_oshld();
+        Ok(val)
     }
 
-    /// Write one little-endian `u32` at `offset` and clean/invalidate its line.
+    /// Write one little-endian `u32` into coherent DMA memory.
     pub(crate) fn write_fw_u32(&mut self, offset: usize, val: u32) -> Result {
         let end = offset.checked_add(4).ok_or(EINVAL)?;
         if end > self.size() || (offset & 3) != 0 {
@@ -422,14 +442,12 @@ impl DmaBuffer {
         let ptr = self.inner.as_mut_ptr().cast::<u8>();
         // SAFETY: Bounds and 4-byte alignment verified above.
         unsafe {
-            let target = ptr.add(offset);
-            core::ptr::write_volatile(target.cast::<u32>(), val.to_le());
-            clean_invalidate_dcache_range(target, 4);
+            core::ptr::write_volatile(ptr.add(offset).cast::<u32>(), val.to_le());
         }
         Ok(())
     }
 
-    /// Write one little-endian `u64` at `offset` and clean/invalidate its line.
+    /// Write one little-endian `u64` into coherent DMA memory.
     pub(crate) fn write_fw_u64(&mut self, offset: usize, val: u64) -> Result {
         let end = offset.checked_add(8).ok_or(EINVAL)?;
         if end > self.size() || (offset & 7) != 0 {
@@ -438,9 +456,7 @@ impl DmaBuffer {
         let ptr = self.inner.as_mut_ptr().cast::<u8>();
         // SAFETY: Bounds and 8-byte alignment verified above.
         unsafe {
-            let target = ptr.add(offset);
-            core::ptr::write_volatile(target.cast::<u64>(), val.to_le());
-            clean_invalidate_dcache_range(target, 8);
+            core::ptr::write_volatile(ptr.add(offset).cast::<u64>(), val.to_le());
         }
         Ok(())
     }
@@ -509,9 +525,9 @@ impl ReservedMem {
         if end > self.size {
             return Err(EINVAL);
         }
+        dmb_oshld();
         // SAFETY: `[offset, end)` lies within the live `memremap` region.
         unsafe {
-            invalidate_dcache_range(self.ptr.as_ptr().add(offset), dst.len());
             core::ptr::copy_nonoverlapping(
                 self.ptr.as_ptr().add(offset),
                 dst.as_mut_ptr(),
@@ -528,9 +544,7 @@ impl ReservedMem {
         }
         // SAFETY: `[offset, end)` lies within the live `memremap` region.
         unsafe {
-            let target = self.ptr.as_ptr().add(offset);
-            core::ptr::copy_nonoverlapping(src.as_ptr(), target, src.len());
-            clean_invalidate_dcache_range(target, src.len());
+            core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.as_ptr().add(offset), src.len());
         }
         Ok(())
     }
@@ -542,9 +556,7 @@ impl ReservedMem {
         }
         // SAFETY: `[offset, end)` lies within the live `memremap` region.
         unsafe {
-            let target = self.ptr.as_ptr().add(offset);
-            core::ptr::write_bytes(target, 0, len);
-            clean_invalidate_dcache_range(target, len);
+            core::ptr::write_bytes(self.ptr.as_ptr().add(offset), 0, len);
         }
         Ok(())
     }
@@ -574,11 +586,12 @@ impl ReservedMem {
         if end > self.size || (offset & 3) != 0 {
             return Err(EINVAL);
         }
-        self.invalidate_range(offset, 4)?;
         // SAFETY: Bounds and 4-byte alignment verified above.
-        Ok(u32::from_le(unsafe {
+        let val = u32::from_le(unsafe {
             core::ptr::read_volatile(self.ptr.as_ptr().add(offset).cast::<u32>())
-        }))
+        });
+        dmb_oshld();
+        Ok(val)
     }
 
     pub(crate) fn read_u64_le(&self, offset: usize) -> Result<u64> {
@@ -586,11 +599,12 @@ impl ReservedMem {
         if end > self.size || (offset & 7) != 0 {
             return Err(EINVAL);
         }
-        self.invalidate_range(offset, 8)?;
         // SAFETY: Bounds and 8-byte alignment verified above.
-        Ok(u64::from_le(unsafe {
+        let val = u64::from_le(unsafe {
             core::ptr::read_volatile(self.ptr.as_ptr().add(offset).cast::<u64>())
-        }))
+        });
+        dmb_oshld();
+        Ok(val)
     }
 
     pub(crate) fn write_u32_le(&mut self, offset: usize, val: u32) -> Result {
@@ -600,9 +614,7 @@ impl ReservedMem {
         }
         // SAFETY: Bounds and 4-byte alignment verified above.
         unsafe {
-            let target = self.ptr.as_ptr().add(offset);
-            core::ptr::write_volatile(target.cast::<u32>(), val.to_le());
-            clean_invalidate_dcache_range(target, 4);
+            core::ptr::write_volatile(self.ptr.as_ptr().add(offset).cast::<u32>(), val.to_le());
         }
         Ok(())
     }
@@ -614,9 +626,7 @@ impl ReservedMem {
         }
         // SAFETY: Bounds and 8-byte alignment verified above.
         unsafe {
-            let target = self.ptr.as_ptr().add(offset);
-            core::ptr::write_volatile(target.cast::<u64>(), val.to_le());
-            clean_invalidate_dcache_range(target, 8);
+            core::ptr::write_volatile(self.ptr.as_ptr().add(offset).cast::<u64>(), val.to_le());
         }
         Ok(())
     }
@@ -803,7 +813,7 @@ impl FirmwareMemory {
         match self.locate(phys, dst.len())? {
             PhysTarget::Reserved(r, off) => r.read_bytes(off, dst),
             PhysTarget::Dma(a, off) => {
-                a.invalidate_range(off, dst.len())?;
+                dmb_oshld();
                 a.read_bytes(off, dst)
             }
         }
@@ -842,6 +852,13 @@ impl FirmwareMemory {
             PhysTargetMut::Reserved(r, off) => r.write_u64_le(off, val),
             PhysTargetMut::Dma(a, off) => a.write_fw_u64(off, val),
         }
+    }
+
+    /// Write a 64-bit UAT page-table / TTBAT descriptor and clean its cacheline
+    /// to PoC so hardware table walkers observe it immediately.
+    pub(crate) fn write_pte_u64(&mut self, phys: u64, val: u64) -> Result {
+        self.write_phys_u64(phys, val)?;
+        self.clean_phys(phys, 8)
     }
 
     pub(crate) fn zero_phys(&mut self, phys: u64, len: usize) -> Result {
