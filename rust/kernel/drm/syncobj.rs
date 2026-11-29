@@ -30,6 +30,22 @@ impl SyncObj {
         }
     }
 
+    /// Resolve a binary fence or an existing point on a timeline.
+    pub fn find_fence<T: drm::file::DriverFile>(
+        file: &drm::File<T>,
+        handle: u32,
+        point: u64,
+    ) -> Result<Fence> {
+        let mut fence = core::ptr::null_mut();
+        // SAFETY: The file and output pointer are valid. With flags zero this
+        // lookup does not wait for userspace to make the point available.
+        crate::error::to_result(unsafe {
+            bindings::drm_syncobj_find_fence(file.as_raw(), handle, point, 0, &mut fence)
+        })?;
+        // SAFETY: A successful lookup returns one owned fence reference.
+        Ok(unsafe { Fence::from_raw(fence) })
+    }
+
     /// Returns the DMA fence associated with this sync object, if any.
     pub fn fence_get(&self) -> Option<Fence> {
         // SAFETY: self.ptr is always valid
