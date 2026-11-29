@@ -537,26 +537,28 @@ impl PinnedDrop for Queue<'_> {
         drop(entity);
 
         let inner = self.inner.lock();
-        let (is_microseq, cl_ordinal, render_release, sched_prof) = {
+        let (is_microseq, cl_closed, cl_ordinal, render_release, sched_prof) = {
             let mut fw = self.slots.firmware().lock();
             let prof = fw.chip().scheduled_profile();
             match &inner.backend {
                 QueueBackend::Scheduled(s) => {
-                    s.storage.release_fw(&self.slots, &mut fw);
+                    let closed = s.storage.release_fw(&self.slots, &mut fw);
                     let r_rel = s.render.as_ref().map(|r| {
-                        r.storage.release_fw(&self.slots, &mut fw);
+                        let _ = r.storage.release_fw(&self.slots, &mut fw);
                         (r.ta_grid, r.ordinal)
                     });
-                    (false, s.ordinal, r_rel, prof)
+                    (false, closed, s.ordinal, r_rel, prof)
                 }
                 QueueBackend::Microsequence(ms) => {
                     ms.release_fw(&self.slots, &mut fw);
-                    (true, 0, None, None)
+                    (true, false, 0, None, None)
                 }
             }
         };
-        if let (QueueBackend::Scheduled(s), Some(prof)) = (&inner.backend, sched_prof) {
-            s.storage.release_vm(&self.vm, prof);
+        if cl_closed {
+            if let (QueueBackend::Scheduled(s), Some(prof)) = (&inner.backend, sched_prof) {
+                s.storage.release_vm(&self.vm, prof);
+            }
         }
         drop(inner);
 

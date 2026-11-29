@@ -176,14 +176,73 @@ impl MicroseqLane {
     }
 }
 
+/// One reusable 4-page firmware work/microseq/barrier/notifier/timestamp staging slot.
+#[derive(Copy, Clone)]
+pub(crate) struct MicroseqWorkSlot {
+    pub(crate) work_va: u64,
+    pub(crate) work_alias_va: u64,
+}
+
+impl MicroseqWorkSlot {
+    fn allocate(
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        fw: &mut FirmwareSession,
+        dual_alias: bool,
+    ) -> Result<Self> {
+        let page = uat::PAGE_SIZE;
+        let work_span = 4 * page;
+        let work_va = slots.alloc_fw_va(work_span as u64, page as u64)?;
+        if let Err(e) = fw.alloc_and_map_fw(dev, work_va, work_span, uat::PTE_FW_SHARED_RW) {
+            let _ = slots.free_fw_va(work_va, work_span as u64);
+            return Err(e);
+        }
+        let work_alias_va = if dual_alias {
+            match fw_va_to_ctx0_alias(fw, work_va) {
+                Ok(alias) => {
+                    if let Err(e) = fw.alias_fw_to_ctx0(
+                        dev,
+                        alias,
+                        work_va,
+                        work_span,
+                        uat::PTE_GPU_SHARED_RW,
+                    ) {
+                        fw.unmap_and_free_fw(work_va, work_span);
+                        let _ = slots.free_fw_va(work_va, work_span as u64);
+                        return Err(e);
+                    }
+                    alias
+                }
+                Err(e) => {
+                    fw.unmap_and_free_fw(work_va, work_span);
+                    let _ = slots.free_fw_va(work_va, work_span as u64);
+                    return Err(e);
+                }
+            }
+        } else {
+            work_va
+        };
+        Ok(Self {
+            work_va,
+            work_alias_va,
+        })
+    }
+}
+
 /// Persistent firmware queue state for one microsequence client queue, owning
-/// dedicated compute, tiling, and fragment inner-ring lanes plus scratch/work pages.
+/// dedicated compute, tiling, and fragment inner-ring lanes plus a rotating
+/// cool-down pool of per-flight work VA slots sized to hardware ring limits.
 pub(crate) struct MicroseqQueueStorage {
     pub(crate) cl: MicroseqLane,
     pub(crate) ta: MicroseqLane,
     pub(crate) fr: MicroseqLane,
-    pub(crate) work_va: u64,
-    pub(crate) work_alias_va: u64,
+    pub(crate) work_slots: KVec<MicroseqWorkSlot>,
+    pub(crate) free_slots: KVec<usize>,
+    pub(crate) next_slot_id: usize,
+    pub(crate) in_flight: usize,
+    pub(crate) max_inflight: usize,
+    pub(crate) slot_pool: usize,
+    pub(crate) dual_alias_work_slots: bool,
     pub(crate) shared_tail_ta_va: u64,
     pub(crate) shared_tail_fr_va: u64,
     pub(crate) cl_save_va: u64,
@@ -216,18 +275,16 @@ impl MicroseqQueueStorage {
         let ta = MicroseqLane::create(dev, slots, fw, priority, base_uuid.wrapping_add(1), ta_slot)?;
         let fr = MicroseqLane::create(dev, slots, fw, priority, base_uuid.wrapping_add(2), fr_slot)?;
 
-        // 4-page firmware work/microseq/barrier/notifier/timestamp staging block.
-        let work_span = 4 * page;
-        let work_va = slots.alloc_fw_va(work_span as u64, page as u64)?;
-        fw.alloc_and_map_fw(dev, work_va, work_span, uat::PTE_FW_SHARED_RW)?;
-
-        let work_alias_va = if prof.dual_alias_work_slots {
-            let alias = fw_va_to_ctx0_alias(fw, work_va)?;
-            fw.alias_fw_to_ctx0(dev, alias, work_va, work_span, uat::PTE_GPU_SHARED_RW)?;
-            alias
-        } else {
-            work_va
-        };
+        // Hardware ring holds `ring_capacity` items (up to 4 items per render);
+        // cap concurrent in-flight slots to `min(ring_capacity / 4, 16)` with a
+        // 2x FIFO cool-down pool allocated lazily on demand.
+        let max_inflight = ((prof.codec.ring_capacity / 4) as usize).clamp(1, 16);
+        let slot_pool = max_inflight * 2;
+        let mut work_slots = KVec::with_capacity(slot_pool, GFP_KERNEL)?;
+        let slot0 = MicroseqWorkSlot::allocate(dev, slots, fw, prof.dual_alias_work_slots)?;
+        work_slots.push(slot0, GFP_KERNEL)?;
+        let mut free_slots = KVec::with_capacity(slot_pool, GFP_KERNEL)?;
+        free_slots.push(0usize, GFP_KERNEL)?;
 
         let shared_tail_ta_va = slots.alloc_fw_va(page as u64, page as u64)?;
         let shared_tail_fr_va = slots.alloc_fw_va(page as u64, page as u64)?;
@@ -239,8 +296,13 @@ impl MicroseqQueueStorage {
             cl,
             ta,
             fr,
-            work_va,
-            work_alias_va,
+            work_slots,
+            free_slots,
+            next_slot_id: 1,
+            in_flight: 0,
+            max_inflight,
+            slot_pool,
+            dual_alias_work_slots: prof.dual_alias_work_slots,
             shared_tail_ta_va,
             shared_tail_fr_va,
             cl_save_va: 0,
@@ -254,16 +316,56 @@ impl MicroseqQueueStorage {
         })
     }
 
+    /// Acquire a reusable per-flight work VA slot with FIFO cool-down rotation.
+    /// When `exclusive` is true (first `InitBM` render), requires `in_flight == 0`.
+    pub(crate) fn acquire_work_slot(
+        &mut self,
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        fw: &mut FirmwareSession,
+        exclusive: bool,
+    ) -> Result<(usize, MicroseqWorkSlot)> {
+        if self.in_flight >= self.max_inflight || (exclusive && self.in_flight != 0) {
+            return Err(EBUSY);
+        }
+        if !self.free_slots.is_empty() {
+            let idx = self.free_slots.remove(0).map_err(|_| EBUSY)?;
+            let slot = self.work_slots[idx];
+            self.in_flight += 1;
+            return Ok((idx, slot));
+        }
+        if self.next_slot_id < self.slot_pool {
+            let slot = MicroseqWorkSlot::allocate(dev, slots, fw, self.dual_alias_work_slots)?;
+            let idx = self.work_slots.len();
+            self.work_slots.push(slot, GFP_KERNEL)?;
+            self.next_slot_id += 1;
+            self.in_flight += 1;
+            return Ok((idx, slot));
+        }
+        Err(EBUSY)
+    }
+
+    /// Return a quiescent microsequence work VA slot to the back of the FIFO ring.
+    pub(crate) fn release_work_slot(&mut self, idx: usize) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        let _ = self.free_slots.push(idx, GFP_KERNEL);
+    }
+
     /// Unmap and reclaim all firmware DMA pages, `ctx0` aliases, and `fw_arena`
     /// VAs owned by this microsequence queue.
     pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+        if fw.has_crashed() {
+            return;
+        }
         let page = uat::PAGE_SIZE;
         let work_span = 4 * page;
-        if self.work_alias_va != self.work_va {
-            fw.unmap_ctx0_alias(self.work_alias_va, work_span);
+        for slot in self.work_slots.iter() {
+            if slot.work_alias_va != slot.work_va {
+                fw.unmap_ctx0_alias(slot.work_alias_va, work_span);
+            }
+            fw.unmap_and_free_fw(slot.work_va, work_span);
+            let _ = slots.free_fw_va(slot.work_va, work_span as u64);
         }
-        fw.unmap_and_free_fw(self.work_va, work_span);
-        let _ = slots.free_fw_va(self.work_va, work_span as u64);
         for va in [self.shared_tail_ta_va, self.shared_tail_fr_va] {
             fw.unmap_and_free_fw(va, page);
             let _ = slots.free_fw_va(va, page as u64);
@@ -339,6 +441,8 @@ pub(crate) struct MicroseqComputeKickInput<'a, 'drm> {
     pub(crate) deps: &'a [DepToken],
     pub(crate) user_ts_start: Option<BoundTimestamp>,
     pub(crate) user_ts_end: Option<BoundTimestamp>,
+    pub(crate) work_slot: MicroseqWorkSlot,
+    pub(crate) work_slot_idx: usize,
     pub(crate) pinned_bos: Arc<KVec<ARef<Bo>>>,
 }
 
@@ -359,6 +463,8 @@ pub(crate) struct MicroseqRenderKickInput<'a, 'drm> {
     pub(crate) user_ts_vtx_end: Option<BoundTimestamp>,
     pub(crate) user_ts_frag_start: Option<BoundTimestamp>,
     pub(crate) user_ts_frag_end: Option<BoundTimestamp>,
+    pub(crate) work_slot: MicroseqWorkSlot,
+    pub(crate) work_slot_idx: usize,
     pub(crate) pinned_bos: Arc<KVec<ARef<Bo>>>,
 }
 
@@ -373,8 +479,8 @@ pub(crate) fn stage_and_kick_microseq_compute(
     let codec = prof.codec;
     storage.ensure_compute_vm_scratch(input.dev, input.vm, fw)?;
 
-    let work_va = storage.work_va;
-    let alias_va = storage.work_alias_va;
+    let work_va = input.work_slot.work_va;
+    let alias_va = input.work_slot.work_alias_va;
     let microseq_va = work_va + 0x1000;
     let notifier_va = work_va + 0x1400;
     let threshold_va = work_va + 0x1800;
@@ -422,8 +528,9 @@ pub(crate) fn stage_and_kick_microseq_compute(
     let cdm_entry_va = if let Some(encode_tramp) = codec.encode_cdm_trampoline {
         let mut tramp = [0u8; 12];
         encode_tramp(input.cmd.cdm_ctrl_stream_base, &mut tramp);
-        input.vm.write_kernel_bytes(storage.cl_trampoline_va, &tramp)?;
-        Some(storage.cl_trampoline_va)
+        let tramp_va = storage.cl_trampoline_va + (input.work_slot_idx as u64) * 0x40;
+        input.vm.write_kernel_bytes(tramp_va, &tramp)?;
+        Some(tramp_va)
     } else {
         None
     };
@@ -514,6 +621,7 @@ pub(crate) fn stage_and_kick_microseq_compute(
         stage: Stage::Compute,
     };
     let flight = MicroseqFlight {
+        work_slot_idx: input.work_slot_idx,
         fw_stamp_va: storage.cl.fw_stamp_va,
         driver_stamp_va: storage.cl.driver_stamp_va,
         target_stamp: next_stamp,
@@ -547,19 +655,21 @@ pub(crate) fn stage_and_kick_microseq_render(
     let geom = RenderGeometry::from_cmd(input.cmd, false, 9).map_err(|_| EINVAL)?;
     let scratch = input.pools.scratch.acquire(input.vm, &geom)?;
 
-    let ta_work_va = storage.work_va;
-    let ta_alias_va = storage.work_alias_va;
-    let fr_work_va = storage.work_va + 0x1000;
-    let fr_alias_va = storage.work_alias_va + 0x1000;
-    let ta_ms_va = storage.work_va + 0x2000;
-    let fr_ms_va = storage.work_va + 0x2400;
-    let notifier_va = storage.work_va + 0x2800;
-    let threshold_va = storage.work_va + 0x2900;
-    let ts_ta_start_va = storage.work_va + 0x2a00;
-    let ts_ta_end_va = storage.work_va + 0x2a08;
-    let ts_fr_start_va = storage.work_va + 0x2a10;
-    let ts_fr_end_va = storage.work_va + 0x2a18;
-    let item_base_va = storage.work_va + 0x3000;
+    let base_va = input.work_slot.work_va;
+    let base_alias_va = input.work_slot.work_alias_va;
+    let ta_work_va = base_va;
+    let ta_alias_va = base_alias_va;
+    let fr_work_va = base_va + 0x1000;
+    let fr_alias_va = base_alias_va + 0x1000;
+    let ta_ms_va = base_va + 0x2000;
+    let fr_ms_va = base_va + 0x2400;
+    let notifier_va = base_va + 0x2800;
+    let threshold_va = base_va + 0x2900;
+    let ts_ta_start_va = base_va + 0x2a00;
+    let ts_ta_end_va = base_va + 0x2a08;
+    let ts_fr_start_va = base_va + 0x2a10;
+    let ts_fr_end_va = base_va + 0x2a18;
+    let item_base_va = base_va + 0x3000;
 
     let next_ta_stamp = storage.ta.stamp_value.wrapping_add(0x100);
     let next_fr_stamp = storage.fr.stamp_value.wrapping_add(0x100);
@@ -804,6 +914,7 @@ pub(crate) fn stage_and_kick_microseq_render(
         stage: Stage::Fragment,
     };
     let flight = MicroseqFlight {
+        work_slot_idx: input.work_slot_idx,
         fw_stamp_va: storage.fr.fw_stamp_va,
         driver_stamp_va: storage.fr.driver_stamp_va,
         target_stamp: next_fr_stamp,

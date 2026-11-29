@@ -175,6 +175,8 @@ pub(crate) struct RenderFlight {
     pub(crate) completion_mode: ScheduledCompletionMode,
     /// `true` for the very first opening render on chips tracking global render ordinal.
     pub(crate) is_first_opening: bool,
+    /// Monotonic global render ordinal for post-retirement lifetime ticks (`G17P`/`G17G`).
+    pub(crate) global_ordinal: u32,
     /// Optional user timestamp BO targets written back upon completion.
     pub(crate) user_ts_vtx_start: Option<BoundTimestamp>,
     pub(crate) user_ts_vtx_end: Option<BoundTimestamp>,
@@ -200,6 +202,8 @@ pub(crate) struct RenderFlight {
 
 /// One active in-flight microsequence submission (`G13`/`G14` M1/M2 or `G16G` Base M4).
 pub(crate) struct MicroseqFlight {
+    /// Index of the reusable firmware [`crate::transport::MicroseqWorkSlot`] in the queue.
+    pub(crate) work_slot_idx: usize,
     #[expect(dead_code)]
     pub(crate) fw_stamp_va: u64,
     pub(crate) driver_stamp_va: u64,

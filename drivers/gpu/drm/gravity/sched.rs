@@ -612,8 +612,8 @@ struct ActiveJob<'drm> {
     compute_flights: KVec<ComputeFlight>,
     /// All concurrently in-flight scheduled render flights belonging to this job.
     render_flights: KVec<RenderFlight>,
-    /// Serialized microsequence flight (M1/M2 `G13`/`G14` & Base M4 `G16G`).
-    microseq_flight: Option<MicroseqFlight>,
+    /// All concurrently in-flight microsequence flights (M1/M2 `G13`/`G14` & Base M4 `G16G`).
+    microseq_flights: KVec<MicroseqFlight>,
     needs_ttbat_update: bool,
     last_render_cmd: Option<(u32, uapi::drm_asahi_cmd_render)>,
     any_oom: bool,
@@ -625,7 +625,7 @@ impl ActiveJob<'_> {
     fn has_active_flights(&self) -> bool {
         !self.compute_flights.is_empty()
             || !self.render_flights.is_empty()
-            || self.microseq_flight.is_some()
+            || !self.microseq_flights.is_empty()
     }
 
     /// True if any in-flight command in this job still owes a host CPU
@@ -642,6 +642,12 @@ impl ActiveJob<'_> {
                     || fl.user_ts_vtx_end.is_some()
                     || fl.user_ts_frag_start.is_some()
                     || fl.user_ts_frag_end.is_some())
+        }) || self.microseq_flights.iter().any(|fl| {
+            !fl.completed
+                && (fl.user_ts_start.is_some()
+                    || fl.user_ts_end.is_some()
+                    || fl.user_ts_secondary_start.is_some()
+                    || fl.user_ts_secondary_end.is_some())
         })
     }
 
@@ -901,7 +907,7 @@ impl<'drm> GravityExecShared<'drm> {
             batch_vdm_deps: KVec::with_capacity(batch_len, GFP_KERNEL)?,
             compute_flights: KVec::with_capacity(batch_len, GFP_KERNEL)?,
             render_flights: KVec::with_capacity(batch_len, GFP_KERNEL)?,
-            microseq_flight: None,
+            microseq_flights: KVec::with_capacity(batch_len, GFP_KERNEL)?,
             needs_ttbat_update: acq.needs_ttbat_update,
             last_render_cmd: None,
             any_oom: false,
@@ -926,7 +932,6 @@ impl<'drm> GravityExecShared<'drm> {
             let pending = st.active.iter().any(|j| {
                 j.queue.id() == queue.id()
                     && (!j.remaining_cmds.is_empty()
-                        || j.microseq_flight.is_some()
                         || j.has_pending_host_ts())
             });
             if let Err(e) = st.active.reserve(1, GFP_KERNEL) {
@@ -976,9 +981,6 @@ impl<'drm> GravityExecShared<'drm> {
         }
         let is_microseq = matches!(q_inner.backend, QueueBackend::Microsequence(_));
         job.is_microseq = is_microseq;
-        if is_microseq && job.microseq_flight.is_some() {
-            return Ok(());
-        }
 
         let mut fw = self.firmware.lock();
         if fw.has_crashed() {
@@ -1032,7 +1034,7 @@ impl<'drm> GravityExecShared<'drm> {
         while let Some(cmd) = job.remaining_cmds.pop() {
             match self.kick_one_cmd(dev, job, &mut q_inner, &mut fw, cmd) {
                 Ok(None) => {
-                    if is_microseq || job.has_pending_host_ts() {
+                    if job.has_pending_host_ts() {
                         break;
                     }
                 }
@@ -1167,6 +1169,14 @@ impl<'drm> GravityExecShared<'drm> {
                         }
                     }
                     QueueBackend::Microsequence(ms_q) => {
+                        let (work_slot_idx, work_slot) =
+                            match ms_q.acquire_work_slot(dev, &self.slots, fw, false) {
+                                Ok(s) => s,
+                                Err(e) if e == EBUSY => {
+                                    return Ok(Some(ParsedCmd::Compute(parsed)));
+                                }
+                                Err(e) => return Err(e),
+                            };
                         let mut dep_slice = [DepToken::Grid(GridDependency {
                             grid: 0,
                             milestone: 0,
@@ -1176,7 +1186,7 @@ impl<'drm> GravityExecShared<'drm> {
                             dep_slice[dep_n] = *tok;
                             dep_n += 1;
                         }
-                        let (fl, done_dep) = stage_and_kick_microseq_compute(
+                        let kicked = stage_and_kick_microseq_compute(
                             fw,
                             &self.sgx,
                             ms_q,
@@ -1193,13 +1203,23 @@ impl<'drm> GravityExecShared<'drm> {
                                 deps: &dep_slice[..dep_n],
                                 user_ts_start: parsed.ts_start,
                                 user_ts_end: parsed.ts_end,
+                                work_slot,
+                                work_slot_idx,
                                 pinned_bos: job.pinned_bos.clone(),
                             },
-                        )?;
-                        q_inner.last_compute_dep = Some(done_dep);
-                        let _ = job.batch_cdm_deps.push(done_dep, GFP_KERNEL);
-                        job.microseq_flight = Some(fl);
-                        Ok(None)
+                        );
+                        match kicked {
+                            Ok((fl, done_dep)) => {
+                                q_inner.last_compute_dep = Some(done_dep);
+                                let _ = job.batch_cdm_deps.push(done_dep, GFP_KERNEL);
+                                job.microseq_flights.push(fl, GFP_KERNEL)?;
+                                Ok(None)
+                            }
+                            Err(e) => {
+                                ms_q.release_work_slot(work_slot_idx);
+                                Err(e)
+                            }
+                        }
                     }
                 }
             }
@@ -1334,7 +1354,20 @@ impl<'drm> GravityExecShared<'drm> {
                         }
                     }
                     QueueBackend::Microsequence(ms_q) => {
+                        let (work_slot_idx, work_slot) = match ms_q.acquire_work_slot(
+                            dev,
+                            &self.slots,
+                            fw,
+                            !ms_q.bm_initialized,
+                        ) {
+                            Ok(s) => s,
+                            Err(e) if e == EBUSY => {
+                                return Ok(Some(ParsedCmd::Render(parsed)));
+                            }
+                            Err(e) => return Err(e),
+                        };
                         let Some(pools_arc) = job.render_pools.as_ref() else {
+                            ms_q.release_work_slot(work_slot_idx);
                             return Err(EINVAL);
                         };
                         let mut pools = pools_arc.lock();
@@ -1374,20 +1407,27 @@ impl<'drm> GravityExecShared<'drm> {
                                 user_ts_vtx_end: parsed.ts_vtx_end.clone(),
                                 user_ts_frag_start: parsed.ts_frag_start.clone(),
                                 user_ts_frag_end: parsed.ts_frag_end.clone(),
+                                work_slot,
+                                work_slot_idx,
                                 pinned_bos: job.pinned_bos.clone(),
                             },
                         ) {
                             Ok(r) => r,
                             Err(e) if e == EAGAIN => {
                                 drop(pools);
+                                ms_q.release_work_slot(work_slot_idx);
                                 return Ok(Some(ParsedCmd::Render(parsed)));
                             }
-                            Err(e) => return Err(e),
+                            Err(e) => {
+                                drop(pools);
+                                ms_q.release_work_slot(work_slot_idx);
+                                return Err(e);
+                            }
                         };
                         drop(pools);
                         q_inner.last_render_dep = Some(done_dep);
                         let _ = job.batch_vdm_deps.push(done_dep, GFP_KERNEL);
-                        job.microseq_flight = Some(fl);
+                        job.microseq_flights.push(fl, GFP_KERNEL)?;
                         Ok(None)
                     }
                 }
@@ -1607,6 +1647,7 @@ impl<'drm> GravityExecShared<'drm> {
         // Track retired work slots to release after dropping `firmware.lock()`.
         let mut retired_cl_slots: KVec<(Arc<Queue<'drm>>, usize)> = KVec::new();
         let mut retired_rd_slots: KVec<(Arc<Queue<'drm>>, usize)> = KVec::new();
+        let mut retired_ms_slots: KVec<(Arc<Queue<'drm>>, usize)> = KVec::new();
         let mut retired_scratch: KVec<(Arc<Mutex<VmRenderPools>>, u64, u8)> = KVec::new();
         let mut job_errors: KVec<(u64, Error)> = KVec::new();
 
@@ -1697,19 +1738,32 @@ impl<'drm> GravityExecShared<'drm> {
                         }
                     }
 
-                    // 3. Poll microsequence flight if present (M1/M2 & Base M4).
+                    // 3. Poll all in-flight microsequence commands (M1/M2 & Base M4).
                     if failed_err.is_none() {
-                        if let Some(ref mut fl) = job.microseq_flight {
-                            let vm = job.queue.vm();
+                        let vm = job.queue.vm();
+                        let mut k = 0usize;
+                        while k < job.microseq_flights.len() {
                             let poll_res = if let Some(ref pools_arc) = job.render_pools {
                                 let mut pools = pools_arc.lock();
-                                poll_microseq_flight(vm, job.asid, Some(&mut pools), &mut fw, fl)
+                                poll_microseq_flight(
+                                    vm,
+                                    job.asid,
+                                    Some(&mut pools),
+                                    &mut fw,
+                                    &mut job.microseq_flights[k],
+                                )
                             } else {
-                                poll_microseq_flight(vm, job.asid, None, &mut fw, fl)
+                                poll_microseq_flight(
+                                    vm,
+                                    job.asid,
+                                    None,
+                                    &mut fw,
+                                    &mut job.microseq_flights[k],
+                                )
                             };
                             match poll_res {
                                 Ok(true) => {
-                                    if let Some(done_fl) = job.microseq_flight.take() {
+                                    if let Ok(done_fl) = job.microseq_flights.remove(k) {
                                         if done_fl.scratch_ring_va != 0 {
                                             if let Some(ref pools_arc) = job.render_pools {
                                                 let _ = retired_scratch.push(
@@ -1722,16 +1776,22 @@ impl<'drm> GravityExecShared<'drm> {
                                                 );
                                             }
                                         }
+                                        let _ = retired_ms_slots.push(
+                                            (job.queue.clone(), done_fl.work_slot_idx),
+                                            GFP_KERNEL,
+                                        );
                                         any_slot_freed = true;
                                     }
                                 }
                                 Ok(false) => {
-                                    if fl.completed {
+                                    if job.microseq_flights[k].completed {
                                         any_completed_not_quiescent = true;
                                     }
+                                    k += 1;
                                 }
                                 Err(e) => {
                                     failed_err = Some(e);
+                                    break;
                                 }
                             }
                         }
@@ -1762,6 +1822,12 @@ impl<'drm> GravityExecShared<'drm> {
                 if let Some(r_lane) = sched_q.render.as_mut() {
                     r_lane.release_slot(slot_idx);
                 }
+            }
+        }
+        for (queue, slot_idx) in retired_ms_slots {
+            let mut q_inner = queue.lock_inner();
+            if let QueueBackend::Microsequence(ref mut ms_q) = q_inner.backend {
+                ms_q.release_work_slot(slot_idx);
             }
         }
 
@@ -1801,14 +1867,22 @@ impl<'drm> GravityExecShared<'drm> {
         }
 
         // Extract finished or failed jobs to finalize off ALL locks.
+        // Security invariant (S3): any job failing while hardware flights are still
+        // active MUST be quarantined (keeping ASID, pinned BOs, and deferred unmaps
+        // intact) rather than released via `finish_job()`.
         let mut finished: KVec<(ActiveJob<'drm>, Result, bool)> =
             KVec::with_capacity(st.active.len(), GFP_KERNEL).unwrap_or_else(|_| KVec::new());
+        let mut failed_active: KVec<(ActiveJob<'drm>, Error)> = KVec::new();
         let mut idx = 0usize;
         while idx < st.active.len() {
             let jid = st.active[idx].job_id;
             if let Some(&(_, err)) = job_errors.iter().find(|&&(id, _)| id == jid) {
                 if let Ok(job) = st.active.remove(idx) {
-                    let _ = finished.push((job, Err(err), true), GFP_KERNEL);
+                    if job.has_active_flights() {
+                        let _ = failed_active.push((job, err), GFP_KERNEL);
+                    } else {
+                        let _ = finished.push((job, Err(err), true), GFP_KERNEL);
+                    }
                 }
             } else if st.active[idx].is_complete() {
                 if let Ok(job) = st.active.remove(idx) {
@@ -1827,12 +1901,44 @@ impl<'drm> GravityExecShared<'drm> {
         }
 
         let still_active = !st.active.is_empty();
-        let any_finished = !finished.is_empty();
+        let any_finished = !finished.is_empty() || !failed_active.is_empty();
         drop(st);
 
-        // Finalize completed/failed jobs completely off `state` and `firmware` locks.
+        // Finalize cleanly retired jobs off `state` and `firmware` locks.
         for (job, res, log_failure) in finished {
             self.finish_job(job, res, log_failure);
+        }
+
+        // Quarantine any jobs that aborted while hardware flights were still live.
+        if !failed_active.is_empty() {
+            {
+                let fw = self.firmware.lock();
+                fw.mark_crashed();
+            }
+            let dev = self.pdev.as_ref();
+            let mut to_quarantine: KVec<QuarantinedJob<'drm>> = KVec::new();
+            for (job, err) in failed_active {
+                if self.allow_err_log() {
+                    let q_inner = job.queue.lock_inner();
+                    let fw = self.firmware.lock();
+                    self.log_submit_failure(dev, &job.queue, &q_inner, &fw, job.asid, err);
+                }
+                job.hw_fence.set_error(err);
+                job.hw_fence.signal();
+                let _ = to_quarantine.push(
+                    QuarantinedJob {
+                        _asid: job.asid,
+                        _pinned_bos: job.pinned_bos,
+                        _work_guard: job._work_guard,
+                        _queue: job.queue,
+                    },
+                    GFP_KERNEL,
+                );
+            }
+            let mut st = self.state.lock();
+            for q in to_quarantine {
+                let _ = st.quarantined.push(q, GFP_KERNEL);
+            }
         }
 
         (
@@ -1872,12 +1978,18 @@ impl<'drm> GravityExecShared<'drm> {
                 }
             }
         }
-        if let Some(fl) = job.microseq_flight.take() {
+        while let Some(fl) = job.microseq_flights.pop() {
             if fl.scratch_ring_va != 0 {
                 if let Some(ref pools_arc) = job.render_pools {
                     pools_arc
                         .lock()
                         .release_scratch(fl.scratch_ring_va, fl.scratch_slot_idx);
+                }
+            }
+            if fl.quiescent {
+                let mut q_inner = job.queue.lock_inner();
+                if let QueueBackend::Microsequence(ref mut ms_q) = q_inner.backend {
+                    ms_q.release_work_slot(fl.work_slot_idx);
                 }
             }
         }
@@ -2007,7 +2119,7 @@ impl<'drm> GravityExecShared<'drm> {
                     job.queue.id(),
                     job.compute_flights.len(),
                     job.render_flights.len(),
-                    u8::from(job.microseq_flight.is_some()),
+                    job.microseq_flights.len(),
                     job.asid,
                 );
                 self.log_submit_failure(dev, &job.queue, &q_inner, &fw, job.asid, ETIMEDOUT);

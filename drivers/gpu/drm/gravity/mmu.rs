@@ -1921,7 +1921,12 @@ impl<'drm> Vm<'drm> {
 
     /// Alias existing firmware physical 16 KiB pages (`page_list`, `scene_list`,
     /// or `G17P`/`G17G` status pages) into this VM's compact render aperture.
-    pub(crate) fn map_existing_render_pages(&self, va: u64, phys_pages: &[u64]) -> Result {
+    pub(crate) fn map_existing_render_pages(
+        &self,
+        va: u64,
+        phys_pages: &[u64],
+        writable: bool,
+    ) -> Result {
         if phys_pages.is_empty() || (va & uat::PAGE_OFFSET_MASK) != 0 {
             return Err(EINVAL);
         }
@@ -1937,14 +1942,14 @@ impl<'drm> Vm<'drm> {
             self.uat_cfg.upper_root,
             UpperRootPolicy::PerVmUpperTable { .. }
         ) {
-            self.map_existing_upper_pages(va, phys_pages, true)?;
+            self.map_existing_upper_pages(va, phys_pages, writable)?;
             if let Some(rel_va) = va.checked_sub(TVB_CONTEXT_BASE) {
-                self.map_existing_upper_pages(rel_va, phys_pages, true)?;
+                self.map_existing_upper_pages(rel_va, phys_pages, writable)?;
             }
             return Ok(());
         }
 
-        let iommu_prot = user_leaf_iommu_prot(true, true).ok_or(EINVAL)?;
+        let iommu_prot = user_leaf_iommu_prot(true, writable).ok_or(EINVAL)?;
         let asid = self.slots.lookup_vm_asid(self.vm_id);
         let mut inner = self.inner.lock();
         inner.aliased_render_ranges.reserve(1, GFP_KERNEL)?;

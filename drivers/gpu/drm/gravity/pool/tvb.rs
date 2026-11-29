@@ -309,8 +309,18 @@ impl TvbPool {
             fw_allocs.push((va, sz), GFP_KERNEL)?;
         }
 
-        alias_fw_pages_to_vm(fw, vm, page_list_va, c.gpu_page_list_va, c.page_list_size)?;
-        alias_fw_pages_to_vm(fw, vm, scene_list_va, c.gpu_scene_slots_va, page)?;
+        // Hardware TVB Parameter Manager (UAT unit 0xe0) writes `gpu_page_list_va`
+        // through the VM UAT context during tiling/fragment execution, so it must
+        // remain writable in the VM render aperture.
+        alias_fw_pages_to_vm(
+            fw,
+            vm,
+            page_list_va,
+            c.gpu_page_list_va,
+            c.page_list_size,
+            true,
+        )?;
+        alias_fw_pages_to_vm(fw, vm, scene_list_va, c.gpu_scene_slots_va, page, true)?;
 
         vm.alloc_and_map_render_region(c.gpu_aux_va, c.gpu_aux_size, None)?;
         vm.alloc_and_map_render_region(c.gpu_scene_base_va, c.gpu_scene_base_size, None)?;
@@ -460,8 +470,8 @@ impl TvbPool {
                 }
                 fw.write_fw_bytes(pa_va, &pa_buf)?;
 
-                alias_fw_pages_to_vm(fw, vm, ta_st_va, c.ta_status_low_va, page)?;
-                alias_fw_pages_to_vm(fw, vm, fr_st_va, c.fr_status_low_va, page)?;
+                alias_fw_pages_to_vm(fw, vm, ta_st_va, c.ta_status_low_va, page, true)?;
+                alias_fw_pages_to_vm(fw, vm, fr_st_va, c.fr_status_low_va, page, true)?;
 
                 (pa_va, pa_slots_va, ta_st_va, fr_st_va)
             } else {
@@ -642,6 +652,7 @@ fn alias_fw_pages_to_vm(
     fw_va: u64,
     vm_va: u64,
     len: usize,
+    writable: bool,
 ) -> Result {
     let page = uat::PAGE_SIZE;
     let count = len / page;
@@ -650,5 +661,5 @@ fn alias_fw_pages_to_vm(
         let pa = fw.translate_fw(fw_va + (i * page) as u64)?;
         phys.push(pa, GFP_KERNEL)?;
     }
-    vm.map_existing_render_pages(vm_va, &phys)
+    vm.map_existing_render_pages(vm_va, &phys, writable)
 }

@@ -292,9 +292,13 @@ impl QueueStorage {
 
     /// Unmap and reclaim all firmware DMA pages, `ctx0` aliases, and `fw_arena`
     /// VAs owned by this queue and its work slots.
-    pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+    pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) -> bool {
         let page = uat::PAGE_SIZE;
-        let ctx_closed = fw.close_queue_context(self.queue_va + QUEUE_CONTEXT_OFFSET);
+        if !fw.close_queue_context(self.queue_va + QUEUE_CONTEXT_OFFSET) {
+            // Retain work slots, scratch arrays, and queue rings if firmware did
+            // not synchronously acknowledge CloseContext (prevents post-retire UAF).
+            return false;
+        }
         let mut deferred_pas = KVec::new();
         for slot in self.slots.iter() {
             fw.unmap_ctx0_alias_deferred(slot.desc_alias_va, page);
@@ -312,15 +316,12 @@ impl QueueStorage {
         fw.unmap_ctx0_alias_deferred(self.scratch_low_va, WORK_SCRATCH_ARRAY_SIZE);
         fw.unmap_fw_deferred(self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE, &mut deferred_pas);
         let _ = slots.free_fw_va(self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE as u64);
-        if ctx_closed {
-            fw.unmap_fw_deferred(self.queue_va, page, &mut deferred_pas);
-            let _ = slots.free_fw_va(self.queue_va, page as u64);
-        }
-        for va in [self.pointers_va, self.ring_va] {
+        for va in [self.queue_va, self.pointers_va, self.ring_va] {
             fw.unmap_fw_deferred(va, page, &mut deferred_pas);
             let _ = slots.free_fw_va(va, page as u64);
         }
         fw.finish_fw_unmap_batch(deferred_pas);
+        true
     }
 
     /// Reclaim VM-private preemption save areas, robustness buffers, and kernel VA
