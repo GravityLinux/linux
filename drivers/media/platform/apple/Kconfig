@@ -13,3 +13,4 @@ comment "Apple media platform drivers"
 #
 # Apple AVE (video encoder)
 #
+source "drivers/media/platform/apple/ave/Kconfig"

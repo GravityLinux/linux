@@ -11,3 +11,4 @@
 #
 # Apple AVE (video encoder)
 #
+obj-y += ave/
