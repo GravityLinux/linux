@@ -129,7 +129,7 @@ pub(crate) fn tlbi_va_range(asid: u16, va: u64, len: u64) {
             let end = cur.saturating_add(pages * page);
             // SAFETY: Architectural `TLBI VAE1OS, X0` (`op1=0, CRn=8, CRm=1, op2=1, Rt=0`).
             unsafe {
-                core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
                 while cur < end {
                     let arg = asid_bits | ((cur >> 12) & 0x0000_0fff_ffff_fffc);
                     core::arch::asm!(

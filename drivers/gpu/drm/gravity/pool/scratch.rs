@@ -20,7 +20,7 @@ use crate::{
     mmu::Vm,
 };
 
-const MAX_CACHED_GEOMETRIES: usize = 8;
+const MAX_CACHED_GEOMETRIES: usize = 32;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct GeometryKey {
@@ -153,7 +153,7 @@ impl RenderScratchCache {
         let idx = if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             pos
         } else {
-            if self.entries.len() >= MAX_CACHED_GEOMETRIES {
+            if self.entries.len() >= MAX_CACHED_GEOMETRIES && !vm.has_in_flight_work() {
                 if let Some((evict_idx, _)) = self
                     .entries
                     .iter()

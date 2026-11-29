@@ -105,6 +105,8 @@ pub(crate) struct ComputeFlight {
     pub(crate) completed: bool,
     /// Set once both inner ring and outer TX channel have retired this flight.
     pub(crate) quiescent: bool,
+    /// Set once firmware has started retiring this flight (inner or outer done).
+    pub(crate) near_complete: bool,
 }
 
 impl ComputeFlight {
@@ -163,6 +165,8 @@ pub(crate) struct RenderFlight {
     pub(crate) completed: bool,
     /// Set once both TA & FR inner rings and outer TX channels have retired.
     pub(crate) quiescent: bool,
+    /// Set once firmware has started retiring FR (inner or outer done).
+    pub(crate) near_complete: bool,
     /// Set if firmware reported `RxReport::TvbOutOfMemory` for this flight.
     pub(crate) oom_reported: bool,
     /// Scratch geometry ring VA and rotating slot index to release on retirement.

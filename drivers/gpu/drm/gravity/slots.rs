@@ -249,6 +249,40 @@ impl EventGridAllocator {
         Err(ENOSPC)
     }
 
+    /// Lease two adjacent even-aligned idle, unpinned event grids `[G, G+1]`
+    /// strictly below `max_grid` (skipping bits set in `reserved_mask`), wrapping
+    /// round-robin within `0..max_grid`.
+    pub(crate) fn alloc_pair_below(
+        &mut self,
+        max_grid: u8,
+        reserved_mask: u32,
+    ) -> Result<(u8, u8)> {
+        let limit = usize::from(max_grid).min(layout::MAX_EVENT_GRIDS) & !1usize;
+        if limit < 2 {
+            return Err(ENOSPC);
+        }
+        let pair_count = limit / 2;
+        let start_pair = (self.next_pair / 2) % pair_count;
+        for step in 0..pair_count {
+            let idx = ((start_pair + step) % pair_count) * 2;
+            let reserved = idx < 32 && ((reserved_mask >> idx) & 1) != 0;
+            if reserved {
+                continue;
+            }
+            if !self.grids[idx].leased
+                && self.grids[idx].consumer_pins == 0
+                && !self.grids[idx + 1].leased
+                && self.grids[idx + 1].consumer_pins == 0
+            {
+                self.grids[idx].leased = true;
+                self.grids[idx + 1].leased = true;
+                self.next_pair = (idx + 2) % limit;
+                return Ok((idx as u8, (idx + 1) as u8));
+            }
+        }
+        Err(ENOSPC)
+    }
+
     /// Lease two adjacent idle, unpinned event grids `[G, G+1]` for a render queue (round-robin).
     pub(crate) fn alloc_pair(&mut self) -> Result<(u8, u8)> {
         let cap = layout::MAX_EVENT_GRIDS - 1;
