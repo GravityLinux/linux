@@ -5,3 +5,4 @@
 &hpm0 { status = "disabled"; };
 &atcphy0 { status = "disabled"; };
 &usb4_0_acio { status = "disabled"; };
+&dwc3_0 { status = "disabled"; };

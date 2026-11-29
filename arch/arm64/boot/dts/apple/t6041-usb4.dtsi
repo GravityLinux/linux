@@ -129,9 +129,14 @@
 		mboxes = <&acio_phy0_mbox>;
 		power-domains = <&ps_atc0_usb_aon>, <&pmp_report_atc0>,
 				<&ps_atc0_phymxwrap>, <&ps_atc0_common_dp>;
-		port {
-			atcphy0_typec_lanes: endpoint {
-				remote-endpoint = <&typec0_connector_ss>;
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			port@0 {
+				reg = <0>;
+				atcphy0_typec_lanes: endpoint {
+					remote-endpoint = <&typec0_connector_ss>;
+				};
 			};
 		};
 	};
