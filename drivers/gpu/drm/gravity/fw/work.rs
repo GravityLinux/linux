@@ -626,6 +626,38 @@ impl WorkRecord {
         })
     }
 
+    /// Encode a wrapped-mode (`G16S`/`G16C`) render [`WorkRecord`] with all
+    /// deduplicated wait dependencies sorted by ascending `grid`.
+    pub(crate) fn for_render_wrapped_with_deps(
+        p: &RenderRecordParams<'_>,
+        pb_slot: u16,
+        extra_deps: &[GridDependency],
+    ) -> Result<Self, WireError> {
+        let mut rec = Self::for_render_with_deps(p, pb_slot, extra_deps)?;
+        let dep_hdr = u64::from_le_bytes(rec.dependency_header);
+        let dep_count = (dep_hdr as u32).count_ones() as usize;
+        if dep_count > 1 && dep_count <= layout::MAX_WORK_DEPS {
+            let mut entries = [0u64; layout::MAX_WORK_DEPS];
+            for i in 0..dep_count {
+                entries[i] = u64::from_le_bytes(rec.waits[i]);
+            }
+            for i in 1..dep_count {
+                let key = entries[i];
+                let key_grid = key >> 40;
+                let mut j = i;
+                while j > 0 && (entries[j - 1] >> 40) > key_grid {
+                    entries[j] = entries[j - 1];
+                    j -= 1;
+                }
+                entries[j] = key;
+            }
+            for i in 0..dep_count {
+                rec.waits[i] = entries[i].to_le_bytes();
+            }
+        }
+        Ok(rec)
+    }
+
     /// Encode a tiling (`Stage::Tiling`) or fragment (`Stage::Fragment`) [`WorkRecord`]
     /// using the default PB slot `4`.
     pub(crate) fn for_render(p: &RenderRecordParams<'_>) -> Result<Self, WireError> {

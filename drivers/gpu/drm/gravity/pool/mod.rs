@@ -91,4 +91,9 @@ impl VmRenderPools {
     ) -> Result<ScratchBinding> {
         self.scratch.acquire(vm, geom)
     }
+
+    /// Release an acquired rotating scratch slot once its render flight retires.
+    pub(crate) fn release_scratch(&mut self, ring_va: u64, slot_idx: u8) {
+        self.scratch.release(ring_va, slot_idx);
+    }
 }

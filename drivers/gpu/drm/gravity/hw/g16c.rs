@@ -1420,7 +1420,7 @@ pub(crate) const CODEC_G16_SCHED: ScheduledCodec = ScheduledCodec {
     build_compute_program: build_compute_program_g16,
     encode_compute_descriptor: encode_compute_descriptor_g16,
     encode_compute_work_record: WorkRecord::encode_wrapped_compute,
-    encode_render_work_record: WorkRecord::for_render_with_deps,
+    encode_render_work_record: WorkRecord::for_render_wrapped_with_deps,
     encode_compute_scheduler: encode_compute_scheduler_g16,
     encode_tib_config: encode_tib_config_g16,
     encode_compute_operand_support: encode_compute_operand_support_g16,

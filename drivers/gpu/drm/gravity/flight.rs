@@ -165,6 +165,12 @@ pub(crate) struct RenderFlight {
     pub(crate) quiescent: bool,
     /// Set if firmware reported `RxReport::TvbOutOfMemory` for this flight.
     pub(crate) oom_reported: bool,
+    /// Scratch geometry ring VA and rotating slot index to release on retirement.
+    pub(crate) scratch_ring_va: u64,
+    pub(crate) scratch_slot_idx: u8,
+    /// TA and FR hardware EventGrids for matching OOM reports.
+    pub(crate) event_grid_ta: u8,
+    pub(crate) event_grid_fr: u8,
 }
 
 /// One active in-flight microsequence submission (`G13`/`G14` M1/M2 or `G16G` Base M4).
@@ -184,4 +190,6 @@ pub(crate) struct MicroseqFlight {
     pub(crate) _pinned_bos: Arc<KVec<ARef<Bo>>>,
     pub(crate) completed: bool,
     pub(crate) quiescent: bool,
+    pub(crate) scratch_ring_va: u64,
+    pub(crate) scratch_slot_idx: u8,
 }

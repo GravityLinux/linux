@@ -25,7 +25,6 @@ use kernel::{
 use crate::{
     boot::FirmwareSession,
     fw::proto::{
-        layout,
         ChannelIndex,
         QueuePriority,
         Stage, //
@@ -107,7 +106,13 @@ impl RenderLaneState {
         slots: &MmuSlots,
         fw: &mut FirmwareSession,
     ) -> Result<(usize, RenderWorkSlot)> {
-        if self.next_slot_id < layout::MAX_INFLIGHT_PER_LANE {
+        const MAX_RENDER_INFLIGHT: usize = 4;
+        if !self.free_slots.is_empty() && self.next_slot_id >= MAX_RENDER_INFLIGHT {
+            let idx = self.free_slots.remove(0).map_err(|_| EBUSY)?;
+            let slot = self.storage.slots[idx];
+            return Ok((idx, slot));
+        }
+        if self.next_slot_id < MAX_RENDER_INFLIGHT {
             let idx = self.next_slot_id;
             let slot = self.storage.get_or_alloc_slot(dev, slots, fw, idx)?;
             self.next_slot_id += 1;
@@ -147,7 +152,13 @@ impl ScheduledQueueState {
         vm: &Vm<'_>,
         fw: &mut FirmwareSession,
     ) -> Result<(usize, ComputeWorkSlot)> {
-        if self.next_slot_id < layout::MAX_INFLIGHT_PER_LANE {
+        const MAX_COMPUTE_INFLIGHT: usize = 4;
+        if !self.free_slots.is_empty() && self.next_slot_id >= MAX_COMPUTE_INFLIGHT {
+            let idx = self.free_slots.remove(0).map_err(|_| EBUSY)?;
+            let slot = self.storage.slots[idx];
+            return Ok((idx, slot));
+        }
+        if self.next_slot_id < MAX_COMPUTE_INFLIGHT {
             let idx = self.next_slot_id;
             let slot = self.storage.get_or_alloc_slot(dev, slots, vm, fw, idx)?;
             self.next_slot_id += 1;

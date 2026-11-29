@@ -382,7 +382,7 @@ impl GravityPlatformDriver {
             notify_hub,
         )?;
         let scheduler =
-            sched::Scheduler::new(dev, 4, 1, 0, SCHED_TIMEOUT_MS, c"gravity_sched")?;
+            sched::Scheduler::new(dev, 4, 64, 0, SCHED_TIMEOUT_MS, c"gravity_sched")?;
 
         let unreg_dev =
             drm::UnregisteredDevice::<GravityDrmDriver>::new(pdev, GravityDriverData::new())?;

@@ -680,7 +680,7 @@ struct VmInner<'drm> {
     aliased_render_ranges: KVec<(u64, u64)>,
     upper_aliased_ranges: KVec<(u64, u64)>,
     operand_pool: Option<VmOperandPool>,
-    render_pools: Option<KBox<VmRenderPools>>,
+    render_pools: Option<Arc<Mutex<VmRenderPools>>>,
     mappings: KVec<VmMapping>,
     deferred_unmaps: KVec<DeferredUnmap>,
     pinned_bos: Arc<KVec<ARef<Bo>>>,
@@ -1840,15 +1840,24 @@ impl<'drm> Vm<'drm> {
         Ok(())
     }
 
-    /// Take this VM's lazily initialized 3D render pools out for exclusive mutation
-    /// during a serialized render submission, or return `None` if not yet created.
-    pub(crate) fn take_render_pools(&self) -> Option<KBox<VmRenderPools>> {
-        self.inner.lock().render_pools.take()
+    /// Clone a shared reference to this VM's lazily initialized 3D render pools,
+    /// allowing multiple concurrent renders on the same VM.
+    pub(crate) fn render_pools(&self) -> Option<Arc<Mutex<VmRenderPools>>> {
+        self.inner.lock().render_pools.clone()
     }
 
-    /// Restore this VM's 3D render pools after a render submission completes.
-    pub(crate) fn put_render_pools(&self, pools: KBox<VmRenderPools>) {
-        self.inner.lock().render_pools = Some(pools);
+    /// Store this VM's lazily initialized 3D render pools if not yet present,
+    /// returning the canonical shared handle.
+    pub(crate) fn set_render_pools(
+        &self,
+        pools: Arc<Mutex<VmRenderPools>>,
+    ) -> Arc<Mutex<VmRenderPools>> {
+        let mut inner = self.inner.lock();
+        if let Some(ref existing) = inner.render_pools {
+            return existing.clone();
+        }
+        inner.render_pools = Some(pools.clone());
+        pools
     }
 
     /// Return this VM's lazily initialized compute operand pool, if present.
@@ -1919,7 +1928,7 @@ impl PinnedDrop for Vm<'_> {
                 let _ = fw.clear_user_context(rel_asid);
             }
             if let Some(pools) = render_pools {
-                pools.release(&self.slots, &mut fw);
+                pools.lock().release(&self.slots, &mut fw);
             }
             if let Some(pool) = operand_pool {
                 if pool.owns_operand_bank {

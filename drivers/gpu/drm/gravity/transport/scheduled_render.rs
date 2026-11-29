@@ -13,6 +13,11 @@ use kernel::{
         Device, //
     },
     prelude::*,
+    sync::{
+        new_mutex,
+        Arc,
+        Mutex, //
+    },
     uapi, //
 };
 
@@ -31,7 +36,6 @@ use crate::{
         RenderFlight, //
     },
     fw::{
-        control::RxReport,
         proto::{
             layout,
             QueuePriority,
@@ -336,22 +340,23 @@ impl RenderQueueStorage {
     }
 }
 
-/// Take or lazily create the per-VM 3D render pools (`RenderOperandPool`,
-/// `TvbPool`, `RenderScratchCache`). Caller MUST return the box via
-/// `vm.put_render_pools(pools)` on all exit paths.
-pub(crate) fn take_or_init_vm_render_pools(
+/// Ensure the per-VM shared 3D render pools (`RenderOperandPool`, `TvbPool`,
+/// `RenderScratchCache`) are initialized, returning a shared handle usable by
+/// multiple concurrent render flights on the same VM.
+pub(crate) fn ensure_vm_render_pools(
     dev: &Device<Bound>,
     slots: &MmuSlots,
     vm: &Vm<'_>,
     asid: u16,
     fw: &mut FirmwareSession,
-) -> Result<KBox<VmRenderPools>> {
-    if let Some(mut existing) = vm.take_render_pools() {
-        existing.operand.bind_asid(asid);
+) -> Result<Arc<Mutex<VmRenderPools>>> {
+    if let Some(existing) = vm.render_pools() {
+        existing.lock().operand.bind_asid(asid);
         return Ok(existing);
     }
     let pools = VmRenderPools::create(dev, slots, vm, asid, fw)?;
-    Ok(KBox::new(pools, GFP_KERNEL)?)
+    let shared = Arc::pin_init(new_mutex!(pools), GFP_KERNEL)?;
+    Ok(vm.set_render_pools(shared))
 }
 
 /// Inputs required to stage and kick one 3D render command (`TA` + `FR`).
@@ -474,6 +479,7 @@ pub(crate) fn stage_and_kick_render(
     .map_err(|_| EINVAL)?;
 
     let scratch = input.pools.acquire_scratch(input.vm, &geom)?;
+    let tvb_ordinal = input.pools.tvb.next_tvb_ordinal();
     let pb_slot = input.pools.tvb.pb_slot;
     let manager_va = input.pools.tvb.manager_va;
     let empty_scene_va = input.pools.tvb.empty_scene_va;
@@ -481,7 +487,10 @@ pub(crate) fn stage_and_kick_render(
     let aux_va = input.pools.operand.aux_va;
 
     // Generation-agnostic cold first-render activation hook.
-    fw.lifecycle_hook(FwLifecycleHook::BeforeFirstRender)?;
+    if let Err(e) = fw.lifecycle_hook(FwLifecycleHook::BeforeFirstRender) {
+        input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
+        return Err(e);
+    }
 
     let ordinal = input.ordinal;
     let stamp = (ordinal.wrapping_add(1)).wrapping_shl(8);
@@ -493,7 +502,7 @@ pub(crate) fn stage_and_kick_render(
     };
     let is_first_opening = prof.render_uses_global_ordinal && global_ordinal == 0;
 
-    let scene_idx = (ordinal as usize) % tvb_spec.scene_table_slots;
+    let scene_idx = (tvb_ordinal as usize) % tvb_spec.scene_table_slots;
     let scene_slot = if tvb_spec.scene_slot0_separate || tvb_spec.scene_table_slots < 80 {
         scene_idx + 1
     } else {
@@ -536,9 +545,9 @@ pub(crate) fn stage_and_kick_render(
     let uses_pool_a = tvb_spec.pool_a_entries > 0;
     let (event_control_va, ta_status_low_va, fr_status_low_va, ta_shared_tail_va, fr_shared_tail_va) =
         if uses_pool_a {
-            let pool_a_idx = ((2 * ordinal) as usize) % tvb_spec.pool_a_entries;
+            let pool_a_idx = ((2 * tvb_ordinal) as usize) % tvb_spec.pool_a_entries;
             let ec_va = input.pools.tvb.pool_a_va + ((pool_a_idx + 1) as u64) * 0x100;
-            let status_off = u64::from(ordinal & 0xff) * 0x40;
+            let status_off = u64::from(tvb_ordinal & 0xff) * 0x40;
             (
                 ec_va,
                 scratch.ta_status_va + status_off,
@@ -547,10 +556,11 @@ pub(crate) fn stage_and_kick_render(
                 input.pools.tvb.fr_status_fw_va + status_off,
             )
         } else {
+            let status_off = u64::from(tvb_ordinal & 0x3f) * 0x40;
             (
                 slot_base + SLOT_EVENT_CTRL_OFFSET,
-                scratch.ta_status_va,
-                scratch.fr_status_va,
+                scratch.ta_status_va + status_off,
+                scratch.fr_status_va + status_off,
                 slot_base + SLOT_TA_TAIL_OFFSET,
                 slot_base + SLOT_FR_TAIL_OFFSET,
             )
@@ -811,7 +821,7 @@ pub(crate) fn stage_and_kick_render(
     fw.lifecycle_hook(FwLifecycleHook::BeforeRenderSubmit { global_ordinal })?;
 
     if uses_pool_a {
-        let pool_a_idx = ((2 * ordinal) as usize) % tvb_spec.pool_a_entries;
+        let pool_a_idx = ((2 * tvb_ordinal) as usize) % tvb_spec.pool_a_entries;
         let pool_a_slot_va = input.pools.tvb.pool_a_slots_va + 4 + (pool_a_idx as u64) * 4;
         let pool_a_reused = fw.read_fw_u32(event_control_va + 0x0c)? != 0;
         let pool_a_cur = fw.read_fw_u32(pool_a_slot_va)?;
@@ -825,20 +835,20 @@ pub(crate) fn stage_and_kick_render(
 
         fw.write_fw_bytes(fr_desc_va, &fr_buf)?;
         fw.write_fw_u32(pool_a_slot_va, phase_base.wrapping_add(1))?;
-        fw.write_fw_u32(aux_va, ordinal.wrapping_mul(2).wrapping_add(1))?;
+        fw.write_fw_u32(aux_va, tvb_ordinal.wrapping_mul(2).wrapping_add(1))?;
         fw.write_fw_bytes(fr_shared_tail_va, &[0u8; 0x40])?;
-        fw.write_fw_u32(input.pools.tvb.counter_va, ordinal + 1)?;
+        fw.write_fw_u32(input.pools.tvb.counter_va, tvb_ordinal.wrapping_add(1))?;
 
         fw.write_fw_bytes(ta_desc_va, &ta_buf)?;
         fw.write_fw_u32(pool_a_slot_va, phase_base.wrapping_add(2))?;
-        fw.write_fw_u32(aux_va, ordinal.wrapping_mul(2).wrapping_add(2))?;
+        fw.write_fw_u32(aux_va, tvb_ordinal.wrapping_mul(2).wrapping_add(2))?;
         fw.write_fw_bytes(ta_shared_tail_va, &[0u8; 0x40])?;
 
         fw.write_fw_u32(ta_driver_stamp_va, prev_stamp)?;
         fw.write_fw_u32(fr_driver_stamp_va, prev_stamp)?;
-        fw.write_fw_u32(manager_va + 0x0c, u32::MAX)?;
-        fw.write_fw_u32(manager_va + 0x0c, pb_slot)?;
-        fw.write_fw_u32(manager_va, ordinal)?;
+        // Never transiently clobber `manager_va + 0x0c` (`pb_slot`) with u32::MAX
+        // while concurrent renders may be executing on this ParameterManager.
+        fw.write_fw_u32(manager_va, tvb_ordinal)?;
     } else {
         fw.write_fw_bytes(ta_desc_va, &ta_buf)?;
         fw.write_fw_bytes(fr_desc_va, &fr_buf)?;
@@ -847,7 +857,7 @@ pub(crate) fn stage_and_kick_render(
         event[0x10..0x14].copy_from_slice(&layout::COMPUTE_SCHEDULER_ENABLE.to_le_bytes());
         fw.write_fw_bytes(event_control_va, &event)?;
         fw.write_fw_u32(event_counter_va, 2)?;
-        fw.write_fw_u32(aux_va, (ordinal + 1) * 2)?;
+        fw.write_fw_u32(aux_va, tvb_ordinal.wrapping_add(1).wrapping_mul(2))?;
         fw.write_fw_u32(ta_driver_stamp_va, prev_stamp)?;
         fw.write_fw_u32(fr_driver_stamp_va, prev_stamp)?;
     }
@@ -1129,6 +1139,10 @@ pub(crate) fn stage_and_kick_render(
         completed: false,
         quiescent: false,
         oom_reported: false,
+        scratch_ring_va: scratch.ring_va,
+        scratch_slot_idx: scratch.slot_idx,
+        event_grid_ta: input.ta_grid,
+        event_grid_fr: input.fr_grid,
     };
 
     Ok(RenderKickResult {
@@ -1144,78 +1158,9 @@ fn status_record_nonzero(fw: &FirmwareSession, va: u64) -> Result<bool> {
     Ok(raw.iter().any(|&b| b != 0))
 }
 
-/// Drain RX reports and service any live mid-render [`RxReport::TvbGrowth`] or
-/// [`RxReport::TvbOutOfMemory`] notifications for the active VM render pool.
-pub(crate) fn drain_and_service_render_rx(
-    vm: &Vm<'_>,
-    asid: u16,
-    pools: &mut VmRenderPools,
-    fw: &mut FirmwareSession,
-    oom_out: &mut bool,
-) -> Result {
-    let mut pending: [Option<RxReport>; 8] = [None; 8];
-    let mut count = 0usize;
-
-    {
-        let mut handler = |report: RxReport| -> Result<bool> {
-            if count < pending.len() {
-                pending[count] = Some(report);
-                count += 1;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        };
-        fw.drain_rx_with_handler(&mut handler)?;
-    }
-
-    let prof = fw.chip().scheduled_profile().ok_or(EINVAL)?;
-    let oom_echoes_cookie = match fw.chip().tvb {
-        TvbSpec::Compact(c) => c.oom_echoes_cookie,
-        TvbSpec::BufferManager { .. } => false,
-    };
-
-    for report in pending[..count].iter().flatten() {
-        match report {
-            RxReport::TvbGrowth(req) => {
-                let matched = pools.tvb.grow_mid_render(vm, asid, fw, req)?;
-                if !matched {
-                    pr_err!(
-                        "gravity: unmatched TvbGrowth req asid={} (cur={}) pb={} (cur={}) tok={}\n",
-                        req.asid,
-                        asid,
-                        req.pb_slot,
-                        pools.tvb.pb_slot,
-                        req.token
-                    );
-                }
-            }
-            RxReport::TvbOutOfMemory(oom) => {
-                pr_info!(
-                    "gravity: TVB OOM report asid={} grid={} stamp={:#x} q={:#x}\n",
-                    oom.asid,
-                    oom.event_grid,
-                    oom.stamp,
-                    oom.queue_va
-                );
-                let reply = oom
-                    .build_reply_for_spec(oom_echoes_cookie)
-                    .map_err(|_| EINVAL)?;
-                fw.send_control_sync(reply.as_bytes(), prof.render_ctrl_waits_rx)?;
-                *oom_out = true;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Poll one [`RenderFlight`] for hardware completion and full TA+FR quiescence,
-/// servicing live RX TVB growth/OOM reports and writing back user timestamps.
-pub(crate) fn poll_render_flight(
-    vm: &Vm<'_>,
-    asid: u16,
-    pools: &mut VmRenderPools,
+/// Poll one [`RenderFlight`] assuming the caller already drained RX once for
+/// this wakeup pass and routed any `TvbGrowth`/`TvbOutOfMemory` reports.
+pub(crate) fn poll_render_flight_no_rx(
     fw: &mut FirmwareSession,
     flight: &mut RenderFlight,
 ) -> Result<bool> {
@@ -1225,8 +1170,6 @@ pub(crate) fn poll_render_flight(
     if fw.has_crashed() {
         return Err(EIO);
     }
-
-    drain_and_service_render_rx(vm, asid, pools, fw, &mut flight.oom_reported)?;
 
     let ta_done = fw.read_fw_u32(flight.ta_pointers_va + POINTER_DONE_OFFSET)?;
     let ta_read = fw.read_fw_u32(flight.ta_pointers_va + POINTER_READ_OFFSET)?;
