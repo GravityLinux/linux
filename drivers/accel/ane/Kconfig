@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0
+config DRM_ACCEL_APPLE_ANE
+	tristate "Apple Neural Engine"
+	depends on ARM64 || (COMPILE_TEST && 64BIT)
+	depends on OF && PM && RUST && DRM=y && DRM_ACCEL && IOMMU_API && RESET_CONTROLLER
+	depends on APPLE_DART=y
+	select DRM_GEM_SHMEM_HELPER
+	select RUST_DRM_GEM_SHMEM_HELPER
+	select RUST_DRM_SCHED
+	help
+	  Rust driver for the Apple Neural Engine compute accelerator.
+	  Exposes reusable tensor buffers through /dev/accel/accelN.
+	  Supports validated native program submission on T8140, T6041, and T8142.
