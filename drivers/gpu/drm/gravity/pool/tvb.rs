@@ -29,6 +29,10 @@ use crate::{
             TvbGrowthReply,
             TvbGrowthRequest, //
         },
+        initdata::{
+            TvbBlockControlHeader,
+            TvbStatsHeader, //
+        },
         microseq::{
             BufferInfoG13,
             BufferInfoG14X,
@@ -43,6 +47,7 @@ use crate::{
             ParameterManager,
             ParameterManagerGeometry,
             SceneRecord,
+            TvbBlockControl,
             TVB_CONTEXT_BASE, //
         }, //
     },
@@ -207,17 +212,12 @@ impl TvbPool {
         vm.write_kernel_bytes(page_list_va, &plist_init)?;
 
         // Seed BlockControl (`total`, `wptr`), Counter, and Stats (`reset = 1`).
-        {
-            let mut ctrl = fw.fw_mut(crate::fw::FwPtr::<crate::fw::initdata::TvbBlockControlHeader>::from_va(
-                block_control_va,
-            ))?;
-            ctrl.total = init_blocks.into();
-            ctrl.wptr = init_blocks.into();
-            ctrl.reserved = 0u32.into();
-        }
+        let ctrl: &mut TvbBlockControlHeader = fw.fw_mut(block_control_va)?;
+        ctrl.total = init_blocks.into();
+        ctrl.wptr = init_blocks.into();
+        ctrl.reserved = 0u32.into();
         fw.write_fw_u32(counter_va, 1)?;
-        fw.fw_mut(crate::fw::FwPtr::<crate::fw::initdata::TvbStatsHeader>::from_va(stats_va))?
-            .reset = 1u32.into();
+        fw.fw_mut::<TvbStatsHeader>(stats_va)?.reset = 1u32.into();
 
         // Encode `BufferInfo` into `manager_va` and 80 `BufferScene` slots (stride `0x80`).
         let mut scene_rec = [0u8; 0x80];
@@ -369,9 +369,7 @@ impl TvbPool {
         fw.write_fw_bytes(page_list_va, &page_list_buf)?;
         fw.write_fw_bytes(block_list_va, &block_list_buf)?;
 
-        *fw.fw_mut(crate::fw::FwPtr::<crate::fw::render::TvbBlockControl>::from_va(
-            block_control_va,
-        ))? = crate::fw::render::TvbBlockControl::new(init_blocks);
+        *fw.fw_mut(block_control_va)? = TvbBlockControl::new(init_blocks);
         fw.write_fw_u32(counter_va, 1)?;
 
         let mut scenes_buf = KVVec::new();
@@ -638,13 +636,9 @@ impl TvbPool {
                 )?;
                 dsb_sy();
                 let new_total = old_blocks + granted;
-                {
-                    let mut ctrl = fw.fw_mut(crate::fw::FwPtr::<crate::fw::render::TvbBlockControl>::from_va(
-                        self.block_control_va,
-                    ))?;
-                    ctrl.blocks = new_total.into();
-                    ctrl.blocks_mirror = new_total.into();
-                }
+                let ctrl: &mut TvbBlockControl = fw.fw_mut(self.block_control_va)?;
+                ctrl.blocks = new_total.into();
+                ctrl.blocks_mirror = new_total.into();
                 dsb_sy();
                 self.blocks = new_total;
             }
