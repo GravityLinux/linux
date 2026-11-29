@@ -3,4 +3,3 @@
 comment "Apple media platform drivers"
 
 source "drivers/media/platform/apple/isp/Kconfig"
-source "drivers/media/platform/apple/avd/Kconfig"
