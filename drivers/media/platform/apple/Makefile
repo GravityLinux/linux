@@ -7,6 +7,7 @@
 #
 # Apple AVD (video decoder)
 #
+obj-y += avd/
 
 #
 # Apple AVE (video encoder)
