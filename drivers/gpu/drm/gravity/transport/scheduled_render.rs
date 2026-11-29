@@ -54,16 +54,20 @@ use crate::{
         },
         render::{
             compact_offset,
+            EventControl,
             FragmentDescriptor,
             FragmentDescriptorParams,
             FragmentProgramParams,
             RenderGeometry,
+            SceneRecord,
             TilingDescriptor,
             TilingDescriptorParams,
             TilingProgramParams,
+            TvbBlockControl,
             ZlsBufferParams,
             TVB_CONTEXT_BASE, //
         },
+        FwPtr,
         work::{
             EndMarker,
             GridDependency,
@@ -418,17 +422,15 @@ fn write_work_record_with_wrap(
     is_fragment: bool,
     framing: ScheduledFraming,
 ) -> Result {
-    let rec_ptr = crate::fw::FwPtr::<WorkRecord>::from_va(rec_va);
     if wrap_reuse {
-        let mut slot_rec = fw.fw_mut(rec_ptr)?;
-        slot_rec.merge_wrapped_from(
+        fw.fw_mut::<WorkRecord>(rec_va)?.merge_wrapped_from(
             rec,
             matches!(framing, ScheduledFraming::DirectWithEventSignal),
             false,
             is_fragment,
         );
     } else {
-        *fw.fw_mut(rec_ptr)? = *rec;
+        *fw.fw_mut(rec_va)? = *rec;
     }
     Ok(())
 }
@@ -801,26 +803,17 @@ pub(crate) fn stage_and_kick_render(
 
 
     if uses_pool_a {
-        use crate::fw::{
-            render::{EventControl, SceneRecord, TvbBlockControl},
-            FwPtr,
-        };
-        let event_ptr = FwPtr::<EventControl>::from_va(event_control_va);
-        let scene_ptr = FwPtr::<SceneRecord>::from_va(scene_va);
-        let bctrl_ptr = FwPtr::<TvbBlockControl>::from_va(input.pools.tvb.block_control_va);
         let pool_a_idx = ((2 * tvb_ordinal) as usize) % tvb_spec.pool_a_entries;
         let pool_a_slot_va = input.pools.tvb.pool_a_slots_va + 4 + (pool_a_idx as u64) * 4;
-        let pool_a_reused = fw.fw_ref(event_ptr)?.pool_a_reused.get() != 0;
+        let pool_a_reused = fw.fw_ref::<EventControl>(event_control_va)?.pool_a_reused.get() != 0;
         let pool_a_cur = fw.read_fw_u32(pool_a_slot_va)?;
         let phase_base = if pool_a_reused { pool_a_cur } else { 0 };
 
-        {
-            let mut evt = fw.fw_mut(event_ptr)?;
-            evt.render_node = render_node.into();
-            evt.enable = layout::COMPUTE_SCHEDULER_ENABLE.into();
-        }
-        fw.fw_mut(scene_ptr)?.active = 1u32.into();
-        fw.fw_mut(bctrl_ptr)?.enable = 1u32.into();
+        let evt: &mut EventControl = fw.fw_mut(event_control_va)?;
+        evt.render_node = render_node.into();
+        evt.enable = layout::COMPUTE_SCHEDULER_ENABLE.into();
+        fw.fw_mut::<SceneRecord>(scene_va)?.active = 1u32.into();
+        fw.fw_mut::<TvbBlockControl>(input.pools.tvb.block_control_va)?.enable = 1u32.into();
         fw.write_fw_u32(pool_a_slot_va, phase_base)?;
 
         fw.write_fw_bytes(fr_desc_va, &input.storage.fr_stage)?;
@@ -842,12 +835,10 @@ pub(crate) fn stage_and_kick_render(
     } else {
         fw.write_fw_bytes(ta_desc_va, &input.storage.ta_stage)?;
         fw.write_fw_bytes(fr_desc_va, &input.storage.fr_stage)?;
-        {
-            let mut evt = fw.fw_mut(crate::fw::FwPtr::<crate::fw::render::EventControl>::from_va(event_control_va))?;
-            *evt = crate::fw::render::EventControl::default();
-            evt.counter = crate::fw::FwPtr::from_va(event_counter_va);
-            evt.enable = layout::COMPUTE_SCHEDULER_ENABLE.into();
-        }
+        let evt: &mut EventControl = fw.fw_mut(event_control_va)?;
+        *evt = EventControl::default();
+        evt.counter = FwPtr::from_va(event_counter_va);
+        evt.enable = layout::COMPUTE_SCHEDULER_ENABLE.into();
         fw.write_fw_u32(event_counter_va, 2)?;
         fw.write_fw_u32(aux_va, tvb_ordinal.wrapping_add(1).wrapping_mul(2))?;
         fw.write_fw_u32(ta_driver_stamp_va, prev_stamp)?;

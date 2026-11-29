@@ -53,10 +53,14 @@ use crate::{
             QueuePriority,
             Stage, //
         },
+        queue::QueuePointersG16G,
         render::RenderGeometry, //
     },
     gem::Bo,
-    hw::regs::uat,
+    hw::{
+        g16g::NotifierG16G,
+        regs::uat, //
+    },
     mem::dsb_sy,
     mmu::{
         MmuSlots,
@@ -167,10 +171,7 @@ impl MicroseqLane {
     }
 
     fn commit_inner_head(&self, fw: &mut FirmwareSession) -> Result {
-        fw.fw_mut(crate::fw::FwPtr::<crate::fw::queue::QueuePointersG16G>::from_va(
-            self.pointers_va,
-        ))?
-        .write = self.write_idx.to_le_bytes();
+        fw.fw_mut::<QueuePointersG16G>(self.pointers_va)?.write = self.write_idx.to_le_bytes();
         Ok(())
     }
 }
@@ -807,9 +808,11 @@ pub(crate) fn stage_and_kick_microseq_compute(
     // 3. Encode Notifier + Threshold + Compute Work + Microsequence program.
     fw.write_fw_u64(threshold_va, 1)?;
     if fw.chip().abi == crate::hw::ChipAbi::G16G {
-        let mut n =
-            fw.fw_mut(crate::fw::FwPtr::<crate::hw::g16g::NotifierG16G>::from_va(notifier_va))?;
-        n.write_header(threshold_va, next_counter as u32, u32::from(input.asid));
+        fw.fw_mut::<NotifierG16G>(notifier_va)?.write_header(
+            threshold_va,
+            next_counter as u32,
+            u32::from(input.asid),
+        );
     } else {
         let mut nbuf = [0u8; MICROSEQ_MAX_NOTIFIER_BYTES];
         let nlen = (codec.encode_notifier)(
@@ -1081,9 +1084,11 @@ pub(crate) fn stage_and_kick_microseq_render(
         // 4. Encode shared Notifier + Threshold + TA & FR work descriptors & microsequences.
         fw.write_fw_u64(threshold_va, 2)?;
         if fw.chip().abi == crate::hw::ChipAbi::G16G {
-            let mut n = fw
-                .fw_mut(crate::fw::FwPtr::<crate::hw::g16g::NotifierG16G>::from_va(notifier_va))?;
-            n.write_header(threshold_va, next_fr_stamp, u32::from(input.asid));
+            fw.fw_mut::<NotifierG16G>(notifier_va)?.write_header(
+                threshold_va,
+                next_fr_stamp,
+                u32::from(input.asid),
+            );
         } else {
             let mut nbuf = [0u8; MICROSEQ_MAX_NOTIFIER_BYTES];
             let nlen = (codec.encode_notifier)(
@@ -1322,12 +1327,7 @@ pub(crate) fn poll_microseq_flight(
             flight.completed = true;
         }
         let unlinked = if fw.chip().abi == crate::hw::ChipAbi::G16G && flight.notifier_va != 0 {
-            fw.fw_ref(crate::fw::FwPtr::<crate::hw::g16g::NotifierG16G>::from_va(
-                flight.notifier_va,
-            ))?
-            .active_links
-            .get()
-                == 0
+            fw.fw_ref::<NotifierG16G>(flight.notifier_va)?.active_links.get() == 0
         } else {
             true
         };

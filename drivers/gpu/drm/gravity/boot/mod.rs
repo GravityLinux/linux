@@ -815,36 +815,24 @@ impl FirmwareSession {
         Ok(pa0)
     }
 
-    /// Borrow a firmware-mapped `#[repr(C)]` [`crate::fw::WireStruct`] immutably
-    /// so callers can read typed fields directly (`obj.some_field`).
-    pub(crate) fn fw_ref<T: crate::fw::WireStruct>(
-        &self,
-        ptr: crate::fw::FwPtr<T>,
-    ) -> Result<FwRef<'_, T>> {
-        let pa = self.translate_fw_contiguous(ptr.va(), T::WIRE_SIZE)?;
+    /// Borrow a firmware-mapped `#[repr(C)]` [`crate::fw::WireStruct`] at `va` immutably.
+    pub(crate) fn fw_ref<T: crate::fw::WireStruct>(&self, va: u64) -> Result<&T> {
+        let pa = self.translate_fw_contiguous(va, T::WIRE_SIZE)?;
         let mem = self.mem.as_ref().ok_or(ENODEV)?;
         let raw = mem.phys_ptr(pa, T::WIRE_SIZE)?;
         crate::mem::dmb_oshld();
-        Ok(FwRef {
-            // SAFETY: `T: WireStruct` (`align == 1`), `translate_fw_contiguous` + `phys_ptr` validated bounds.
-            value: unsafe { &*raw.cast::<T>() },
-        })
+        // SAFETY: `T: WireStruct` (`align == 1`), `translate_fw_contiguous` + `phys_ptr` validated bounds.
+        Ok(unsafe { &*raw.cast::<T>() })
     }
 
-    /// Borrow a firmware-mapped `#[repr(C)]` [`crate::fw::WireStruct`] mutably
-    /// so callers can assign typed fields directly (`obj.some_field = val.into()`).
-    pub(crate) fn fw_mut<T: crate::fw::WireStruct>(
-        &mut self,
-        ptr: crate::fw::FwPtr<T>,
-    ) -> Result<FwRefMut<'_, T>> {
-        let pa = self.translate_fw_contiguous(ptr.va(), T::WIRE_SIZE)?;
+    /// Borrow a firmware-mapped `#[repr(C)]` [`crate::fw::WireStruct`] at `va` mutably.
+    pub(crate) fn fw_mut<T: crate::fw::WireStruct>(&mut self, va: u64) -> Result<&mut T> {
+        let pa = self.translate_fw_contiguous(va, T::WIRE_SIZE)?;
         let mem = self.mem.as_mut().ok_or(ENODEV)?;
         let raw = mem.phys_mut_ptr(pa, T::WIRE_SIZE)?;
         crate::mem::dmb_oshld();
-        Ok(FwRefMut {
-            // SAFETY: `T: WireStruct` (`align == 1`), `translate_fw_contiguous` + `phys_mut_ptr` validated bounds.
-            value: unsafe { &mut *raw.cast::<T>() },
-        })
+        // SAFETY: `T: WireStruct` (`align == 1`), `translate_fw_contiguous` + `phys_mut_ptr` validated bounds.
+        Ok(unsafe { &mut *raw.cast::<T>() })
     }
 
     pub(crate) fn write_fw_bytes(&mut self, va: u64, src: &[u8]) -> Result {
@@ -963,8 +951,7 @@ impl FirmwareSession {
                 let _ = mem.invalidate_phys(pa & !63, 64);
             }
         }
-        *self.fw_mut(crate::fw::FwPtr::<crate::fw::render::OperandBankEntry>::from_va(va))? =
-            crate::fw::render::OperandBankEntry::new(tag_bit, directory_va, pages);
+        *self.fw_mut(va)? = crate::fw::render::OperandBankEntry::new(tag_bit, directory_va, pages);
         dsb_sy();
         if let BootState::ScheduledG16 {
             ref mut policy_directory,
@@ -1358,104 +1345,3 @@ impl Drop for FirmwareSession {
     }
 }
 
-
-/// Immutable typed borrow of a firmware-mapped `#[repr(C)]` structure (`Deref<Target = T>`).
-pub(crate) struct FwRef<'a, T: crate::fw::WireStruct> {
-    value: &'a T,
-}
-
-impl<T: crate::fw::WireStruct> core::ops::Deref for FwRef<'_, T> {
-    type Target = T;
-    #[inline]
-    fn deref(&self) -> &T {
-        self.value
-    }
-}
-
-/// Mutable typed borrow of a firmware-mapped `#[repr(C)]` structure (`DerefMut<Target = T>`),
-/// enabling direct field updates (`obj.field = value.into()`).
-pub(crate) struct FwRefMut<'a, T: crate::fw::WireStruct> {
-    value: &'a mut T,
-}
-
-impl<T: crate::fw::WireStruct> core::ops::Deref for FwRefMut<'_, T> {
-    type Target = T;
-    #[inline]
-    fn deref(&self) -> &T {
-        self.value
-    }
-}
-
-impl<T: crate::fw::WireStruct> core::ops::DerefMut for FwRefMut<'_, T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut T {
-        self.value
-    }
-}
-
-/// Typed handle to a firmware-allocated object of type `T` residing in the
-/// shared firmware UAT arena (`ctx0`), pairing its [`crate::fw::FwPtr<T>`]
-/// with its page-aligned mapped span for direct typed field mutation.
-#[derive(Copy, Clone, Debug)]
-#[allow(dead_code)]
-pub(crate) struct FwObject<T: crate::fw::WireStruct> {
-    ptr: crate::fw::FwPtr<T>,
-    mapped_size: usize,
-}
-
-#[allow(dead_code)]
-impl<T: crate::fw::WireStruct> FwObject<T> {
-    pub(crate) fn alloc(
-        dev: &Device<Bound>,
-        slots: &crate::mmu::MmuSlots,
-        fw: &mut FirmwareSession,
-        pte_flags: u64,
-    ) -> Result<Self> {
-        let page = uat::PAGE_SIZE;
-        let mapped_size = ((T::WIRE_SIZE + page - 1) & !(page - 1)).max(page);
-        let va = slots.alloc_fw_va(mapped_size as u64, page as u64)?;
-        if let Err(e) = fw.alloc_and_map_fw(dev, va, mapped_size, pte_flags) {
-            let _ = slots.free_fw_va(va, mapped_size as u64);
-            return Err(e);
-        }
-        Ok(Self {
-            ptr: crate::fw::FwPtr::from_va(va),
-            mapped_size,
-        })
-    }
-
-    #[inline]
-    pub(crate) const fn from_va(va: u64, mapped_size: usize) -> Self {
-        Self {
-            ptr: crate::fw::FwPtr::from_va(va),
-            mapped_size,
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn ptr(&self) -> crate::fw::FwPtr<T> {
-        self.ptr
-    }
-
-    #[inline]
-    pub(crate) const fn va(&self) -> u64 {
-        self.ptr.va()
-    }
-
-    #[inline]
-    pub(crate) fn get<'a>(&self, fw: &'a FirmwareSession) -> Result<FwRef<'a, T>> {
-        fw.fw_ref(self.ptr)
-    }
-
-    #[inline]
-    pub(crate) fn get_mut<'a>(&self, fw: &'a mut FirmwareSession) -> Result<FwRefMut<'a, T>> {
-        fw.fw_mut(self.ptr)
-    }
-
-    pub(crate) fn release(&self, slots: &crate::mmu::MmuSlots, fw: &mut FirmwareSession) {
-        if !self.ptr.is_null() {
-            fw.unmap_and_free_fw(self.ptr.va(), self.mapped_size);
-            let _ = slots.free_fw_va(self.ptr.va(), self.mapped_size as u64);
-        }
-    }
-}

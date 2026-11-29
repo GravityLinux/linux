@@ -57,6 +57,7 @@ use crate::{
     dt::DeviceTreeConfig,
     fw::{
         initdata::{
+            DevCtrlState,
             FirmwareRole,
             InitDataG13,
             InitDataG14X, //
@@ -1777,11 +1778,7 @@ pub(super) fn boot_g13_g14(
         &crate::fw::WireStruct::wire_as_bytes(&init_msg)[..devctrl_entry_size],
     )?;
     dsb_sy();
-    session
-        .fw_mut(crate::fw::FwPtr::<crate::fw::initdata::DevCtrlState>::from_va(
-            devctrl_state_va,
-        ))?
-        .write_ptr = 1u32.into();
+    session.fw_mut::<DevCtrlState>(devctrl_state_va)?.write_ptr = 1u32.into();
     dsb_sy();
     session.send_rtkit(
         0,
