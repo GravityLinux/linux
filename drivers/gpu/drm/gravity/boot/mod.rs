@@ -994,11 +994,22 @@ impl FirmwareSession {
         record: &[u8; layout::CONTROL_ENTRY_SIZE],
         kick_control: bool,
     ) -> Result {
+        self.send_control_sync_with_sgx(None, record, kick_control)
+    }
+
+    /// Publish one 64-byte control message with optional SGX MMIO cursor backing
+    /// and wait synchronously for control-ring retirement.
+    pub(crate) fn send_control_sync_with_sgx(
+        &mut self,
+        sgx_io: Option<&SgxIoMem<'_>>,
+        record: &[u8; layout::CONTROL_ENTRY_SIZE],
+        kick_control: bool,
+    ) -> Result {
         let ctrl = self.control;
         let target = {
             let mem = self.mem.as_mut().ok_or(ENODEV)?;
             let pt = self.pt.as_ref().ok_or(ENODEV)?;
-            ctrl.publish(mem, pt, record)?
+            ctrl.publish_with_sgx(mem, pt, sgx_io, record)?
         };
         if let Some(enable_msg) = self.chip.doorbells.enable_proc_msg {
             self.send_rtkit(0, RtkitEndpoint::Doorbell as u8, enable_msg)?;
@@ -1031,7 +1042,7 @@ impl FirmwareSession {
                     Ok(true)
                 };
                 self.rx.drain(mem, pt, None, Some(&mut defer))?;
-                ctrl.is_retired(mem, pt, target)?
+                ctrl.is_retired_with_sgx(mem, pt, sgx_io, target)?
             };
             if retired {
                 return Ok(());

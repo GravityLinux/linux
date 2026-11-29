@@ -1439,6 +1439,7 @@ impl<'drm> GravityExecShared<'drm> {
     /// `TvbGrowth` / `TvbOutOfMemory` notifications to the matching active VM.
     fn drain_and_dispatch_rx(
         fw: &mut FirmwareSession,
+        sgx_io: &SgxIoMem<'_>,
         active: &mut [ActiveJob<'drm>],
     ) -> Result<bool> {
         let mut pending: [Option<RxReport>; 32] = [None; 32];
@@ -1482,6 +1483,11 @@ impl<'drm> GravityExecShared<'drm> {
             TvbSpec::Compact(c) => c.oom_echoes_cookie,
             TvbSpec::BufferManager { .. } => false,
         };
+        let sgx_opt = fw
+            .chip()
+            .microseq_profile()
+            .is_some_and(|p| p.uses_sgx_mmio_cursors)
+            .then_some(sgx_io);
 
         for report in pending[..count].iter().flatten() {
             match report {
@@ -1494,10 +1500,11 @@ impl<'drm> GravityExecShared<'drm> {
                         if let Some(ref pools_arc) = job.render_pools {
                             let mut pools = pools_arc.lock();
                             if pools.tvb.pb_slot == req.pb_slot {
-                                if pools.tvb.grow_mid_render(
+                                if pools.tvb.grow_mid_render_with_sgx(
                                     job.queue.vm(),
                                     job.asid,
                                     fw,
+                                    sgx_opt,
                                     req,
                                 )? {
                                     matched = true;
@@ -1530,7 +1537,11 @@ impl<'drm> GravityExecShared<'drm> {
                         job.any_oom = true;
                     }
                     if let Ok(reply) = oom.build_reply_for_spec(oom_echoes_cookie) {
-                        let _ = fw.send_control_sync(reply.as_bytes(), render_ctrl_waits_rx);
+                        let _ = fw.send_control_sync_with_sgx(
+                            sgx_opt,
+                            reply.as_bytes(),
+                            render_ctrl_waits_rx,
+                        );
                     }
                 }
                 RxReport::Timeout {
@@ -1658,7 +1669,7 @@ impl<'drm> GravityExecShared<'drm> {
                     let _ = job_errors.push((job.job_id, EIO), GFP_KERNEL);
                 }
             } else {
-                match Self::drain_and_dispatch_rx(&mut fw, &mut st.active) {
+                match Self::drain_and_dispatch_rx(&mut fw, &self.sgx, &mut st.active) {
                     Err(e) => {
                         for job in st.active.iter() {
                             let _ = job_errors.push((job.job_id, e), GFP_KERNEL);
@@ -1750,6 +1761,7 @@ impl<'drm> GravityExecShared<'drm> {
                                     job.asid,
                                     Some(&mut pools),
                                     &mut fw,
+                                    &self.sgx,
                                     &mut job.microseq_flights[k],
                                 )
                             } else {
@@ -1758,6 +1770,7 @@ impl<'drm> GravityExecShared<'drm> {
                                     job.asid,
                                     None,
                                     &mut fw,
+                                    &self.sgx,
                                     &mut job.microseq_flights[k],
                                 )
                             };
@@ -2198,22 +2211,25 @@ impl<'drm> GravityExecShared<'drm> {
         asid: u16,
         err: Error,
     ) {
-        let info_lo = self
-            .sgx
-            .try_read(sgx::UAT_FAULT_INFO_LO)
-            .map_or(0u32, |r| r.into_raw());
-        let info_hi = self
-            .sgx
-            .try_read(sgx::UAT_FAULT_INFO_HI)
-            .map_or(0u32, |r| r.into_raw());
-        let addr_lo = self
-            .sgx
-            .try_read(sgx::UAT_FAULT_ADDR_LO)
-            .map_or(0u32, |r| r.into_raw());
-        let addr_hi = self
-            .sgx
-            .try_read(sgx::UAT_FAULT_ADDR_HI)
-            .map_or(0u32, |r| r.into_raw());
+        let (info_lo, info_hi, addr_lo, addr_hi) =
+            if self.chip.is_dual_asc() || self.chip.abi == crate::hw::ChipAbi::G16G {
+                (0u32, 0u32, 0u32, 0u32)
+            } else {
+                (
+                    self.sgx
+                        .try_read(sgx::UAT_FAULT_INFO_LO)
+                        .map_or(0u32, |r| r.into_raw()),
+                    self.sgx
+                        .try_read(sgx::UAT_FAULT_INFO_HI)
+                        .map_or(0u32, |r| r.into_raw()),
+                    self.sgx
+                        .try_read(sgx::UAT_FAULT_ADDR_LO)
+                        .map_or(0u32, |r| r.into_raw()),
+                    self.sgx
+                        .try_read(sgx::UAT_FAULT_ADDR_HI)
+                        .map_or(0u32, |r| r.into_raw()),
+                )
+            };
         let fault_info = (u64::from(info_hi) << 32) | u64::from(info_lo);
         let fault_addr = (u64::from(addr_hi) << 32) | u64::from(addr_lo);
         let fault_va = fault_addr << 6;
@@ -2300,7 +2316,7 @@ impl<'drm> GravityExecShared<'drm> {
     }
 
     fn check_post_submit_uat_fault(&self, dev: &Device<Bound>, _vm: &Vm<'_>) {
-        if self.chip.is_dual_asc() {
+        if self.chip.is_dual_asc() || self.chip.abi == crate::hw::ChipAbi::G16G {
             return;
         }
         let info_lo = self

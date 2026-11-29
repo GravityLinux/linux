@@ -559,11 +559,25 @@ impl TvbPool {
     }
 
     /// Service a live mid-render [`TvbGrowthRequest`] according to `self.spec`.
+    #[expect(dead_code)]
     pub(crate) fn grow_mid_render(
         &mut self,
         vm: &Vm<'_>,
         asid: u16,
         fw: &mut FirmwareSession,
+        req: &TvbGrowthRequest,
+    ) -> Result<bool> {
+        self.grow_mid_render_with_sgx(vm, asid, fw, None, req)
+    }
+
+    /// Service a live mid-render [`TvbGrowthRequest`] with optional SGX MMIO
+    /// control-channel backing.
+    pub(crate) fn grow_mid_render_with_sgx(
+        &mut self,
+        vm: &Vm<'_>,
+        asid: u16,
+        fw: &mut FirmwareSession,
+        sgx_io: Option<&crate::driver::SgxIoMem<'_>>,
         req: &TvbGrowthRequest,
     ) -> Result<bool> {
         if req.asid != u32::from(asid) || req.pb_slot != self.pb_slot {
@@ -661,7 +675,7 @@ impl TvbPool {
             );
         }
         let reply = TvbGrowthReply::new_with_halt(&reply_req, success, c.reply_echoes_halt_count);
-        fw.send_control_sync(reply.as_bytes(), c.reply_waits_rx)?;
+        fw.send_control_sync_with_sgx(sgx_io, reply.as_bytes(), c.reply_waits_rx)?;
 
         if c.wait_manager_convergence && success {
             let expected_blocks = self.blocks;

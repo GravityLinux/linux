@@ -943,6 +943,7 @@ pub(crate) fn poll_microseq_flight(
     asid: u16,
     mut render_pools: Option<&mut VmRenderPools>,
     fw: &mut FirmwareSession,
+    sgx_io: &SgxIoMem<'_>,
     flight: &mut MicroseqFlight,
 ) -> Result<bool> {
     if flight.quiescent {
@@ -978,16 +979,21 @@ pub(crate) fn poll_microseq_flight(
         crate::hw::TvbSpec::Compact(c) => c.oom_echoes_cookie,
         crate::hw::TvbSpec::BufferManager { .. } => false,
     };
+    let sgx_opt = fw
+        .chip()
+        .microseq_profile()
+        .is_some_and(|p| p.uses_sgx_mmio_cursors)
+        .then_some(sgx_io);
     for report in pending[..count].iter().flatten() {
         match report {
             RxReport::TvbGrowth(req) => {
                 if let Some(ref mut pools) = render_pools {
-                    let _ = pools.tvb.grow_mid_render(vm, asid, fw, req)?;
+                    let _ = pools.tvb.grow_mid_render_with_sgx(vm, asid, fw, sgx_opt, req)?;
                 }
             }
             RxReport::TvbOutOfMemory(oom) => {
                 if let Ok(reply) = oom.build_reply_for_spec(oom_echoes_cookie) {
-                    let _ = fw.send_control_sync(reply.as_bytes(), false);
+                    let _ = fw.send_control_sync_with_sgx(sgx_opt, reply.as_bytes(), false);
                 }
             }
             _ => {}

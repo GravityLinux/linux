@@ -9,9 +9,11 @@ use kernel::prelude::*;
 use crate::{
     channel::{
         ChannelDesc,
+        CursorBacking,
         OuterTxChannel,
         RingCursors, //
     },
+    driver::SgxIoMem,
     fw::{
         control::EngineMaintenanceMsg,
         proto::{
@@ -37,6 +39,13 @@ impl ControlChannel {
         }
     }
 
+    /// Wrap a decoded [`ChannelDesc`] with an explicit cursor backing (e.g. SGX MMIO on `G16G`).
+    pub(crate) const fn with_backing(desc: ChannelDesc, backing: CursorBacking) -> Self {
+        Self {
+            tx: OuterTxChannel::with_backing(desc, backing, layout::CONTROL_ENTRY_SIZE),
+        }
+    }
+
     #[inline]
     pub(crate) const fn desc(&self) -> ChannelDesc {
         self.tx.desc()
@@ -48,7 +57,17 @@ impl ControlChannel {
         mem: &FirmwareMemory,
         pt: &FirmwarePageTables,
     ) -> Result<RingCursors> {
-        self.tx.read_cursors(mem, pt)
+        self.cursors_with_sgx(mem, pt, None)
+    }
+
+    /// Read control-ring cursors using optional SGX MMIO backing.
+    pub(crate) fn cursors_with_sgx(
+        &self,
+        mem: &FirmwareMemory,
+        pt: &FirmwarePageTables,
+        sgx_io: Option<&SgxIoMem<'_>>,
+    ) -> Result<RingCursors> {
+        self.tx.read_cursors_with_sgx(mem, pt, sgx_io)
     }
 
     /// Returns `true` when both firmware cursors and producer have converged to `target`.
@@ -58,7 +77,18 @@ impl ControlChannel {
         pt: &FirmwarePageTables,
         target: u32,
     ) -> Result<bool> {
-        let c = self.cursors(mem, pt)?;
+        self.is_retired_with_sgx(mem, pt, None, target)
+    }
+
+    /// Returns `true` when control-ring cursors (with optional SGX MMIO backing) converged.
+    pub(crate) fn is_retired_with_sgx(
+        &self,
+        mem: &FirmwareMemory,
+        pt: &FirmwarePageTables,
+        sgx_io: Option<&SgxIoMem<'_>>,
+        target: u32,
+    ) -> Result<bool> {
+        let c = self.cursors_with_sgx(mem, pt, sgx_io)?;
         Ok(c.read == target && c.done == target && c.producer == target)
     }
 
@@ -69,7 +99,18 @@ impl ControlChannel {
         pt: &FirmwarePageTables,
         record: &[u8; layout::CONTROL_ENTRY_SIZE],
     ) -> Result<u32> {
-        self.tx.push_entry(mem, pt, record)
+        self.publish_with_sgx(mem, pt, None, record)
+    }
+
+    /// Publish one 64-byte control message using optional SGX MMIO cursor backing.
+    pub(crate) fn publish_with_sgx(
+        &self,
+        mem: &mut FirmwareMemory,
+        pt: &FirmwarePageTables,
+        sgx_io: Option<&SgxIoMem<'_>>,
+        record: &[u8; layout::CONTROL_ENTRY_SIZE],
+    ) -> Result<u32> {
+        self.tx.push_entry_with_sgx(mem, pt, sgx_io, record)
     }
 
     /// Publish the 6 opening `EngineMaintenance` (`0x1b`) synchronization
