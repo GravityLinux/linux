@@ -50,14 +50,19 @@ use crate::{
             POINTER_READ_OFFSET,
             POINTER_WRITE_OFFSET, //
         },
-        render::OPERAND_TABLE_SIZE,
+        render::{
+            OperandSupportDirectFList,
+            OPERAND_TABLE_SIZE, //
+        },
         work::{
             EndMarker,
             GridDependency,
             ScheduledComputeRecordParams,
+            WorkRecord,
             WorkWrapper,
             WorkWrapperParams, //
-        }, //
+        },
+        FwPtr, //
     },
     hw::{
         regs::uat,
@@ -488,24 +493,21 @@ pub(crate) fn ensure_vm_operand_pool(
             }
             let total_4k_pages = num_buffers * ((buf_size / 0x1000) as u32);
             let dir_cap = (dir_size / 8) as u32;
-            if let Err(e) = fw
-                .fw_mut(crate::fw::FwPtr::<crate::fw::render::OperandSupportDirectFList>::from_va(
-                    support_va,
-                ))
-                .map(|mut sup| {
-                    *sup = crate::fw::render::OperandSupportDirectFList::default();
-                    sup.slot_hi = u64::from(flist_slot).into();
-                    sup.slot = flist_slot.into();
-                    sup.directory = directory_va.into();
-                    sup.dir_capacity = dir_cap.into();
-                    sup.registered_pages = (total_4k_pages % dir_cap).into();
-                    sup.total_pages = total_4k_pages.into();
-                    sup.auxiliary = crate::fw::FwPtr::from_va(aux_va);
-                })
-            {
-                cleanup(slots, fw);
-                return Err(e);
-            }
+            let sup: &mut OperandSupportDirectFList = match fw.fw_mut(support_va) {
+                Ok(sup) => sup,
+                Err(e) => {
+                    cleanup(slots, fw);
+                    return Err(e);
+                }
+            };
+            *sup = OperandSupportDirectFList::default();
+            sup.slot_hi = u64::from(flist_slot).into();
+            sup.slot = flist_slot.into();
+            sup.directory = directory_va.into();
+            sup.dir_capacity = dir_cap.into();
+            sup.registered_pages = (total_4k_pages % dir_cap).into();
+            sup.total_pages = total_4k_pages.into();
+            sup.auxiliary = FwPtr::from_va(aux_va);
             if let Err(e) = fw.write_fw_u32(aux_va, 0) {
                 cleanup(slots, fw);
                 return Err(e);
@@ -1057,17 +1059,15 @@ pub(crate) fn stage_and_kick_compute(
     })
     .map_err(|_| EINVAL)?;
 
-    let rec_ptr = crate::fw::FwPtr::<crate::fw::work::WorkRecord>::from_va(rec_va);
     if input.wrap_reuse {
-        let mut slot_rec = fw.fw_mut(rec_ptr)?;
-        slot_rec.merge_wrapped_from(
+        fw.fw_mut::<WorkRecord>(rec_va)?.merge_wrapped_from(
             &rec,
             matches!(prof.framing, ScheduledFraming::DirectWithEventSignal),
             true,
             false,
         );
     } else {
-        *fw.fw_mut(rec_ptr)? = rec;
+        *fw.fw_mut(rec_va)? = rec;
     }
 
     // 6. Push inner ring pointers & advance QueuePointers::write.

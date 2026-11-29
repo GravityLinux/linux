@@ -54,8 +54,11 @@ use crate::{
             FirmwareRole,
             HardwareRegionEntry,
             InitRoot,
-            MainConfigG16C, //
+            MainConfigG16C,
+            StatusBMaintPointersG16,
+            StatusBTopologyG16, //
         },
+        FwPtr,
         proto::{
             encode_enable_processing,
             encode_publish_initdata,
@@ -546,25 +549,14 @@ pub(super) fn boot_g16_sched(
             packed_mask |= cl_mask << (c * 16);
         }
         let topology = (clusters << 32) | (cores_per_cl << 40) | (total_cores << 48);
-        {
-            let mut topo = session.fw_mut(
-                crate::fw::FwPtr::<crate::fw::initdata::StatusBTopologyG16>::from_va(
-                    status_b_va + 0x4018,
-                ),
-            )?;
-            topo.topology = topology.into();
-            topo.packed_mask = packed_mask.into();
-            topo.mode = 5u64.into();
-        }
-        {
-            let mut maint = session.fw_mut(
-                crate::fw::FwPtr::<crate::fw::initdata::StatusBMaintPointersG16>::from_va(
-                    status_b_va + 0x48e0,
-                ),
-            )?;
-            maint.maint_a = crate::fw::FwPtr::from_va(layout::FW_VA_BASE + 0x15_0000);
-            maint.maint_b = crate::fw::FwPtr::from_va(layout::FW_VA_BASE + 0x15_0040);
-        }
+        let topo: &mut StatusBTopologyG16 = session.fw_mut(status_b_va + 0x4018)?;
+        topo.topology = topology.into();
+        topo.packed_mask = packed_mask.into();
+        topo.mode = 5u64.into();
+
+        let maint: &mut StatusBMaintPointersG16 = session.fw_mut(status_b_va + 0x48e0)?;
+        maint.maint_a = FwPtr::from_va(layout::FW_VA_BASE + 0x15_0000);
+        maint.maint_b = FwPtr::from_va(layout::FW_VA_BASE + 0x15_0040);
     }
 
     session.send_rtkit(0, RtkitEndpoint::Doorbell as u8, encode_enable_processing())?;

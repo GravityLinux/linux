@@ -51,8 +51,12 @@ use crate::{
         initdata::{
             write_region_c,
             FirmwareRole,
+            G16gBootBarrierStatus,
+            G16gRuntimePointers,
+            G16gStatusAHeader,
             MmioRegionEntry, //
         },
+        FwPtr,
         microseq::{
             encode_notifier_list,
             MicroseqBarrierParams,
@@ -573,14 +577,7 @@ pub(super) fn boot_g16g(
         if session.has_crashed() {
             return Err(EIO);
         }
-        if session
-            .fw_ref(crate::fw::FwPtr::<crate::fw::initdata::G16gStatusAHeader>::from_va(
-                status_a_va,
-            ))?
-            .ready
-            .get()
-            == 1
-        {
+        if session.fw_ref::<G16gStatusAHeader>(status_a_va)?.ready.get() == 1 {
             break;
         }
         if start.elapsed().as_millis() >= BOOT_TIMEOUT_MS {
@@ -607,16 +604,10 @@ pub(super) fn boot_g16g(
         return Err(EIO);
     }
     sgx_io.try_write32(3, sgx::CHANNEL_PROD_BASE + 0x60)?;
-    {
-        let mut rtp = session.fw_mut(
-            crate::fw::FwPtr::<crate::fw::initdata::G16gRuntimePointers>::from_va(
-                0xffff_fc20_0003_4f88,
-            ),
-        )?;
-        rtp.ring_a = crate::fw::FwPtr::from_va(0xffff_fc21_8100_0000);
-        rtp.ring_b = crate::fw::FwPtr::from_va(0xffff_fc21_8100_8000);
-        rtp.enable = 1u32.into();
-    }
+    let rtp: &mut G16gRuntimePointers = session.fw_mut(0xffff_fc20_0003_4f88)?;
+    rtp.ring_a = FwPtr::from_va(0xffff_fc21_8100_0000);
+    rtp.ring_b = FwPtr::from_va(0xffff_fc21_8100_8000);
+    rtp.enable = 1u32.into();
     tlbi_vmalle1os();
     dsb_sy();
     fsleep(Delta::from_millis(100));
@@ -643,15 +634,9 @@ pub(super) fn boot_g16g(
     }
 
     // 11. Submit and retire opening boot barrier on pair-0 fragment channel.
-    {
-        let mut bst = session.fw_mut(
-            crate::fw::FwPtr::<crate::fw::initdata::G16gBootBarrierStatus>::from_va(
-                0xffff_fc20_0003_f190,
-            ),
-        )?;
-        bst.slot_a = 0u32.into();
-        bst.slot_b = 0u32.into();
-    }
+    let bst: &mut G16gBootBarrierStatus = session.fw_mut(0xffff_fc20_0003_f190)?;
+    bst.slot_a = 0u32.into();
+    bst.slot_b = 0u32.into();
     let mut slot_bytes = [0u8; 0x18];
     let _ = (codec.encode_outer_slot)(
         &MicroseqOuterSlotParams {
