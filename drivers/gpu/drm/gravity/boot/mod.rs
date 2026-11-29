@@ -139,10 +139,11 @@ pub(crate) enum FwLifecycleHook {
     BeforeFirstRender,
     /// Invoked before the first mid-render TVB growth when `CompactTvbSpec::first_grow_maint` is set.
     BeforeTvbFirstGrow,
-    /// Invoked immediately prior to staging a 3D render submission with its global ordinal.
-    BeforeRenderSubmit { global_ordinal: u32 },
     /// Invoked after a 3D render flight reaches full TA+FR ring/channel quiescence.
-    AfterRenderQuiesce { is_first_opening: bool },
+    AfterRenderQuiesce {
+        is_first_opening: bool,
+        global_ordinal: u32,
+    },
 }
 
 /// Per-family runtime boot state hidden inside [`FirmwareSession`].
@@ -827,14 +828,14 @@ impl FirmwareSession {
                 }
                 Ok(())
             }
-            FwLifecycleHook::BeforeRenderSubmit { global_ordinal } => {
-                if matches!(self.state, BootState::ScheduledG17 { .. }) && global_ordinal >= 2 {
-                    g17_dual::send_lifetime_tick(self, global_ordinal - 1)?;
-                }
-                Ok(())
-            }
-            FwLifecycleHook::AfterRenderQuiesce { is_first_opening } => {
+            FwLifecycleHook::AfterRenderQuiesce {
+                is_first_opening,
+                global_ordinal,
+            } => {
                 if matches!(self.state, BootState::ScheduledG17 { .. }) {
+                    if global_ordinal >= 1 {
+                        g17_dual::send_lifetime_tick(self, global_ordinal)?;
+                    }
                     let count = if is_first_opening { 2 } else { 1 };
                     for _ in 0..count {
                         self.send_rtkit(

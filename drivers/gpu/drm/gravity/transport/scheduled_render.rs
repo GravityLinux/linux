@@ -310,9 +310,13 @@ impl RenderQueueStorage {
 
     /// Unmap and reclaim all firmware DMA pages, `ctx0` aliases, and `fw_arena`
     /// VAs owned by this paired TA + FR render lane and its work slots.
-    pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+    pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) -> bool {
         let page = uat::PAGE_SIZE;
-        let ctx_closed = fw.close_queue_context(self.context_va);
+        if !fw.close_queue_context(self.context_va) {
+            // Retain work slots, scratch arrays, and TA/FR rings if firmware did
+            // not synchronously acknowledge CloseContext (prevents post-retire UAF).
+            return false;
+        }
         let mut deferred_pas = KVec::new();
         for slot in self.slots.iter() {
             fw.unmap_ctx0_alias_deferred(slot.ta_desc_alias_va - SLOT_TA_DESC_OFFSET, page);
@@ -331,11 +335,8 @@ impl RenderQueueStorage {
             fw.unmap_fw_deferred(high, WORK_SCRATCH_ARRAY_SIZE, &mut deferred_pas);
             let _ = slots.free_fw_va(high, WORK_SCRATCH_ARRAY_SIZE as u64);
         }
-        if ctx_closed {
-            fw.unmap_fw_deferred(self.ta_queue_va, page, &mut deferred_pas);
-            let _ = slots.free_fw_va(self.ta_queue_va, page as u64);
-        }
         for va in [
+            self.ta_queue_va,
             self.ta_pointers_va,
             self.ta_ring_va,
             self.fr_queue_va,
@@ -346,6 +347,7 @@ impl RenderQueueStorage {
             let _ = slots.free_fw_va(va, page as u64);
         }
         fw.finish_fw_unmap_batch(deferred_pas);
+        true
     }
 }
 
@@ -824,7 +826,6 @@ pub(crate) fn stage_and_kick_render(
     fw.write_fw_u64(fr_ts_start_va, 0)?;
     fw.write_fw_u64(fr_ts_end_va, 0)?;
 
-    fw.lifecycle_hook(FwLifecycleHook::BeforeRenderSubmit { global_ordinal })?;
 
     if uses_pool_a {
         let pool_a_idx = ((2 * tvb_ordinal) as usize) % tvb_spec.pool_a_entries;
@@ -1136,6 +1137,7 @@ pub(crate) fn stage_and_kick_render(
         fr_outer_target_total: fr_outer_total,
         completion_mode: prof.completion_mode,
         is_first_opening,
+        global_ordinal,
         user_ts_vtx_start: input.user_ts_vtx_start,
         user_ts_vtx_end: input.user_ts_vtx_end,
         user_ts_frag_start: input.user_ts_frag_start,
@@ -1285,6 +1287,7 @@ pub(crate) fn poll_render_flight_no_rx(
     {
         fw.lifecycle_hook(FwLifecycleHook::AfterRenderQuiesce {
             is_first_opening: flight.is_first_opening,
+            global_ordinal: flight.global_ordinal,
         })?;
         flight.quiescent = true;
     }
