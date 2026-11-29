@@ -18,6 +18,7 @@
 #include "t6041-usb4.dtsi"
 #include "t6041-usb4-right.dtsi"
 #include "t6041-usb.dtsi"
+#include "t6041-usb-left.dtsi"
 
 &aop_audio {
 	apple,chassis-name = "J616";
