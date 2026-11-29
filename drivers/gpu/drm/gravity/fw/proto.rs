@@ -341,7 +341,7 @@ pub(crate) mod layout {
     pub(crate) const MAX_INFLIGHT_PER_LANE: usize = 64;
 
     /// Number of rotating tilemap/heapmeta scratch slots per render geometry.
-    pub(crate) const RENDER_SCRATCH_SLOTS: usize = 8;
+    pub(crate) const RENDER_SCRATCH_SLOTS: usize = 64;
 
     /// Maximum cross-queue hardware dependency waits encoded in one `WorkRecord`.
     pub(crate) const MAX_WORK_DEPS: usize = 4;
