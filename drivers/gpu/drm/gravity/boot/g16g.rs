@@ -441,6 +441,7 @@ pub(super) fn boot_g16g(
                 context_va: BOOT_CONTEXT,
                 uuid: 1,
                 priority: 0,
+                is_compute: false,
             },
             &mut qbuf,
         )

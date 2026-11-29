@@ -389,6 +389,7 @@ impl<'drm> Queue<'drm> {
                 let storage = match MicroseqQueueStorage::create(
                     dev,
                     &slots,
+                    &vm,
                     fw,
                     priority,
                     uuid,
@@ -550,7 +551,7 @@ impl PinnedDrop for Queue<'_> {
                     (false, closed, s.ordinal, r_rel, prof)
                 }
                 QueueBackend::Microsequence(ms) => {
-                    ms.release_fw(&self.slots, &mut fw);
+                    ms.release_fw(&self.slots, &self.vm, &mut fw);
                     (true, false, 0, None, None)
                 }
             }

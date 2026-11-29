@@ -207,6 +207,9 @@ pub(crate) struct MicroseqFlight {
     #[expect(dead_code)]
     pub(crate) fw_stamp_va: u64,
     pub(crate) driver_stamp_va: u64,
+    pub(crate) secondary_driver_stamp_va: u64,
+    pub(crate) secondary_target_stamp: u32,
+    pub(crate) notifier_va: u64,
     pub(crate) target_stamp: u32,
     pub(crate) ts_start_va: u64,
     pub(crate) ts_end_va: u64,
