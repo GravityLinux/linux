@@ -156,10 +156,22 @@ static void apple_drm_gem_print_info(struct drm_printer *p,
 				  &(phys_addr_t){ run_end - run_start });
 }
 
+static struct sg_table *apple_drm_gem_get_sg_table(struct drm_gem_object *gem_obj)
+{
+	struct apple_drm_gem_object *obj =
+		container_of(to_drm_gem_dma_obj(gem_obj),
+			     struct apple_drm_gem_object, dma);
+
+	if (obj->pool_fixed_iova)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	return drm_gem_dma_object_get_sg_table(gem_obj);
+}
+
 static const struct drm_gem_object_funcs apple_drm_gem_funcs = {
 	.free = apple_drm_gem_free,
 	.print_info = apple_drm_gem_print_info,
-	.get_sg_table = drm_gem_dma_object_get_sg_table,
+	.get_sg_table = apple_drm_gem_get_sg_table,
 	.vmap = drm_gem_dma_object_vmap,
 	.mmap = drm_gem_dma_object_mmap,
 	.vm_ops = &drm_gem_dma_vm_ops,
