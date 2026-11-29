@@ -418,46 +418,19 @@ fn write_work_record_with_wrap(
     is_fragment: bool,
     framing: ScheduledFraming,
 ) -> Result {
+    let rec_ptr = crate::fw::FwPtr::<WorkRecord>::from_va(rec_va);
     if wrap_reuse {
-        let mut prev = [0u8; layout::WORK_RECORD_SIZE];
-        fw.read_fw_bytes(rec_va, &mut prev)?;
-        let cur = rec.as_bytes();
-        let dep_mask = u32::from_le_bytes([cur[0x20], cur[0x21], cur[0x22], cur[0x23]]);
-        let dep_end = if dep_mask == 0 {
-            0x28
-        } else {
-            0x28 + (32 - dep_mask.leading_zeros()) as usize * 8
-        };
-        match framing {
-            ScheduledFraming::DirectWithEventSignal => {
-                for at in [0x00, 0x10, 0x18, 0x20, 0x28, 0x150, 0x178] {
-                    prev[at..at + 8].copy_from_slice(&cur[at..at + 8]);
-                }
-                if is_fragment {
-                    for at in [0x08, 0x30, 0x158, 0x160, 0x168] {
-                        prev[at..at + 8].copy_from_slice(&cur[at..at + 8]);
-                    }
-                }
-            }
-            ScheduledFraming::WrappedWithEndMarker => {
-                for at in [0x00, 0x10, 0x18, 0x20, 0x130, 0x138, 0x150, 0x178] {
-                    prev[at..at + 8].copy_from_slice(&cur[at..at + 8]);
-                }
-                if is_fragment {
-                    for at in [0x08, 0x158, 0x160, 0x168] {
-                        prev[at..at + 8].copy_from_slice(&cur[at..at + 8]);
-                    }
-                }
-            }
-        }
-        prev[0x20..dep_end.min(0x130)].copy_from_slice(&cur[0x20..dep_end.min(0x130)]);
-        if matches!(framing, ScheduledFraming::WrappedWithEndMarker) {
-            prev[0x144..0x148].copy_from_slice(&cur[0x144..0x148]);
-        }
-        fw.write_fw_bytes(rec_va, &prev)
+        let mut slot_rec = fw.fw_mut(rec_ptr)?;
+        slot_rec.merge_wrapped_from(
+            rec,
+            matches!(framing, ScheduledFraming::DirectWithEventSignal),
+            false,
+            is_fragment,
+        );
     } else {
-        fw.write_fw_bytes(rec_va, rec.as_bytes())
+        *fw.fw_mut(rec_ptr)? = *rec;
     }
+    Ok(())
 }
 
 /// Stage paired TA + FR render descriptors, programs, wrappers, and work records,
@@ -828,16 +801,26 @@ pub(crate) fn stage_and_kick_render(
 
 
     if uses_pool_a {
+        use crate::fw::{
+            render::{EventControl, SceneRecord, TvbBlockControl},
+            FwPtr,
+        };
+        let event_ptr = FwPtr::<EventControl>::from_va(event_control_va);
+        let scene_ptr = FwPtr::<SceneRecord>::from_va(scene_va);
+        let bctrl_ptr = FwPtr::<TvbBlockControl>::from_va(input.pools.tvb.block_control_va);
         let pool_a_idx = ((2 * tvb_ordinal) as usize) % tvb_spec.pool_a_entries;
         let pool_a_slot_va = input.pools.tvb.pool_a_slots_va + 4 + (pool_a_idx as u64) * 4;
-        let pool_a_reused = fw.read_fw_u32(event_control_va + 0x0c)? != 0;
+        let pool_a_reused = fw.fw_ref(event_ptr)?.pool_a_reused.get() != 0;
         let pool_a_cur = fw.read_fw_u32(pool_a_slot_va)?;
         let phase_base = if pool_a_reused { pool_a_cur } else { 0 };
 
-        fw.write_fw_u32(event_control_va + 0x08, render_node)?;
-        fw.write_fw_u32(event_control_va + 0x10, layout::COMPUTE_SCHEDULER_ENABLE)?;
-        fw.write_fw_u32(scene_va + 0x4c, 1)?;
-        fw.write_fw_u32(input.pools.tvb.block_control_va + 0x60, 1)?;
+        {
+            let mut evt = fw.fw_mut(event_ptr)?;
+            evt.render_node = render_node.into();
+            evt.enable = layout::COMPUTE_SCHEDULER_ENABLE.into();
+        }
+        fw.fw_mut(scene_ptr)?.active = 1u32.into();
+        fw.fw_mut(bctrl_ptr)?.enable = 1u32.into();
         fw.write_fw_u32(pool_a_slot_va, phase_base)?;
 
         fw.write_fw_bytes(fr_desc_va, &input.storage.fr_stage)?;
@@ -859,10 +842,12 @@ pub(crate) fn stage_and_kick_render(
     } else {
         fw.write_fw_bytes(ta_desc_va, &input.storage.ta_stage)?;
         fw.write_fw_bytes(fr_desc_va, &input.storage.fr_stage)?;
-        let mut event = [0u8; 0x28];
-        event[..8].copy_from_slice(&event_counter_va.to_le_bytes());
-        event[0x10..0x14].copy_from_slice(&layout::COMPUTE_SCHEDULER_ENABLE.to_le_bytes());
-        fw.write_fw_bytes(event_control_va, &event)?;
+        {
+            let mut evt = fw.fw_mut(crate::fw::FwPtr::<crate::fw::render::EventControl>::from_va(event_control_va))?;
+            *evt = crate::fw::render::EventControl::default();
+            evt.counter = crate::fw::FwPtr::from_va(event_counter_va);
+            evt.enable = layout::COMPUTE_SCHEDULER_ENABLE.into();
+        }
         fw.write_fw_u32(event_counter_va, 2)?;
         fw.write_fw_u32(aux_va, tvb_ordinal.wrapping_add(1).wrapping_mul(2))?;
         fw.write_fw_u32(ta_driver_stamp_va, prev_stamp)?;

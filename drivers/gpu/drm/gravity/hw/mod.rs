@@ -599,7 +599,7 @@ pub(crate) struct CompactScratchSpec {
     pub(crate) deflake_offsets: [u64; 3],
     pub(crate) aux_fb_va: u64,
     pub(crate) aux_fb_size: usize,
-    pub(crate) aux_fb_init: &'static [(usize, u32)],
+    pub(crate) aux_fb_seed: Option<(usize, u32, u32)>,
     pub(crate) ta_status_va: u64,
     pub(crate) fr_status_va: u64,
     pub(crate) maps_status_in_scratch: bool,

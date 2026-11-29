@@ -171,7 +171,7 @@ impl MicroseqLane {
         let idx = self.write_idx % self.ring_capacity;
         fw.write_fw_u64(self.ring_va + u64::from(idx) * 8, item_va)?;
         self.write_idx = (self.write_idx + 1) % self.ring_capacity;
-        fw.write_fw_u32(self.pointers_va + 0x40, self.write_idx)?;
+        fw.fw_mut(crate::fw::FwPtr::<crate::fw::queue::QueuePointersG16G>::from_va(self.pointers_va))?.write = self.write_idx.to_le_bytes();
         Ok(self.write_idx)
     }
 }

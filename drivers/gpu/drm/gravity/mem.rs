@@ -868,6 +868,45 @@ impl FirmwareMemory {
         }
     }
 
+    /// Return a direct read-only CPU pointer to `len` contiguous bytes at `phys`.
+    pub(crate) fn phys_ptr(&self, phys: u64, len: usize) -> Result<*const u8> {
+        match self.locate(phys, len)? {
+            PhysTarget::Reserved(r, off) => {
+                // SAFETY: `locate` verified `off + len <= r.size`.
+                Ok(unsafe { r.ptr.as_ptr().add(off) })
+            }
+            PhysTarget::Dma(a, off) => {
+                // SAFETY: `locate` verified `off + len <= a.size()`.
+                Ok(unsafe { a.inner.as_ptr().cast::<u8>().add(off) })
+            }
+        }
+    }
+
+    /// Return a direct mutable CPU pointer to `len` contiguous bytes at `phys`.
+    pub(crate) fn phys_mut_ptr(&mut self, phys: u64, len: usize) -> Result<*mut u8> {
+        match self.locate_mut(phys, len)? {
+            PhysTargetMut::Reserved(r, off) => {
+                // SAFETY: `locate_mut` verified `off + len <= r.size`.
+                Ok(unsafe { r.ptr.as_ptr().add(off) })
+            }
+            PhysTargetMut::Dma(a, off) => {
+                // SAFETY: `locate_mut` verified `off + len <= a.size()`.
+                Ok(unsafe { a.inner.as_mut_ptr().cast::<u8>().add(off) })
+            }
+        }
+    }
+
+    /// Borrow a typed `#[repr(C)]` [`crate::fw::WireStruct`] directly at `phys`.
+    pub(crate) fn phys_struct_mut<T: crate::fw::WireStruct>(
+        &mut self,
+        phys: u64,
+    ) -> Result<&mut T> {
+        let ptr = self.phys_mut_ptr(phys, T::WIRE_SIZE)?;
+        // SAFETY: `T: WireStruct` has `align == 1`, all bit patterns valid, and
+        // `&mut self` guarantees exclusive CPU access for the lifetime of the borrow.
+        Ok(unsafe { &mut *ptr.cast::<T>() })
+    }
+
     pub(crate) fn clean_phys(&self, phys: u64, len: usize) -> Result {
         match self.locate(phys, len)? {
             PhysTarget::Reserved(r, off) => r.clean_invalidate_range(off, len),

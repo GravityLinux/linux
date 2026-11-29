@@ -64,8 +64,6 @@ use crate::{
             RtkitEndpoint,
             Stage, //
         },
-        put_u32,
-        put_u64, //
     },
     hw::{
         g16c,
@@ -548,17 +546,24 @@ pub(super) fn boot_g16_sched(
             packed_mask |= cl_mask << (c * 16);
         }
         let topology = (clusters << 32) | (cores_per_cl << 40) | (total_cores << 48);
-        let s = &mut *session;
-        let mem = s.mem.as_mut().ok_or(EINVAL)?;
-        let pt = s.pt.as_ref().ok_or(EINVAL)?;
-        for (off, val) in [
-            (0x4018u64, topology),
-            (0x4020, packed_mask),
-            (0x40b0, 5),
-            (0x48e0, layout::FW_VA_BASE + 0x15_0000),
-            (0x48e8, layout::FW_VA_BASE + 0x15_0040),
-        ] {
-            pt.write_fw_u64(mem, status_b_va + off, val)?;
+        {
+            let mut topo = session.fw_mut(
+                crate::fw::FwPtr::<crate::fw::initdata::StatusBTopologyG16>::from_va(
+                    status_b_va + 0x4018,
+                ),
+            )?;
+            topo.topology = topology.into();
+            topo.packed_mask = packed_mask.into();
+            topo.mode = 5u64.into();
+        }
+        {
+            let mut maint = session.fw_mut(
+                crate::fw::FwPtr::<crate::fw::initdata::StatusBMaintPointersG16>::from_va(
+                    status_b_va + 0x48e0,
+                ),
+            )?;
+            maint.maint_a = crate::fw::FwPtr::from_va(layout::FW_VA_BASE + 0x15_0000);
+            maint.maint_b = crate::fw::FwPtr::from_va(layout::FW_VA_BASE + 0x15_0040);
         }
     }
 
@@ -719,7 +724,11 @@ fn populate_g16_graph(
         base + 0xc050_0000,
     )
     .map_err(|_| EINVAL)?;
-    put_u32(&mut bundle, 0xb614, 0x4752_4156);
+    <crate::fw::hwdata::PowerControllerG16 as crate::fw::WireStruct>::wire_from_bytes_mut(
+        &mut bundle[G16_POWER_OFFSET..],
+    )
+    .map_err(|_| EINVAL)?
+    .magic_or_entropy = 0x4752_4156u32.into();
     bundle[MAIN_OFFSET..MAIN_OFFSET + MainConfigG16C::SIZE].copy_from_slice(main.as_bytes());
     mem.write_phys_bytes(obj_phys[OBJ_BUNDLE], &bundle)?;
 
@@ -749,25 +758,30 @@ fn populate_g16_graph(
     )
     .map_err(|_| EINVAL)?;
     mem.write_phys_bytes(obj_phys[OBJ_STATUS], &status)?;
-    mem.write_phys_u32(obj_phys[OBJ_STATUS] + 0xf184, 1)?;
+    mem.phys_struct_mut::<crate::fw::initdata::StatusControlHeader>(
+        obj_phys[OBJ_STATUS] + 0xf180,
+    )?
+    .enable = 1u32.into();
 
     mem.write_phys_u32(obj_phys[OBJ_RESUME_FLAG], 1)?;
-    let mut resume = KVVec::new();
-    resume.extend_with(uat::PAGE_SIZE, 0, GFP_KERNEL)?;
-    for i in 0..96 {
-        put_u64(&mut resume, i * 0x40, 0x70_0000_1822);
+    {
+        use crate::fw::{initdata::ResumeTableEntry, WireStruct};
+        let entry = ResumeTableEntry::new(0x70_0000_1822);
+        let mut resume = KVVec::new();
+        resume.extend_with(uat::PAGE_SIZE, 0, GFP_KERNEL)?;
+        for i in 0..96 {
+            let off = i * ResumeTableEntry::WIRE_SIZE;
+            resume[off..off + ResumeTableEntry::WIRE_SIZE].copy_from_slice(entry.wire_as_bytes());
+        }
+        mem.write_phys_bytes(obj_phys[OBJ_RESUME_TABLE], &resume)?;
     }
-    mem.write_phys_bytes(obj_phys[OBJ_RESUME_TABLE], &resume)?;
 
-    let mut policy = [0u8; 32];
-    put_u64(
-        &mut policy,
-        0,
-        0x4000_0000_0000_0000 | (0x70_0000_0000u64 >> 7),
-    );
-    put_u32(&mut policy, 12, 20 * 2048 * 2);
-    put_u32(&mut policy, 16, 20 * 2048);
-    mem.write_phys_bytes(obj_phys[OBJ_POLICY], &policy)?;
+    *mem.phys_struct_mut::<crate::fw::render::OperandBankEntry>(obj_phys[OBJ_POLICY])? =
+        crate::fw::render::OperandBankEntry::new(
+            0x4000_0000_0000_0000,
+            0x70_0000_0000,
+            20 * 2048,
+        );
 
     for &(low_va, high_off, size, flags) in G16_CTX0_ALIASES {
         pt.alias_fw_to_ctx(dev, mem, 0, low_va, base + high_off, size, flags)?;

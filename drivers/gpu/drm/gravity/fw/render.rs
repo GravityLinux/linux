@@ -22,6 +22,10 @@
 use crate::{
     fw::{
         compute::RegisterWrite,
+        FwPtr,
+        Le32,
+        Le64,
+        WireStruct,
         proto::{
             layout,
             WorkOpcode, //
@@ -212,9 +216,246 @@ impl OperandSupport {
         Ok(raw)
     }
 
+    /// Construct a banked compute operand-pool descriptor (`G16S`/`G16C`, `G17P`, `G16G`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_banked_compute(
+        header: u32,
+        operand_bank: u32,
+        directory_va: u64,
+        table_va: u64,
+        auxiliary_va: u64,
+        num_buffers: u32,
+        buf_size: usize,
+        dir_size: usize,
+    ) -> Self {
+        let total_4k_pages = num_buffers * ((buf_size / 0x1000) as u32);
+        let mut raw = Self::default();
+        raw.header = header.to_le_bytes();
+        raw.active = operand_bank.to_le_bytes();
+        raw.resource_class = 2u32.to_le_bytes();
+        raw.directory = directory_va.to_le_bytes();
+        raw.capacity = ((dir_size / 8) as u32).to_le_bytes();
+        raw.registered_pages = total_4k_pages.to_le_bytes();
+        raw.available_pages = total_4k_pages.to_le_bytes();
+        raw.table = table_va.to_le_bytes();
+        raw.page_scale = 4u32.to_le_bytes();
+        raw.entries = (num_buffers * 8).to_le_bytes();
+        raw.auxiliary = auxiliary_va.to_le_bytes();
+        raw.compute_flag = 1u32.to_le_bytes();
+        raw.kind = (OperandPoolKind::Compute as u32).to_le_bytes();
+        raw
+    }
+
+    /// Construct an M5 (`G17G`) 100-byte (`0x64`) operand-support descriptor.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_g17g(
+        header: u32,
+        active: u32,
+        resource_class: u32,
+        kind: u32,
+        compute_flag: u32,
+        directory_va: u64,
+        table_va: u64,
+        auxiliary_va: u64,
+        resource_mib: u32,
+        cursor: u32,
+    ) -> Result<Self, WireError> {
+        if directory_va >= (1u64 << 43)
+            || table_va >= (1u64 << 43)
+            || resource_mib >= (1u32 << 24)
+        {
+            return Err(WireError::Invalid);
+        }
+        let pages = resource_mib << 8;
+        // SAFETY: All fields are byte arrays (`align == 1`).
+        let mut raw: Self = unsafe { core::mem::zeroed() };
+        raw.header = header.to_le_bytes();
+        raw.active = active.to_le_bytes();
+        raw.resource_class = resource_class.to_le_bytes();
+        raw.directory = directory_va.to_le_bytes();
+        raw.capacity = 0x0008_0000u32.to_le_bytes();
+        raw.registered_pages = pages.to_le_bytes();
+        raw.available_pages = pages.to_le_bytes();
+        raw.table = table_va.to_le_bytes();
+        raw.entries = cursor.to_le_bytes();
+        raw.auxiliary = auxiliary_va.to_le_bytes();
+        raw.compute_flag = compute_flag.to_le_bytes();
+        raw.kind = kind.to_le_bytes();
+        Ok(raw)
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        // SAFETY: All fields are initialized byte arrays (`align == 1`).
-        unsafe { core::slice::from_raw_parts(core::ptr::from_ref(self).cast(), Self::SIZE) }
+        self.wire_as_bytes()
+    }
+}
+
+// SAFETY: `OperandSupport` is `#[repr(C)]`, `align == 1`, plain byte arrays.
+unsafe impl WireStruct for OperandSupport {}
+
+/// 112-byte (`0x70`) `G17P` render operand-support descriptor (`OperandSupport` + 12 B tail).
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct OperandSupportG17PRender {
+    pub(crate) base: OperandSupport,
+    pub(crate) pad_64: [u8; 0x0c],
+}
+
+// SAFETY: `OperandSupportG17PRender` is `#[repr(C)]`, `align == 1`, plain byte arrays.
+unsafe impl WireStruct for OperandSupportG17PRender {}
+
+impl OperandSupportG17PRender {
+    pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        header: u32,
+        operand_bank: u32,
+        directory_va: u64,
+        table_va: u64,
+        auxiliary_va: u64,
+        pages: u32,
+        entry_buffers: u32,
+    ) -> Self {
+        // SAFETY: All fields are byte arrays (`align == 1`).
+        let mut base: OperandSupport = unsafe { core::mem::zeroed() };
+        base.header = header.to_le_bytes();
+        base.active = operand_bank.to_le_bytes();
+        base.resource_class = 2u32.to_le_bytes();
+        base.directory = directory_va.to_le_bytes();
+        base.capacity = 0x0004_0000u32.to_le_bytes();
+        base.registered_pages = pages.to_le_bytes();
+        base.available_pages = pages.to_le_bytes();
+        base.table = table_va.to_le_bytes();
+        base.page_scale = 4u32.to_le_bytes();
+        base.entries = (entry_buffers * 8).to_le_bytes();
+        base.auxiliary = auxiliary_va.to_le_bytes();
+        base.kind = (OperandPoolKind::RenderBankedCompact as u32).to_le_bytes();
+        Self {
+            base,
+            pad_64: [0; 0x0c],
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.wire_as_bytes()
+    }
+}
+
+/// 32-byte (`0x20`) hardware operand dispatch bank table entry (`0..512`).
+/// 64-byte (`0x40`) operand buffer table entry (`tagged_base_va` at `+0x00`).
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct OperandTableEntry {
+    pub(crate) tagged_base: Le64,
+    pub(crate) pad_08: [u8; 0x38],
+}
+
+// SAFETY: `#[repr(C)]`, `align == 1`, plain `Le64` and byte array.
+unsafe impl WireStruct for OperandTableEntry {}
+
+impl OperandTableEntry {
+    pub(crate) const fn new(tagged_base: u64) -> Self {
+        Self {
+            tagged_base: Le64::new(tagged_base),
+            pad_08: [0; 0x38],
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct OperandBankEntry {
+    pub(crate) tagged_directory: Le64,
+    pub(crate) reserved_08: Le32,
+    pub(crate) page_limit_x2: Le32,
+    pub(crate) page_limit: Le32,
+    pub(crate) pad_14: [u8; 12],
+}
+
+// SAFETY: `OperandBankEntry` is `#[repr(C)]`, `align == 1`, `Le32`/`Le64`/byte arrays.
+unsafe impl WireStruct for OperandBankEntry {}
+
+impl OperandBankEntry {
+    pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub(crate) const fn new(tag_bit: u64, directory_va: u64, pages: u32) -> Self {
+        Self {
+            tagged_directory: Le64::new(tag_bit | (directory_va >> 7)),
+            reserved_08: Le32::new(0),
+            page_limit_x2: Le32::new(pages << 1),
+            page_limit: Le32::new(pages),
+            pad_14: [0; 12],
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.wire_as_bytes()
+    }
+}
+
+/// 40-byte (`0x28`) per-render event control block (`event_control_va`).
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+pub(crate) struct EventControl {
+    pub(crate) counter: FwPtr<u32>,
+    pub(crate) render_node: Le32,
+    pub(crate) pool_a_reused: Le32,
+    pub(crate) enable: Le32,
+    pub(crate) pad_14: [u8; 0x14],
+}
+
+// SAFETY: `EventControl` is `#[repr(C)]`, `align == 1`, `FwPtr`/`Le32`/byte arrays.
+unsafe impl WireStruct for EventControl {}
+
+impl EventControl {
+    pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
+}
+
+/// 104-byte (`0x68`) Parameter Buffer block-control block (`block_control_va`).
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct TvbBlockControl {
+    pub(crate) blocks: Le32,
+    pub(crate) blocks_mirror: Le32,
+    pub(crate) pad_08: [u8; 0x58],
+    pub(crate) enable: Le32,
+    pub(crate) pad_64: [u8; 4],
+}
+
+// SAFETY: `TvbBlockControl` is `#[repr(C)]`, `align == 1`, `Le32`/byte arrays.
+unsafe impl WireStruct for TvbBlockControl {}
+
+impl TvbBlockControl {
+    pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub(crate) const fn new(blocks: u32) -> Self {
+        Self {
+            blocks: Le32::new(blocks),
+            blocks_mirror: Le32::new(blocks),
+            pad_08: [0; 0x58],
+            enable: Le32::new(1),
+            pad_64: [0; 4],
+        }
+    }
+}
+
+/// 256-byte (`0x100`) Pool A directory entry (`slot_ptr` + reserved padding).
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub(crate) struct PoolADirectoryEntry {
+    pub(crate) slot_ptr: FwPtr<u32>,
+    pub(crate) pad_08: [u8; 0xf8],
+}
+
+// SAFETY: `PoolADirectoryEntry` is `#[repr(C)]`, `align == 1`, `FwPtr`/byte arrays.
+unsafe impl WireStruct for PoolADirectoryEntry {}
+
+impl PoolADirectoryEntry {
+    pub(crate) const fn new(va: u64) -> Self {
+        Self {
+            slot_ptr: FwPtr::from_va(va),
+            pad_08: [0; 0xf8],
+        }
     }
 }
 
@@ -282,8 +523,12 @@ pub(crate) struct ParameterManager {
     pub(crate) max_pages: [u8; 4],
     pub(crate) reserve_pages: [u8; 4],
     pub(crate) gpu_auxiliary_off: [u8; 4],
-    pub(crate) pad_0088: [u8; 0x3f78],
+    pub(crate) gpu_auxiliary_hi: [u8; 4],
+    pub(crate) pad_008c: [u8; 0x3f74],
 }
+
+// SAFETY: `ParameterManager` is `#[repr(C)]`, `align == 1`, plain byte arrays.
+unsafe impl WireStruct for ParameterManager {}
 
 impl ParameterManager {
     pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
@@ -340,6 +585,21 @@ impl ParameterManager {
         raw.max_pages = (geom.max_blocks * geom.pages_per_block).to_le_bytes();
         raw.reserve_pages = geom.reserve_pages.to_le_bytes();
         raw.gpu_auxiliary_off = gpu_aux_off.to_le_bytes();
+        Ok(())
+    }
+
+    /// Write 64-bit upper-root (`G17G`) page-list and relative auxiliary VAs into
+    /// a staged [`ParameterManager`] buffer using typed struct fields.
+    pub(crate) fn set_upper_root_va(
+        out: &mut [u8],
+        gpu_page_list_va: u64,
+        gpu_aux_off: u64,
+    ) -> Result<(), WireError> {
+        let raw = Self::wire_from_bytes_mut(out)?;
+        raw.gpu_page_list_off = (gpu_page_list_va as u32).to_le_bytes();
+        raw.entry_stride = ((gpu_page_list_va >> 32) as u32).to_le_bytes();
+        raw.gpu_auxiliary_off = (gpu_aux_off as u32).to_le_bytes();
+        raw.gpu_auxiliary_hi = ((gpu_aux_off >> 32) as u32).to_le_bytes();
         Ok(())
     }
 }
@@ -399,8 +659,13 @@ pub(crate) struct SceneRecord {
     pub(crate) compact_scene: [u8; 8],
     pub(crate) pad_30: [u8; 0x10],
     pub(crate) control: [u8; 8],
-    pub(crate) pad_48: [u8; 0x38],
+    pub(crate) pad_48: [u8; 4],
+    pub(crate) active: Le32,
+    pub(crate) pad_50: [u8; 0x30],
 }
+
+// SAFETY: `SceneRecord` is `#[repr(C)]`, `align == 1`, `Le32`/byte arrays.
+unsafe impl WireStruct for SceneRecord {}
 
 impl Default for SceneRecord {
     fn default() -> Self {
@@ -938,10 +1203,11 @@ pub(crate) struct TilingHeader {
     pub(crate) manager: [u8; 0x08],
     pub(crate) scene: [u8; 0x08],
     pub(crate) empty_scene: [u8; 0x08],
-    pub(crate) counts: [u8; 0x06],
+    pub(crate) counts: [[u8; 2]; 3],
     pub(crate) pad_003e: [u8; 0x0a],
     pub(crate) work_index: [u8; 0x04],
-    pub(crate) pad_004c: [u8; 0x14],
+    pub(crate) work_index_hi: [u8; 0x04],
+    pub(crate) pad_0050: [u8; 0x10],
 }
 
 /// `0xee`-byte [`TilingDescriptor`] TPC / fragment-handoff / deflake metadata (`0x780..0x86e`).
@@ -958,7 +1224,9 @@ pub(crate) struct TilingMeta {
     pub(crate) submission_tag: [u8; 0x04],
     pub(crate) pad_034: [u8; 0x22],
     pub(crate) deflake: [u8; 0x04],
-    pub(crate) pad_05a: [u8; 0x94],
+    pub(crate) pad_05a: [u8; 0x85],
+    pub(crate) g17g_flag: [u8; 0x01],
+    pub(crate) pad_0e0: [u8; 0x0e],
 }
 
 /// `0x136`-byte [`TilingDescriptor`] stamps, timestamps, operand-support & tail (`0x88a..0x9c0`).
@@ -990,7 +1258,9 @@ pub(crate) struct TilingCompletionTail {
     pub(crate) pad_0ba: [u8; 0x01],
     pub(crate) shared_tail: [u8; 0x08],
     pub(crate) tail_flags: [u8; 0x01],
-    pub(crate) pad_0c4: [u8; 0x72],
+    pub(crate) pad_0c4: [u8; 0x06],
+    pub(crate) g17g_tail_flag: [u8; 0x01],
+    pub(crate) pad_0cb: [u8; 0x6b],
 }
 
 /// `0x9c0`-byte Vertex / Tiling Accelerator (TA) descriptor (`WorkOpcode::RunTiling`).
@@ -1073,9 +1343,7 @@ impl TilingDescriptor {
         raw.header.manager = p.manager_va.to_le_bytes();
         raw.header.scene = p.scene_va.to_le_bytes();
         raw.header.empty_scene = p.empty_scene_va.to_le_bytes();
-        raw.header.counts[0..2].copy_from_slice(&(n - 2).to_le_bytes());
-        raw.header.counts[2..4].copy_from_slice(&n.to_le_bytes());
-        raw.header.counts[4..6].copy_from_slice(&n.to_le_bytes());
+        raw.header.counts = [n - 2, n, n].map(u16::to_le_bytes);
         raw.header.work_index = p.work_index.to_le_bytes();
 
         raw.primary
@@ -1138,7 +1406,7 @@ pub(crate) struct FragmentHeader {
     pub(crate) merge_upper_y: [u8; 0x04],
     pub(crate) pad_0070: [u8; 0x08],
     pub(crate) tiles: [u8; 0x08],
-    pub(crate) counts: [u8; 0x06],
+    pub(crate) counts: [[u8; 2]; 3],
     pub(crate) pad_0086: [u8; 0x02],
     pub(crate) primary_words: [u8; 0x02],
     pub(crate) pad_008a: [u8; 0x06],
@@ -1223,11 +1491,17 @@ pub(crate) struct FragmentCompletionTail {
     pub(crate) pad_0e0: [u8; 0x03],
     pub(crate) shared_tail: [u8; 0x08],
     pub(crate) tail_flags: [u8; 0x01],
-    pub(crate) pad_0ec: [u8; 0x20],
+    pub(crate) pad_0ec: [u8; 0x06],
+    pub(crate) g17g_tail_flag: [u8; 0x01],
+    pub(crate) pad_0f3: [u8; 0x19],
     pub(crate) enable_2208: [u8; 0x01],
     pub(crate) pad_10d: [u8; 0x03],
     pub(crate) enable_220c: [u8; 0x01],
-    pub(crate) pad_111: [u8; 0x1f],
+    pub(crate) pad_111: [u8; 0x02],
+    pub(crate) g17g_enable_220f: [u8; 0x01],
+    pub(crate) pad_114: [u8; 0x03],
+    pub(crate) g17g_enable_2213: [u8; 0x01],
+    pub(crate) pad_118: [u8; 0x18],
     pub(crate) tail_aux: [u8; 0x04],
     pub(crate) pad_134: [u8; 0x10],
 }
@@ -1459,4 +1733,28 @@ const _: () = {
     assert!(core::mem::offset_of!(FragmentDescriptor, tail.support_opcode) == 0x21cc);
     assert!(core::mem::offset_of!(FragmentDescriptor, tail.enable_2208) == 0x2208);
     assert!(core::mem::offset_of!(FragmentDescriptor, tail.tail_aux) == 0x222c);
+};
+
+const _: () = {
+    assert!(OperandBankEntry::SIZE == 0x20);
+    assert!(core::mem::offset_of!(OperandBankEntry, page_limit_x2) == 0x0c);
+    assert!(core::mem::offset_of!(OperandBankEntry, page_limit) == 0x10);
+    assert!(OperandSupportG17PRender::SIZE == 0x70);
+    assert!(EventControl::SIZE == 0x28);
+    assert!(core::mem::offset_of!(EventControl, render_node) == 0x08);
+    assert!(core::mem::offset_of!(EventControl, pool_a_reused) == 0x0c);
+    assert!(core::mem::offset_of!(EventControl, enable) == 0x10);
+    assert!(TvbBlockControl::SIZE == 0x68);
+    assert!(core::mem::offset_of!(TvbBlockControl, enable) == 0x60);
+    assert!(core::mem::offset_of!(SceneRecord, active) == 0x4c);
+    assert!(core::mem::offset_of!(ParameterManager, gpu_page_list_off) == 0x28);
+    assert!(core::mem::offset_of!(ParameterManager, entry_stride) == 0x2c);
+    assert!(core::mem::offset_of!(ParameterManager, gpu_auxiliary_off) == 0x84);
+    assert!(core::mem::offset_of!(ParameterManager, gpu_auxiliary_hi) == 0x88);
+    assert!(core::mem::offset_of!(TilingHeader, work_index_hi) == 0x4c);
+    assert!(core::mem::offset_of!(TilingDescriptor, meta) + core::mem::offset_of!(TilingMeta, g17g_flag) == 0x85f);
+    assert!(core::mem::offset_of!(TilingDescriptor, tail) + core::mem::offset_of!(TilingCompletionTail, g17g_tail_flag) == 0x954);
+    assert!(core::mem::offset_of!(FragmentDescriptor, tail) + core::mem::offset_of!(FragmentCompletionTail, g17g_tail_flag) == 0x21ee);
+    assert!(core::mem::offset_of!(FragmentDescriptor, tail) + core::mem::offset_of!(FragmentCompletionTail, g17g_enable_220f) == 0x220f);
+    assert!(core::mem::offset_of!(FragmentDescriptor, tail) + core::mem::offset_of!(FragmentCompletionTail, g17g_enable_2213) == 0x2213);
 };

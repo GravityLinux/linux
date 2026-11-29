@@ -438,7 +438,7 @@ pub(crate) fn ensure_vm_operand_pool(
 
             for i in 0..(num_buffers as usize) {
                 let buf_va = first_buf_va + (i as u64) * buf_stride;
-                put_u64(&mut table_bytes, i * 0x40, buf_va | compute.table_flag);
+                let ent = crate::fw::render::OperandTableEntry::new(buf_va | compute.table_flag); table_bytes[i * 0x40..i * 0x40 + 0x40].copy_from_slice(crate::fw::WireStruct::wire_as_bytes(&ent));
                 for pg in 0..pages_per_buf {
                     let entry_off = (i * pages_per_buf + pg) * 8;
                     put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);
@@ -486,22 +486,20 @@ pub(crate) fn ensure_vm_operand_pool(
                 cleanup(slots, fw);
                 return Err(e);
             }
-            let total_4k_pages = num_buffers * ((buf_size / 0x1000) as u32);
-            let mut support = [0u8; 0x64];
-            support[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
-            support[0x08..0x0c].copy_from_slice(&flist_slot.to_le_bytes());
-            support[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
-            support[0x14..0x1c].copy_from_slice(&directory_va.to_le_bytes());
-            support[0x1c..0x20].copy_from_slice(&((dir_size / 8) as u32).to_le_bytes());
-            support[0x24..0x28].copy_from_slice(&total_4k_pages.to_le_bytes());
-            support[0x2c..0x30].copy_from_slice(&total_4k_pages.to_le_bytes());
-            support[0x30..0x38].copy_from_slice(&table_va.to_le_bytes());
-            support[0x40..0x44].copy_from_slice(&4u32.to_le_bytes());
-            support[0x48..0x4c].copy_from_slice(&(num_buffers * 8).to_le_bytes());
-            support[0x4c..0x54].copy_from_slice(&aux_va.to_le_bytes());
-            support[0x5c..0x60].copy_from_slice(&1u32.to_le_bytes());
-            support[0x60..0x64].copy_from_slice(&2u32.to_le_bytes());
-            if let Err(e) = fw.write_fw_bytes(support_va, &support) {
+            let support = crate::fw::render::OperandSupport::for_banked_compute(
+                1,
+                flist_slot,
+                directory_va,
+                table_va,
+                aux_va,
+                num_buffers,
+                buf_size,
+                dir_size,
+            );
+            if let Err(e) = fw
+                .fw_mut(crate::fw::FwPtr::<crate::fw::render::OperandSupport>::from_va(support_va))
+                .map(|mut dst| *dst = support)
+            {
                 cleanup(slots, fw);
                 return Err(e);
             }
@@ -564,7 +562,7 @@ pub(crate) fn ensure_vm_operand_pool(
 
                 for i in 0..(num_buffers as usize) {
                     let buf_va = first_buf_va + (i as u64) * buf_stride;
-                    put_u64(&mut table_bytes, i * 0x40, buf_va | compute.table_flag);
+                    let ent = crate::fw::render::OperandTableEntry::new(buf_va | compute.table_flag); table_bytes[i * 0x40..i * 0x40 + 0x40].copy_from_slice(crate::fw::WireStruct::wire_as_bytes(&ent));
                     for pg in 0..pages_per_buf {
                         let entry_off = (i * pages_per_buf + pg) * 8;
                         put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);
@@ -726,7 +724,7 @@ pub(crate) fn ensure_vm_operand_pool(
 
     for i in 0..(num_buffers as usize) {
         let buf_va = first_buf_va + (i as u64) * buf_stride;
-        put_u64(&mut table_bytes, i * 0x40, buf_va | stage_spec.table_flag);
+        let ent = crate::fw::render::OperandTableEntry::new(buf_va | stage_spec.table_flag); table_bytes[i * 0x40..i * 0x40 + 0x40].copy_from_slice(crate::fw::WireStruct::wire_as_bytes(&ent));
         for pg in 0..pages_per_buf {
             let entry_off = (i * pages_per_buf + pg) * 8;
             put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);
@@ -1056,33 +1054,17 @@ pub(crate) fn stage_and_kick_compute(
     })
     .map_err(|_| EINVAL)?;
 
+    let rec_ptr = crate::fw::FwPtr::<crate::fw::work::WorkRecord>::from_va(rec_va);
     if input.wrap_reuse {
-        let mut prev = [0u8; layout::WORK_RECORD_SIZE];
-        fw.read_fw_bytes(rec_va, &mut prev)?;
-        let cur = rec.as_bytes();
-        let dep_mask = u32::from_le_bytes([cur[0x20], cur[0x21], cur[0x22], cur[0x23]]);
-        let dep_end = if dep_mask == 0 {
-            0x28
-        } else {
-            0x28 + (32 - dep_mask.leading_zeros()) as usize * 8
-        };
-        match prof.framing {
-            ScheduledFraming::DirectWithEventSignal => {
-                for at in [0x00, 0x10, 0x18, 0x20, 0x28, 0x150, 0x158, 0x178, 0x180] {
-                    prev[at..at + 8].copy_from_slice(&cur[at..at + 8]);
-                }
-            }
-            ScheduledFraming::WrappedWithEndMarker => {
-                for at in [0x00, 0x10, 0x18, 0x20, 0x28, 0x130, 0x138, 0x150, 0x158, 0x178] {
-                    prev[at..at + 8].copy_from_slice(&cur[at..at + 8]);
-                }
-                prev[0x144..0x148].copy_from_slice(&cur[0x144..0x148]);
-            }
-        }
-        prev[0x20..dep_end.min(0x130)].copy_from_slice(&cur[0x20..dep_end.min(0x130)]);
-        fw.write_fw_bytes(rec_va, &prev)?;
+        let mut slot_rec = fw.fw_mut(rec_ptr)?;
+        slot_rec.merge_wrapped_from(
+            &rec,
+            matches!(prof.framing, ScheduledFraming::DirectWithEventSignal),
+            true,
+            false,
+        );
     } else {
-        fw.write_fw_bytes(rec_va, rec.as_bytes())?;
+        *fw.fw_mut(rec_ptr)? = rec;
     }
 
     // 6. Push inner ring pointers & advance QueuePointers::write.
