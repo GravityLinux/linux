@@ -112,6 +112,10 @@ pub mod page;
 #[cfg(CONFIG_PCI)]
 pub mod pci;
 pub mod pid_namespace;
+#[cfg(all(CONFIG_PM, CONFIG_OF))]
+pub mod pm;
+#[cfg(CONFIG_RESET_CONTROLLER)]
+pub mod reset;
 pub mod platform;
 pub mod prelude;
 pub mod print;
