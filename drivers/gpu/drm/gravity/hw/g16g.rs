@@ -824,7 +824,9 @@ struct TilingWorkG16G {
     sampler_heap: FwPtr<u8>,
     sampler_count: Le32,
     sampler_count_plus1: Le32,
-    pad_85c: [u8; 0x1c],
+    pad_85c: [u8; 0x8],
+    flag_864: u8,
+    pad_865: [u8; 0x13],
     driver_stamp: FwPtr<u8>,
     fw_stamp: FwPtr<u8>,
     ta_stamp: Le32,
@@ -835,7 +837,7 @@ struct TilingWorkG16G {
     layers_m1: Le64,
     pad_8a8: [u8; 0x20],
     ta_ts_start: FwPtr<u8>,
-    pad_8d0: [u8; 0x8],
+    ta_ts_end: FwPtr<u8>,
     user_ts_vtx_start: FwPtr<u8>,
     user_ts_vtx_end: FwPtr<u8>,
     pad_8e8: [u8; 0x17],
@@ -1235,6 +1237,7 @@ const _: () = {
     assert!(core::mem::offset_of!(TilingWorkG16G, sampler_heap) == 0x84c);
     assert!(core::mem::offset_of!(TilingWorkG16G, sampler_count) == 0x854);
     assert!(core::mem::offset_of!(TilingWorkG16G, sampler_count_plus1) == 0x858);
+    assert!(core::mem::offset_of!(TilingWorkG16G, flag_864) == 0x864);
     assert!(core::mem::offset_of!(TilingWorkG16G, driver_stamp) == 0x878);
     assert!(core::mem::offset_of!(TilingWorkG16G, fw_stamp) == 0x880);
     assert!(core::mem::offset_of!(TilingWorkG16G, ta_stamp) == 0x888);
@@ -1242,6 +1245,7 @@ const _: () = {
     assert!(core::mem::offset_of!(TilingWorkG16G, ta_uuid) == 0x898);
     assert!(core::mem::offset_of!(TilingWorkG16G, layers_m1) == 0x8a0);
     assert!(core::mem::offset_of!(TilingWorkG16G, ta_ts_start) == 0x8c8);
+    assert!(core::mem::offset_of!(TilingWorkG16G, ta_ts_end) == 0x8d0);
     assert!(core::mem::offset_of!(TilingWorkG16G, user_ts_vtx_start) == 0x8d8);
     assert!(core::mem::offset_of!(TilingWorkG16G, user_ts_vtx_end) == 0x8e0);
     assert!(core::mem::offset_of!(TilingWorkG16G, tagged_support) == 0x8ff);
@@ -1466,14 +1470,16 @@ fn encode_context_g16g(out: &mut [u8]) -> Result<usize, WireError> {
 fn encode_notifier_g16g(
     threshold_va: u64,
     event_gen: u32,
-    count: u32,
+    _count: u32,
     asid: u32,
     out: &mut [u8],
 ) -> Result<usize, WireError> {
     let n = NotifierG16G::wire_init_in_slice(out)?;
     n.threshold = FwPtr::from_va(threshold_va);
     n.event_gen = event_gen.into();
-    n.count = count.into();
+    // `+0x0c` is firmware's completed-work counter and MUST start at 0;
+    // the expected target count lives in `threshold_va`.
+    n.count = 0u32.into();
     n.scheduler_enable = 0x50u32.into();
     n.asid = asid.into();
     Ok(NotifierG16G::WIRE_SIZE)
@@ -1505,9 +1511,8 @@ fn encode_barrier_g16g(p: &MicroseqBarrierParams, out: &mut [u8]) -> Result<usiz
     b.wait_event_slot = p.wait_event_slot.into();
     b.stamp_self = p.stamp_self.into();
     b.uuid = p.uuid.into();
-    if p.external {
-        b.external = 1u32.into();
-    }
+    // Leave `external` (`dependency_kind`) at 0 on G16G; host timestamps are
+    // already serialized in the scheduler before kicking follow-up work.
     Ok(BarrierG16G::WIRE_SIZE)
 }
 
@@ -1548,24 +1553,15 @@ fn encode_compute_work_g16g(
     w.asid = p.asid.into();
     w.notifier = FwPtr::from_va(p.notifier_va);
 
-    let reg_identity = (1u64 << 32) + 1;
-    let identity = (1u64 << 32) | u64::from(p.uuid);
-    let helper_bin = if p.cmd.helper.binary == 0 {
-        0
-    } else {
-        p.usc_exec_base + u64::from(p.cmd.helper.binary)
-    };
-    let registers: [(u32, u64); 28] = [
+    let reg_identity = (u64::from(p.asid) << 32) | 1;
+    let identity = (u64::from(p.asid) << 32) | u64::from(p.uuid);
+    let registers: [(u32, u64); 24] = [
         (0x1a510, p.save_area_va),
         (0x1a420, p.cdm_entry_va.unwrap_or(cdm)),
         (0x1a4d0, p.save_area_va + 0x1480),
         (0x1a4d8, p.save_area_va + 0x1488),
         (0x1a4e0, p.save_area_va + 0x1490),
         (0x1a4e8, p.save_area_va + 0x1498),
-        (0x10061, p.usc_exec_base),
-        (0x11801, helper_bin),
-        (0x11809, p.cmd.helper.data),
-        (0x11f71, u64::from(p.cmd.helper.cfg)),
         (0x1a440, 0x1_5402_4201),
         (0x1a458, 0x10c0_8ae0),
         (0x101d9, 0x1c),
@@ -1715,14 +1711,15 @@ fn g16g_render_geom(cmd: &kernel::uapi::drm_asahi_cmd_render) -> Result<G16gGeom
     let my = (ty.div_ceil(4) + 3) & !3;
     let ux = 32 / uw;
     let uy = 32 / uh;
-    let utile_code = match (uw, uh) {
-        (32, 32) => 0u64,
-        (32, 16) => 1,
-        _ => 2,
+    let sample_code = match samples {
+        1 => 0u64,
+        2 => 1,
+        4 => 2,
+        _ => return Err(WireError::Invalid),
     };
-    let utile_config = (utile_code << 12) | (samples << 8) | 0x40;
-    let sample_size = u64::from(cmd.sample_size_B).max(4);
-    let tib_bytes = (uw * uh * samples * sample_size).div_ceil(2048).max(1);
+    let utile_config = ((uw / 16) << 12) | ((uh / 16) << 14) | sample_code;
+    let sample_size = u64::from(cmd.sample_size_B);
+    let tib_bytes = (uw * uh * samples * sample_size).div_ceil(2048);
     Ok(G16gGeom {
         tiles_x: tx,
         tiles_y: ty,
@@ -1791,15 +1788,10 @@ fn encode_tiling_work_g16g(
         0x8000u64
     };
     let record_index = 0x8_0001u64 + p.scene_slot * 4;
-    let ta_lifecycle = (1u64 << 32) | u64::from(p.ta_uuid);
+    let ta_lifecycle = (u64::from(p.asid) << 32) | u64::from(p.ta_uuid);
     let ta_work_stamp = u64::from(p.ta_stamp);
-    let vtx_helper_bin = if c.vertex_helper.binary == 0 {
-        0
-    } else {
-        p.usc_exec_base + u64::from(c.vertex_helper.binary)
-    };
 
-    let regs: [(u32, u64); 75] = [
+    let regs: [(u32, u64); 71] = [
         (0x01748, 1),
         (0x10141, 512),
         (0x1c039, tilemap),
@@ -1828,10 +1820,6 @@ fn encode_tiling_work_g16g(
         (0x1c1b1, 0),
         (0x1c1b9, 0),
         (0x1c8f8, 0x8860),
-        (0x10061, p.usc_exec_base),
-        (0x11801, vtx_helper_bin),
-        (0x11809, c.vertex_helper.data),
-        (0x11f71, u64::from(c.vertex_helper.cfg)),
         (0x1c0b1, g.size1),
         (0x1c850, g.size1),
         (0x10131, 0x88),
@@ -1864,7 +1852,7 @@ fn encode_tiling_work_g16g(
         (0x1ca30, p.cycle),
         (0x16c39, p.cycle),
         (0x1c910, record_index),
-        (0x0a5a1, 0x0002_0000_0040_0020),
+        (0x0a5a1, 0x00a9_0040_0020),
         (0x0d419, 0x0000_0002_0000_0001),
         (0x1ca10, ta_lifecycle),
         (0x014a1, ta_lifecycle),
@@ -1872,7 +1860,7 @@ fn encode_tiling_work_g16g(
         (0x10209, ta_work_stamp),
         (0x1c9f0, ta_work_stamp),
         (0x14320, ta_work_stamp),
-        (0x14308, 0x0001_0000_0000_0000),
+        (0x14308, 4),
         (0x14318, p.ta_status_va | 1),
         (0x01740, 1),
     ];
@@ -1891,8 +1879,8 @@ fn encode_tiling_work_g16g(
         dst.val = val.into();
     }
     w.register_alias = FwPtr::from_va(p.ta_register_alias_va);
-    w.register_count = (regs.len() as u16).into();
-    w.register_bytes = ((regs.len() * 12) as u16).into();
+    w.register_count = 0x41u16.into();
+    w.register_bytes = (0x41u16 * 12).into();
     w.tpc = FwPtr::from_va(p.tpc_va);
     w.tpc_size = ((g.size3 << 6) * layers).into();
     w.microseq = FwPtr::from_va(p.ta_microseq_va);
@@ -1906,6 +1894,7 @@ fn encode_tiling_work_g16g(
     w.sampler_heap = FwPtr::from_va(c.sampler_heap);
     w.sampler_count = sc.into();
     w.sampler_count_plus1 = (if sc == 0 { 0 } else { sc + 1 }).into();
+    w.flag_864 = 1;
     w.driver_stamp = FwPtr::from_va(p.ta_driver_stamp_va);
     w.fw_stamp = FwPtr::from_va(p.ta_fw_stamp_va);
     w.ta_stamp = p.ta_stamp.into();
@@ -1913,6 +1902,7 @@ fn encode_tiling_work_g16g(
     w.ta_uuid = p.ta_uuid.into();
     w.layers_m1 = (layers - 1).into();
     w.ta_ts_start = FwPtr::from_va(p.ta_ts_start_va);
+    w.ta_ts_end = FwPtr::from_va(p.ta_ts_end_va);
     w.user_ts_vtx_start = FwPtr::from_va(p.user_ts_vtx_start_va);
     w.user_ts_vtx_end = FwPtr::from_va(p.user_ts_vtx_end_va);
     w.tagged_support = tagged_page_g16g(p.support_va).into();
@@ -2028,15 +2018,30 @@ fn encode_fragment_work_g16g(
         | 0x20_0000_0000
         | if layers > 1 { 0x1_0000_0000 } else { 0 }
         | ((g.utile_config & 0xf000) << 28);
-    let load_pipe = u64::from(c.bg.usc);
-    let load_bind = u64::from(c.bg.rsrc_spec);
-    let store_pipe = u64::from(c.eot.usc);
+    let pipeline_va = |usc: u32| -> u64 {
+        if usc == 0 {
+            0
+        } else {
+            p.usc_exec_base + u64::from(usc)
+        }
+    };
+    let load_pipe = pipeline_va(c.bg.usc);
+    let load_bind = if c.bg.usc == 0 {
+        0
+    } else {
+        0xffff_8000_0000_0000 | u64::from(c.bg.rsrc_spec)
+    };
+    let store_pipe = pipeline_va(c.eot.usc);
     let store_bind = u64::from(c.eot.rsrc_spec);
-    let partial_load_pipe = u64::from(c.partial_bg.usc);
-    let partial_load_bind = u64::from(c.partial_bg.rsrc_spec);
-    let partial_store_pipe = u64::from(c.partial_eot.usc);
+    let partial_load_pipe = pipeline_va(c.partial_bg.usc);
+    let partial_load_bind = if c.partial_bg.usc == 0 {
+        0
+    } else {
+        0xffff_8000_0000_0000 | u64::from(c.partial_bg.rsrc_spec)
+    };
+    let partial_store_pipe = pipeline_va(c.partial_eot.usc);
     let partial_store_bind = u64::from(c.partial_eot.rsrc_spec);
-    let fr_lifecycle = (1u64 << 32) | u64::from(p.fr_uuid);
+    let fr_lifecycle = (u64::from(p.asid) << 32) | u64::from(p.fr_uuid);
     let fr_work_stamp = u64::from(p.fr_stamp);
     let stencil_clear = u64::from(c.isp_bgobjvals) | 0x300;
     let proc_empty =
@@ -2053,14 +2058,9 @@ fn encode_fragment_work_g16g(
         | u64::from(layers > 1)
         | if proc_empty { 0x1_0000 } else { 0 };
     let aux_fb_flags = 0xc000u64 | dbias_is_int;
-    let aux_fb_pages = 0x4000u64;
-    let frag_helper_bin = if c.fragment_helper.binary == 0 {
-        0
-    } else {
-        p.usc_exec_base + u64::from(c.fragment_helper.binary)
-    };
+    let aux_fb_pages = 0x10_0000u64;
 
-    let regs: [(u32, u64); 91] = [
+    let regs: [(u32, u64); 87] = [
         (0x01739, 1),
         (0x10009, g.utile_config),
         (0x15379, store_bind),
@@ -2118,10 +2118,6 @@ fn encode_fragment_work_g16g(
         (0x16431, (4 * g.size1) << 24),
         (0x10039, tile_config),
         (0x16020, 0),
-        (0x10069, p.usc_exec_base),
-        (0x11821, frag_helper_bin),
-        (0x11829, c.fragment_helper.data),
-        (0x11f79, u64::from(c.fragment_helper.cfg)),
         (0x16451, 0),
         (0x15359, 0),
         (0x100b8, 0x8860),
@@ -2139,7 +2135,7 @@ fn encode_fragment_work_g16g(
         (0x101c1, 0),
         (0x0d469, 0),
         (0x1a0f9, 8),
-        (0x0a5a9, 0x0002_0000_0040_0020),
+        (0x0a5a9, 0x00d5_0040_0020),
         (0x0d429, 0x0000_0002_0000_0001),
         (0x160e0, fr_lifecycle),
         (0x01499, fr_lifecycle),
@@ -2148,7 +2144,7 @@ fn encode_fragment_work_g16g(
         (0x1ca28, p.cycle),
         (0x10211, fr_work_stamp),
         (0x10420, fr_work_stamp),
-        (0x14048, 0x0001_0000_0000_0000),
+        (0x14048, 4),
         (0x14080, p.fr_status_va | 1),
         (0x01731, 1),
         (0x01731, 1),
@@ -2180,8 +2176,8 @@ fn encode_fragment_work_g16g(
     w.aux_const_2 = 0x008c_0202_0002_9800u64.into();
     w.aux_const_3 = 0x0000_2202_0003_9520u64.into();
     w.register_alias = FwPtr::from_va(p.fr_register_alias_va);
-    w.register_count = (regs.len() as u16).into();
-    w.register_bytes = ((regs.len() * 12) as u16).into();
+    w.register_count = 0x51u16.into();
+    w.register_bytes = (0x51u16 * 12).into();
     w.isp_dbias_base = FwPtr::from_va(c.isp_dbias_base);
     w.isp_scissor_base = FwPtr::from_va(c.isp_scissor_base);
     w.isp_oclqry_base = FwPtr::from_va(c.isp_oclqry_base);
@@ -2374,7 +2370,7 @@ pub(crate) const OPERAND_SPEC_G16G: OperandPoolSpec = OperandPoolSpec::DirectFLi
         buffer_size: 0x20_0000,
         buffer_stride: 0x20_8000,
         directory_size: 0x40_0000,
-        table_flag: 1u64 << 63,
+        table_flag: 1u64 << 61,
         fixed_vm_offset: None,
         needs_ctrl_registration: false,
     },
@@ -2384,7 +2380,7 @@ pub(crate) const OPERAND_SPEC_G16G: OperandPoolSpec = OperandPoolSpec::DirectFLi
         buffer_size: 0x20_0000,
         buffer_stride: 0x20_8000,
         directory_size: 0x40_0000,
-        table_flag: 1u64 << 63,
+        table_flag: 1u64 << 61,
         fixed_vm_offset: None,
         needs_ctrl_registration: false,
     },
@@ -2397,7 +2393,7 @@ pub(crate) const TVB_SPEC_G16G: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
     pages_per_block: 4,
     init_blocks: 11,
     max_blocks: 6579,
-    page_list_size: 0x2_0000,
+    page_list_size: 0x1_c000,
     block_list_size: 0x1_0000,
     gpu_page_list_va: TVB_CONTEXT_BASE + 0x0025_8000,
     gpu_aux_va: TVB_CONTEXT_BASE + 0x0024_8000,
@@ -2414,7 +2410,7 @@ pub(crate) const TVB_SPEC_G16G: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
     pool_a_entries: 0,
     ta_status_low_va: 0,
     fr_status_low_va: 0,
-    reserve_pages: 0x1020,
+    reserve_pages: 0x2244,
     block_id_skip_6: false,
     growth_mode: TvbGrowthMode::Geometric3x,
     first_grow_maint: false,
@@ -2437,7 +2433,7 @@ pub(crate) const SCRATCH_SPEC_G16G: ScratchSpec = ScratchSpec::Compact(CompactSc
     fr_status_va: TVB_CONTEXT_BASE + 0x49_0000,
     maps_status_in_scratch: true,
     tpc_multiplier: 1,
-    layered_heapmeta_offset: 0,
+    layered_heapmeta_offset: 0x100,
     uses_upper_root: false,
 });
 
@@ -2491,9 +2487,11 @@ pub(crate) const CHIP_T8132_G16G: ChipConfig = ChipConfig {
         vm_end: (1u64 << 42) - 2 * (uat::PAGE_SIZE as u64),
         vm_kernel_min_size: 0x5000_0000, // 1.25 GiB (fits full 6579 TVB blocks)
         fw_arena_base: 0xffff_fc22_0000_0000,
-        fw_arena_size: 58u64 << 30,
+        fw_arena_size: 20u64 << 30,
         dummy_unk_page_va: None,
-        reserved_user_va: None,
+        // Reserve `[0x70_0000_0000, 0x77_0000_0000)` for `ctx0_alias_base` work
+        // aliases (`0x71_3ffe_8000..0x76_3ffe_8000`) below `TVB_CONTEXT_BASE`.
+        reserved_user_va: Some((0x70_0000_0000, 0x07_0000_0000)),
         vdm_va_window: Some((TVB_CONTEXT_BASE, TVB_CONTEXT_BASE + (1u64 << 32))),
         reserved_boot_asids: 3,
         upper_root: UpperRootPolicy::None,
@@ -2501,7 +2499,7 @@ pub(crate) const CHIP_T8132_G16G: ChipConfig = ChipConfig {
         needs_handoff_dekker: false,
         ctx0_alias_base: Some(0x70_0000_0000),
         compact_dynamic_size: 0x0300_0000,
-        has_compact_high_overflow: false,
+        has_compact_high_overflow: true,
         secondary_l0_mirror: false,
     },
     doorbells: DOORBELLS_G16G,

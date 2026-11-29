@@ -21,10 +21,7 @@ use crate::{
     fw::{
         control::OperandPoolRequest,
         put_u64,
-        render::{
-            OperandSupport,
-            OPERAND_TABLE_SIZE, //
-        }, //
+        render::OPERAND_TABLE_SIZE, //
     },
     hw::{
         regs::uat,
@@ -219,23 +216,29 @@ impl RenderOperandPool {
         }
 
         if let Some(flist_slot) = direct_flist_slot {
-            // DirectFList (`G16G`): assign bounded unique hardware FList slot into `support + 0x08`.
-            let support = match OperandSupport::for_render(
-                directory_va,
-                table_va,
-                aux_va,
-                num_bufs,
-                stage_spec.initial_registered,
-                stage_spec.initial_registered,
-                flist_slot,
-            ) {
-                Ok(s) => s,
-                Err(_) => {
-                    cleanup(slots, fw);
-                    return Err(EINVAL);
-                }
-            };
-            if let Err(e) = fw.write_fw_bytes(support_va, support.as_bytes()) {
+            let total_4k_pages = num_bufs * (pages_per_buf as u32);
+            let dir_cap = (dir_size / 8) as u32;
+            if let Err(e) = fw
+                .fw_mut(crate::fw::FwPtr::<crate::fw::render::OperandSupportDirectFList>::from_va(
+                    support_va,
+                ))
+                .map(|mut sup| {
+                    *sup = crate::fw::render::OperandSupportDirectFList::default();
+                    sup.slot_hi = u64::from(flist_slot).into();
+                    sup.slot = flist_slot.into();
+                    sup.directory = directory_va.into();
+                    sup.dir_capacity = dir_cap.into();
+                    sup.registered_pages = (total_4k_pages % dir_cap).into();
+                    sup.total_pages = total_4k_pages.into();
+                    sup.table = table_va.into();
+                    sup.entries_bytes = (num_bufs * 8).into();
+                    sup.auxiliary = crate::fw::FwPtr::from_va(aux_va);
+                })
+            {
+                cleanup(slots, fw);
+                return Err(e);
+            }
+            if let Err(e) = fw.write_fw_u32(aux_va, 0) {
                 cleanup(slots, fw);
                 return Err(e);
             }
