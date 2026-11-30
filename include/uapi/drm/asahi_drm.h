@@ -233,6 +233,20 @@ enum drm_asahi_feature {
 	 * until the fragment stage.
 	 */
 	DRM_ASAHI_FEATURE_FRAGMENT_BARRIER = (1UL) << 29,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_NATIVE_MESH: Render commands accept
+	 * @DRM_ASAHI_RENDER_NATIVE_MESH to submit opaque VDM control streams
+	 * containing native object/mesh shader dispatches, backed by a
+	 * kernel-owned object payload region.
+	 */
+	DRM_ASAHI_FEATURE_NATIVE_MESH = (1UL) << 28,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_FRAGMENT_STORES: Render commands accept
+	 * @DRM_ASAHI_RENDER_FRAGMENT_STORES.
+	 */
+	DRM_ASAHI_FEATURE_FRAGMENT_STORES = (1UL) << 26,
 };
 
 /**
@@ -852,6 +866,22 @@ enum drm_asahi_render_flags {
 	 * hazards. Requires @DRM_ASAHI_FEATURE_FRAGMENT_BARRIER.
 	 */
 	DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT = (1U << 29),
+
+	/**
+	 * @DRM_ASAHI_RENDER_NATIVE_MESH: The render's VDM control stream
+	 * contains native object/mesh shader dispatches. The kernel programs
+	 * the native-mesh tiling state and object payload region without
+	 * parsing the stream. Requires @DRM_ASAHI_FEATURE_NATIVE_MESH.
+	 */
+	DRM_ASAHI_RENDER_NATIVE_MESH = (1U << 28),
+
+	/**
+	 * @DRM_ASAHI_RENDER_FRAGMENT_STORES: A fragment shader of the render
+	 * writes memory (buffer or image stores, atomics). The kernel tells the
+	 * firmware so it orders those writes with the render's completion.
+	 * Requires @DRM_ASAHI_FEATURE_FRAGMENT_STORES.
+	 */
+	DRM_ASAHI_RENDER_FRAGMENT_STORES = (1U << 27),
 };
 
 /**
@@ -1158,6 +1188,13 @@ struct drm_asahi_cmd_render {
 	/** @ts_frag: Timestamps for the fragment portion of the render */
 	struct drm_asahi_timestamps ts_frag;
 };
+
+/**
+ * DRM_ASAHI_COMPUTE_NEURAL - The command dispatches shaders that use the
+ * neural accelerator matrix instructions. The kernel enables the unit for
+ * each dispatch. Rejected on GPUs without the unit.
+ */
+#define DRM_ASAHI_COMPUTE_NEURAL (1 << 0)
 
 /**
  * struct drm_asahi_cmd_compute - Command to submit compute

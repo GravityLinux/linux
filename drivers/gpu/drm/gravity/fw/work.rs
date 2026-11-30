@@ -375,6 +375,7 @@ pub(crate) struct ScheduledComputeRecordParams<'a> {
     pub(crate) desc_low_va: u64,
     pub(crate) queue_va: u64,
     pub(crate) event_grid: u8,
+    pub(crate) receiver_slot: u8,
     pub(crate) operand_bank: u16,
     pub(crate) item_milestone: u32,
     pub(crate) primary_reg_count: u16,
@@ -863,7 +864,8 @@ impl WorkRecord {
 
         let total_deps = other_count + 1;
         let dep_mask = (1u64 << total_deps) - 1;
-        let dep_header = 0xffff_0800_0000_0000u64 | (u64::from(p.event_grid) << 32) | dep_mask;
+        let dep_header =
+            0xffff_0800_0000_0000u64 | (u64::from(p.receiver_slot) << 32) | dep_mask;
         let mut waits = [[0u8; 8]; layout::MAX_WORK_DEPS];
         for i in 0..other_count {
             waits[i] = others[i].encode()?.to_le_bytes();

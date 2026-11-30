@@ -802,6 +802,44 @@ const COMPACT_HIGH_OVERFLOW_SIZE: u64 = 0x4000_0000;
 impl SharedComputeBacking {
     /// Allocate a new page-backed span, optionally initialized with `init_data`,
     /// returning its physical page addresses and appending ownership to `self._pages`.
+    /// Allocate a tiled physical span repeating `pattern` across `size` bytes
+    /// (used for `G17G` shared compute operand directory tiling).
+    pub(crate) fn alloc_span_tiled(
+        pages_store: &mut KVec<KVVec<KernelPage>>,
+        size: usize,
+        pattern: &[u8],
+    ) -> Result<KVVec<u64>> {
+        if size == 0
+            || (size & (uat::PAGE_SIZE - 1)) != 0
+            || pattern.is_empty()
+            || (pattern.len() & (uat::PAGE_SIZE - 1)) != 0
+            || (size % pattern.len()) != 0
+        {
+            return Err(EINVAL);
+        }
+        let pat_pages = pattern.len() / uat::PAGE_SIZE;
+        let num_pages = size / uat::PAGE_SIZE;
+        let mut pages = KVVec::with_capacity(pat_pages, GFP_KERNEL)?;
+        let mut pat_phys = KVVec::with_capacity(pat_pages, GFP_KERNEL)?;
+        for idx in 0..pat_pages {
+            let mut page = KernelPage::alloc_zeroed()?;
+            let off = idx * uat::PAGE_SIZE;
+            page.write_at(0, &pattern[off..off + uat::PAGE_SIZE])?;
+            let pa = page.phys();
+            if (pa & !uat::PTE_ADDR_MASK) != 0 {
+                return Err(ERANGE);
+            }
+            pages.push(page, GFP_KERNEL)?;
+            pat_phys.push(pa, GFP_KERNEL)?;
+        }
+        let mut phys = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
+        for idx in 0..num_pages {
+            phys.push(pat_phys[idx % pat_pages], GFP_KERNEL)?;
+        }
+        pages_store.push(pages, GFP_KERNEL)?;
+        Ok(phys)
+    }
+
     pub(crate) fn alloc_span(
         pages_store: &mut KVec<KVVec<KernelPage>>,
         size: usize,
@@ -877,6 +915,9 @@ struct VmInner<'drm> {
     upper_aliased_ranges: KVec<(u64, u64)>,
     operand_pool: Option<VmOperandPool>,
     render_pools: Option<Arc<Mutex<VmRenderPools>>>,
+    /// PB slot owned by this VM when the chip ties PB slots to render grid pairs
+    /// (`GridAllocSpec::pb_slot_per_render_pair`); freed when the VM drops.
+    render_pb_slot: Option<u32>,
     mappings: KVec<VmMapping>,
     deferred_unmaps: KVec<DeferredUnmap>,
     pinned_bos: Arc<KVec<ARef<Bo>>>,
@@ -1193,6 +1234,7 @@ impl<'drm> Vm<'drm> {
                     upper_aliased_ranges: KVec::new(),
                     operand_pool: None,
                     render_pools: None,
+                    render_pb_slot: None,
                     mappings: KVec::new(),
                     deferred_unmaps: KVec::new(),
                     pinned_bos,
@@ -1897,6 +1939,108 @@ impl<'drm> Vm<'drm> {
     /// Allocate zeroed coherent RAM pages and map them into this VM's per-VM
     /// upper page table (`TTBAT[asid].ttb1`), optionally also mirroring at
     /// `va - TVB_CONTEXT_BASE` when `also_map_relative` is true.
+    /// Return this VM's pinned render PB slot, allocating one below `max_slots`
+    /// on first use (used when `GridAllocSpec::pb_slot_per_render_pair` is set).
+    pub(crate) fn render_pb_slot_or_alloc(&self, max_slots: u32) -> Result<u32> {
+        let mut inner = self.inner.lock();
+        if let Some(slot) = inner.render_pb_slot {
+            return Ok(slot);
+        }
+        let slot = self.slots.pb_slots().lock().alloc_below(max_slots)?;
+        inner.render_pb_slot = Some(slot);
+        Ok(slot)
+    }
+
+    /// Map a tiled upper-root region repeating `pattern` across `size` bytes
+    /// (zero physical page duplication — reuses `pattern.len() / PAGE_SIZE` pages).
+    pub(crate) fn alloc_and_map_upper_region_tiled(
+        &self,
+        va: u64,
+        size: usize,
+        pattern: &[u8],
+        writable: bool,
+        also_map_relative: bool,
+    ) -> Result {
+        if PAGE_SIZE != uat::PAGE_SIZE
+            || size == 0
+            || (va & uat::PAGE_OFFSET_MASK) != 0
+            || (size & (uat::PAGE_SIZE - 1)) != 0
+            || pattern.is_empty()
+            || (pattern.len() & (uat::PAGE_SIZE - 1)) != 0
+            || (size % pattern.len()) != 0
+        {
+            return Err(EINVAL);
+        }
+        let pat_pages = pattern.len() / uat::PAGE_SIZE;
+        let num_pages = size / uat::PAGE_SIZE;
+        let mut pages: KVVec<KernelPage> = KVVec::with_capacity(pat_pages, GFP_KERNEL)?;
+        let mut pat_phys: KVVec<u64> = KVVec::with_capacity(pat_pages, GFP_KERNEL)?;
+        for idx in 0..pat_pages {
+            let mut page = KernelPage::alloc_zeroed()?;
+            let off = idx * uat::PAGE_SIZE;
+            page.write_at(0, &pattern[off..off + uat::PAGE_SIZE])?;
+            let phys = page.phys();
+            if (phys & !uat::PTE_ADDR_MASK) != 0 {
+                return Err(ERANGE);
+            }
+            pages.push(page, GFP_KERNEL)?;
+            pat_phys.push(phys, GFP_KERNEL)?;
+        }
+        dsb_sy();
+
+        let iommu_prot = user_leaf_iommu_prot(true, writable).ok_or(EINVAL)?;
+        let asid = self.slots.lookup_vm_asid(self.vm_id);
+        let mut inner = self.inner.lock();
+        inner.upper_regions.reserve(1, GFP_KERNEL)?;
+        if also_map_relative {
+            inner.upper_aliased_ranges.reserve(1, GFP_KERNEL)?;
+        }
+        let Some(ref mut upper) = inner.upper_pgtable else {
+            return Err(EINVAL);
+        };
+        let page_u64 = uat::PAGE_SIZE as u64;
+        let mut cur_va = va;
+        for idx in 0..num_pages {
+            let phys = pat_phys[idx % pat_pages];
+            if let Err(e) = upper.map_range(cur_va, phys, page_u64, iommu_prot) {
+                if cur_va > va {
+                    let _ = upper.unmap_range(va, cur_va - va);
+                }
+                return Err(e);
+            }
+            cur_va += page_u64;
+        }
+        if also_map_relative {
+            if let Some(rel_va) = va.checked_sub(TVB_CONTEXT_BASE) {
+                let mut cur_rel = rel_va;
+                for idx in 0..num_pages {
+                    let phys = pat_phys[idx % pat_pages];
+                    if let Err(e) = upper.map_range(cur_rel, phys, page_u64, iommu_prot) {
+                        if cur_rel > rel_va {
+                            let _ = upper.unmap_range(rel_va, cur_rel - rel_va);
+                        }
+                        let _ = upper.unmap_range(va, size as u64);
+                        return Err(e);
+                    }
+                    cur_rel += page_u64;
+                }
+                let _ = inner.upper_aliased_ranges.push((rel_va, size as u64), GFP_KERNEL);
+            }
+        }
+        if let Some(a) = asid {
+            crate::mem::tlbi_va_range(a, va, size as u64);
+        }
+        let _ = inner.upper_regions.push(
+            KernelRegion {
+                va,
+                size: size as u64,
+                pages,
+            },
+            GFP_KERNEL,
+        );
+        Ok(())
+    }
+
     pub(crate) fn alloc_and_map_upper_region(
         &self,
         va: u64,
@@ -2101,8 +2245,16 @@ impl<'drm> Vm<'drm> {
 
     #[inline]
     fn is_valid_render_va(&self, va: u64, end: u64) -> bool {
+        let compact_start = if matches!(
+            self.uat_cfg.upper_root,
+            UpperRootPolicy::PerVmUpperTable { .. }
+        ) {
+            TVB_CONTEXT_BASE
+        } else {
+            COMPACT_RESERVED_START
+        };
         (va >= self.kernel_start && end <= self.kernel_end)
-            || (va >= COMPACT_RESERVED_START && end <= self.compact_reserved_end)
+            || (va >= compact_start && end <= self.compact_reserved_end)
             || (self.kernel_start >= TVB_CONTEXT_LIMIT
                 && va >= COMPACT_HIGH_OVERFLOW_BASE
                 && end <= TVB_CONTEXT_LIMIT)
@@ -2603,9 +2755,13 @@ impl<'drm> Vm<'drm> {
 #[pinned_drop]
 impl PinnedDrop for Vm<'_> {
     fn drop(self: Pin<&mut Self>) {
-        let (render_pools, operand_pool) = {
+        let (render_pools, operand_pool, render_pb_slot) = {
             let mut inner = self.inner.lock();
-            (inner.render_pools.take(), inner.operand_pool.take())
+            (
+                inner.render_pools.take(),
+                inner.operand_pool.take(),
+                inner.render_pb_slot.take(),
+            )
         };
 
         // Clear `TTBAT[asid]` + shoot down ASID TLB FIRST while holding
@@ -2621,6 +2777,9 @@ impl PinnedDrop for Vm<'_> {
             }
             if let Some(pools) = render_pools {
                 pools.lock().release(&self.slots, &mut fw);
+            }
+            if let Some(slot) = render_pb_slot {
+                let _ = self.slots.pb_slots().lock().free(slot);
             }
             if let Some(pool) = operand_pool {
                 if pool.owns_support_pages {

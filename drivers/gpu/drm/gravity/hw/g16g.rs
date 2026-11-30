@@ -1807,7 +1807,7 @@ fn encode_tiling_work_g16g(
     let ta_lifecycle = (u64::from(p.asid) << 32) | u64::from(p.ta_uuid);
     let ta_work_stamp = u64::from(p.ta_stamp);
 
-    let regs: [(u32, u64); 71] = [
+    let regs: [(u32, u64); 65] = [
         (0x01748, 1),
         (0x10141, 512),
         (0x1c039, tilemap),
@@ -1873,6 +1873,9 @@ fn encode_tiling_work_g16g(
         (0x1ca10, ta_lifecycle),
         (0x014a1, ta_lifecycle),
         (0x0a349, ta_lifecycle),
+    ];
+    // 6-entry stamp/status/launch trailer appended past `register_count` (`65`).
+    let trailer: [(u32, u64); 6] = [
         (0x10209, ta_work_stamp),
         (0x1c9f0, ta_work_stamp),
         (0x14320, ta_work_stamp),
@@ -1890,13 +1893,14 @@ fn encode_tiling_work_g16g(
     w.manager = FwPtr::from_va(p.manager_va);
     w.scene = FwPtr::from_va(p.scene_va);
     w.empty_buffer = FwPtr::from_va(p.empty_buffer_va);
-    for (dst, &(reg, val)) in w.registers.iter_mut().zip(regs.iter()) {
+    for (dst, &(reg, val)) in w.registers.iter_mut().zip(regs.iter().chain(trailer.iter())) {
         dst.reg = reg.into();
         dst.val = val.into();
     }
+    let reg_count = regs.len() as u16;
     w.register_alias = FwPtr::from_va(p.ta_register_alias_va);
-    w.register_count = 0x41u16.into();
-    w.register_bytes = (0x41u16 * 12).into();
+    w.register_count = reg_count.into();
+    w.register_bytes = (reg_count * 12).into();
     w.tpc = FwPtr::from_va(p.tpc_va);
     w.tpc_size = ((g.size3 << 6) * layers).into();
     w.microseq = FwPtr::from_va(p.ta_microseq_va);
@@ -2079,7 +2083,7 @@ fn encode_fragment_work_g16g(
     let aux_fb_flags = 0xc000u64 | dbias_is_int | few_primitives;
     let aux_fb_pages = 0x10_0000u64;
 
-    let regs: [(u32, u64); 87] = [
+    let regs: [(u32, u64); 81] = [
         (0x01739, 1),
         (0x10009, g.utile_config),
         (0x15379, store_bind),
@@ -2161,6 +2165,10 @@ fn encode_fragment_work_g16g(
         (0x0a341, fr_lifecycle),
         (0x1c838, u64::from(p.pb_slot)),
         (0x1ca28, p.cycle),
+    ];
+    // 6-entry stamp/status/launch trailer appended past `register_count` (`81`);
+    // Apple9 fragment launch issues `(0x01731, 1)` twice at the trailer tail.
+    let trailer: [(u32, u64); 6] = [
         (0x10211, fr_work_stamp),
         (0x10420, fr_work_stamp),
         (0x14048, 4),
@@ -2186,7 +2194,7 @@ fn encode_fragment_work_g16g(
     w.merge_x = (merge_x as u32).into();
     w.merge_y = (merge_y as u32).into();
     w.total_tiles = (g.tiles_x * g.tiles_y).into();
-    for (dst, &(reg, val)) in w.registers.iter_mut().zip(regs.iter()) {
+    for (dst, &(reg, val)) in w.registers.iter_mut().zip(regs.iter().chain(trailer.iter())) {
         dst.reg = reg.into();
         dst.val = val.into();
     }
@@ -2194,9 +2202,10 @@ fn encode_fragment_work_g16g(
     w.aux_const_1 = 0x0000_0a00_01de_1800u64.into();
     w.aux_const_2 = 0x008c_0202_0002_9800u64.into();
     w.aux_const_3 = 0x0000_2202_0003_9520u64.into();
+    let reg_count = regs.len() as u16;
     w.register_alias = FwPtr::from_va(p.fr_register_alias_va);
-    w.register_count = 0x51u16.into();
-    w.register_bytes = (0x51u16 * 12).into();
+    w.register_count = reg_count.into();
+    w.register_bytes = (reg_count * 12).into();
     w.isp_dbias_base = FwPtr::from_va(c.isp_dbias_base);
     w.isp_scissor_base = FwPtr::from_va(c.isp_scissor_base);
     w.isp_oclqry_base = FwPtr::from_va(c.isp_oclqry_base);
@@ -2392,20 +2401,23 @@ pub(crate) const OPERAND_SPEC_G16G: OperandPoolSpec = OperandPoolSpec::DirectFLi
         table_flag: 1u64 << 61,
         fixed_vm_offset: None,
         needs_ctrl_registration: false,
+        repeat_directory: false,
     },
     render: OperandStageSpec {
-        alloc_buffers: 20,
-        initial_registered: 20,
+        alloc_buffers: 24,
+        initial_registered: 24,
         buffer_size: 0x20_0000,
         buffer_stride: 0x20_8000,
         directory_size: 0x40_0000,
         table_flag: 1u64 << 61,
         fixed_vm_offset: None,
         needs_ctrl_registration: false,
+        repeat_directory: false,
     },
 };
 
 pub(crate) const TVB_SPEC_G16G: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
+    max_pb_slots: 0,
     block_size: 0x2_0000,
     block_stride: 0x2_8000,
     page_size: 0x8000,
@@ -2439,6 +2451,12 @@ pub(crate) const TVB_SPEC_G16G: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
     wait_manager_convergence: false,
     uses_upper_root: false,
     oom_echoes_cookie: false,
+    extra_status_low_vas: &[],
+    status_in_primary_root: false,
+    extra_control_regions: &[],
+    scene_record1_word: 0,
+    pool_a_hdr_word: 0,
+    seed_pool_a_ready: false,
 });
 
 pub(crate) const SCRATCH_SPEC_G16G: ScratchSpec = ScratchSpec::Compact(CompactScratchSpec {
@@ -2453,6 +2471,7 @@ pub(crate) const SCRATCH_SPEC_G16G: ScratchSpec = ScratchSpec::Compact(CompactSc
     maps_status_in_scratch: true,
     tpc_multiplier: 1,
     layered_heapmeta_offset: 0x100,
+    layered_layermeta_after_heapmeta: 0,
     uses_upper_root: false,
 });
 

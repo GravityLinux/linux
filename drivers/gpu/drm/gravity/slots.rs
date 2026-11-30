@@ -186,6 +186,8 @@ struct GridState {
     consumer_pins: u32,
     /// Last retired hardware milestone on this event grid (monotonic across queue reuse).
     milestone: u32,
+    /// `EventGridAllocator::release_seq` when this grid's last render pair was released.
+    released_seq: u64,
 }
 
 /// Allocator for the 128 hardware event grids (`0..128`).
@@ -198,6 +200,7 @@ pub(crate) struct EventGridAllocator {
     grids: [GridState; layout::MAX_EVENT_GRIDS],
     next_single: usize,
     next_pair: usize,
+    release_seq: u64,
 }
 
 impl EventGridAllocator {
@@ -207,9 +210,11 @@ impl EventGridAllocator {
                 leased: false,
                 consumer_pins: 0,
                 milestone: 0,
+                released_seq: 0,
             }; layout::MAX_EVENT_GRIDS],
             next_single: 0,
             next_pair: 0,
+            release_seq: 0,
         }
     }
 
@@ -284,6 +289,22 @@ impl EventGridAllocator {
         Err(ENOSPC)
     }
 
+    /// Lease the render grid pair `[ta_grid, ta_grid + 1]` if both grids are idle and unpinned.
+    pub(crate) fn alloc_render_pair_at(&mut self, ta_grid: u8) -> Result<(u8, u8)> {
+        let idx = usize::from(ta_grid);
+        if idx + 1 >= layout::MAX_EVENT_GRIDS
+            || self.grids[idx].leased
+            || self.grids[idx].consumer_pins != 0
+            || self.grids[idx + 1].leased
+            || self.grids[idx + 1].consumer_pins != 0
+        {
+            return Err(EBUSY);
+        }
+        self.grids[idx].leased = true;
+        self.grids[idx + 1].leased = true;
+        Ok((ta_grid, ta_grid + 1))
+    }
+
     pub(crate) fn alloc_pair_below(
         &mut self,
         max_grid: u8,
@@ -293,26 +314,22 @@ impl EventGridAllocator {
         if limit < 2 {
             return Err(ENOSPC);
         }
-        let pair_count = limit / 2;
-        let start_pair = (self.next_pair / 2) % pair_count;
-        for step in 0..pair_count {
-            let idx = ((start_pair + step) % pair_count) * 2;
-            let reserved = idx < 32 && ((reserved_mask >> idx) & 1) != 0;
-            if reserved {
-                continue;
-            }
-            if !self.grids[idx].leased
-                && self.grids[idx].consumer_pins == 0
-                && !self.grids[idx + 1].leased
-                && self.grids[idx + 1].consumer_pins == 0
-            {
-                self.grids[idx].leased = true;
-                self.grids[idx + 1].leased = true;
-                self.next_pair = (idx + 2) % limit;
-                return Ok((idx as u8, (idx + 1) as u8));
-            }
-        }
-        Err(ENOSPC)
+        let idx = (0..limit / 2)
+            .map(|p| p * 2)
+            .filter(|&idx| {
+                let reserved = idx < 32 && ((reserved_mask >> idx) & 1) != 0;
+                !reserved
+                    && !self.grids[idx].leased
+                    && self.grids[idx].consumer_pins == 0
+                    && !self.grids[idx + 1].leased
+                    && self.grids[idx + 1].consumer_pins == 0
+            })
+            .min_by_key(|&idx| self.grids[idx].released_seq)
+            .ok_or(ENOSPC)?;
+        self.grids[idx].leased = true;
+        self.grids[idx + 1].leased = true;
+        self.next_pair = (idx + 2) % limit;
+        Ok((idx as u8, (idx + 1) as u8))
     }
 
     /// Lease two adjacent idle, unpinned event grids `[G, G+1]` for a render queue (round-robin).
@@ -399,6 +416,9 @@ impl EventGridAllocator {
         }
         self.grids[usize::from(ta_grid)].leased = false;
         self.grids[usize::from(ta_grid) + 1].leased = false;
+        self.release_seq = self.release_seq.wrapping_add(1);
+        self.grids[usize::from(ta_grid)].released_seq = self.release_seq;
+        self.grids[usize::from(ta_grid) + 1].released_seq = self.release_seq;
         Ok(())
     }
 
