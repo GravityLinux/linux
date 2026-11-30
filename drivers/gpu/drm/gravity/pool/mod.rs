@@ -41,6 +41,8 @@ pub(crate) struct VmRenderPools {
     pub(crate) operand: RenderOperandPool,
     pub(crate) tvb: TvbPool,
     pub(crate) scratch: RenderScratchCache,
+    /// Native-mesh object payload regions, one per render queue (keyed by TA grid).
+    pub(crate) mesh_payloads: KVec<(u8, u64)>,
 }
 
 impl VmRenderPools {
@@ -73,6 +75,7 @@ impl VmRenderPools {
             operand,
             tvb,
             scratch,
+            mesh_payloads: KVec::new(),
         })
     }
 
@@ -81,6 +84,24 @@ impl VmRenderPools {
     pub(crate) fn release(&mut self, slots: &MmuSlots, fw: &mut FirmwareSession) {
         self.tvb.release(slots, fw);
         self.operand.release(slots, fw);
+    }
+
+    /// Object payload region for the render queue owning `ta_grid`, mapped zeroed
+    /// into `vm`'s kernel window on first use and kept for the VM's lifetime.
+    pub(crate) fn mesh_payload_va(
+        &mut self,
+        dev: &Device<Bound>,
+        vm: &Vm<'_>,
+        ta_grid: u8,
+        spec: crate::hw::NativeMeshSpec,
+    ) -> Result<u64> {
+        if let Some(&(_, va)) = self.mesh_payloads.iter().find(|(g, _)| *g == ta_grid) {
+            return Ok(va);
+        }
+        let va = vm.alloc_kernel_va(spec.payload_size as u64, spec.payload_align)?;
+        vm.alloc_and_map_kernel_region(dev, va, spec.payload_size, None)?;
+        self.mesh_payloads.push((ta_grid, va), GFP_KERNEL)?;
+        Ok(va)
     }
 
     /// Obtain the rotating tilemap/heapmeta/layermeta/TPC binding for `geom`.

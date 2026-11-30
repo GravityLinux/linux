@@ -225,17 +225,28 @@ impl ScheduledQueueState {
         &mut self,
         dev: &Device<Bound>,
         slots: &MmuSlots,
+        vm: &Vm<'_>,
         fw: &mut FirmwareSession,
         priority: QueuePriority,
     ) -> Result<&mut RenderLaneState> {
         if self.render.is_none() {
             let grid_alloc = fw.chip().scheduled_profile().ok_or(EINVAL)?.grid_alloc;
             let (ta_grid, fr_grid, init_ordinal) = {
+                let pinned = if grid_alloc.pb_slot_per_render_pair {
+                    let count = grid_alloc.render_pair_count();
+                    let slot = vm.render_pb_slot_or_alloc(count)?;
+                    grid_alloc.render_pair_for_slot(slot)
+                } else {
+                    None
+                };
                 let mut grids = slots.grids().lock();
-                let (g0, g1) = grids.alloc_pair_below(
-                    grid_alloc.render_max_grid,
-                    grid_alloc.render_reserved_mask,
-                )?;
+                let (g0, g1) = match pinned.map(|g| grids.alloc_render_pair_at(g)) {
+                    Some(Ok(pair)) => pair,
+                    _ => grids.alloc_pair_below(
+                        grid_alloc.render_max_grid,
+                        grid_alloc.render_reserved_mask,
+                    )?,
+                };
                 let ord = grids.milestone(g0).max(grids.milestone(g1));
                 (g0, g1, ord)
             };

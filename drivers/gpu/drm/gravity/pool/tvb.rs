@@ -72,6 +72,8 @@ use crate::{
 pub(crate) const MAX_ACTIVE_PB_SLOTS: u32 = 128;
 /// Relative TVB block/page ID flag selecting the per-VM upper translation root (`ttb1`).
 const TVB_UPPER_ROOT_ID_TAG: u32 = 1u32 << 24;
+/// `G17G` firmware upper-root PB window (`16` bytes per PB slot at `0x015e_8000`).
+const PB_WINDOW_VA: u64 = crate::fw::proto::layout::FW_VA_BASE + 0x015e_8000;
 /// Timeout waiting for firmware to converge `ParameterManager` after `TvbGrowthReply`.
 const TVB_GROWTH_TIMEOUT_MS: i64 = 5_000;
 
@@ -200,6 +202,23 @@ impl TvbPool {
                 res
             }
             TvbSpec::Compact(compact) => {
+                if fw
+                    .chip()
+                    .scheduled_profile()
+                    .is_some_and(|p| p.grid_alloc.pb_slot_per_render_pair)
+                {
+                    let max_slots = if compact.max_pb_slots > 0 {
+                        compact.max_pb_slots
+                    } else {
+                        MAX_ACTIVE_PB_SLOTS
+                    };
+                    let pb_slot = vm.render_pb_slot_or_alloc(max_slots)?;
+                    let mut pool = Self::create_compact(
+                        dev, slots, vm, fw, spec, &compact, pb_slot, asid,
+                    )?;
+                    pool.owns_pb_slot = false;
+                    return Ok(pool);
+                }
                 // Firmware binds `PBState[pb_slot]` to `(asid, manager_va)`, so
                 // pair each hardware user ASID `1..=63` 1:1 with `pb_slot = asid`.
                 let primary_slot = u32::from(asid);
@@ -639,6 +658,9 @@ impl TvbPool {
 
         vm.alloc_and_map_render_region(c.gpu_aux_va, c.gpu_aux_size, None)?;
         vm.alloc_and_map_render_region(c.gpu_scene_base_va, c.gpu_scene_base_size, None)?;
+        for &(va, sz) in c.extra_control_regions {
+            vm.alloc_and_map_render_region(va, sz, None)?;
+        }
 
         let mut page_list_buf = KVVec::new();
         page_list_buf.extend_with((init_blocks * c.pages_per_block * 4) as usize, 0, GFP_KERNEL)?;
@@ -738,6 +760,9 @@ impl TvbPool {
                 scenes_buf[off..off + SceneRecord::SIZE].copy_from_slice(rec.as_bytes());
             }
         }
+        if c.scene_record1_word != 0 {
+            put_u64(&mut scenes_buf, SceneRecord::SIZE + 0x48, c.scene_record1_word);
+        }
         fw.write_fw_bytes(scenes_va, &scenes_buf)?;
 
         let mut mgr_buf = KVVec::new();
@@ -767,13 +792,24 @@ impl TvbPool {
         }
         fw.write_fw_bytes(manager_va, &mgr_buf)?;
 
-        let pb_desc = ParameterDescriptor::new_with_upper(
-            c.gpu_page_list_va,
-            init_blocks * c.pages_per_block,
-            c.uses_upper_root,
-        )
-        .map_err(|_| EINVAL)?;
-        fw.write_pb_table_entry(pb_slot, &pb_desc)?;
+        if c.uses_upper_root {
+            // Upper-root (ttb1) page lists register in the firmware's upper-root PB
+            // window, one 16-byte entry per PB slot at 0x015e_8000.
+            let entry = PB_WINDOW_VA + u64::from(pb_slot) * 16;
+            let window = (1u64 << 63)
+                | (u64::from(init_blocks * c.pages_per_block) << 32)
+                | ((c.gpu_page_list_va - TVB_CONTEXT_BASE) >> 4);
+            fw.write_fw_u64(entry, window)?;
+            fw.write_fw_u64(entry + 8, 0)?;
+        } else {
+            let pb_desc = ParameterDescriptor::new_with_upper(
+                c.gpu_page_list_va,
+                init_blocks * c.pages_per_block,
+                false,
+            )
+            .map_err(|_| EINVAL)?;
+            fw.write_pb_table_entry(pb_slot, &pb_desc)?;
+        }
 
         let (pool_a_va, pool_a_slots_va, ta_status_fw_va, fr_status_fw_va) =
             if c.pool_a_entries > 0 {
@@ -793,10 +829,31 @@ impl TvbPool {
                     pa_buf[off..off + PoolADirectoryEntry::WIRE_SIZE]
                         .copy_from_slice(e.wire_as_bytes());
                 }
+                if c.pool_a_hdr_word != 0 {
+                    put_u64(&mut pa_buf, 0x110, c.pool_a_hdr_word);
+                }
                 fw.write_fw_bytes(pa_va, &pa_buf)?;
+                if c.seed_pool_a_ready {
+                    fw.write_fw_u64(pa_slots_va, u64::from(init_blocks) << 32)?;
+                }
 
                 alias_fw_pages_to_vm(fw, vm, ta_st_va, c.ta_status_low_va, page, true)?;
                 alias_fw_pages_to_vm(fw, vm, fr_st_va, c.fr_status_low_va, page, true)?;
+                if c.status_in_primary_root {
+                    for (fw_va, vm_va) in
+                        [(ta_st_va, c.ta_status_low_va), (fr_st_va, c.fr_status_low_va)]
+                    {
+                        vm.map_existing_kernel_pages(vm_va, &[fw.translate_fw(fw_va)?], true)?;
+                    }
+                }
+                for &va in c.extra_status_low_vas {
+                    let st = alloc_fw_region(fw, fw_allocs, page)?;
+                    let pa = fw.translate_fw(st)?;
+                    vm.map_existing_render_pages(va, &[pa], true)?;
+                    if c.status_in_primary_root {
+                        vm.map_existing_kernel_pages(va, &[pa], true)?;
+                    }
+                }
 
                 (pa_va, pa_slots_va, ta_st_va, fr_st_va)
             } else {

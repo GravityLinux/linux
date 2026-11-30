@@ -148,6 +148,8 @@ const KNOWN_RENDER_FLAGS: u32 =
         | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
         | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT
         | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES
+        | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NATIVE_MESH
+        | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_STORES
         | RENDER_FLAG_VDM_BARRIER_FRAGMENT;
 
 /// Return the subset of `KNOWN_RENDER_FLAGS` implemented on `chip`.
@@ -156,7 +158,14 @@ const fn supported_render_flags(chip: &ChipConfig) -> u32 {
     let common = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES
         | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT
         | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES
+        | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_STORES
         | RENDER_FLAG_VDM_BARRIER_FRAGMENT;
+    let mesh = match chip.scheduled {
+        Some(p) if p.native_mesh.is_some() => {
+            uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NATIVE_MESH
+        }
+        _ => 0,
+    };
     match chip.abi {
         ChipAbi::G13G
         | ChipAbi::G13S
@@ -173,6 +182,7 @@ const fn supported_render_flags(chip: &ChipConfig) -> u32 {
         ChipAbi::G16G => common,
         ChipAbi::G16S | ChipAbi::G16C | ChipAbi::G17P | ChipAbi::G17G => {
             common
+                | mesh
                 | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
                 | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
         }
@@ -359,7 +369,10 @@ pub(crate) fn parse_submit_cmdbuf(
                 let cmd: uapi::drm_asahi_cmd_compute =
                     unsafe { core::ptr::read_unaligned(cmd_bytes.as_ptr().cast()) };
 
-                if cmd.flags != 0
+                let allowed_compute_flags = chip
+                    .scheduled_profile()
+                    .map_or(0u32, |p| p.compute_unit_flags);
+                if (cmd.flags & !allowed_compute_flags) != 0
                     || cmd.cdm_ctrl_stream_base == 0
                     || cmd.cdm_ctrl_stream_end <= cmd.cdm_ctrl_stream_base
                     || ((cmd.cdm_ctrl_stream_base | cmd.cdm_ctrl_stream_end) & 3) != 0
@@ -1171,6 +1184,7 @@ impl<'drm> GravityExecShared<'drm> {
                     let _ = sched_q.ensure_render_lane(
                         dev,
                         &self.slots,
+                        vm,
                         &mut fw,
                         queue.priority(),
                     )?;
@@ -1559,6 +1573,27 @@ impl<'drm> GravityExecShared<'drm> {
                             return Err(EINVAL);
                         };
                         let mut pools = pools_arc.lock();
+                        let mesh_payload_va = if (parsed.cmd.flags
+                            & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NATIVE_MESH)
+                            != 0
+                        {
+                            let spec = fw.chip().scheduled_profile().and_then(|p| p.native_mesh);
+                            match spec.map(|s| pools.mesh_payload_va(dev, vm, ta_grid, s)) {
+                                Some(Ok(va)) => Some(va),
+                                Some(Err(e)) => {
+                                    drop(pools);
+                                    r_lane.release_slot(slot_idx);
+                                    return Err(e);
+                                }
+                                None => {
+                                    drop(pools);
+                                    r_lane.release_slot(slot_idx);
+                                    return Err(EINVAL);
+                                }
+                            }
+                        } else {
+                            None
+                        };
 
                         job.last_render_cmd = Some((ordinal, parsed.cmd));
                         let kicked = stage_and_kick_render(
@@ -1592,6 +1627,7 @@ impl<'drm> GravityExecShared<'drm> {
                                 user_ts_frag_start: parsed.ts_frag_start.clone(),
                                 user_ts_frag_end: parsed.ts_frag_end.clone(),
                                 pinned_bos: job.pinned_bos.clone(),
+                                mesh_payload_va,
                             },
                         );
                         drop(pools);

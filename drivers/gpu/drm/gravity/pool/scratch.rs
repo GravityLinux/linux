@@ -150,11 +150,15 @@ impl RenderScratchCache {
         }
     }
 
-    /// Look up or allocate the 8-slot tilemap ring + persistent TPC buffer for `geom`.
+    /// Look up or allocate the rotating tilemap ring + persistent TPC buffer for `geom`.
     pub(crate) fn acquire(&mut self, vm: &Vm<'_>, geom: &RenderGeometry) -> Result<ScratchBinding> {
-        let (tpc_mult, layered_heap_off) = match self.spec {
-            ScratchSpec::PerScene { .. } => (1u64, 0u64),
-            ScratchSpec::Compact(c) => (c.tpc_multiplier, c.layered_heapmeta_offset),
+        let (tpc_mult, layered_heap_off, layermeta_after) = match self.spec {
+            ScratchSpec::PerScene { .. } => (1u64, 0u64, 0u64),
+            ScratchSpec::Compact(c) => (
+                c.tpc_multiplier,
+                c.layered_heapmeta_offset,
+                c.layered_layermeta_after_heapmeta,
+            ),
         };
         let key = GeometryKey {
             tiles_x: geom.tiles_x,
@@ -198,7 +202,12 @@ impl RenderScratchCache {
             const TARGET_SCRATCH_RING_BYTES: usize = 32 * 1024 * 1024;
             const MAX_SCRATCH_BYTES_PER_GEOM: usize = 128 * 1024 * 1024;
             let extra_meta = if geom.layers > 1 {
-                usize::try_from(layered_heap_off).map_err(|_| ENOMEM)?
+                if layermeta_after != 0 {
+                    usize::try_from(layermeta_after.saturating_sub(0x200) + 0x100)
+                        .map_err(|_| ENOMEM)?
+                } else {
+                    usize::try_from(layered_heap_off).map_err(|_| ENOMEM)?
+                }
             } else {
                 0
             };
@@ -329,11 +338,13 @@ impl RenderScratchCache {
         entry.dirty_mask |= slot_bit;
         entry.sequence = ((slot + 1) % nslots) as u64;
 
-        let layermeta_va = tilemap_va + (entry.heap_offset as u64);
-        let heapmeta_va = if layered_heap_off != 0 && geom.layers > 1 {
-            layermeta_va + layered_heap_off
+        let base_meta_va = tilemap_va + (entry.heap_offset as u64);
+        let (heapmeta_va, layermeta_va) = if geom.layers > 1 && layermeta_after != 0 {
+            (base_meta_va, base_meta_va + layermeta_after)
+        } else if geom.layers > 1 && layered_heap_off != 0 {
+            (base_meta_va + layered_heap_off, base_meta_va)
         } else {
-            layermeta_va
+            (base_meta_va, base_meta_va)
         };
 
         Ok(ScratchBinding {

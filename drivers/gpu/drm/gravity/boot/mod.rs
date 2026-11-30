@@ -899,6 +899,41 @@ impl FirmwareSession {
         pt.translate_fw(mem, va)
     }
 
+    /// Wait until firmware has consumed every published control message on `G17G`
+    /// (ensuring the render's `LifetimeTick` is consumed before its work is queued).
+    pub(crate) fn wait_control_drained(&mut self) -> Result {
+        if !matches!(self.state, BootState::ScheduledG17 { .. }) {
+            return Ok(());
+        }
+        let ctrl = self.control;
+        let start = Instant::<Monotonic>::now();
+        let mut polls = 0u32;
+        loop {
+            if self.has_crashed() {
+                return Err(EIO);
+            }
+            let drained = {
+                let mem = self.mem.as_ref().ok_or(ENODEV)?;
+                let pt = self.pt.as_ref().ok_or(ENODEV)?;
+                let c = ctrl.cursors(mem, pt)?;
+                c.read == c.producer
+            };
+            if drained {
+                return Ok(());
+            }
+            if start.elapsed().as_millis() >= 250 {
+                pr_err!("gravity: control ring did not drain before render kick\n");
+                return Err(ETIMEDOUT);
+            }
+            if polls < 100 {
+                core::hint::spin_loop();
+            } else {
+                fsleep(Delta::from_micros(50));
+            }
+            polls = polls.saturating_add(1);
+        }
+    }
+
     /// Dispatch a generation-specific firmware lifecycle hook cleanly through
     /// the session's active [`BootState`].
     pub(crate) fn lifecycle_hook(&mut self, hook: FwLifecycleHook) -> Result {
@@ -1102,8 +1137,11 @@ impl FirmwareSession {
     /// the caller may unmap the page containing `context_va`; returns `false` if
     /// firmware is gone/crashed or rejected the close.
     pub(crate) fn close_queue_context(&mut self, context_va: u64) -> bool {
-        if self.chip.scheduled_profile().is_none() {
+        let Some(prof) = self.chip.scheduled_profile() else {
             return true;
+        };
+        if prof.close_context_opcode.is_none() {
+            return false;
         }
         if self.mem.is_none() {
             return false;

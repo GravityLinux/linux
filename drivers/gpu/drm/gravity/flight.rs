@@ -84,6 +84,10 @@ pub(crate) struct ComputeFlight {
     pub(crate) channel_idx: usize,
     /// Firmware VA of the queue's `QueuePointers` block.
     pub(crate) pointers_va: u64,
+    /// Firmware VA of the queue's `QueueRecord` (`+0x1c` = `queue_limit` on `G17G`).
+    pub(crate) queue_va: u64,
+    /// Firmware VA of this work's `ComputeDescriptor` (`+0xf2c` = echoed timestamps on `G17G`).
+    pub(crate) desc_va: u64,
     /// Firmware VA of this work's `ComputeScheduler` (`+0x0c` increments to `1`).
     pub(crate) scheduler_va: u64,
     /// Firmware VA of this work's `driver_stamp` word.

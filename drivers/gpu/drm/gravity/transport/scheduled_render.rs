@@ -118,6 +118,8 @@ const SLOT_TA_TS_START_OFFSET: u64 = 0x1_8100;
 const SLOT_TA_TS_END_OFFSET: u64 = 0x1_8108;
 const SLOT_FR_TS_START_OFFSET: u64 = 0x1_8110;
 const SLOT_FR_TS_END_OFFSET: u64 = 0x1_8118;
+const SLOT_TA_USER_TS_OFFSET: u64 = 0x1_8120;
+const SLOT_FR_USER_TS_OFFSET: u64 = 0x1_8130;
 const SLOT_EVENT_COUNTER_OFFSET: u64 = 0x1_8200;
 
 /// Offsets inside the persistent TA/FR control pages (`16 KiB` each).
@@ -403,6 +405,8 @@ pub(crate) struct RenderKickInput<'a, 'drm> {
     pub(crate) user_ts_frag_start: Option<BoundTimestamp>,
     pub(crate) user_ts_frag_end: Option<BoundTimestamp>,
     pub(crate) pinned_bos: kernel::sync::Arc<KVec<kernel::sync::aref::ARef<crate::gem::Bo>>>,
+    /// Object payload region for `DRM_ASAHI_RENDER_NATIVE_MESH` renders.
+    pub(crate) mesh_payload_va: Option<u64>,
 }
 
 /// Outcome of staging and kicking one 3D render command.
@@ -421,8 +425,14 @@ fn write_work_record_with_wrap(
     wrap_reuse: bool,
     is_fragment: bool,
     framing: ScheduledFraming,
+    completion_mode: ScheduledCompletionMode,
 ) -> Result {
-    if wrap_reuse {
+    if wrap_reuse
+        && !matches!(
+            completion_mode,
+            ScheduledCompletionMode::DirectRingAndTimestampEcho
+        )
+    {
         fw.fw_mut::<WorkRecord>(rec_va)?.merge_wrapped_from(
             rec,
             matches!(framing, ScheduledFraming::DirectWithEventSignal),
@@ -520,6 +530,10 @@ fn stage_and_kick_render_with_scratch(
     } else {
         tvb_spec.cycle_base + ((scene_slot % 36) as u64) * tvb_spec.cycle_stride
     };
+    let render_flist_select = match fw.chip().operand_pool {
+        crate::hw::OperandPoolSpec::SharedComputeAndUpperRender { .. } => 1u64,
+        _ => u64::from(input.pools.operand.operand_bank),
+    };
     let record_index = (tvb_spec.gpu_scene_slots_va - TVB_CONTEXT_BASE)
         + 1
         + (scene_slot as u64) * tvb_spec.scene_slot_stride;
@@ -541,6 +555,14 @@ fn stage_and_kick_render_with_scratch(
     };
     let fr_ts_start_va = slot_base + SLOT_FR_TS_START_OFFSET;
     let fr_ts_end_va = slot_base + SLOT_FR_TS_END_OFFSET;
+    let (ta_user_ts, fr_user_ts) = if prof.render_fw_user_timestamps {
+        (
+            slot_base + SLOT_TA_USER_TS_OFFSET,
+            slot_base + SLOT_FR_USER_TS_OFFSET,
+        )
+    } else {
+        (0, 0)
+    };
     let event_counter_va = slot_base + SLOT_EVENT_COUNTER_OFFSET;
 
     let uses_pool_a = tvb_spec.pool_a_entries > 0;
@@ -596,6 +618,8 @@ fn stage_and_kick_render_with_scratch(
 
     let process_empty_tiles =
         (cmd.flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES) != 0;
+    let fragment_stores =
+        (cmd.flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_STORES) != 0;
     let dbias_is_int = if (cmd.flags
         & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT)
         != 0
@@ -647,9 +671,10 @@ fn stage_and_kick_render_with_scratch(
             ta_gate,
             ta_lifecycle,
             work_stamp,
-            completion_control: u64::from(input.pools.operand.operand_bank),
+            completion_control: render_flist_select,
             ta_status_va: ta_status_low_va,
             tiling_control,
+            mesh_payload_va: input.mesh_payload_va,
         },
     )
     .map_err(|_| EINVAL)?;
@@ -716,7 +741,7 @@ fn stage_and_kick_render_with_scratch(
         fr_gate,
         fr_lifecycle,
         work_stamp,
-        completion_control: u64::from(input.pools.operand.operand_bank),
+        completion_control: render_flist_select,
         fr_status_va: fr_status_low_va,
     };
     let fr_progs = (prof.codec.build_fragment_programs)(&fr_prog_params);
@@ -764,12 +789,15 @@ fn stage_and_kick_render_with_scratch(
             sampler_array_va: cmd.sampler_heap,
             sampler_count: u32::from(cmd.sampler_count),
             request_growth: true,
+            vertex_store_flag: input.mesh_payload_va.is_some(),
             driver_stamp_va: ta_driver_stamp_va,
             firmware_stamp_va: input.storage.ta_queue_va + QUEUE_FIRMWARE_STAMP_OFFSET,
             event_grid: u32::from(input.ta_grid),
             uuid: ta_uuid,
             ts_start_va: ta_ts_start_va,
             ts_end_va: ta_ts_end_va,
+            user_ts_start_va: ta_user_ts,
+            user_ts_end_va: if ta_user_ts != 0 { ta_user_ts + 8 } else { 0 },
             support_va,
             support_aux: ta_support_aux,
             shared_tail_va: ta_shared_tail_va,
@@ -796,6 +824,7 @@ fn stage_and_kick_render_with_scratch(
             descriptor_alias_va: input.slot.fr_desc_alias_va,
             sample_size_b: u32::from(cmd.sample_size_B),
             process_empty_tiles,
+            fragment_store_flag: fragment_stores,
             sampler_array_va: cmd.sampler_heap,
             sampler_count: u32::from(cmd.sampler_count),
             driver_stamp_va: fr_driver_stamp_va,
@@ -807,6 +836,8 @@ fn stage_and_kick_render_with_scratch(
             descriptor_ordinal: ordinal,
             ts_start_va: fr_ts_start_va,
             ts_end_va: fr_ts_end_va,
+            user_ts_start_va: fr_user_ts,
+            user_ts_end_va: if fr_user_ts != 0 { fr_user_ts + 8 } else { 0 },
             support_va,
             shared_tail_va: fr_shared_tail_va,
             is_first_opening,
@@ -1042,8 +1073,24 @@ fn stage_and_kick_render_with_scratch(
     )
     .map_err(|_| EINVAL)?;
 
-    write_work_record_with_wrap(fw, ta_rec_va, &ta_rec, input.wrap_reuse, false, prof.framing)?;
-    write_work_record_with_wrap(fw, fr_rec_va, &fr_rec, input.wrap_reuse, true, prof.framing)?;
+    write_work_record_with_wrap(
+        fw,
+        ta_rec_va,
+        &ta_rec,
+        input.wrap_reuse,
+        false,
+        prof.framing,
+        prof.completion_mode,
+    )?;
+    write_work_record_with_wrap(
+        fw,
+        fr_rec_va,
+        &fr_rec,
+        input.wrap_reuse,
+        true,
+        prof.framing,
+        prof.completion_mode,
+    )?;
 
     // 7. Push inner ring pointers for FR and TA.
     let cap = layout::INNER_RING_CAPACITY;
@@ -1115,6 +1162,8 @@ fn stage_and_kick_render_with_scratch(
         Stage::Tiling,
     );
 
+    // On G17G the LifetimeTick published before staging must be consumed before this render is queued.
+    fw.wait_control_drained()?;
     let fr_outer_total = fw.push_work_tx(input.fr_channel_idx, &fr_outer)?;
     let ta_outer_total = fw.push_work_tx(input.ta_channel_idx, &ta_outer)?;
     dsb_sy();
@@ -1230,11 +1279,16 @@ pub(crate) fn poll_render_flight_no_rx(
     let fr_outer_done = fr_outer_done_total >= flight.fr_outer_target_total;
     let fr_outer_read = fr_outer_read_total >= flight.fr_outer_target_total;
 
-    flight.near_complete = matches!(flight.completion_mode, ScheduledCompletionMode::DirectRingAndStatus) && fr_inner_done;
+    flight.near_complete = matches!(
+        flight.completion_mode,
+        ScheduledCompletionMode::DirectRingAndStatus
+            | ScheduledCompletionMode::DirectRingAndTimestampEcho
+    ) && fr_inner_done;
 
     if !flight.completed {
         let done_now = match flight.completion_mode {
-            ScheduledCompletionMode::DirectRingAndStatus => {
+            ScheduledCompletionMode::DirectRingAndStatus
+            | ScheduledCompletionMode::DirectRingAndTimestampEcho => {
                 let ta_drv = fw.read_fw_u32(flight.ta_driver_stamp_va)?;
                 let fr_drv = fw.read_fw_u32(flight.fr_driver_stamp_va)?;
                 ta_inner_done

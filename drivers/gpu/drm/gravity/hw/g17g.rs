@@ -22,7 +22,8 @@ use crate::{
             CDM_THREADGROUP_CTRL_DEFAULT,
             COMPUTE_CACHE_CONFIG_DEFAULT,
             COMPUTE_DISPATCH_FLAGS_DEFAULT,
-            COMPUTE_PIPELINE_MODE_COMMIT, //
+            COMPUTE_PIPELINE_MODE_COMMIT,
+            MAX_COMPUTE_PROGRAM_REGS, //
         },
         proto::{
             layout,
@@ -341,7 +342,7 @@ pub(crate) mod boot_tables {
                 (0x07c8, 1250), (0x07cc, 0x3f80_0000), (0x07d0, 0x3f4c_cccd), (0x07d4, 0x3e4c_cccd),
                 (0x07d8, 0x3f66_6666), (0x07dc, 0x3dcc_cccd), (0x07e0, 0x3e80_0000), (0x07e4, 0x3f33_3333),
                 (0x07e8, 0x3f66_6666), (0x07ec, 6), (0x07f0, 1), (0x07f4, 1), (0x07f8, 100), (0x07fc, 100),
-                (0x099c, 250), (0x09a0, 250), (0x09a4, 250), (0x09a8, 1), (0x09ac, 0x333),
+                (0x099c, 40), (0x09a0, 10), (0x09a4, 250), (0x09a8, 1), (0x09ac, 0x333),
                 (0x09bc, 2), (0x09c0, 40), (0x09c4, 5), (0x09cc, 40), (0x09d0, 50), (0x09d4, 1), (0x09dc, 50),
                 (0x0e0c, 250), (0x0e20, 0x100), (0x0e5c, 0x300), (0x0e60, 0x100),
             ],
@@ -505,19 +506,29 @@ pub(crate) mod init_layout {
 /// M5 (`G17G`) scheduled direct profile (macOS `27.3`, 2-stage boot, upper-root render, drains).
 pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
     codec: CODEC_G17G,
+    native_mesh: Some(crate::hw::NativeMeshSpec {
+        payload_size: 0x8_0000,
+        payload_align: 0x2_0000,
+    }),
+    compute_unit_flags: crate::fw::compute::COMPUTE_FLAG_NEURAL,
     kick_mode: ScheduledKickMode::PlainDoorbell,
     framing: ScheduledFraming::DirectWithEventSignal,
-    completion_mode: ScheduledCompletionMode::DirectRingAndStatus,
+    completion_mode: ScheduledCompletionMode::DirectRingAndTimestampEcho,
     grid_alloc: GridAllocSpec {
-        render_max_grid: 48,
-        render_reserved_mask: 1u32 << 4,
-        compute_min_grid: 48,
+        render_max_grid: 32,
+        // Grid 0 is not usable for render events on M5 (native render layouts start at 1).
+        render_reserved_mask: (1u32 << 0) | (1u32 << 4),
+        compute_min_grid: 32,
+        // The compute work record encodes the receiver as `(grid - 32) & 0x3f`, so only 64
+        // compute grids are distinguishable.
         compute_max_grid: 96,
+        pb_slot_per_render_pair: true,
+        render_extra_grids: (96, 128),
     },
     save_span: 0x0800_0000,
     save_stride: 0x8_0000,
     save_size: 0x7_8000,
-    save_slot_count: 8,
+    save_slot_count: 256,
     robustness_extra_page: true,
     compute_state_span: 0x2_0000,
     fixed_save_area_offset: Some(0x0400_0000),
@@ -536,8 +547,10 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
     render_uses_global_ordinal: true,
     render_scheduler_hint: 0,
     render_ta_ts_end_separate: true,
+    render_fw_user_timestamps: true,
     render_ctrl_waits_rx: false,
-    render_needs_drain: true,
+    render_needs_drain: false,
+    close_context_opcode: None,
 };
 
 /// M5 (`G17G`) operand pool specification: shared device-wide compute ring (`11 × 2 MiB`)
@@ -545,29 +558,32 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
 pub(crate) const OPERAND_SPEC_G17G: OperandPoolSpec =
     OperandPoolSpec::SharedComputeAndUpperRender {
         compute: OperandStageSpec {
-            alloc_buffers: 11,
-            initial_registered: 11,
+            alloc_buffers: 8,
+            initial_registered: 8,
             buffer_size: 0x20_0000,
             buffer_stride: 0x20_8000,
             directory_size: 0x40_0000,
             table_flag: 2u64 << 60,
             fixed_vm_offset: Some(0),
             needs_ctrl_registration: false,
+            repeat_directory: true,
         },
         render: OperandStageSpec {
-            alloc_buffers: 18,
-            initial_registered: 18,
+            alloc_buffers: 16,
+            initial_registered: 16,
             buffer_size: 0x20_0000,
             buffer_stride: 0x20_8000,
             directory_size: 0x40_0000,
             table_flag: 1u64 << 61,
             fixed_vm_offset: Some(0x01aa_0000),
             needs_ctrl_registration: false,
+            repeat_directory: true,
         },
     };
 
 /// M5 (`G17G`) 512 KiB TVB blocks in `ttb1`, Pool A = 36, OOM opaque cookie echo.
 pub(crate) const TVB_SPEC_G17G: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
+    max_pb_slots: 31,
     block_size: 0x8_0000,
     block_stride: 0x8_8000,
     page_size: 0x8000,
@@ -584,10 +600,10 @@ pub(crate) const TVB_SPEC_G17G: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
     gpu_scene_slots_va: TVB_CONTEXT_BASE + 0x08_8000,
     scene_slot_stride: 0x40,
     initial_block_id: 0x12,
-    scene_table_slots: 80,
+    scene_table_slots: 79,
     cycle_base: 0x22_8000,
     cycle_stride: 0x40,
-    scene_slot0_separate: false,
+    scene_slot0_separate: true,
     pool_a_entries: 36,
     ta_status_low_va: TVB_CONTEXT_BASE + 0x08_0000,
     fr_status_low_va: TVB_CONTEXT_BASE + 0x26_0000,
@@ -601,14 +617,24 @@ pub(crate) const TVB_SPEC_G17G: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
     wait_manager_convergence: false,
     uses_upper_root: true,
     oom_echoes_cookie: true,
+    extra_status_low_vas: &[TVB_CONTEXT_BASE + 0x07_8000],
+    status_in_primary_root: true,
+    extra_control_regions: &[
+        (TVB_CONTEXT_BASE + 0x00_4000, 3 * uat::PAGE_SIZE),
+        (TVB_CONTEXT_BASE + 0x01_c000, uat::PAGE_SIZE),
+        (TVB_CONTEXT_BASE + 0x26_8000, 7 * uat::PAGE_SIZE),
+    ],
+    scene_record1_word: 1u64 << 32,
+    pool_a_hdr_word: 0x50,
+    seed_pool_a_ready: true,
 });
 
 /// M5 (`G17G`) render scratch specification in `ttb1` (3-page deflake + 2-page `aux_fb`).
 pub(crate) const SCRATCH_SPEC_G17G: ScratchSpec = ScratchSpec::Compact(CompactScratchSpec {
-    deflake_va: TVB_CONTEXT_BASE + 0x06_0000,
+    deflake_va: TVB_CONTEXT_BASE + 0x29_0000,
     deflake_size: 3 * uat::PAGE_SIZE,
     deflake_offsets: [0x340, 0x40, 0],
-    aux_fb_va: TVB_CONTEXT_BASE + 0x06_c000,
+    aux_fb_va: TVB_CONTEXT_BASE + 0x29_c000,
     aux_fb_size: 2 * uat::PAGE_SIZE,
     aux_fb_seed: Some((0x480, 0x6000_0000, 0x35b)),
     ta_status_va: TVB_CONTEXT_BASE + 0x08_0000,
@@ -616,6 +642,7 @@ pub(crate) const SCRATCH_SPEC_G17G: ScratchSpec = ScratchSpec::Compact(CompactSc
     maps_status_in_scratch: false,
     tpc_multiplier: 1,
     layered_heapmeta_offset: 0,
+    layered_layermeta_after_heapmeta: 0x200,
     uses_upper_root: true,
 });
 
@@ -640,7 +667,7 @@ pub(crate) const BOOT_PROFILE_G17G: BootProfile = BootProfile {
     deflake_sizes: [0x60, 0x560],
     operand_buffer_size: 0x20_0000,
     operand_buffer_stride: 0x20_8000,
-    operand_initial_buffers: 11,
+    operand_initial_buffers: 8,
     default_max_power_mw: 0, // Must be supplied by board DT `apple,max-power-milliwatt`.
     fast_die0_release_temp: 80,
     region_c_size: 0x1000,
@@ -706,7 +733,7 @@ pub(crate) const CHIP_T8142_G17G: ChipConfig = ChipConfig {
         usc_base: UscBasePolicy::Fixed(layout::USC_EXEC_BASE),
         needs_handoff_dekker: false,
         ctx0_alias_base: Some(CTX0_ALIAS_BASE),
-        compact_dynamic_size: 0x0300_0000,
+        compact_dynamic_size: 0x0700_0000,
         has_compact_high_overflow: true,
         secondary_l0_mirror: true,
     },
@@ -813,8 +840,36 @@ fn build_compute_program_g17g(
         (gpu_reg::CDM_CONTROL, CDM_CONTROL_COMMIT),
         (gpu_reg::COMPUTE_PIPELINE_MODE, COMPUTE_PIPELINE_MODE_COMMIT),
     ];
-    Ok(ComputeProgram::from_parts(registers, registers.len()))
+    let mut out = [(0u32, 0u64); MAX_COMPUTE_PROGRAM_REGS];
+    if !p.neural_unit {
+        out[..registers.len()].copy_from_slice(&registers);
+        return Ok(ComputeProgram::from_parts(out, registers.len()));
+    }
+    let mut n = 0;
+    out[n] = (NEURAL_UNIT_ENABLE_FRONT, 1);
+    n += 1;
+    for &(reg, value) in registers.iter() {
+        let value = if reg == gpu_reg::CDM_PREEMPT_WATERMARK {
+            value | NEURAL_UNIT_WATERMARK_BIT
+        } else {
+            value
+        };
+        out[n] = (reg, value);
+        n += 1;
+        if reg == gpu_reg::OPERAND_STATE_B {
+            out[n] = (NEURAL_UNIT_ENABLE_OPERAND, 1);
+            n += 1;
+        }
+    }
+    Ok(ComputeProgram::from_parts(out, n))
 }
+
+/// G17G neural-accelerator unit enable written first in the compute register list.
+const NEURAL_UNIT_ENABLE_FRONT: u32 = 0x17f1;
+/// G17G neural-accelerator unit enable written right after `OPERAND_STATE_B`.
+const NEURAL_UNIT_ENABLE_OPERAND: u32 = 0x17e9;
+/// G17G neural-accelerator unit bit in `CDM_PREEMPT_WATERMARK`.
+const NEURAL_UNIT_WATERMARK_BIT: u64 = 1 << 25;
 
 fn encode_compute_descriptor_g17g(
     out: &mut [u8],
@@ -1023,7 +1078,7 @@ fn build_tiling_program_g17g(p: &TilingProgramParams) -> Result<TilingProgram, W
         (0x1a0f1, 0x8),
         (gpu_reg::TA_AUX_6, 0),
         (0x10799, 0xff_0000),
-        (0x1c830, 0),
+        (0x1c830, u64::from(p.pb_slot)),
         (0x1ca30, cycle),
         (0x16c39, cycle),
         (0x1c910, record_index),
@@ -1032,7 +1087,15 @@ fn build_tiling_program_g17g(p: &TilingProgramParams) -> Result<TilingProgram, W
         (0x0a349, p.ta_lifecycle),
         (gpu_reg::TA_BARRIER, 0),
     ];
-    regs[..primary.len()].copy_from_slice(&primary);
+    let mut len = 0;
+    for &(reg, value) in primary.iter() {
+        let value = match (reg, p.mesh_payload_va) {
+            (gpu_reg::TA_TILE_CTRL, Some(_)) => value | MESH_TA_TILE_CTRL_BIT,
+            _ => value,
+        };
+        regs[len] = (reg, value);
+        len += 1;
+    }
 
     let secondary: [RegisterWrite; 9] = [
         (0x10209, p.work_stamp),
@@ -1045,8 +1108,11 @@ fn build_tiling_program_g17g(p: &TilingProgramParams) -> Result<TilingProgram, W
         (0x1c880, d1),
         (0x1c898, 0x701),
     ];
-    Ok(TilingProgram::from_parts(regs, primary.len(), secondary, 9))
+    Ok(TilingProgram::from_parts(regs, len, secondary, 9))
 }
+
+/// `TA_TILE_CTRL` bit set for renders whose VDM stream contains native mesh draws.
+const MESH_TA_TILE_CTRL_BIT: u64 = 0x40_0000;
 
 fn build_fragment_programs_g17g(p: &FragmentProgramParams) -> FragmentPrograms {
     let upper = uat::G17G_UPPER_ROOT_BIT;
@@ -1158,7 +1224,7 @@ fn build_fragment_programs_g17g(p: &FragmentProgramParams) -> FragmentPrograms {
         (0x160e0, p.fr_lifecycle),
         (0x01499, p.fr_lifecycle),
         (0x0a341, p.fr_lifecycle),
-        (0x1c838, 0),
+        (0x1c838, u64::from(p.pb_slot)),
         (0x1ca28, p.cycle | rel),
         (gpu_reg::FR_BARRIER, 0),
         (0x10211, p.work_stamp),
@@ -1252,7 +1318,8 @@ fn encode_tiling_descriptor_g17g(
 ) -> Result<(), WireError> {
     let raw = TilingDescriptor::encode_common(out, p, program.as_slice())?;
     let n = program.as_slice().len() as u16;
-    raw.header.pool_slot = 0u32.to_le_bytes();
+    // Keep `raw.header.pool_slot = p.pb_slot` from `encode_common`: each slot has
+    // its own upper-root PB window entry at `0x015e_8000`.
     raw.header.counts = [n + 6, n + 9, n + 9].map(u16::to_le_bytes);
     raw.header.work_index = p.work_index.to_le_bytes();
     raw.header.work_index_hi = 0u32.to_le_bytes();
@@ -1265,7 +1332,12 @@ fn encode_tiling_descriptor_g17g(
     raw.tail.uuid = (p.ta_lifecycle as u32).to_le_bytes();
     raw.tail.queue_ordinal = [p.item_milestone as u8, 0, 0, 0];
     raw.tail.support_opcode = [0];
-    raw.tail.support_aux = 0x9080_0001u64.to_le_bytes();
+    let support_aux: u64 = if p.vertex_store_flag {
+        0x8d80_0001
+    } else {
+        0x9080_0001
+    };
+    raw.tail.support_aux = support_aux.to_le_bytes();
     raw.tail.tail_flags = [2];
     raw.tail.g17g_tail_flag = [4];
     Ok(())
@@ -1281,6 +1353,11 @@ fn encode_fragment_descriptor_g17g(
     let n = progs.primary().len() as u16;
     raw.header.multisample_control = p.prog.ppp_multisamplectl.to_le_bytes();
     raw.header.samples = u32::from(p.prog.geom.samples).to_le_bytes();
+    let tilemap = u64::from_le_bytes(raw.header.tilemap);
+    if tilemap >= TVB_CONTEXT_BASE {
+        raw.header.tilemap =
+            (uat::G17G_UPPER_ROOT_BIT | (tilemap - TVB_CONTEXT_BASE)).to_le_bytes();
+    }
     raw.header.counts = [n - 2, n, n].map(u16::to_le_bytes);
     raw.header.primary_words = (n + 1).to_le_bytes();
     raw.primary.count = u32::from(n + 1).to_le_bytes();
@@ -1327,6 +1404,17 @@ fn encode_queue_pointers_g17g(out: &mut [u8]) -> Result<usize, WireError> {
     Ok(src.len())
 }
 
+fn encode_compute_scheduler_g17g(
+    slot_va: u64,
+    work_id: u32,
+    _phase: u32,
+    _job_list_va: u64,
+    _node_id: u64,
+    _completion_kind: u64,
+) -> ComputeScheduler {
+    ComputeScheduler::minimal(slot_va, work_id)
+}
+
 pub(crate) const CODEC_G17G: ScheduledCodec = ScheduledCodec {
     supports_4x_32x32_utile: true,
     block_bits: 10,
@@ -1336,7 +1424,7 @@ pub(crate) const CODEC_G17G: ScheduledCodec = ScheduledCodec {
     encode_compute_descriptor: encode_compute_descriptor_g17g,
     encode_compute_work_record: encode_compute_work_record_g17g,
     encode_render_work_record: encode_render_work_record_g17g,
-    encode_compute_scheduler: ComputeScheduler::direct,
+    encode_compute_scheduler: encode_compute_scheduler_g17g,
     encode_tib_config: encode_tib_config_g17g,
     encode_compute_operand_support: encode_compute_operand_support_g17g,
     encode_render_operand_support: encode_render_operand_support_g17g,
