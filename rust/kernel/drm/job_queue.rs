@@ -94,6 +94,7 @@ use kernel::{
         atomic::{
             Acquire,
             Atomic,
+            Full,
             Relaxed,
             Release, //
         },
@@ -239,7 +240,8 @@ impl<'a, T: JobQueueOps + Send + Sync> Job<'a, T> {
     /// a driver lock held.
     pub fn submit(self) -> ARef<Fence> {
         let jq = self.inner.jq;
-        jq.with_inner(|inner| {
+        let _srcu_guard = jq.srcu.read_lock();
+        jq.with_inner(|inner_lock| {
             // SAFETY: this is a lifetime transmute from `Job<'queue, T>` to
             // `Job<'fctx, T>`.
             //
@@ -251,19 +253,71 @@ impl<'a, T: JobQueueOps + Send + Sync> Job<'a, T> {
             let mut job = unsafe { core::mem::transmute::<Job<'_, T>, Job<'_, T>>(self) };
 
             // The lock orders setting of the sequence number, so no driver lock is needed.
-            let mut inner = inner.lock();
+            let mut inner = inner_lock.lock();
             let fence = job.fence_allocation.new_fence();
             let ret_fence = ARef::from(fence.as_fence());
+            let seqno = fence.as_fence().seqno();
 
             *job.inner.as_mut().project().fence = Some(fence);
 
             // Job is submitted now. Signaling dependencies are now allowed to
             // kick the worker.
-            let _ = job.inner.nr_of_deps.fetch_sub(1, Release);
+            let prev_deps = job.inner.nr_of_deps.fetch_sub(1, Full);
 
+            // Zero-hop inline fast path: when the queue is idle, unparked, has
+            // capacity, and this job has no unsignaled dependencies, invoke
+            // `run_job()` directly on the submitting CPU without a workqueue
+            // context switch. `run_worker_active` preserves strict per-queue
+            // FIFO ordering against `RunWorker` and concurrent submitters.
+            if !inner.run_worker_active
+                && inner.waiting_jobs.0.is_empty()
+                && !jq.parked.load(Acquire)
+                && prev_deps == 1
+            {
+                if let Some(new_cap) = inner.capacity.checked_sub(u64::from(job.inner.cost)) {
+                    *inner.as_mut().project().capacity = new_cap;
+                    *inner.as_mut().project().run_worker_active = true;
+                    let job_arc = job.inner;
+                    {
+                        let f = job_arc.fence.as_ref().expect("fence not present");
+                        let runnable_job = JobRunnable {
+                            seqno,
+                            data: f.deref(),
+                        };
+                        drop(inner);
+                        T::run_job(&jq.fctx, runnable_job);
+                    }
+
+                    let mut inner = inner_lock.lock();
+                    if inner.last_completed >= seqno {
+                        *inner.as_mut().project().capacity += u64::from(job_arc.cost);
+                        let status = inner.last_completed_status;
+                        let f = job_arc.fence.as_ref().expect("fence not present");
+                        f.signal(status);
+                        if core::mem::needs_drop::<T::JobDataType>() {
+                            drop(inner);
+                            drop(job_arc);
+                            inner = inner_lock.lock();
+                        }
+                    } else {
+                        inner.running_jobs.push_back(job_arc);
+                    }
+                    *inner.as_mut().project().run_worker_active = false;
+                    let kick = !inner.waiting_jobs.0.is_empty() && !jq.parked.load(Acquire);
+                    drop(inner);
+                    if kick {
+                        jq.check_start_run_worker();
+                    }
+                    return ret_fence;
+                }
+            }
+
+            let kick = !inner.run_worker_active && !jq.parked.load(Acquire);
             inner.waiting_jobs.push_back(job.inner);
             drop(inner);
-            jq.check_start_run_worker();
+            if kick {
+                jq.check_start_run_worker();
+            }
 
             ret_fence
         })
@@ -322,6 +376,10 @@ impl<T: JobQueueOps + Send + Sync> ScopedWorkItem for RunWorker<'_, '_, T> {
         }
 
         let mut jq = work.inner.lock();
+        if jq.run_worker_active {
+            return;
+        }
+        *jq.as_mut().project().run_worker_active = true;
 
         while !work.parked.load(Acquire) {
             let Some(job) = jq.waiting_jobs.pop_front() else {
@@ -370,6 +428,7 @@ impl<T: JobQueueOps + Send + Sync> ScopedWorkItem for RunWorker<'_, '_, T> {
                 jq.running_jobs.push_back(job);
             }
         }
+        *jq.as_mut().project().run_worker_active = false;
     }
 }
 
@@ -403,6 +462,9 @@ struct JobQueueInner<'a, T: JobQueueOps + Send + Sync> {
     last_completed: u64,
     /// Completion status of the last completed batch (used on run/complete race).
     last_completed_status: Result,
+    /// `true` while either `RunWorker` or `Job::submit()` inline fast-path is
+    /// executing `run_job()` for this queue, preserving strict FIFO order.
+    run_worker_active: bool,
     #[pin]
     /// Jobs that have finished executing and whose payload data `T` implements
     /// `Drop`. These jobs are dropped in process context, which also allows for
@@ -674,11 +736,12 @@ impl<T: JobQueueOps + Send + Sync> JobQueue<T> {
                 capacity: capacity_param,
                 last_completed: 0,
                 last_completed_status: Ok(()),
+                run_worker_active: false,
                 waiting_jobs: UniqueList::new(),
                 running_jobs: UniqueList::new(),
                 drop_list: UniqueList::new(),
             })),
-            run_queue: Queue::new_unbound().highpri().mem_reclaim().build(c"JobQueueRunQueue")?,
+            run_queue: Queue::new_percpu().highpri().mem_reclaim().build(c"JobQueueRunQueue")?,
             // SAFETY: The worker does not get leaked. It drops together with JobQueue.
             run_worker <- unsafe { new_scoped_work!("JobQueueRunWorker", Ok(RunWorker {
                 srcu: Pin::get_ref(srcu),
@@ -686,7 +749,7 @@ impl<T: JobQueueOps + Send + Sync> JobQueue<T> {
                 inner: Pin::get_ref(inner),
                 fctx: Pin::get_ref(fctx),
             })) },
-            drop_queue: Queue::new_unbound().build(c"JobQueueDropQueue")?,
+            drop_queue: Queue::new_percpu().build(c"JobQueueDropQueue")?,
             // SAFETY: The worker does not get leaked. It drops together with JobQueue.
             drop_worker <- unsafe { new_scoped_work!("JobQueueDropWorker", Ok(DropWorker {
                 inner: Pin::get_ref(inner)
@@ -866,10 +929,14 @@ impl<T: JobQueueOps + Send + Sync> JobQueue<T> {
             // in 'running_jobs', in case of a race against the lock.
             *jq.last_completed = seqno;
             *jq.last_completed_status = status;
+            let kick_run = !jq.waiting_jobs.0.is_empty() && !*jq.run_worker_active;
+            let kick_drop = needs_drop && !jq.drop_list.0.is_empty();
             drop(jq_locked);
 
-            self.check_start_run_worker();
-            if needs_drop {
+            if kick_run {
+                self.check_start_run_worker();
+            }
+            if kick_drop {
                 self.check_start_drop_worker();
             }
         })
