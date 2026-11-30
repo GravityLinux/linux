@@ -523,8 +523,8 @@ pub(crate) const REGION_C_DEFAULTS: &[(usize, u32)] = &[
     (0x0098, 1000),
     (0x07ec, 1),
     (0x07f0, 1),
-    (0x0998, 32),
-    (0x099c, 8),
+    (0x0998, 256),
+    (0x099c, 256),
     (0x09a0, 256),
     (0x09a4, 1),
     (0x09bc, 40), // CLOCK_GATED_OFF_DELAY_MS
