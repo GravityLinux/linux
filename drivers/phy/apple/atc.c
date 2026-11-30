@@ -3201,8 +3201,12 @@ static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsign
 	clear32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
 		PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
 	set32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
-	/* Native applies this table after reset release and before core init. */
-	apple_tunable_apply(atcphy->regs.pipehandler, atcphy->tunables.pipehandler);
+	if (atcphy->hw->t8130)
+		/* Static T8132/T8140 PIPE_HANDLER_DEFAULT setting (+0x44 |= BIT(2)). */
+		set32(atcphy->regs.pipehandler + 0x44, BIT(2));
+	else
+		/* Native applies this table after reset release and before core init. */
+		apple_tunable_apply(atcphy->regs.pipehandler, atcphy->tunables.pipehandler);
 
 	return 0;
 }
@@ -3465,15 +3469,9 @@ static int atcphy_load_tunables(struct apple_atcphy *atcphy)
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T6040)
 		return 0;
 	if (atcphy->hw->t8130) {
-		if (of_property_present(atcphy->np, "apple,tunable-pipehandler")) {
-			atcphy->tunables.pipehandler = devm_apple_tunable_parse(
-				atcphy->dev, atcphy->np, "apple,tunable-pipehandler",
-				atcphy->res.pipehandler);
-			if (IS_ERR(atcphy->tunables.pipehandler))
-				return PTR_ERR(atcphy->tunables.pipehandler);
-		}
-
-		/* Only the USB tables exist; DP analog values come from static drive tables. */
+		/* Only the USB tables exist; DP analog values and PIPE handler
+		 * defaults come from static SoC tables.
+		 */
 		tunable_count = 5;
 		atcphy->tunables.lpdptx = devm_apple_tunable_parse(
 			atcphy->dev, atcphy->np, "apple,tunable-lpdptx", atcphy->res.lpdptx);
