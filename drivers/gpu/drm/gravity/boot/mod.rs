@@ -1051,7 +1051,7 @@ impl FirmwareSession {
         if self.chip.scheduled_profile().is_none() {
             return true;
         }
-        if self.has_crashed() || self.mem.is_none() {
+        if self.mem.is_none() {
             return false;
         }
         let mut fw_prefix = [u8::MAX; 2];
@@ -1060,6 +1060,9 @@ impl FirmwareSession {
         }
         if fw_prefix[0] == u8::MAX || fw_prefix[1] == u8::MAX {
             return true;
+        }
+        if self.has_crashed() {
+            return false;
         }
         let Ok(msg) = CloseContextMsg::new(context_va, fw_prefix) else {
             return false;

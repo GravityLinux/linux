@@ -529,13 +529,25 @@ impl<'drm> Queue<'drm> {
         let entity = self.entity.lock().take();
         drop(entity);
     }
+
+    /// Mark the queue closed and immediately cancel any unscheduled jobs
+    /// without blocking in `drm_sched_entity_flush()` (used from `reap_work`
+    /// and driver unbind so a dead process with an unsignaled `in_fence` can
+    /// never wedge closed-file reaping).
+    pub(crate) fn kill(&self) {
+        self.inner.lock().closed = true;
+        if let Some(entity) = self.entity.lock().take() {
+            entity.kill();
+        }
+    }
 }
 
 #[pinned_drop]
 impl PinnedDrop for Queue<'_> {
     fn drop(self: Pin<&mut Self>) {
-        let entity = self.entity.lock().take();
-        drop(entity);
+        if let Some(entity) = self.entity.lock().take() {
+            entity.kill();
+        }
 
         let inner = self.inner.lock();
         let (is_microseq, cl_closed, cl_ordinal, render_release, sched_prof) = {
@@ -551,14 +563,20 @@ impl PinnedDrop for Queue<'_> {
                     (false, closed, s.ordinal, r_rel, prof)
                 }
                 QueueBackend::Microsequence(ms) => {
-                    ms.release_fw(&self.slots, &self.vm, &mut fw);
-                    (true, false, 0, None, None)
+                    let closed = ms.release_fw(&self.slots, &self.vm, &mut fw);
+                    (true, closed, 0, None, None)
                 }
             }
         };
         if cl_closed {
-            if let (QueueBackend::Scheduled(s), Some(prof)) = (&inner.backend, sched_prof) {
-                s.storage.release_vm(&self.vm, prof);
+            match (&inner.backend, sched_prof) {
+                (QueueBackend::Scheduled(s), Some(prof)) => {
+                    s.storage.release_vm(&self.vm, prof);
+                }
+                (QueueBackend::Microsequence(ms), _) => {
+                    ms.release_vm(&self.vm);
+                }
+                _ => {}
             }
         }
         drop(inner);
