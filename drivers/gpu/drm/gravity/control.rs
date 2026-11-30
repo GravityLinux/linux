@@ -51,6 +51,11 @@ impl ControlChannel {
         self.tx.desc()
     }
 
+    /// Resolve and cache direct CPU pointers for RAM-backed control-ring cursors.
+    pub(crate) fn cache_ptrs(&mut self, mem: &FirmwareMemory, pt: &FirmwarePageTables) {
+        self.tx.cache_ptrs(mem, pt);
+    }
+
     /// Read the current `[read, done, producer]` cursors on the control ring.
     pub(crate) fn cursors(
         &self,

@@ -17,6 +17,7 @@ use crate::{
     },
     mem::{
         dsb_sy,
+        CachedFwPtr,
         FirmwareMemory, //
     },
     pgtable::FirmwarePageTables, //
@@ -48,12 +49,104 @@ enum RxProtocol {
     Legacy13_5,
 }
 
+/// Cached `[host, fw]` cursor pointers for one RX state pair.
+#[derive(Copy, Clone, Debug)]
+struct CachedRxPair {
+    host: CachedFwPtr,
+    fw: CachedFwPtr,
+}
+
+impl CachedRxPair {
+    const fn empty() -> Self {
+        Self {
+            host: CachedFwPtr::empty(),
+            fw: CachedFwPtr::empty(),
+        }
+    }
+
+    fn resolve(mem: &FirmwareMemory, pt: &FirmwarePageTables, state_va: u64) -> Self {
+        if state_va == 0 {
+            return Self::empty();
+        }
+        Self {
+            host: CachedFwPtr::resolve_u32(mem, pt, state_va),
+            fw: CachedFwPtr::resolve_u32(
+                mem,
+                pt,
+                state_va + layout::RX_STATE_PRODUCER_OFFSET as u64,
+            ),
+        }
+    }
+
+    #[inline]
+    fn read_host(
+        &self,
+        mem: &FirmwareMemory,
+        pt: &FirmwarePageTables,
+        state_va: u64,
+    ) -> Result<u32> {
+        match self.host.read_u32_fast() {
+            Some(v) => Ok(v),
+            None => pt.read_fw_u32(mem, state_va),
+        }
+    }
+
+    #[inline]
+    fn read_fw(
+        &self,
+        mem: &FirmwareMemory,
+        pt: &FirmwarePageTables,
+        state_va: u64,
+    ) -> Result<u32> {
+        match self.fw.read_u32_fast() {
+            Some(v) => Ok(v),
+            None => pt.read_fw_u32(mem, state_va + layout::RX_STATE_PRODUCER_OFFSET as u64),
+        }
+    }
+
+    #[inline]
+    fn write_host(
+        &self,
+        mem: &mut FirmwareMemory,
+        pt: &FirmwarePageTables,
+        state_va: u64,
+        val: u32,
+    ) -> Result {
+        if self.host.write_u32_fast(val) {
+            Ok(())
+        } else {
+            pt.write_fw_u32(mem, state_va, val)
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct PeerRxCache {
+    ev_s0: CachedRxPair,
+    ev_s2: CachedRxPair,
+    tr_s0: CachedRxPair,
+    tr_s2: CachedRxPair,
+}
+
+impl PeerRxCache {
+    const fn empty() -> Self {
+        Self {
+            ev_s0: CachedRxPair::empty(),
+            ev_s2: CachedRxPair::empty(),
+            tr_s0: CachedRxPair::empty(),
+            tr_s2: CachedRxPair::empty(),
+        }
+    }
+}
+
 /// Data-driven non-blocking RX drainer shared by cold boot, serialized control
 /// waits, and runtime completion polling across all ASC topologies.
 pub(crate) struct RxDrainer {
     peers: [PeerRxChannels; 2],
+    peer_cache: [PeerRxCache; 2],
     peer_count: usize,
     aux_credit_offsets: &'static [u64],
+    aux_cache: [CachedRxPair; 8],
     ack_per_entry: bool,
     protocol: RxProtocol,
 }
@@ -79,8 +172,10 @@ impl RxDrainer {
                     },
                 },
             ],
+            peer_cache: [PeerRxCache::empty(); 2],
             peer_count: 1,
             aux_credit_offsets,
+            aux_cache: [CachedRxPair::empty(); 8],
             ack_per_entry: true,
             protocol: RxProtocol::Apple9Scheduled,
         }
@@ -103,8 +198,10 @@ impl RxDrainer {
                     },
                 },
             ],
+            peer_cache: [PeerRxCache::empty(); 2],
             peer_count: 1,
             aux_credit_offsets: &[],
+            aux_cache: [CachedRxPair::empty(); 8],
             ack_per_entry: true,
             protocol: RxProtocol::Legacy13_5,
         }
@@ -114,10 +211,30 @@ impl RxDrainer {
     pub(crate) const fn new_dual(primary: PeerRxChannels, secondary: PeerRxChannels) -> Self {
         Self {
             peers: [primary, secondary],
+            peer_cache: [PeerRxCache::empty(); 2],
             peer_count: 2,
             aux_credit_offsets: &[],
+            aux_cache: [CachedRxPair::empty(); 8],
             ack_per_entry: false,
             protocol: RxProtocol::Apple9Scheduled,
+        }
+    }
+
+    /// Resolve and cache direct CPU pointers for all RX cursor pairs.
+    pub(crate) fn cache_ptrs(&mut self, mem: &FirmwareMemory, pt: &FirmwarePageTables) {
+        for i in 0..self.peer_count {
+            let p = self.peers[i];
+            self.peer_cache[i] = PeerRxCache {
+                ev_s0: CachedRxPair::resolve(mem, pt, p.event.states[0]),
+                ev_s2: CachedRxPair::resolve(mem, pt, p.event.states[2]),
+                tr_s0: CachedRxPair::resolve(mem, pt, p.trace.states[0]),
+                tr_s2: CachedRxPair::resolve(mem, pt, p.trace.states[2]),
+            };
+        }
+        for (idx, &off) in self.aux_credit_offsets.iter().enumerate() {
+            if idx < self.aux_cache.len() {
+                self.aux_cache[idx] = CachedRxPair::resolve(mem, pt, layout::FW_VA_BASE + off);
+            }
         }
     }
 
@@ -131,21 +248,23 @@ impl RxDrainer {
         mut work_handler: Option<&mut dyn FnMut(RxReport) -> Result<bool>>,
     ) -> Result<RxDrainStats> {
         let mut stats = RxDrainStats::default();
+        let mut wrote_any = false;
 
         for peer_idx in 0..self.peer_count {
             let p = self.peers[peer_idx];
+            let pc = self.peer_cache[peer_idx];
             let ev_state0 = p.event.states[0];
             let ev_ring = p.event.states[1];
             let ev_state2 = p.event.states[2];
 
             // 1. Drain EventRx (256 slots × 0x48 bytes)
             if ev_state0 != 0 && ev_ring != 0 {
-                let mut host = pt.read_fw_u32(mem, ev_state0)?;
-                let mut fw =
-                    pt.read_fw_u32(mem, ev_state0 + layout::RX_STATE_PRODUCER_OFFSET as u64)?;
+                let mut host = pc.ev_s0.read_host(mem, pt, ev_state0)?;
+                let mut fw = pc.ev_s0.read_fw(mem, pt, ev_state0)?;
                 if host >= 256 || fw >= 256 {
                     return Err(EIO);
                 }
+                let start_host = host;
                 let mut stop = false;
                 for _ in 0..256 {
                     if host == fw {
@@ -165,7 +284,8 @@ impl RxDrainer {
                             1 => {
                                 pr_err!("gravity: peer{} 13.5.0 firmware fault event\n", peer_idx);
                                 host = (host + 1) & 255;
-                                pt.write_fw_u32(mem, ev_state0, host)?;
+                                pc.ev_s0.write_host(mem, pt, ev_state0, host)?;
+                                dsb_sy();
                                 return Err(ETIMEDOUT);
                             }
                             _ => {
@@ -244,7 +364,8 @@ impl RxDrainer {
                                     stats.work_events += 1;
                                 } else {
                                     host = (host + 1) & 255;
-                                    pt.write_fw_u32(mem, ev_state0, host)?;
+                                    pc.ev_s0.write_host(mem, pt, ev_state0, host)?;
+                                    dsb_sy();
                                     return Err(ETIMEDOUT);
                                 }
                             }
@@ -255,7 +376,8 @@ impl RxDrainer {
                                     kind
                                 );
                                 host = (host + 1) & 255;
-                                pt.write_fw_u32(mem, ev_state0, host)?;
+                                pc.ev_s0.write_host(mem, pt, ev_state0, host)?;
+                                dsb_sy();
                                 return Err(EIO);
                             }
                         }
@@ -263,38 +385,34 @@ impl RxDrainer {
 
                     host = (host + 1) & 255;
                     if self.ack_per_entry {
-                        pt.write_fw_u32(mem, ev_state0, host)?;
+                        pc.ev_s0.write_host(mem, pt, ev_state0, host)?;
+                        wrote_any = true;
                         if stop_after_ack {
                             break;
                         }
-                        fw = pt.read_fw_u32(
-                            mem,
-                            ev_state0 + layout::RX_STATE_PRODUCER_OFFSET as u64,
-                        )?;
+                        fw = pc.ev_s0.read_fw(mem, pt, ev_state0)?;
                         if fw >= 256 {
                             return Err(EIO);
                         }
                     }
                 }
-                if !self.ack_per_entry {
-                    if !stop && host == fw {
-                        pt.write_fw_u32(mem, ev_state0, fw)?;
-                    } else {
-                        pt.write_fw_u32(mem, ev_state0, host)?;
-                    }
+                if !self.ack_per_entry && host != start_host {
+                    let target = if !stop && host == fw { fw } else { host };
+                    pc.ev_s0.write_host(mem, pt, ev_state0, target)?;
+                    wrote_any = true;
                 }
             }
 
             // 2. Return secondary EventRx credit cursor when populated (state[2])
             if !self.ack_per_entry && ev_state2 != 0 {
-                let c2 = pt.read_fw_u32(mem, ev_state2)?;
-                let p2 =
-                    pt.read_fw_u32(mem, ev_state2 + layout::RX_STATE_PRODUCER_OFFSET as u64)?;
+                let c2 = pc.ev_s2.read_host(mem, pt, ev_state2)?;
+                let p2 = pc.ev_s2.read_fw(mem, pt, ev_state2)?;
                 if c2 >= 256 || p2 >= 256 {
                     return Err(EIO);
                 }
                 if c2 != p2 {
-                    pt.write_fw_u32(mem, ev_state2, p2)?;
+                    pc.ev_s2.write_host(mem, pt, ev_state2, p2)?;
+                    wrote_any = true;
                     stats.aux_credits += p2.wrapping_sub(c2) & 255;
                 }
             }
@@ -305,43 +423,51 @@ impl RxDrainer {
                 RxProtocol::Legacy13_5 => 256,
             };
             let trace_mask = trace_slots - 1;
-            let trace_states: &[u64] = if self.ack_per_entry {
-                &[p.trace.states[0]]
+            let trace_pairs: &[(u64, CachedRxPair)] = if self.ack_per_entry {
+                &[(p.trace.states[0], pc.tr_s0)]
             } else {
-                &[p.trace.states[0], p.trace.states[2]]
+                &[(p.trace.states[0], pc.tr_s0), (p.trace.states[2], pc.tr_s2)]
             };
-            for &state_va in trace_states {
+            for &(state_va, pair) in trace_pairs {
                 if state_va == 0 {
                     continue;
                 }
-                let c = pt.read_fw_u32(mem, state_va)?;
-                let pr =
-                    pt.read_fw_u32(mem, state_va + layout::RX_STATE_PRODUCER_OFFSET as u64)?;
+                let c = pair.read_host(mem, pt, state_va)?;
+                let pr = pair.read_fw(mem, pt, state_va)?;
                 if c >= trace_slots || pr >= trace_slots {
                     return Err(EIO);
                 }
                 if c != pr {
-                    pt.write_fw_u32(mem, state_va, pr)?;
+                    pair.write_host(mem, pt, state_va, pr)?;
+                    wrote_any = true;
                     stats.trace_credits += pr.wrapping_sub(c) & trace_mask;
                 }
             }
         }
 
         // 4. Return data-driven auxiliary telemetry credit cursors (if configured)
-        for &off in self.aux_credit_offsets {
+        for (idx, &off) in self.aux_credit_offsets.iter().enumerate() {
             let state = layout::FW_VA_BASE + off;
-            let c = pt.read_fw_u32(mem, state)?;
-            let pr = pt.read_fw_u32(mem, state + layout::RX_STATE_PRODUCER_OFFSET as u64)?;
+            let pair = if idx < self.aux_cache.len() {
+                self.aux_cache[idx]
+            } else {
+                CachedRxPair::empty()
+            };
+            let c = pair.read_host(mem, pt, state)?;
+            let pr = pair.read_fw(mem, pt, state)?;
             if c >= 256 || pr >= 256 {
                 return Err(EIO);
             }
             if c != pr {
-                pt.write_fw_u32(mem, state, pr)?;
+                pair.write_host(mem, pt, state, pr)?;
+                wrote_any = true;
                 stats.aux_credits += pr.wrapping_sub(c) & 255;
             }
         }
 
-        dsb_sy();
+        if wrote_any {
+            dsb_sy();
+        }
         Ok(stats)
     }
 }

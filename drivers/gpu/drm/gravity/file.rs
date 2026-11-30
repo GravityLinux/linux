@@ -35,6 +35,7 @@ use kernel::{
 };
 
 use crate::{
+    boot::TimestampAlias,
     driver::{
         GravityDrmDevice,
         GravityDrmDriver,
@@ -77,10 +78,12 @@ const COMMAND_TIMESTAMP_FREQ_HZ: u64 = 1_000_000_000;
 static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Special driver-bound GEM object (e.g. timestamp buffer) owned by a DRM file,
-/// caching its kernel `vmap` so completion writeback never calls `vmap`/`vunmap`.
+/// caching its kernel `vmap` (and optional firmware-aperture mapping) so
+/// completion writeback never calls `vmap`/`vunmap`.
 struct BoundObject {
     handle: u32,
     vmap: Arc<shmem::VMapOwned<BoData, 0>>,
+    fw_alias: Option<Arc<TimestampAlias>>,
     offset: u64,
     range: u64,
 }
@@ -116,9 +119,15 @@ impl GravityFile {
             return Err(EINVAL);
         }
         let byte_offset = obj.offset.checked_add(off_u64).ok_or(EINVAL)?;
+        let fw_va = obj
+            .fw_alias
+            .as_ref()
+            .and_then(|alias| alias.va_for_offset(byte_offset));
         Ok(BoundTimestamp {
             vmap: obj.vmap.clone(),
             byte_offset,
+            fw_va,
+            fw_alias: obj.fw_alias.clone(),
         })
     }
 
@@ -181,6 +190,9 @@ impl GravityFile {
         if chip
             .scheduled_profile()
             .is_some_and(|p| p.native_mesh.is_some())
+            || chip
+                .microseq_profile()
+                .is_some_and(|p| p.native_mesh.is_some())
         {
             params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_NATIVE_MESH);
         }
@@ -319,36 +331,50 @@ impl GravityFile {
         let mut extra_pad = [0u8; 256];
         let extra_len = stride - OP_SIZE;
 
-        for _ in 0..data.num_binds {
-            reader.read_slice(&mut raw_op)?;
-            if extra_len > 0 {
-                reader.read_slice(&mut extra_pad[..extra_len])?;
-                if extra_pad[..extra_len].iter().any(|&b| b != 0) {
+        let mut tlb_batch = crate::mmu::VmTlbBatch::new();
+        let res: Result = (|| {
+            for _ in 0..data.num_binds {
+                reader.read_slice(&mut raw_op)?;
+                if extra_len > 0 {
+                    reader.read_slice(&mut extra_pad[..extra_len])?;
+                    if extra_pad[..extra_len].iter().any(|&b| b != 0) {
+                        return Err(EINVAL);
+                    }
+                }
+                // SAFETY: `raw_op` has exact size `OP_SIZE` of plain POD UAPI struct.
+                let op: uapi::drm_asahi_gem_bind_op =
+                    unsafe { core::ptr::read_unaligned(raw_op.as_ptr().cast()) };
+
+                if (op.flags & !ALLOWED_BIND_FLAGS) != 0 {
                     return Err(EINVAL);
                 }
-            }
-            // SAFETY: `raw_op` has exact size `OP_SIZE` of plain POD UAPI struct.
-            let op: uapi::drm_asahi_gem_bind_op =
-                unsafe { core::ptr::read_unaligned(raw_op.as_ptr().cast()) };
 
-            if (op.flags & !ALLOWED_BIND_FLAGS) != 0 {
-                return Err(EINVAL);
-            }
-
-            let is_unbind = (op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND) != 0;
-            if is_unbind {
-                if op.flags != uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND
-                    || op.handle != 0
-                    || op.offset != 0
-                {
-                    return Err(EINVAL);
+                let is_unbind = (op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND) != 0;
+                if is_unbind {
+                    if op.flags != uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND
+                        || op.handle != 0
+                        || op.offset != 0
+                    {
+                        return Err(EINVAL);
+                    }
+                    vm.unbind_range(op.addr, op.range, Some(&mut tlb_batch))?;
+                } else {
+                    let bo = Bo::lookup_handle(file, op.handle)?;
+                    vm.bind_bo(
+                        dev,
+                        op.addr,
+                        op.range,
+                        bo,
+                        op.offset,
+                        op.flags,
+                        Some(&mut tlb_batch),
+                    )?;
                 }
-                vm.unbind_range(op.addr, op.range)?;
-            } else {
-                let bo = Bo::lookup_handle(file, op.handle)?;
-                vm.bind_bo(dev, op.addr, op.range, bo, op.offset, op.flags)?;
             }
-        }
+            Ok(())
+        })();
+        tlb_batch.flush(&vm);
+        res?;
 
         Ok(0)
     }
@@ -397,7 +423,7 @@ impl GravityFile {
     /// `DRM_IOCTL_ASAHI_GEM_BIND_OBJECT` (`7`) — bind/unbind a timestamp BO.
     pub(crate) fn gem_bind_object(
         _dev: &drm::Device<GravityDrmDriver, drm::Registered>,
-        _reg_data: &GravityRegistrationData<'_>,
+        reg_data: &GravityRegistrationData<'_>,
         data: &mut uapi::drm_asahi_gem_bind_object,
         file: &drm::File<Self>,
     ) -> Result<u32> {
@@ -421,6 +447,20 @@ impl GravityFile {
                 if end > (bo.size() as u64) {
                     return Err(EINVAL);
                 }
+                let fw_alias = if matches!(
+                    reg_data.chip.timestamp,
+                    crate::hw::TimestampSpec::FirmwareAperture { .. }
+                ) {
+                    let mut fw = reg_data.firmware.lock();
+                    fw.map_timestamp_bo(
+                        reg_data.pdev.as_ref(),
+                        bo.clone(),
+                        data.offset,
+                        data.range,
+                    )?
+                } else {
+                    None
+                };
                 let inner = file.inner();
                 let mut objs = inner.bound_objects.lock();
                 if objs.len() >= MAX_BOUND_OBJECTS_PER_FILE {
@@ -448,6 +488,7 @@ impl GravityFile {
                     BoundObject {
                         handle,
                         vmap,
+                        fw_alias,
                         offset: data.offset,
                         range: data.range,
                     },

@@ -40,8 +40,10 @@ use kernel::{
     soc::apple::rtkit,
     sync::{
         aref::ARef,
+        new_spinlock,
         new_spinlock_irq,
         Arc,
+        SpinLock,
         SpinLockIrq, //
     },
     task::{
@@ -103,11 +105,13 @@ use crate::{
         ChipConfig,
         HardwareId,
         OperandBankFormat,
+        TimestampSpec,
         UpperRootPolicy, //
     },
     mem::{
         dsb_sy,
         tlbi_vmalle1os,
+        CachedFwPtr,
         FirmwareMemory,
         ReservedMem, //
     },
@@ -468,6 +472,141 @@ pub(super) struct AscPeer {
     pub(super) started: bool,
 }
 
+/// Retired firmware timestamp-aperture mapping awaiting PTE unmap + TLBI.
+struct RetiredTsMapping {
+    va: u64,
+    len: usize,
+    _bo: Option<ARef<crate::gem::Bo>>,
+}
+
+/// Lock-leaf retirement queue fed by [`TimestampAlias::drop`] without taking
+/// the [`FirmwareSession`] mutex.
+#[pin_data]
+pub(crate) struct TimestampRetireQueue {
+    #[pin]
+    entries: SpinLock<KVec<RetiredTsMapping>>,
+}
+
+impl TimestampRetireQueue {
+    fn new() -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                entries <- new_spinlock!(KVec::new()),
+            }),
+            GFP_KERNEL,
+        )
+        .map_err(Into::into)
+    }
+}
+
+/// Live mapping of a userspace timestamp BO into the firmware timestamp
+/// aperture (`TimestampSpec::FirmwareAperture`).
+///
+/// Cloning the `Arc<TimestampAlias>` onto in-flight GPU work guarantees the
+/// firmware PTEs and backing shmem BO stay pinned until both `OP_UNBIND` and
+/// every referencing flight have retired.
+pub(crate) struct TimestampAlias {
+    fw_base_va: u64,
+    page_off: u64,
+    map_len: usize,
+    bo: Option<ARef<crate::gem::Bo>>,
+    retire_queue: Arc<TimestampRetireQueue>,
+}
+
+impl TimestampAlias {
+    /// Resolve the firmware high VA for an 8-byte timestamp at `bo_offset`.
+    #[inline]
+    pub(crate) fn va_for_offset(&self, bo_offset: u64) -> Option<u64> {
+        let rel = bo_offset.checked_sub(self.page_off)?;
+        let end = rel.checked_add(8)?;
+        if end <= (self.map_len as u64) {
+            self.fw_base_va.checked_add(rel)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for TimestampAlias {
+    fn drop(&mut self) {
+        let mut q = self.retire_queue.entries.lock();
+        // Capacity is pre-reserved at allocation time; `push_within_capacity`
+        // never allocates and never sleeps.
+        let _ = q.push_within_capacity(RetiredTsMapping {
+            va: self.fw_base_va,
+            len: self.map_len,
+            _bo: self.bo.take(),
+        });
+    }
+}
+
+/// First-fit virtual address allocator for `TimestampSpec::FirmwareAperture`.
+struct TimestampAperture {
+    base_va: u64,
+    size: u64,
+    align: u64,
+    allocated: KVec<(u64, u64)>,
+}
+
+impl TimestampAperture {
+    fn from_spec(spec: TimestampSpec) -> Self {
+        match spec {
+            TimestampSpec::FirmwareAperture {
+                base_va,
+                size,
+                align_required,
+            } => Self {
+                base_va,
+                size,
+                align: align_required.max(uat::PAGE_SIZE as u64),
+                allocated: KVec::new(),
+            },
+            TimestampSpec::HostTickWriteback { .. } => Self {
+                base_va: 0,
+                size: 0,
+                align: uat::PAGE_SIZE as u64,
+                allocated: KVec::new(),
+            },
+        }
+    }
+
+    fn alloc(&mut self, len: u64) -> Result<u64> {
+        if self.size == 0 || len == 0 || len > self.size {
+            return Err(ENOSPC);
+        }
+        let end_limit = self.base_va.checked_add(self.size).ok_or(ENOSPC)?;
+        let align_mask = self.align - 1;
+        let mut cand = (self.base_va + align_mask) & !align_mask;
+        let mut insert_idx = self.allocated.len();
+        for (i, &(r_va, r_len)) in self.allocated.iter().enumerate() {
+            if cand.checked_add(len).is_some_and(|e| e <= r_va) {
+                insert_idx = i;
+                break;
+            }
+            let next = r_va.saturating_add(r_len);
+            if next > cand {
+                cand = (next + align_mask) & !align_mask;
+            }
+        }
+        if cand.checked_add(len).is_none_or(|e| e > end_limit) {
+            return Err(ENOSPC);
+        }
+        self.allocated.push((cand, len), GFP_KERNEL)?;
+        let mut i = self.allocated.len() - 1;
+        while i > insert_idx {
+            self.allocated.swap(i - 1, i);
+            i -= 1;
+        }
+        Ok(cand)
+    }
+
+    fn free(&mut self, va: u64) {
+        if let Some(idx) = self.allocated.iter().position(|&(r_va, _)| r_va == va) {
+            let _ = self.allocated.remove(idx);
+        }
+    }
+}
+
 /// Live GPU firmware session owning RTKit coprocessor peer(s), firmware UAT
 /// page tables, backing DMA memory, outer TX channels, serialized control
 /// channel, and non-blocking RX drainer.
@@ -494,6 +633,8 @@ pub(crate) struct FirmwareSession {
     outer_last_done: [u8; ChannelIndex::WORK_TX_COUNT],
     compute_aux_counter: u32,
     pending_work_reports: KVec<RxReport>,
+    ts_aperture: TimestampAperture,
+    ts_retire_queue: Arc<TimestampRetireQueue>,
 }
 
 impl FirmwareSession {
@@ -509,7 +650,7 @@ impl FirmwareSession {
         asc_primary: &AscIoMem<'_>,
         asc_secondary: Option<&AscIoMem<'_>>,
     ) -> Result<KBox<Self>> {
-        match chip.abi {
+        let mut session = match chip.abi {
             ChipAbi::G13G
             | ChipAbi::G13S
             | ChipAbi::G13C
@@ -517,10 +658,10 @@ impl FirmwareSession {
             | ChipAbi::G14G
             | ChipAbi::G14S
             | ChipAbi::G14C
-            | ChipAbi::G14D => g13_g14::boot_g13_g14(pdev, chip, dt, hw_id, sgx_io, asc_primary),
-            ChipAbi::G16G => g16g::boot_g16g(pdev, chip, dt, hw_id, sgx_io, asc_primary),
+            | ChipAbi::G14D => g13_g14::boot_g13_g14(pdev, chip, dt, hw_id, sgx_io, asc_primary)?,
+            ChipAbi::G16G => g16g::boot_g16g(pdev, chip, dt, hw_id, sgx_io, asc_primary)?,
             ChipAbi::G16S | ChipAbi::G16C => {
-                g16_sched::boot_g16_sched(pdev, chip, dt, hw_id, sgx_io, asc_primary)
+                g16_sched::boot_g16_sched(pdev, chip, dt, hw_id, sgx_io, asc_primary)?
             }
             ChipAbi::G17P => g17_dual::boot_g17p(
                 pdev,
@@ -530,7 +671,7 @@ impl FirmwareSession {
                 sgx_io,
                 asc_primary,
                 asc_secondary.ok_or(ENODEV)?,
-            ),
+            )?,
             ChipAbi::G17G => g17_dual::boot_g17g(
                 pdev,
                 chip,
@@ -539,8 +680,233 @@ impl FirmwareSession {
                 sgx_io,
                 asc_primary,
                 asc_secondary.ok_or(ENODEV)?,
-            ),
+            )?,
+        };
+        session.cache_channel_ptrs();
+        Ok(session)
+    }
+
+    /// Cache direct CPU pointers for all session-lifetime TX/control/RX cursors.
+    fn cache_channel_ptrs(&mut self) {
+        let (Some(mem), Some(pt)) = (self.mem.as_ref(), self.pt.as_ref()) else {
+            return;
+        };
+        for ch in self.work_tx.iter_mut() {
+            ch.cache_ptrs(mem, pt);
         }
+        self.control.cache_ptrs(mem, pt);
+        if let Some(ref mut ctrl2) = self.control_secondary {
+            ctrl2.cache_ptrs(mem, pt);
+        }
+        self.rx.cache_ptrs(mem, pt);
+    }
+
+    /// Cache a direct CPU pointer to `len` contiguous firmware-RAM bytes at `va`.
+    pub(crate) fn cache_fw_bytes(&self, va: u64, len: usize) -> CachedFwPtr {
+        if va == 0 || len == 0 {
+            return CachedFwPtr::empty();
+        }
+        let Ok(pa) = self.translate_fw_contiguous(va, len) else {
+            return CachedFwPtr::empty();
+        };
+        let Some(mem) = self.mem.as_ref() else {
+            return CachedFwPtr::empty();
+        };
+        match mem.phys_ptr(pa, len) {
+            Ok(p) => CachedFwPtr::from_raw(p.cast_mut()),
+            Err(_) => CachedFwPtr::empty(),
+        }
+    }
+
+    /// Cache a direct CPU pointer to a 4-byte-aligned firmware `u32` word at `va`.
+    #[inline]
+    pub(crate) fn cache_fw_u32(&self, va: u64) -> CachedFwPtr {
+        if va == 0 || (va & 3) != 0 {
+            return CachedFwPtr::empty();
+        }
+        self.cache_fw_bytes(va, 4)
+    }
+
+    /// Cache a direct CPU pointer to an 8-byte-aligned firmware `u64` word at `va`.
+    #[inline]
+    pub(crate) fn cache_fw_u64(&self, va: u64) -> CachedFwPtr {
+        if va == 0 || (va & 7) != 0 {
+            return CachedFwPtr::empty();
+        }
+        self.cache_fw_bytes(va, 8)
+    }
+
+    /// Read a firmware `u32` via a cached direct pointer, falling back to `va`.
+    #[inline]
+    pub(crate) fn read_cached_u32(&self, ptr: CachedFwPtr, fallback_va: u64) -> Result<u32> {
+        match ptr.read_u32_fast() {
+            Some(v) => Ok(v),
+            None => self.read_fw_u32(fallback_va),
+        }
+    }
+
+    /// Read a firmware `u64` via a cached direct pointer, falling back to `va`.
+    #[inline]
+    pub(crate) fn read_cached_u64(&self, ptr: CachedFwPtr, fallback_va: u64) -> Result<u64> {
+        match ptr.read_u64_fast() {
+            Some(v) => Ok(v),
+            None => self.read_fw_u64(fallback_va),
+        }
+    }
+
+    /// Read contiguous bytes via a cached direct pointer, falling back to `va`.
+    #[inline]
+    pub(crate) fn read_cached_bytes(
+        &self,
+        ptr: CachedFwPtr,
+        fallback_va: u64,
+        dst: &mut [u8],
+    ) -> Result {
+        if ptr.read_bytes_fast(dst) {
+            Ok(())
+        } else {
+            self.read_fw_bytes(fallback_va, dst)
+        }
+    }
+
+    /// Unmap and reclaim any dropped [`TimestampAlias`] firmware mappings.
+    pub(crate) fn reap_retired_timestamps(&mut self) {
+        let drained = {
+            let mut q = self.ts_retire_queue.entries.lock();
+            if q.is_empty() {
+                return;
+            }
+            let cap = q.capacity();
+            let mut empty = KVec::new();
+            let _ = empty.reserve(cap, GFP_NOWAIT);
+            core::mem::replace(&mut *q, empty)
+        };
+        let mut unmapped_any = false;
+        if let (Some(mem), Some(pt)) = (self.mem.as_mut(), self.pt.as_ref()) {
+            for item in drained.iter() {
+                let _ = pt.unmap_fw_range_with(mem, item.va, item.len, |_, _| {});
+                self.ts_aperture.free(item.va);
+                unmapped_any = true;
+            }
+        }
+        if unmapped_any {
+            tlbi_vmalle1os();
+        }
+        drop(drained);
+    }
+
+    /// Map `[offset, offset + range)` of a userspace timestamp BO directly into
+    /// the firmware timestamp aperture (`TimestampSpec::FirmwareAperture`).
+    ///
+    /// Returns `Ok(None)` on chips using `HostTickWriteback` or if the 64 MiB
+    /// aperture is temporarily full (caller falls back to host `vmap` writeback).
+    pub(crate) fn map_timestamp_bo(
+        &mut self,
+        dev: &Device<Bound>,
+        bo: ARef<crate::gem::Bo>,
+        offset: u64,
+        range: u64,
+    ) -> Result<Option<Arc<TimestampAlias>>> {
+        if !matches!(self.chip.timestamp, TimestampSpec::FirmwareAperture { .. }) {
+            return Ok(None);
+        }
+        self.reap_retired_timestamps();
+
+        let page_mask = uat::PAGE_OFFSET_MASK;
+        let page_off = offset & !page_mask;
+        let end = offset.checked_add(range).ok_or(EINVAL)?;
+        let page_end = end
+            .checked_add(page_mask)
+            .ok_or(EINVAL)?
+            & !page_mask;
+        let map_len_u64 = page_end.checked_sub(page_off).ok_or(EINVAL)?;
+        let map_len = usize::try_from(map_len_u64).map_err(|_| EINVAL)?;
+        if map_len == 0 {
+            return Err(EINVAL);
+        }
+
+        // Pre-reserve a retirement slot BEFORE mapping so `TimestampAlias::drop`
+        // can never fail under OOM.
+        {
+            let mut q = self.ts_retire_queue.entries.lock();
+            let needed = self.ts_aperture.allocated.len().saturating_add(1);
+            if q.capacity() < needed {
+                let extra = needed - q.len();
+                q.reserve(extra, GFP_KERNEL)?;
+            }
+        }
+
+        let fw_base_va = match self.ts_aperture.alloc(map_len_u64) {
+            Ok(va) => va,
+            Err(_) => return Ok(None),
+        };
+
+        let sgt = match bo.sg_table(dev) {
+            Ok(s) => s,
+            Err(e) => {
+                self.ts_aperture.free(fw_base_va);
+                return Err(e);
+            }
+        };
+
+        let mut mapped_bytes = 0usize;
+        let map_res: Result = (|| {
+            let mem = self.mem.as_mut().ok_or(ENODEV)?;
+            let pt = self.pt.as_ref().ok_or(ENODEV)?;
+            let mut skip = page_off;
+            let mut remaining = map_len_u64;
+            let mut cur_va = fw_base_va;
+            for entry in sgt.iter() {
+                if remaining == 0 {
+                    break;
+                }
+                let seg_len = entry.dma_len() as u64;
+                let seg_addr = entry.dma_address() as u64;
+                if (seg_addr & page_mask) != 0 || (seg_len & page_mask) != 0 {
+                    return Err(EIO);
+                }
+                if skip >= seg_len {
+                    skip -= seg_len;
+                    continue;
+                }
+                let take_u64 = (seg_len - skip).min(remaining);
+                let take = usize::try_from(take_u64).map_err(|_| EINVAL)?;
+                let phys = seg_addr.checked_add(skip).ok_or(EIO)?;
+                pt.map_fw_range(dev, mem, cur_va, phys, take, uat::PTE_FW_SHARED_RW, false)?;
+                cur_va += take_u64;
+                mapped_bytes += take;
+                remaining -= take_u64;
+                skip = 0;
+            }
+            if remaining != 0 {
+                return Err(EINVAL);
+            }
+            dsb_sy();
+            Ok(())
+        })();
+
+        if let Err(e) = map_res {
+            if mapped_bytes > 0 {
+                if let (Some(mem), Some(pt)) = (self.mem.as_mut(), self.pt.as_ref()) {
+                    let _ = pt.unmap_fw_range_with(mem, fw_base_va, mapped_bytes, |_, _| {});
+                    tlbi_vmalle1os();
+                }
+            }
+            self.ts_aperture.free(fw_base_va);
+            return Err(e);
+        }
+
+        let alias = Arc::new(
+            TimestampAlias {
+                fw_base_va,
+                page_off,
+                map_len,
+                bo: Some(bo),
+                retire_queue: self.ts_retire_queue.clone(),
+            },
+            GFP_KERNEL,
+        )?;
+        Ok(Some(alias))
     }
 
     /// Chip configuration for this live firmware session.
@@ -1340,6 +1706,8 @@ impl FirmwareSession {
             RxDrainer::new_single(empty, empty, &[])
         };
         let notify_hub = AscNotifyHub::new()?;
+        let ts_retire_queue = TimestampRetireQueue::new()?;
+        let ts_aperture = TimestampAperture::from_spec(chip.timestamp);
         KBox::new(
             Self {
                 chip,
@@ -1364,6 +1732,8 @@ impl FirmwareSession {
                 outer_last_done: [0; ChannelIndex::WORK_TX_COUNT],
                 compute_aux_counter: 1,
                 pending_work_reports: KVec::new(),
+                ts_aperture,
+                ts_retire_queue,
             },
             GFP_KERNEL,
         )
@@ -1423,6 +1793,7 @@ impl Drop for FirmwareSession {
         }
 
         if all_stopped {
+            self.reap_retired_timestamps();
             if let (Some(pt), Some(mut mem)) = (self.pt.take(), self.mem.take()) {
                 if let Err(err) = pt.teardown_restore(&mut mem) {
                     pr_err!(

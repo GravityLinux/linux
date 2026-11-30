@@ -25,6 +25,7 @@ use crate::{
     hw::regs::sgx,
     mem::{
         dsb_sy,
+        CachedFwPtr,
         FirmwareMemory, //
     },
     pgtable::FirmwarePageTables, //
@@ -116,6 +117,7 @@ pub(crate) struct OuterTxChannel {
     desc: ChannelDesc,
     backing: CursorBacking,
     entry_size: usize,
+    cached_states: [CachedFwPtr; 3],
 }
 
 impl OuterTxChannel {
@@ -127,6 +129,7 @@ impl OuterTxChannel {
                 states: desc.states,
             },
             entry_size,
+            cached_states: [CachedFwPtr::empty(); 3],
         }
     }
 
@@ -140,7 +143,28 @@ impl OuterTxChannel {
             desc,
             backing,
             entry_size,
+            cached_states: [CachedFwPtr::empty(); 3],
         }
+    }
+
+    /// Resolve and cache direct CPU pointers for RAM-backed ring cursor words.
+    pub(crate) fn cache_ptrs(&mut self, mem: &FirmwareMemory, pt: &FirmwarePageTables) {
+        self.cached_states = match self.backing {
+            CursorBacking::TwoPtrRam {
+                state_va,
+                write_offset,
+            } => {
+                let r = CachedFwPtr::resolve_u32(mem, pt, state_va);
+                let w = CachedFwPtr::resolve_u32(mem, pt, state_va + write_offset);
+                [r, r, w]
+            }
+            CursorBacking::ThreePtrRam { states } => [
+                CachedFwPtr::resolve_u32(mem, pt, states[0]),
+                CachedFwPtr::resolve_u32(mem, pt, states[1]),
+                CachedFwPtr::resolve_u32(mem, pt, states[2]),
+            ],
+            CursorBacking::ThreePtrSgxMmio { .. } => [CachedFwPtr::default(); 3],
+        };
     }
 
     #[inline]
@@ -169,14 +193,29 @@ impl OuterTxChannel {
                 state_va,
                 write_offset,
             } => {
-                let r = pt.read_fw_u32(mem, state_va)?;
-                let w = pt.read_fw_u32(mem, state_va + write_offset)?;
+                let r = match self.cached_states[0].read_u32_fast() {
+                    Some(v) => v,
+                    None => pt.read_fw_u32(mem, state_va)?,
+                };
+                let w = match self.cached_states[2].read_u32_fast() {
+                    Some(v) => v,
+                    None => pt.read_fw_u32(mem, state_va + write_offset)?,
+                };
                 [r, r, w]
             }
             CursorBacking::ThreePtrRam { states } => [
-                pt.read_fw_u32(mem, states[0])?,
-                pt.read_fw_u32(mem, states[1])?,
-                pt.read_fw_u32(mem, states[2])?,
+                match self.cached_states[0].read_u32_fast() {
+                    Some(v) => v,
+                    None => pt.read_fw_u32(mem, states[0])?,
+                },
+                match self.cached_states[1].read_u32_fast() {
+                    Some(v) => v,
+                    None => pt.read_fw_u32(mem, states[1])?,
+                },
+                match self.cached_states[2].read_u32_fast() {
+                    Some(v) => v,
+                    None => pt.read_fw_u32(mem, states[2])?,
+                },
             ],
             CursorBacking::ThreePtrSgxMmio { offsets } => {
                 let sgx = sgx_io.ok_or(ENODEV)?;
@@ -201,8 +240,20 @@ impl OuterTxChannel {
             CursorBacking::TwoPtrRam {
                 state_va,
                 write_offset,
-            } => pt.write_fw_u32(mem, state_va + write_offset, next),
-            CursorBacking::ThreePtrRam { states } => pt.write_fw_u32(mem, states[2], next),
+            } => {
+                if self.cached_states[2].write_u32_fast(next) {
+                    Ok(())
+                } else {
+                    pt.write_fw_u32(mem, state_va + write_offset, next)
+                }
+            }
+            CursorBacking::ThreePtrRam { states } => {
+                if self.cached_states[2].write_u32_fast(next) {
+                    Ok(())
+                } else {
+                    pt.write_fw_u32(mem, states[2], next)
+                }
+            }
             CursorBacking::ThreePtrSgxMmio { offsets } => {
                 let sgx = sgx_io.ok_or(ENODEV)?;
                 sgx.try_write32(next, offsets[2])

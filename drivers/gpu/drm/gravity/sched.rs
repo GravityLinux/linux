@@ -160,8 +160,11 @@ const fn supported_render_flags(chip: &ChipConfig) -> u32 {
         | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES
         | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_STORES
         | RENDER_FLAG_VDM_BARRIER_FRAGMENT;
-    let mesh = match chip.scheduled {
-        Some(p) if p.native_mesh.is_some() => {
+    let mesh = match (chip.scheduled, chip.microseq) {
+        (Some(p), _) if p.native_mesh.is_some() => {
+            uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NATIVE_MESH
+        }
+        (_, Some(p)) if p.native_mesh.is_some() => {
             uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NATIVE_MESH
         }
         _ => 0,
@@ -179,7 +182,7 @@ const fn supported_render_flags(chip: &ChipConfig) -> u32 {
                 | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
                 | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
         }
-        ChipAbi::G16G => common,
+        ChipAbi::G16G => common | mesh,
         ChipAbi::G16S | ChipAbi::G16C | ChipAbi::G17P | ChipAbi::G17G => {
             common
                 | mesh
@@ -1714,6 +1717,26 @@ impl<'drm> GravityExecShared<'drm> {
                         let ta_ch = ChannelIndex::for_work(job.queue.priority(), Stage::Tiling);
                         let fr_ch =
                             ChannelIndex::for_work(job.queue.priority(), Stage::Fragment);
+                        let mesh_payload_va = if (parsed.cmd.flags
+                            & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NATIVE_MESH)
+                            != 0
+                        {
+                            let spec = fw
+                                .chip()
+                                .microseq_profile()
+                                .and_then(|p| p.native_mesh)
+                                .ok_or(EOPNOTSUPP)?;
+                            match pools.mesh_payload_va(dev, vm, ms_q.ta.event_slot as u8, spec) {
+                                Ok(va) => Some(va),
+                                Err(e) => {
+                                    drop(pools);
+                                    ms_q.release_work_slot(work_slot_idx, true);
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         job.last_render_cmd = Some((ms_q.ta.ordinal, parsed.cmd));
                         let (fl, done_dep) = match stage_and_kick_microseq_render(
                             fw,
@@ -1737,6 +1760,7 @@ impl<'drm> GravityExecShared<'drm> {
                                 work_slot,
                                 work_slot_idx,
                                 pinned_bos: job.pinned_bos.clone(),
+                                mesh_payload_va,
                             },
                         ) {
                             Ok(r) => r,

@@ -929,6 +929,77 @@ struct VmInner<'drm> {
     active_work_seqs: KVec<u64>,
 }
 
+/// Stack-resident batch of pending GPU UAT TLB invalidations accumulated across
+/// ops in a single `DRM_IOCTL_ASAHI_VM_BIND` call and flushed once on exit.
+pub(crate) struct VmTlbBatch {
+    ranges: [(u64, u64); 8],
+    len: usize,
+    flush_asid: bool,
+    observed_asid: Option<u16>,
+}
+
+impl VmTlbBatch {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            ranges: [(0, 0); 8],
+            len: 0,
+            flush_asid: false,
+            observed_asid: None,
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, asid: Option<u16>, va: u64, range: u64) {
+        if range == 0 {
+            return;
+        }
+        if let Some(a) = asid {
+            if self.observed_asid.is_some_and(|prev| prev != a) {
+                self.flush_asid = true;
+            }
+            self.observed_asid = Some(a);
+        }
+        if self.flush_asid {
+            return;
+        }
+        if self.len > 0 {
+            let (prev_va, prev_len) = self.ranges[self.len - 1];
+            if prev_va.saturating_add(prev_len) == va {
+                self.ranges[self.len - 1].1 = prev_len.saturating_add(range);
+                return;
+            }
+        }
+        if self.len < self.ranges.len() {
+            self.ranges[self.len] = (va, range);
+            self.len += 1;
+        } else {
+            self.flush_asid = true;
+        }
+    }
+
+    /// Issue one coalesced GPU TLB invalidation for all recorded VA ranges.
+    #[inline]
+    pub(crate) fn flush(&mut self, vm: &Vm<'_>) {
+        if self.len == 0 && !self.flush_asid {
+            return;
+        }
+        let live_asid = vm.slots.lookup_vm_asid(vm.vm_id).or(self.observed_asid);
+        if let Some(a) = live_asid {
+            if self.flush_asid {
+                crate::mem::tlbi_aside1os(a);
+            } else {
+                for &(va, range) in &self.ranges[..self.len] {
+                    crate::mem::tlbi_va_range(a, va, range);
+                }
+            }
+        }
+        self.len = 0;
+        self.flush_asid = false;
+        self.observed_asid = None;
+    }
+}
+
 impl VmInner<'_> {
     fn rebuild_pinned_bos(&mut self) -> Result {
         let mut list = KVec::with_capacity(self.mappings.len(), GFP_KERNEL)?;
@@ -946,6 +1017,16 @@ impl VmInner<'_> {
     /// ASID `TLBI`, and drops removed BO references. When GPU work is in
     /// flight, moves removed ranges to `deferred_unmaps` until work retires.
     fn detach_overlapping(&mut self, asid: Option<u16>, addr: u64, end: u64) -> Result {
+        self.detach_overlapping_batched(asid, addr, end, None)
+    }
+
+    fn detach_overlapping_batched(
+        &mut self,
+        asid: Option<u16>,
+        addr: u64,
+        end: u64,
+        mut batch: Option<&mut VmTlbBatch>,
+    ) -> Result {
         // Pre-reserve worst-case vector growth BEFORE mutating `self.mappings`
         // or page tables so OOM can never leave torn PTEs or dropped mappings.
         let start_idx = self.mappings.partition_point(|m| m.end() <= addr);
@@ -1046,7 +1127,9 @@ impl VmInner<'_> {
             if self.in_flight_works == 0 {
                 // Break-before-make: shoot down cached `nG = 1` GPU UAT TLB
                 // entries for this VM's resident ASID before reusing the VA.
-                if let Some(a) = asid {
+                if let Some(ref mut b) = batch {
+                    b.record(asid, addr, end - addr);
+                } else if let Some(a) = asid {
                     crate::mem::tlbi_va_range(a, addr, end - addr);
                 } else {
                     crate::mem::tlbi_vmalle1os();
@@ -1407,6 +1490,7 @@ impl<'drm> Vm<'drm> {
         bo: ARef<Bo>,
         bo_offset: u64,
         flags: u32,
+        mut batch: Option<&mut VmTlbBatch>,
     ) -> Result {
         let end = self.validate_user_range(addr, range)?;
         let mask = uat::PAGE_OFFSET_MASK;
@@ -1511,6 +1595,9 @@ impl<'drm> Vm<'drm> {
 
         if let Err(e) = map_res {
             let _ = inner.pgtable.unmap_range(addr, range);
+            if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
+                crate::mem::tlbi_va_range(a, addr, range);
+            }
             return Err(e);
         }
 
@@ -1518,7 +1605,10 @@ impl<'drm> Vm<'drm> {
         // after installing replacement/additive PTEs into a resident VM.
         // Re-check ASID ownership after mapping so a concurrent `pin_vm_asid()`
         // cannot miss the invalidation.
-        if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
+        let eff_asid = self.slots.lookup_vm_asid(self.vm_id).or(asid);
+        if let Some(ref mut b) = batch {
+            b.record(eff_asid, addr, range);
+        } else if let Some(a) = eff_asid {
             crate::mem::tlbi_va_range(a, addr, range);
         }
 
@@ -1536,6 +1626,9 @@ impl<'drm> Vm<'drm> {
             },
         ) {
             let _ = inner.pgtable.unmap_range(addr, range);
+            if let Some(a) = eff_asid {
+                crate::mem::tlbi_va_range(a, addr, range);
+            }
             return Err(e);
         }
 
@@ -1545,7 +1638,12 @@ impl<'drm> Vm<'drm> {
     }
 
     /// Unbind any user mappings overlapping `[addr, addr + range)`.
-    pub(crate) fn unbind_range(&self, addr: u64, range: u64) -> Result {
+    pub(crate) fn unbind_range(
+        &self,
+        addr: u64,
+        range: u64,
+        batch: Option<&mut VmTlbBatch>,
+    ) -> Result {
         let end = self.validate_user_range(addr, range)?;
         let asid = self.slots.lookup_vm_asid(self.vm_id);
         let mut inner = self.inner.lock();
@@ -1560,7 +1658,7 @@ impl<'drm> Vm<'drm> {
         {
             return Err(EPERM);
         }
-        inner.detach_overlapping(asid, addr, end)
+        inner.detach_overlapping_batched(asid, addr, end, batch)
     }
 
     /// Tear down all user mappings in this VM (called on `VM_DESTROY`).

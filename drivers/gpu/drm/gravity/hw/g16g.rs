@@ -61,6 +61,7 @@ use crate::{
         MmioAccess,
         MmioApertureSpec,
         MmioKind,
+        NativeMeshSpec,
         OperandPoolSpec,
         OperandStageSpec,
         PowerSpec,
@@ -738,7 +739,9 @@ struct ComputeWorkG16G {
     pad_82c: [u8; 0x8],
     ts_start: FwPtr<u8>,
     ts_end: FwPtr<u8>,
-    pad_844: [u8; 0x26],
+    user_ts_start: FwPtr<u8>,
+    user_ts_end: FwPtr<u8>,
+    pad_854: [u8; 0x16],
     support: FwPtr<u8>,
     tail_flag_872: u8,
     pad_873: [u8; 0x1],
@@ -843,7 +846,9 @@ struct TilingWorkG16G {
     sampler_count_plus1: Le32,
     pad_85c: [u8; 0x8],
     flag_864: u8,
-    pad_865: [u8; 0x13],
+    pad_865: [u8; 0x7],
+    flag_86c: Le32,
+    pad_870: [u8; 0x8],
     driver_stamp: FwPtr<u8>,
     fw_stamp: FwPtr<u8>,
     ta_stamp: Le32,
@@ -1629,6 +1634,8 @@ fn encode_compute_work_g16g(
     w.ordinal = p.ordinal.into();
     w.ts_start = FwPtr::from_va(p.ts_start_va);
     w.ts_end = FwPtr::from_va(p.ts_end_va);
+    w.user_ts_start = FwPtr::from_va(p.user_ts_start_va);
+    w.user_ts_end = FwPtr::from_va(p.user_ts_end_va);
     w.support = FwPtr::from_va(p.support_va);
     w.tail_flag_872 = 1;
     w.tail_cfg_874 = 0x21b00u32.into();
@@ -1662,11 +1669,17 @@ fn encode_compute_microseq_g16g(
     ms.counter_lo = (p.counter as u32).into();
     ms.event_slot = p.event_slot.into();
 
+    let user_ts = if p.user_ts_start_va != 0 || p.user_ts_end_va != 0 {
+        p.work_va + 0x844
+    } else {
+        0
+    };
     ms.ts_start.opcode = 0x8000_0003u32.into();
     ms.ts_start.flag_ptr = FwPtr::from_va(p.work_va + 0x82c);
     ms.ts_start.start_ptr = FwPtr::from_va(p.work_va + 0x834);
     ms.ts_start.update_ptr = FwPtr::from_va(p.work_va + 0x834);
     ms.ts_start.queue = FwPtr::from_va(p.queue_va);
+    ms.ts_start.user_ts = FwPtr::from_va(user_ts);
     ms.ts_start.meta_ptr = FwPtr::from_va(p.work_va + 0x89c);
     ms.ts_start.cmd_ptr = FwPtr::from_va(p.work_va + 0x7dc);
     ms.ts_start.uuid = p.uuid.into();
@@ -1677,6 +1690,7 @@ fn encode_compute_microseq_g16g(
     ms.ts_end.start_ptr = FwPtr::from_va(p.work_va + 0x834);
     ms.ts_end.update_ptr = FwPtr::from_va(p.work_va + 0x83c);
     ms.ts_end.queue = FwPtr::from_va(p.queue_va);
+    ms.ts_end.user_ts = FwPtr::from_va(user_ts);
     ms.ts_end.meta_ptr = FwPtr::from_va(p.work_va + 0x89c);
     ms.ts_end.cmd_ptr = FwPtr::from_va(p.work_va + 0x7dc);
     ms.ts_end.uuid = p.uuid.into();
@@ -1806,6 +1820,12 @@ fn encode_tiling_work_g16g(
     let record_index = 0x8_0001u64 + p.scene_slot * 4;
     let ta_lifecycle = (u64::from(p.asid) << 32) | u64::from(p.ta_uuid);
     let ta_work_stamp = u64::from(p.ta_stamp);
+    let is_mesh = p.mesh_payload_va.is_some();
+    let ta_gate = if is_mesh {
+        0x00ec_0040_0020u64
+    } else {
+        0x00a9_0040_0020u64
+    };
 
     let regs: [(u32, u64); 65] = [
         (0x01748, 1),
@@ -1868,7 +1888,7 @@ fn encode_tiling_work_g16g(
         (0x1ca30, p.cycle),
         (0x16c39, p.cycle),
         (0x1c910, record_index),
-        (0x0a5a1, 0x00a9_0040_0020),
+        (0x0a5a1, ta_gate),
         (0x0d419, 0x0000_0002_0000_0001),
         (0x1ca10, ta_lifecycle),
         (0x014a1, ta_lifecycle),
@@ -1893,11 +1913,31 @@ fn encode_tiling_work_g16g(
     w.manager = FwPtr::from_va(p.manager_va);
     w.scene = FwPtr::from_va(p.scene_va);
     w.empty_buffer = FwPtr::from_va(p.empty_buffer_va);
-    for (dst, &(reg, val)) in w.registers.iter_mut().zip(regs.iter().chain(trailer.iter())) {
-        dst.reg = reg.into();
-        dst.val = val.into();
-    }
-    let reg_count = regs.len() as u16;
+    let reg_count: u16 = if let Some(payload_va) = p.mesh_payload_va {
+        // Extended native-mesh TA list inserts `(0x1ca48, (2 << 56) | payload)`
+        // after index 55 (`0x10799`) and drops the duplicate `0x10209` stamp.
+        let mut idx = 0usize;
+        for &(reg, val) in &regs[..56] {
+            w.registers[idx].reg = reg.into();
+            w.registers[idx].val = val.into();
+            idx += 1;
+        }
+        w.registers[idx].reg = 0x1ca48u32.into();
+        w.registers[idx].val = ((2u64 << 56) | payload_va).into();
+        idx += 1;
+        for &(reg, val) in regs[56..].iter().chain(&trailer[1..]) {
+            w.registers[idx].reg = reg.into();
+            w.registers[idx].val = val.into();
+            idx += 1;
+        }
+        66
+    } else {
+        for (dst, &(reg, val)) in w.registers.iter_mut().zip(regs.iter().chain(trailer.iter())) {
+            dst.reg = reg.into();
+            dst.val = val.into();
+        }
+        regs.len() as u16
+    };
     w.register_alias = FwPtr::from_va(p.ta_register_alias_va);
     w.register_count = reg_count.into();
     w.register_bytes = (reg_count * 12).into();
@@ -1915,6 +1955,7 @@ fn encode_tiling_work_g16g(
     w.sampler_count = sc.into();
     w.sampler_count_plus1 = (if sc == 0 { 0 } else { sc + 1 }).into();
     w.flag_864 = 1;
+    w.flag_86c = u32::from(is_mesh).into();
     w.driver_stamp = FwPtr::from_va(p.ta_driver_stamp_va);
     w.fw_stamp = FwPtr::from_va(p.ta_fw_stamp_va);
     w.ta_stamp = p.ta_stamp.into();
@@ -1926,7 +1967,8 @@ fn encode_tiling_work_g16g(
     w.user_ts_vtx_start = FwPtr::from_va(p.user_ts_vtx_start_va);
     w.user_ts_vtx_end = FwPtr::from_va(p.user_ts_vtx_end_va);
     w.tagged_support = tagged_page_g16g(p.support_va).into();
-    w.tail_flags_908 = (0xdaa0 | if layers > 1 { 1u64 << 62 } else { 0 }).into();
+    let ta_size = if is_mesh { 0x13300u64 } else { 0xdaa0u64 };
+    w.tail_flags_908 = (ta_size | if layers > 1 { 1u64 << 62 } else { 0 }).into();
     w.tagged_shared_tail = tagged_page_g16g(p.shared_tail_ta_va).into();
     Ok(TilingWorkG16G::WIRE_SIZE)
 }
@@ -2387,6 +2429,11 @@ pub(crate) const MICROSEQ_PROFILE_G16G: MicroseqProfile = MicroseqProfile {
     has_attachments: false,
     cdm_save_size: 0x2000,
     tiling_control: 0,
+    has_fw_user_timestamp_ops: true,
+    native_mesh: Some(NativeMeshSpec {
+        payload_size: 0x4000,
+        payload_align: 0x4000,
+    }),
 };
 
 pub(crate) const OPERAND_SPEC_G16G: OperandPoolSpec = OperandPoolSpec::DirectFList {
