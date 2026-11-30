@@ -810,11 +810,7 @@ struct apple_atcphy {
 		struct apple_tunable *cio4_fabric;
 		struct apple_tunable *cio4_common;
 		struct apple_tunable *cio4_analog;
-		struct apple_tunable *usb2_default;
-		struct apple_tunable *usb2_host;
-		struct apple_tunable *usb2_device;
 		struct apple_tunable *axi2af;
-		struct apple_tunable *pipehandler;
 		struct apple_tunable *lpdptx;
 		struct apple_tunable *common[2];
 		struct apple_tunable *lane_usb3[2];
@@ -2676,7 +2672,11 @@ static void atcphy_usb2_power_on(struct apple_atcphy *atcphy)
 	if (atcphy->usb2_up)
 		return;
 	atcphy->usb2_up = true;
-	apple_tunable_apply(atcphy->regs.usb2phy, atcphy->tunables.usb2_default);
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T6040)
+		mask32(atcphy->regs.usb2phy + USB2PHY_SIG,
+		       USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
+			       USB2PHY_SIG_VBUSDET_FORCE_EN,
+		       USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN);
 	set32(atcphy->regs.usb2phy + USB2PHY_SIG,
 	      USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN |
 		      USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL | USB2PHY_SIG_VBUSVLDEXT_FORCE_EN);
@@ -2864,11 +2864,18 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
-		apple_tunable_apply(atcphy->regs.usb2phy, atcphy->tunables.usb2_host);
+		if (atcphy->hw->gen == ATCPHY_GENERATION_T6040)
+			mask32(atcphy->regs.usb2phy + USB2PHY_SIG,
+			       USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
+				       USB2PHY_SIG_VBUSDET_FORCE_EN,
+			       USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN);
 		set32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
 		break;
 	case PHY_MODE_USB_DEVICE:
-		apple_tunable_apply(atcphy->regs.usb2phy, atcphy->tunables.usb2_device);
+		if (atcphy->hw->gen == ATCPHY_GENERATION_T6040)
+			set32(atcphy->regs.usb2phy + USB2PHY_SIG,
+			      USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
+				      USB2PHY_SIG_VBUSDET_FORCE_EN);
 		clear32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
 		break;
 	default:
@@ -3201,12 +3208,9 @@ static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsign
 	clear32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
 		PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
 	set32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
-	if (atcphy->hw->t8130)
-		/* Static T8132/T8140 PIPE_HANDLER_DEFAULT setting (+0x44 |= BIT(2)). */
+	if (atcphy->hw->t8130 || atcphy->hw->gen == ATCPHY_GENERATION_T6040)
+		/* Static T8132/T8140/T6040 PIPE_HANDLER_DEFAULT setting (+0x44 |= BIT(2)). */
 		set32(atcphy->regs.pipehandler + 0x44, BIT(2));
-	else
-		/* Native applies this table after reset release and before core init. */
-		apple_tunable_apply(atcphy->regs.pipehandler, atcphy->tunables.pipehandler);
 
 	return 0;
 }

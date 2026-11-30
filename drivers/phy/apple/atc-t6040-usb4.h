@@ -337,25 +337,5 @@ static int t6040_cio4_map(struct platform_device *pdev, struct apple_atcphy *atc
 		"apple,tunable-cio4-analog", atcphy->res.core);
 	if (IS_ERR(atcphy->tunables.cio4_analog))
 		return PTR_ERR(atcphy->tunables.cio4_analog);
-	if (atcphy->regs.usb2phy) {
-		struct resource *usb2 = platform_get_resource_byname(pdev, IORESOURCE_MEM, "usb2phy");
-		struct {
-			const char *name;
-			struct apple_tunable **table;
-			struct resource *res;
-		} tables[] = {
-			{ "apple,tunable-usb2-default", &atcphy->tunables.usb2_default, usb2 },
-			{ "apple,tunable-usb2-host", &atcphy->tunables.usb2_host, usb2 },
-			{ "apple,tunable-usb2-device", &atcphy->tunables.usb2_device, usb2 },
-			{ "apple,tunable-pipehandler", &atcphy->tunables.pipehandler, atcphy->res.pipehandler },
-		};
-
-		for (int i = 0; i < ARRAY_SIZE(tables); i++) {
-			*tables[i].table = devm_apple_tunable_parse(atcphy->dev, atcphy->np,
-								 tables[i].name, tables[i].res);
-			if (IS_ERR(*tables[i].table))
-				return PTR_ERR(*tables[i].table);
-		}
-	}
 	return 0;
 }

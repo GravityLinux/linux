@@ -7,10 +7,6 @@
 #include <dt-bindings/phy/phy.h>
 #include "t6041-usbc-dp.dtsi"
 
-&{/aliases} {
-	usb2 = &dwc3_2;
-};
-
 &pmgr3 {
 	ps_atc2_usb: power-controller@140 {
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";

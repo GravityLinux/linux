@@ -96,10 +96,6 @@
 	};
 };
 
-&{/aliases} {
-	atcphy0 = &atcphy0;
-};
-
 &{/soc} {
 	acio_phy0_mbox: mailbox@383148000 {
 		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
@@ -188,11 +184,6 @@
 		label = "atc0_cio_usb";
 		power-domains = <&ps_atc0_cio>;
 	};
-};
-
-&{/aliases} {
-	usb4_0_rc = &usb4_0_acio;
-	usb4_0_nhi = &usb4_0_nhi;
 };
 
 &{/soc} {
