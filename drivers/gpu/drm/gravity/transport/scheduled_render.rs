@@ -321,14 +321,14 @@ impl RenderQueueStorage {
             // not synchronously acknowledge CloseContext (prevents post-retire UAF).
             return false;
         }
-        let mut deferred_pas = KVec::new();
+        let mut batch = crate::boot::FwUnmapBatch::new();
         for slot in self.slots.iter() {
             fw.unmap_ctx0_alias_deferred(slot.ta_desc_alias_va - SLOT_TA_DESC_OFFSET, page);
             fw.unmap_ctx0_alias_deferred(
                 slot.fr_desc_alias_va - (SLOT_FR_DESC_OFFSET - SLOT_FR_PAGE_OFFSET),
                 page,
             );
-            fw.unmap_fw_deferred(slot.base_va, RENDER_WORK_SLOT_SIZE as usize, &mut deferred_pas);
+            fw.unmap_fw_deferred(slot.base_va, RENDER_WORK_SLOT_SIZE as usize, &mut batch);
             let _ = slots.free_fw_va(slot.base_va, RENDER_WORK_SLOT_STRIDE);
         }
         for (high, low) in [
@@ -336,7 +336,7 @@ impl RenderQueueStorage {
             (self.fr_scratch_high_va, self.fr_scratch_low_va),
         ] {
             fw.unmap_ctx0_alias_deferred(low, WORK_SCRATCH_ARRAY_SIZE);
-            fw.unmap_fw_deferred(high, WORK_SCRATCH_ARRAY_SIZE, &mut deferred_pas);
+            fw.unmap_fw_deferred(high, WORK_SCRATCH_ARRAY_SIZE, &mut batch);
             let _ = slots.free_fw_va(high, WORK_SCRATCH_ARRAY_SIZE as u64);
         }
         for va in [
@@ -347,10 +347,10 @@ impl RenderQueueStorage {
             self.fr_pointers_va,
             self.fr_ring_va,
         ] {
-            fw.unmap_fw_deferred(va, page, &mut deferred_pas);
+            fw.unmap_fw_deferred(va, page, &mut batch);
             let _ = slots.free_fw_va(va, page as u64);
         }
-        fw.finish_fw_unmap_batch(deferred_pas);
+        fw.finish_fw_unmap_batch(&mut batch);
         true
     }
 }
@@ -445,10 +445,9 @@ pub(crate) fn stage_and_kick_render(
 ) -> Result<RenderKickResult> {
     let chip = fw.chip();
     let prof = chip.scheduled_profile().ok_or(EINVAL)?;
-    let tvb_spec = match chip.tvb {
-        TvbSpec::Compact(c) => c,
-        TvbSpec::BufferManager { .. } => return Err(EINVAL),
-    };
+    if !matches!(chip.tvb, TvbSpec::Compact(_)) {
+        return Err(EINVAL);
+    }
     let cmd = input.cmd;
 
     // 1. Validate framebuffer/tile geometry and acquire rotating scratch slot.
@@ -466,6 +465,28 @@ pub(crate) fn stage_and_kick_render(
     .map_err(|_| EINVAL)?;
 
     let scratch = input.pools.acquire_scratch(input.vm, &geom)?;
+    let mut input = input;
+    let res = stage_and_kick_render_with_scratch(fw, sgx_io, &mut input, geom, scratch);
+    if res.is_err() {
+        input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
+    }
+    res
+}
+
+fn stage_and_kick_render_with_scratch(
+    fw: &mut FirmwareSession,
+    sgx_io: &SgxIoMem<'_>,
+    input: &mut RenderKickInput<'_, '_>,
+    geom: RenderGeometry,
+    scratch: crate::pool::scratch::ScratchBinding,
+) -> Result<RenderKickResult> {
+    let chip = fw.chip();
+    let prof = chip.scheduled_profile().ok_or(EINVAL)?;
+    let tvb_spec = match chip.tvb {
+        TvbSpec::Compact(c) => c,
+        TvbSpec::BufferManager { .. } => return Err(EINVAL),
+    };
+    let cmd = input.cmd;
     let tvb_ordinal = input.pools.tvb.next_tvb_ordinal();
     let pb_slot = input.pools.tvb.pb_slot;
     let manager_va = input.pools.tvb.manager_va;
@@ -474,19 +495,12 @@ pub(crate) fn stage_and_kick_render(
     let aux_va = input.pools.operand.aux_va;
 
     // Generation-agnostic cold first-render activation hook.
-    if let Err(e) = fw.lifecycle_hook(FwLifecycleHook::BeforeFirstRender) {
-        input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
-        return Err(e);
-    }
+    fw.lifecycle_hook(FwLifecycleHook::BeforeFirstRender)?;
 
     let ordinal = input.ordinal;
     let stamp = (ordinal.wrapping_add(1)).wrapping_shl(8);
     let prev_stamp = stamp.wrapping_sub(0x100);
-    let global_ordinal = if prof.render_uses_global_ordinal {
-        fw.next_render_ordinal()
-    } else {
-        0
-    };
+    let global_ordinal = fw.next_render_ordinal();
     let is_first_opening = prof.render_uses_global_ordinal && global_ordinal == 0;
 
     let scene_idx = (tvb_ordinal as usize) % tvb_spec.scene_table_slots;
@@ -594,7 +608,9 @@ pub(crate) fn stage_and_kick_render(
         | u64::from(geom.layers > 1)
         | if process_empty_tiles { 0x1_0000 } else { 0 };
     let _ = input.fragment_attachment_count;
-    let aux_fb_flags = 0xc000u64 | dbias_is_int;
+    let few_primitives =
+        u64::from((cmd.flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES) != 0);
+    let aux_fb_flags = 0xc000u64 | dbias_is_int | few_primitives;
     let tiling_control = if (cmd.flags
         & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING)
         != 0
@@ -707,9 +723,13 @@ pub(crate) fn stage_and_kick_render(
 
     // 3. Encode TilingDescriptor (`0x9c0`) and FragmentDescriptor (`0x2240`) via chip's ScheduledCodec.
     let deflake_1_off = compact_offset(scratch.deflake_1_va).map_err(|_| EINVAL)? as u32;
-    let ta_uuid = ((0x0100_00e1u32.wrapping_add(ordinal.wrapping_mul(2))) & 0x00ff_ffff)
+    let uuid_ord = match prof.framing {
+        ScheduledFraming::DirectWithEventSignal => ordinal,
+        ScheduledFraming::WrappedWithEndMarker => global_ordinal,
+    };
+    let ta_uuid = ((0x0100_00e1u32.wrapping_add(uuid_ord.wrapping_mul(2))) & 0x00ff_ffff)
         | (u32::from(input.asid) << 24);
-    let fr_uuid = ((0x0100_00e0u32.wrapping_add(ordinal.wrapping_mul(2))) & 0x00ff_ffff)
+    let fr_uuid = ((0x0100_00e0u32.wrapping_add(uuid_ord.wrapping_mul(2))) & 0x00ff_ffff)
         | (u32::from(input.asid) << 24);
     let ta_support_aux = match prof.framing {
         ScheduledFraming::DirectWithEventSignal => {
@@ -846,23 +866,43 @@ pub(crate) fn stage_and_kick_render(
     }
 
     // 5. Encode TA and FR WorkWrappers + EndMarkers / EventSignalItems.
-    let (wrap_item_idx, wrap_support_id, wrap_sched_id, wrap_tag_5e, wrap_item_id) =
-        match prof.framing {
-            ScheduledFraming::DirectWithEventSignal => (
-                (ordinal & 0xff) as u16,
-                input.asid,
-                if is_first_opening { 2u16 } else { 0u16 },
-                if is_first_opening { 2u16 } else { input.asid },
-                ordinal & 0xff,
-            ),
-            ScheduledFraming::WrappedWithEndMarker => (
-                0u16,
-                input.pools.operand.operand_bank as u16,
-                input.priority as u16,
-                input.priority as u16,
-                ordinal,
-            ),
-        };
+    let (
+        wrap_item_idx,
+        wrap_support_id,
+        wrap_sched_id,
+        wrap_tag_5e,
+        wrap_item_id,
+        wrap_ta_uuid,
+        wrap_fr_uuid,
+        wrap_first_on_queue,
+        wrap_tag_52_62,
+        wrap_lifecycle_id,
+    ) = match prof.framing {
+        ScheduledFraming::DirectWithEventSignal => (
+            (ordinal & 0xff) as u16,
+            input.asid,
+            if is_first_opening { 2u16 } else { 0u16 },
+            if is_first_opening { 2u16 } else { input.asid },
+            ordinal & 0xff,
+            (ta_uuid & 0xffff) as u16,
+            (fr_uuid & 0xffff) as u16,
+            input.first_on_queue,
+            u16::from(ordinal == 0),
+            (ordinal & 0xffff) as u16,
+        ),
+        ScheduledFraming::WrappedWithEndMarker => (
+            0u16,
+            input.asid.checked_sub(1).ok_or(EINVAL)?,
+            input.priority as u16,
+            input.priority as u16,
+            ordinal,
+            0x300u16.wrapping_add(u16::from(input.ta_grid)),
+            0x300u16.wrapping_add(u16::from(input.fr_grid)),
+            input.first_on_queue,
+            u16::from(input.first_on_queue),
+            (global_ordinal & 0xffff) as u16,
+        ),
+    };
 
     let ta_wrapper = WorkWrapper::for_render(&RenderWrapperParams {
         common: WorkWrapperParams {
@@ -875,17 +915,17 @@ pub(crate) fn stage_and_kick_render(
             ordinal: (ordinal & 0xffff) as u16,
             asid: input.asid,
             support_id: wrap_support_id,
-            uuid: (ta_uuid & 0xffff) as u16,
+            uuid: wrap_ta_uuid,
             scheduler_id: wrap_sched_id,
             scheduler_hint: prof.render_scheduler_hint,
-            first_on_queue: input.first_on_queue,
-            sched_tag_52: u16::from(ordinal == 0),
+            first_on_queue: wrap_first_on_queue,
+            sched_tag_52: wrap_tag_52_62,
             sched_tag_5e: wrap_tag_5e,
-            sched_tag_62: u16::from(ordinal == 0),
+            sched_tag_62: wrap_tag_52_62,
         },
         stage: Stage::Tiling,
         buffer_manager_va: manager_va,
-        lifecycle_id: (ordinal & 0xffff) as u16,
+        lifecycle_id: wrap_lifecycle_id,
         namespace_id: pb_slot as u16,
         item_id: wrap_item_id,
         item_control: ((ordinal & 0xff) as u16) << 8,
@@ -903,13 +943,13 @@ pub(crate) fn stage_and_kick_render(
             ordinal: (ordinal & 0xffff) as u16,
             asid: input.asid,
             support_id: wrap_support_id,
-            uuid: (fr_uuid & 0xffff) as u16,
+            uuid: wrap_fr_uuid,
             scheduler_id: wrap_sched_id,
             scheduler_hint: prof.render_scheduler_hint,
-            first_on_queue: input.first_on_queue,
-            sched_tag_52: u16::from(ordinal == 0),
+            first_on_queue: wrap_first_on_queue,
+            sched_tag_52: wrap_tag_52_62,
             sched_tag_5e: wrap_tag_5e,
-            sched_tag_62: u16::from(ordinal == 0),
+            sched_tag_62: wrap_tag_52_62,
         },
         stage: Stage::Fragment,
         buffer_manager_va: 0,
@@ -1034,6 +1074,9 @@ pub(crate) fn stage_and_kick_render(
     let new_ta_inner_write = (input.ta_inner_write + ta_count) % cap;
 
     // 8. Kick hardware: FR BEFORE TA.
+    // Ensure all descriptor, wrapper, end-marker, WorkRecord, and inner-ring
+    // writes are globally visible before arming/starting SKSM via MMIO.
+    dsb_sy();
     if matches!(prof.kick_mode, ScheduledKickMode::SksmAndDoorbell) {
         sksm_kick_render(
             sgx_io,
@@ -1114,11 +1157,11 @@ pub(crate) fn stage_and_kick_render(
         completion_mode: prof.completion_mode,
         is_first_opening,
         global_ordinal,
-        user_ts_vtx_start: input.user_ts_vtx_start,
-        user_ts_vtx_end: input.user_ts_vtx_end,
-        user_ts_frag_start: input.user_ts_frag_start,
-        user_ts_frag_end: input.user_ts_frag_end,
-        _pinned_bos: input.pinned_bos,
+        user_ts_vtx_start: input.user_ts_vtx_start.clone(),
+        user_ts_vtx_end: input.user_ts_vtx_end.clone(),
+        user_ts_frag_start: input.user_ts_frag_start.clone(),
+        user_ts_frag_end: input.user_ts_frag_end.clone(),
+        _pinned_bos: input.pinned_bos.clone(),
         completed: false,
         quiescent: false,
         near_complete: false,

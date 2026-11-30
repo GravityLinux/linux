@@ -121,12 +121,12 @@ fn release_fw_allocs(slots: &MmuSlots, fw: &mut FirmwareSession, fw_allocs: &[(u
     if fw_allocs.is_empty() {
         return;
     }
-    let mut deferred_pas = KVec::new();
+    let mut batch = crate::boot::FwUnmapBatch::new();
     for &(va, sz) in fw_allocs {
-        fw.unmap_fw_deferred(va, sz, &mut deferred_pas);
+        fw.unmap_fw_deferred(va, sz, &mut batch);
         let _ = slots.free_fw_va(va, sz as u64);
     }
-    fw.finish_fw_unmap_batch(deferred_pas);
+    fw.finish_fw_unmap_batch(&mut batch);
 }
 
 /// Per-VM Parameter Buffer / TVB state.
@@ -154,6 +154,10 @@ pub(crate) struct TvbPool {
     /// Raw compact TVB block IDs currently registered in `block_list_va`.
     block_ids: KVec<u32>,
     pub(crate) initialized: bool,
+    /// `true` while an `InitBM` command for this VM's TVB pool is in flight on
+    /// firmware so sibling queues on the same VM defer `RunVertex` until `InitBM`
+    /// retires.
+    pub(crate) init_in_flight: bool,
     pub(crate) submissions: u32,
     first_grow_maint_sent: bool,
     next_ordinal: u32,
@@ -443,6 +447,7 @@ impl TvbPool {
             fw_allocs,
             block_ids: KVec::new(),
             initialized: false,
+            init_in_flight: false,
             submissions: 0,
             first_grow_maint_sent: false,
             next_ordinal: 0,
@@ -542,6 +547,7 @@ impl TvbPool {
             fw_allocs: cached.fw_allocs,
             block_ids: cached.block_ids,
             initialized: cached.initialized,
+            init_in_flight: false,
             submissions: cached.submissions,
             first_grow_maint_sent: cached.first_grow_maint_sent,
             next_ordinal: cached.next_ordinal,
@@ -820,6 +826,7 @@ impl TvbPool {
             fw_allocs: core::mem::take(fw_allocs),
             block_ids,
             initialized: false,
+            init_in_flight: false,
             submissions: 0,
             first_grow_maint_sent: false,
             next_ordinal: 0,

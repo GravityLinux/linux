@@ -304,7 +304,7 @@ impl QueueStorage {
             // not synchronously acknowledge CloseContext (prevents post-retire UAF).
             return false;
         }
-        let mut deferred_pas = KVec::new();
+        let mut batch = crate::boot::FwUnmapBatch::new();
         for slot in self.slots.iter() {
             fw.unmap_ctx0_alias_deferred(slot.desc_alias_va, page);
             for off in [
@@ -314,18 +314,18 @@ impl QueueStorage {
                 SLOT_SHARED_OFFSET,
                 SLOT_ZERO_PAGE_OFFSET,
             ] {
-                fw.unmap_fw_deferred(slot.base_va + off, page, &mut deferred_pas);
+                fw.unmap_fw_deferred(slot.base_va + off, page, &mut batch);
             }
             let _ = slots.free_fw_va(slot.base_va, COMPUTE_WORK_SLOT_SIZE);
         }
         fw.unmap_ctx0_alias_deferred(self.scratch_low_va, WORK_SCRATCH_ARRAY_SIZE);
-        fw.unmap_fw_deferred(self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE, &mut deferred_pas);
+        fw.unmap_fw_deferred(self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE, &mut batch);
         let _ = slots.free_fw_va(self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE as u64);
         for va in [self.queue_va, self.pointers_va, self.ring_va] {
-            fw.unmap_fw_deferred(va, page, &mut deferred_pas);
+            fw.unmap_fw_deferred(va, page, &mut batch);
             let _ = slots.free_fw_va(va, page as u64);
         }
-        fw.finish_fw_unmap_batch(deferred_pas);
+        fw.finish_fw_unmap_batch(&mut batch);
         true
     }
 
@@ -522,6 +522,7 @@ pub(crate) fn ensure_vm_operand_pool(
                 num_buffers,
                 operand_bank: bank,
                 owns_operand_bank: true,
+                owns_support_pages: true,
                 registered_asid: Some(asid),
             };
             vm.set_operand_pool(pool);
@@ -534,7 +535,6 @@ pub(crate) fn ensure_vm_operand_pool(
             let buf_size = compute.buffer_size;
             let buf_stride = compute.buffer_stride;
             let dir_size = compute.directory_size;
-            let state_size = chip.boot_profile.operand_state_bytes as usize;
             let state_span = prof.compute_state_span;
             let table_size = OPERAND_TABLE_SIZE as usize;
 
@@ -586,8 +586,6 @@ pub(crate) fn ensure_vm_operand_pool(
                     table_size,
                     Some(&table_bytes),
                 )?;
-                let state_phys =
-                    SharedComputeBacking::alloc_span(&mut pages_store, state_size, None)?;
 
                 let mut upper_aliases = KVec::new();
                 if let Some(ctx0_base) = chip.uat.ctx0_alias_base {
@@ -599,10 +597,9 @@ pub(crate) fn ensure_vm_operand_pool(
                     upper_aliases.push((ctx0_base + (dir_size as u64) + 0x8000, tbl_copy), GFP_KERNEL)?;
                 }
 
-                // Only share the invariant VA directory/table/state metadata;
-                // each VM allocates its own private physical pages for the compute
-                // scratch buffers (`buf_va`) below to prevent cross-VM data leaks.
-                let _ = state_phys;
+                // Only share the invariant VA directory/table metadata; each VM
+                // allocates its own private physical pages for `state_va` and
+                // compute scratch buffers (`buf_va`) below to prevent cross-VM leaks.
                 spans.push((directory_va, dir_phys, false), GFP_KERNEL)?;
                 spans.push((table_va, tbl_phys, false), GFP_KERNEL)?;
                 if let Some((drain_va, _)) = chip.uat.reserved_user_va {
@@ -683,6 +680,7 @@ pub(crate) fn ensure_vm_operand_pool(
                 num_buffers: backing.num_buffers,
                 operand_bank: 0,
                 owns_operand_bank: false,
+                owns_support_pages: false,
                 registered_asid: Some(asid),
             };
             drop(shared_guard);
@@ -693,7 +691,6 @@ pub(crate) fn ensure_vm_operand_pool(
     };
 
     let prof = chip.scheduled_profile().ok_or(EINVAL)?;
-
     let page = uat::PAGE_SIZE;
     let num_buffers = stage_spec.alloc_buffers;
     let buf_size = stage_spec.buffer_size;
@@ -729,7 +726,9 @@ pub(crate) fn ensure_vm_operand_pool(
 
     for i in 0..(num_buffers as usize) {
         let buf_va = first_buf_va + (i as u64) * buf_stride;
-        let ent = crate::fw::render::OperandTableEntry::new(buf_va | stage_spec.table_flag); table_bytes[i * 0x40..i * 0x40 + 0x40].copy_from_slice(crate::fw::WireStruct::wire_as_bytes(&ent));
+        let ent = crate::fw::render::OperandTableEntry::new(buf_va | stage_spec.table_flag);
+        table_bytes[i * 0x40..i * 0x40 + 0x40]
+            .copy_from_slice(crate::fw::WireStruct::wire_as_bytes(&ent));
         for pg in 0..pages_per_buf {
             let entry_off = (i * pages_per_buf + pg) * 8;
             put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);
@@ -816,6 +815,7 @@ pub(crate) fn ensure_vm_operand_pool(
         num_buffers,
         operand_bank,
         owns_operand_bank,
+        owns_support_pages: true,
         registered_asid: Some(asid),
     };
     vm.set_operand_pool(pool);
@@ -996,6 +996,7 @@ pub(crate) fn stage_and_kick_compute(
     }
 
     // 4. Write WorkWrapper (`0xc0`) + terminal item (`EndMarker` or `EventSignalItem`).
+    let wrapped_namespace = input.asid.checked_sub(1).ok_or(EINVAL)?;
     let emit_wrapper =
         matches!(prof.framing, ScheduledFraming::WrappedWithEndMarker) || input.first_on_queue;
     if emit_wrapper {
@@ -1003,7 +1004,7 @@ pub(crate) fn stage_and_kick_compute(
             ScheduledFraming::DirectWithEventSignal => (0x29u16, 2u16, 2u16),
             ScheduledFraming::WrappedWithEndMarker => (
                 (ordinal & 0xffff) as u16,
-                input.pool.operand_bank as u16,
+                wrapped_namespace,
                 input.priority as u16,
             ),
         };
@@ -1052,7 +1053,10 @@ pub(crate) fn stage_and_kick_compute(
         desc_low_va: input.slot.desc_alias_va,
         queue_va: input.storage.queue_va,
         event_grid: input.event_grid as u8,
-        operand_bank: input.pool.operand_bank as u16,
+        operand_bank: match prof.framing {
+            ScheduledFraming::DirectWithEventSignal => input.pool.operand_bank as u16,
+            ScheduledFraming::WrappedWithEndMarker => wrapped_namespace,
+        },
         item_milestone: ordinal,
         primary_reg_count: (prog.as_slice().len() - 2) as u16,
         extra_deps: input.extra_deps,
@@ -1092,6 +1096,9 @@ pub(crate) fn stage_and_kick_compute(
     let new_inner_write = (input.inner_write + item_count) % cap;
 
     // 7. Kick hardware according to `prof.kick_mode`.
+    // Ensure all descriptor, wrapper, end-marker, WorkRecord, and inner-ring
+    // writes are globally visible before arming/starting SKSM via MMIO.
+    dsb_sy();
     if matches!(prof.kick_mode, ScheduledKickMode::SksmAndDoorbell) {
         sksm_kick_compute(
             sgx_io,

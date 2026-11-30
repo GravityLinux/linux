@@ -53,6 +53,7 @@ pub(crate) struct VaAllocator {
     base: u64,
     size: u64,
     allocated_bytes: u64,
+    active_allocs: usize,
     holes: KVec<FreeHole>,
 }
 
@@ -70,6 +71,7 @@ impl VaAllocator {
             base,
             size,
             allocated_bytes: 0,
+            active_allocs: 0,
             holes,
         })
     }
@@ -120,6 +122,13 @@ impl VaAllocator {
             AllocOrder::HighFirst => self.find_high(size, align),
         };
         let (idx, alloc_start) = found.ok_or(ENOSPC)?;
+        // Pre-reserve enough hole slots so every future `free()` is strictly
+        // infallible (`k` active allocations can create at most `k + 1` holes).
+        let needed_cap = self.active_allocs.saturating_add(2);
+        if self.holes.capacity() < needed_cap {
+            self.holes
+                .reserve(needed_cap - self.holes.len(), GFP_KERNEL)?;
+        }
         let alloc_end = alloc_start + size;
         let hole = self.holes[idx];
 
@@ -143,7 +152,6 @@ impl VaAllocator {
                 };
             }
             (true, true) => {
-                self.holes.reserve(1, GFP_KERNEL)?;
                 self.holes[idx] = FreeHole {
                     start: hole.start,
                     size: left_size,
@@ -160,6 +168,7 @@ impl VaAllocator {
         }
 
         self.allocated_bytes += size;
+        self.active_allocs += 1;
         Ok(alloc_start)
     }
 
@@ -181,6 +190,11 @@ impl VaAllocator {
             .iter()
             .position(|h| h.start <= start && end <= h.end())
             .ok_or(EBUSY)?;
+        let needed_cap = self.active_allocs.saturating_add(2);
+        if self.holes.capacity() < needed_cap {
+            self.holes
+                .reserve(needed_cap - self.holes.len(), GFP_KERNEL)?;
+        }
         let hole = self.holes[idx];
         let left_size = start - hole.start;
         let right_size = hole.end() - end;
@@ -202,7 +216,6 @@ impl VaAllocator {
                 };
             }
             (true, true) => {
-                self.holes.reserve(1, GFP_KERNEL)?;
                 self.holes[idx] = FreeHole {
                     start: hole.start,
                     size: left_size,
@@ -219,6 +232,7 @@ impl VaAllocator {
         }
 
         self.allocated_bytes += size;
+        self.active_allocs += 1;
         Ok(())
     }
 
@@ -268,6 +282,7 @@ impl VaAllocator {
         }
 
         self.allocated_bytes -= size;
+        self.active_allocs = self.active_allocs.saturating_sub(1);
         Ok(())
     }
 
