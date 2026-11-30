@@ -58,7 +58,13 @@ use crate::{
         user_leaf_iommu_prot,
         UatPageTable, //
     },
-    pool::VmRenderPools,
+    pool::{
+        tvb::{
+            CachedCompactTvb,
+            MAX_ACTIVE_PB_SLOTS, //
+        },
+        VmRenderPools, //
+    },
     queue::Queue,
     slots::{
         AsidAcquire,
@@ -130,6 +136,8 @@ pub(crate) struct MmuSlots {
     fw_arena: Mutex<VaAllocator>,
     #[pin]
     shared_compute: Mutex<Option<SharedComputeBacking>>,
+    #[pin]
+    cached_tvbs: Mutex<KVec<Option<CachedCompactTvb>>>,
     next_vm_id: AtomicU32,
     next_queue_id: AtomicU32,
 }
@@ -146,18 +154,29 @@ impl MmuSlots {
             asids.reserve_boot_asid(boot_asid)?;
         }
         let mut operand_banks = OperandBankAllocator::new(layout::MAX_OPERAND_BANKS);
-        if matches!(
-            chip.operand_pool,
+        match chip.operand_pool {
             crate::hw::OperandPoolSpec::BankedFList {
                 bank_format: crate::hw::OperandBankFormat::G17PBankTable,
                 ..
+            } => {
+                // Boot seeds G17P hardware operand banks 0 and 1; keep dynamic VMs at 2..512.
+                let _ = operand_banks.alloc();
+                let _ = operand_banks.alloc();
             }
-        ) {
-            // Boot seeds G17P hardware operand banks 0 and 1; keep dynamic VMs at 2..512.
-            let _ = operand_banks.alloc();
-            let _ = operand_banks.alloc();
+            crate::hw::OperandPoolSpec::BankedFList {
+                bank_format: crate::hw::OperandBankFormat::G16PolicyTable,
+                ..
+            } => {
+                // Boot seeds G16S/G16C OBJ_POLICY[0] for firmware; keep dynamic VMs at 1..512.
+                let _ = operand_banks.alloc();
+            }
+            _ => {}
         }
         let fw_arena = VaAllocator::new(uat_cfg.fw_arena_base, uat_cfg.fw_arena_size)?;
+        let mut cached_tvbs = KVec::with_capacity(MAX_ACTIVE_PB_SLOTS as usize, GFP_KERNEL)?;
+        for _ in 0..(MAX_ACTIVE_PB_SLOTS as usize) {
+            cached_tvbs.push(None, GFP_KERNEL)?;
+        }
         Arc::pin_init(
             try_pin_init!(Self {
                 firmware,
@@ -167,6 +186,7 @@ impl MmuSlots {
                 operand_banks <- new_mutex!(operand_banks),
                 fw_arena <- new_mutex!(fw_arena),
                 shared_compute <- new_mutex!(None),
+                cached_tvbs <- new_mutex!(cached_tvbs),
                 next_vm_id: AtomicU32::new(1),
                 next_queue_id: AtomicU32::new(1),
             }),
@@ -259,6 +279,42 @@ impl MmuSlots {
     /// Access the dynamic shader operand bank allocator (`0..512`).
     pub(crate) fn operand_banks(&self) -> &Mutex<OperandBankAllocator> {
         &self.operand_banks
+    }
+
+    /// Take a previously retired firmware `PBState` entry cached for `pb_slot`, if present.
+    pub(crate) fn take_cached_tvb(&self, pb_slot: u32) -> Option<CachedCompactTvb> {
+        let mut cache = self.cached_tvbs.lock();
+        cache.get_mut(pb_slot as usize).and_then(Option::take)
+    }
+
+    /// Return a live firmware `PBState` entry to the per-slot cache on VM teardown
+    /// so subsequent VMs reuse the firmware-bound `ParameterManager` without
+    /// rebinding `pb_slot` to a different `PBState`.
+    pub(crate) fn put_cached_tvb(&self, entry: CachedCompactTvb) -> Option<CachedCompactTvb> {
+        let idx = entry.pb_slot as usize;
+        let mut cache = self.cached_tvbs.lock();
+        if let Some(slot) = cache.get_mut(idx) {
+            slot.replace(entry)
+        } else {
+            Some(entry)
+        }
+    }
+
+    /// Release all cached firmware `PBState` DMA pages and `fw_arena` VAs
+    /// during driver unbind while `firmware` is still live.
+    pub(crate) fn release_cached_tvbs(&self, fw: &mut FirmwareSession) {
+        let mut entries = KVec::new();
+        {
+            let mut cache = self.cached_tvbs.lock();
+            for slot in cache.iter_mut() {
+                if let Some(entry) = slot.take() {
+                    let _ = entries.push(entry, GFP_KERNEL);
+                }
+            }
+        }
+        for entry in entries {
+            entry.release_fw(self, fw);
+        }
     }
 }
 
@@ -1764,6 +1820,47 @@ impl<'drm> Vm<'drm> {
                 return Err(ENOMEM);
             }
             return Ok(va);
+        }
+        Err(ENOSPC)
+    }
+
+    /// Reserve an exact page-aligned range `[va, va + size)` inside the compact
+    /// render aperture (matching the regions searched by [`Self::alloc_compact_va`]).
+    pub(crate) fn alloc_compact_va_fixed(&self, va: u64, size: u64) -> Result {
+        let end = va.checked_add(size).ok_or(EINVAL)?;
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
+        if va >= COMPACT_DYNAMIC_BASE && end <= self.compact_reserved_end {
+            return inner.compact_va.alloc_fixed(va, size);
+        }
+        if self.kernel_start >= TVB_CONTEXT_BASE
+            && self.kernel_end <= TVB_CONTEXT_LIMIT
+            && va >= self.kernel_start
+            && end <= self.kernel_end
+        {
+            return inner.kernel_va.alloc_fixed(va, size);
+        }
+        if va >= COMPACT_HIGH_OVERFLOW_BASE && end <= TVB_CONTEXT_LIMIT {
+            if let Some(ref mut high) = inner.compact_high_va {
+                let overlaps = inner.mappings.iter().any(|m| va < m.end() && end > m.va)
+                    || inner
+                        .kernel_regions
+                        .iter()
+                        .any(|r| va < r.va + r.size && end > r.va)
+                    || inner
+                        .aliased_render_ranges
+                        .iter()
+                        .any(|&(r_va, r_len)| va < r_va + r_len && end > r_va);
+                if overlaps {
+                    return Err(ENOSPC);
+                }
+                high.alloc_fixed(va, size)?;
+                if inner.compact_high_allocs.push((va, size), GFP_KERNEL).is_err() {
+                    let _ = high.free(va, size);
+                    return Err(ENOMEM);
+                }
+                return Ok(());
+            }
         }
         Err(ENOSPC)
     }
