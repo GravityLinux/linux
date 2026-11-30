@@ -309,12 +309,14 @@ static int t8130_dp_drive(struct apple_atcphy *atcphy, struct phy_configure_opts
 	    atcphy->dp_link_rate < 0)
 		return -EINVAL;
 	table = opts->link_rate >= 8100 ? 2 : opts->link_rate >= 5400 ? 1 : 0;
+	if (!atcphy->hw->dp_drive_settings[table])
+		return -EOPNOTSUPP;
 	for (int lane = 0; lane < opts->lanes; lane++)
 		if (opts->voltage[lane] > 3 || opts->pre[lane] > 3 ||
 		    opts->voltage[lane] + opts->pre[lane] > 3)
 			return -EINVAL;
 	for (int lane = 0; lane < opts->lanes; lane++) {
-		word = atcphy->dp_drive_settings[table][opts->voltage[lane] * 4 + opts->pre[lane]];
+		word = atcphy->hw->dp_drive_settings[table][opts->voltage[lane] * 4 + opts->pre[lane]];
 		margin = ((word & 0x3f) >> 2) | ((word & 3) << 14);
 		taps = (word >> 5) & 0x7ff80;
 		if (lane & 1) {

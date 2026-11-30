@@ -763,6 +763,7 @@ struct atcphy_hw {
 	int aciophy_lane_mode;
 	int aciophy_crossbar;
 	bool t8130;
+	const u32 *dp_drive_settings[3];
 };
 
 /**
@@ -822,7 +823,6 @@ struct apple_atcphy {
 	} tunables;
 
 	const struct atcphy_hw *hw;
-	u32 dp_drive_settings[3][16];
 	enum atcphy_mode mode;
 	int dp_link_rate;
 	bool swap_lanes;
@@ -3465,12 +3465,6 @@ static int atcphy_load_tunables(struct apple_atcphy *atcphy)
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T6040)
 		return 0;
 	if (atcphy->hw->t8130) {
-		static const char * const names[] = {
-			"apple,dp-drive-settings", "apple,dp-drive-settings-hbr2",
-			"apple,dp-drive-settings-hbr3",
-		};
-		int ret;
-
 		if (of_property_present(atcphy->np, "apple,tunable-pipehandler")) {
 			atcphy->tunables.pipehandler = devm_apple_tunable_parse(
 				atcphy->dev, atcphy->np, "apple,tunable-pipehandler",
@@ -3479,20 +3473,12 @@ static int atcphy_load_tunables(struct apple_atcphy *atcphy)
 				return PTR_ERR(atcphy->tunables.pipehandler);
 		}
 
-		/* Only the USB tables exist; DP analog values come from drive tables. */
+		/* Only the USB tables exist; DP analog values come from static drive tables. */
 		tunable_count = 5;
 		atcphy->tunables.lpdptx = devm_apple_tunable_parse(
 			atcphy->dev, atcphy->np, "apple,tunable-lpdptx", atcphy->res.lpdptx);
 		if (IS_ERR(atcphy->tunables.lpdptx))
 			return PTR_ERR(atcphy->tunables.lpdptx);
-		for (int i = 0; i < ARRAY_SIZE(names); i++) {
-			if (of_property_count_u32_elems(atcphy->np, names[i]) != 16)
-				return -EINVAL;
-			ret = of_property_read_u32_array(atcphy->np, names[i],
-						 atcphy->dp_drive_settings[i], 16);
-			if (ret)
-				return ret;
-		}
 	} else if (atcphy->hw->gen == ATCPHY_GENERATION_T8122) {
 		tunable_count = ARRAY_SIZE(tunables) - 2;
 		atcphy->tunables.lane_dp[0] = NULL;
@@ -3731,6 +3717,20 @@ static const struct atcphy_hw atcphy_hw_t8122 = {
 	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
 };
 
+static const u32 atcphy_t8140_dp_drive_default[16] = {
+	0x0003f024, 0x00237008, 0x003b1004, 0x004ad000,
+	0x0003f018, 0x00237004, 0x003b1000, 0x0003f000,
+	0x0003f008, 0x00237000, 0x0003f000, 0x0003f000,
+	0x0003f000, 0x0003f000, 0x0003f000, 0x0003f000,
+};
+
+static const u32 atcphy_t8140_dp_drive_hbr2[16] = {
+	0x0003f024, 0x00237013, 0x0037200b, 0x0046e004,
+	0x0003f01c, 0x0023700b, 0x00372004, 0x0003f000,
+	0x0003f013, 0x00237004, 0x0003f000, 0x0003f000,
+	0x0003f004, 0x0003f000, 0x0003f000, 0x0003f000,
+};
+
 /* Shared digital power/PIPE generation; separate AUX and tuning layout. */
 static const struct atcphy_hw atcphy_hw_t8130 = {
 	.dp = &atcphy_dp_ops_default,
@@ -3741,12 +3741,27 @@ static const struct atcphy_hw atcphy_hw_t8130 = {
 	.t8130 = true,
 };
 
+static const struct atcphy_hw atcphy_hw_t8140 = {
+	.dp = &atcphy_dp_ops_default,
+	.gen = ATCPHY_GENERATION_T8122,
+	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
+	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
+	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
+	.t8130 = true,
+	.dp_drive_settings = {
+		atcphy_t8140_dp_drive_default,
+		atcphy_t8140_dp_drive_hbr2,
+		atcphy_t8140_dp_drive_hbr2,
+	},
+};
+
 static const struct atcphy_hw atcphy_hw_t6040 = {
 	.gen = ATCPHY_GENERATION_T6040,
 };
 
 static const struct of_device_id atcphy_match[] = {
 	{ .compatible = "apple,t6040-atcphy", .data = &atcphy_hw_t6040 },
+	{ .compatible = "apple,t8140-atcphy", .data = &atcphy_hw_t8140 },
 	{ .compatible = "apple,t8130-atcphy", .data = &atcphy_hw_t8130 },
 	{ .compatible = "apple,t8103-atcphy", .data = &atcphy_hw_t8103 },
 	{ .compatible = "apple,t8122-atcphy", .data = &atcphy_hw_t8122 },
