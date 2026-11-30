@@ -1128,8 +1128,8 @@ impl<'drm> GravityExecShared<'drm> {
         let queue = job.queue.clone();
         let vm = queue.vm();
         let mut q_inner = queue.lock_inner();
-        if q_inner.closed {
-            return Err(ENOENT);
+        if q_inner.killed {
+            return Err(ECANCELED);
         }
         let is_microseq = matches!(q_inner.backend, QueueBackend::Microsequence(_));
         job.is_microseq = is_microseq;
@@ -2407,7 +2407,7 @@ impl<'drm> GravityExecShared<'drm> {
         let vm = job.queue.vm().clone();
 
         if let Err(e) = result {
-            if log_failure && self.allow_err_log() {
+            if log_failure && e != ECANCELED && self.allow_err_log() {
                 let q_inner = job.queue.lock_inner();
                 let fw = self.firmware.lock();
                 self.log_submit_failure(dev, &job.queue, &q_inner, &fw, job.asid, e);
@@ -2841,7 +2841,8 @@ impl<'drm> GravityJob<'drm> {
         {
             cmds.push(
                 ParsedCmd::RenderL2Flush {
-                    vdm_barrier: (rd_count - 1) as u16,
+                    // `resolve_barrier()` is 1-indexed (`0` = prior submit, `1..=N` = batch[0..N]).
+                    vdm_barrier: rd_count as u16,
                 },
                 GFP_KERNEL,
             )?;
