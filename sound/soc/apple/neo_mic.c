@@ -661,6 +661,7 @@ static int neo_mic_probe(struct platform_device *pdev)
 
 static const struct of_device_id neo_mic_of_match[] = {
 	{ .compatible = "apple,t8142-aop-audio" },
+	{ .compatible = "apple,t8140-aop-audio" },
 	{ .compatible = "apple,t8140-neo-mic" },
 	{}
 };

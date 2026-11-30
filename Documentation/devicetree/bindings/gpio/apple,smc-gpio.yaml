@@ -17,6 +17,7 @@ properties:
     enum:
       - apple,smc-gpio
       - apple,smc-low-gpio
+      - apple,smc-pcio-gpio
 
   gpio-controller: true
 

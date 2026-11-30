@@ -179,6 +179,7 @@ pub(crate) struct QueueStorage {
     pub(crate) scratch_low_va: u64,
     pub(crate) save_area_va: u64,
     pub(crate) robustness_va: u64,
+    pub(crate) cdm_flush_va: u64,
     pub(crate) slots: KVec<ComputeWorkSlot>,
     pub(crate) desc_stage: KVVec<u8>,
 }
@@ -249,8 +250,14 @@ impl QueueStorage {
             None => vm.alloc_kernel_va_high(prof.save_span, page as u64)?,
         };
         let robustness_va = base_va;
+        let cdm_flush_va = base_va + 0x4000;
         let save_area_va = base_va + 0x1_0000;
         vm.alloc_and_map_kernel_region(dev, robustness_va, page, None)?;
+        let mut cdm_flush_bytes = [0u8; 12];
+        // Bare CDM Barrier (0x600f_ffff) + 8-byte CDM Stream Terminate (0x4000_0000, 0).
+        cdm_flush_bytes[0..4].copy_from_slice(&0x600f_ffffu32.to_le_bytes());
+        cdm_flush_bytes[4..8].copy_from_slice(&0x4000_0000u32.to_le_bytes());
+        vm.alloc_and_map_kernel_region(dev, cdm_flush_va, page, Some(&cdm_flush_bytes))?;
         if prof.robustness_extra_page {
             vm.alloc_and_map_kernel_region(dev, robustness_va + 0x8000, page, None)?;
         }
@@ -267,6 +274,7 @@ impl QueueStorage {
             scratch_low_va,
             save_area_va,
             robustness_va,
+            cdm_flush_va,
             slots: KVec::new(),
             desc_stage,
         })
@@ -341,6 +349,7 @@ impl QueueStorage {
         if prof.robustness_extra_page {
             vm.unmap_and_free_kernel_region(self.robustness_va + 0x8000, page);
         }
+        vm.unmap_and_free_kernel_region(self.cdm_flush_va, page);
         vm.unmap_and_free_kernel_region(self.robustness_va, page);
         vm.free_kernel_va(self.robustness_va, prof.save_span);
     }

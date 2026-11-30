@@ -7,6 +7,7 @@
  * and write outputs. Mode changes and IRQ config are not yet implemented.
  */
 
+#include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/device.h>
 #include <linux/gpio/driver.h>
@@ -15,6 +16,11 @@
 #include <linux/mfd/macsmc.h>
 
 #define MAX_GPIO 64
+
+#define SMC_PCIO_KEY	_SMC_KEY("pcIO")
+#define SMC_PCIO_POWER	BIT(23)
+#define SMC_PCIO_VALUE	BIT(0)
+#define SMC_PCIO_PIN	GENMASK(31, 16)
 
 /*
  * Commands 0-6 are, presumably, the intended API.
@@ -233,8 +239,39 @@ static int macsmc_gpio_init_valid_mask(struct gpio_chip *gc,
 	return 0;
 }
 
+static int macsmc_pcio_gpio_get_direction(struct gpio_chip *gc,
+					  unsigned int offset)
+{
+	return GPIO_LINE_DIRECTION_OUT;
+}
+
+static int macsmc_pcio_gpio_set(struct gpio_chip *gc, unsigned int offset,
+				int value)
+{
+	struct macsmc_gpio *smcgp = gpiochip_get_data(gc);
+	__le32 command[] = {
+		cpu_to_le32(SMC_PCIO_POWER | (value ? SMC_PCIO_VALUE : 0)),
+		cpu_to_le32(FIELD_PREP(SMC_PCIO_PIN, offset)),
+	};
+	int ret;
+
+	ret = apple_smc_write(smcgp->smc, SMC_PCIO_KEY, command, sizeof(command));
+	if (ret < 0)
+		dev_err(smcgp->dev, "pcIO GPIO %u set=%d failed: %d\n",
+			offset, value, ret);
+
+	return ret < 0 ? ret : 0;
+}
+
+static int macsmc_pcio_gpio_direction_output(struct gpio_chip *gc,
+					     unsigned int offset, int value)
+{
+	return macsmc_pcio_gpio_set(gc, offset, value);
+}
+
 struct macsmc_gpio_of_match_data {
 	smc_key base_key;
+	bool is_pcio;
 };
 
 static int macsmc_gpio_probe(struct platform_device *pdev)
@@ -251,6 +288,31 @@ static int macsmc_gpio_probe(struct platform_device *pdev)
 
 	smcgp->dev = &pdev->dev;
 	smcgp->smc = smc;
+
+	if (data && data->is_pcio) {
+		struct apple_smc_key_info info;
+
+		ret = apple_smc_get_key_info(smc, SMC_PCIO_KEY, &info);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret,
+					     "Failed to query pcIO key\n");
+		if (info.size != 2 * sizeof(__le32) ||
+		    !(info.flags & APPLE_SMC_WRITABLE))
+			return -ENODEV;
+
+		smcgp->gc.label = "macsmc-pcio-gpio";
+		smcgp->gc.owner = THIS_MODULE;
+		smcgp->gc.set = macsmc_pcio_gpio_set;
+		smcgp->gc.direction_output = macsmc_pcio_gpio_direction_output;
+		smcgp->gc.get_direction = macsmc_pcio_gpio_get_direction;
+		smcgp->gc.can_sleep = true;
+		smcgp->gc.ngpio = MAX_GPIO;
+		smcgp->gc.base = -1;
+		smcgp->gc.parent = &pdev->dev;
+
+		return devm_gpiochip_add_data(&pdev->dev, &smcgp->gc, smcgp);
+	}
+
 	smcgp->base_key = data ? data->base_key : _SMC_KEY("gP\0\0");
 
 	smcgp->first_index = macsmc_gpio_find_first_gpio_index(smcgp);
@@ -291,6 +353,10 @@ static const struct macsmc_gpio_of_match_data macsmc_gpio_low_data = {
 	.base_key = _SMC_KEY("gp\0\0"),
 };
 
+static const struct macsmc_gpio_of_match_data macsmc_gpio_pcio_data = {
+	.is_pcio = true,
+};
+
 static const struct of_device_id macsmc_gpio_of_table[] = {
 	{
 		.compatible = "apple,smc-gpio",
@@ -299,6 +365,10 @@ static const struct of_device_id macsmc_gpio_of_table[] = {
 	{
 		.compatible = "apple,smc-low-gpio",
 		.data = &macsmc_gpio_low_data,
+	},
+	{
+		.compatible = "apple,smc-pcio-gpio",
+		.data = &macsmc_gpio_pcio_data,
 	},
 	{}
 };
