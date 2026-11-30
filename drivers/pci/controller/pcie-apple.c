@@ -695,8 +695,12 @@ static int apple_pcie_setup_link(struct apple_pcie *pcie,
 	for (u32 idx = 0; idx < num_aux_resets; idx++)
 		gpiod_set_value_cansleep(aux_reset[idx], 1);
 
-	/* Power on the device if required */
-	gpiod_set_value_cansleep(pwren, 1);
+	/* Power-cycle the device if required */
+	if (pwren) {
+		gpiod_set_value_cansleep(pwren, 0);
+		msleep(100);
+		gpiod_set_value_cansleep(pwren, 1);
+	}
 
 	ret = apple_pcie_setup_refclk(pcie, port);
 	if (ret < 0)
