@@ -113,6 +113,54 @@ struct dwc3_apple_host_port {
 	u32 index;
 };
 
+struct dwc3_apple_reg_write {
+	u32 offset;
+	u32 mask;
+	u32 value;
+};
+
+/*
+ * Static SoC-level DWC3 global host tuning shared identically by T8132 (M4)
+ * and T8140 (A18 Pro), relative to DWC3_GLOBALS_REGS_START (0xc100).
+ */
+static const struct dwc3_apple_reg_write dwc3_apple_t8132_t8140_host_writes[] = {
+	/* DRD_USB31_GBL_DEFAULT */
+	{ 0x0064, 0x00000002, 0x00000000 },
+	/* DRD_USB31_GBL_HOST */
+	{ 0x0004, 0x0001ef00, 0x00002f00 },
+	{ 0x001c, 0x00000100, 0x00000000 },
+	{ 0x002c, 0x000a07ff, 0x000800c8 },
+	{ 0x0100, 0x02000100, 0x02000100 },
+	{ 0x0504, 0x00001000, 0x00000000 },
+	{ 0x0528, 0xff0000ff, 0x06000006 },
+	{ 0x052c, 0xff0000ff, 0x08000008 },
+	{ 0x0538, 0x00000800, 0x00000800 },
+	{ 0x0580, 0xffffffff, 0x6f000006 },
+};
+
+static const struct dwc3_apple_reg_write dwc3_apple_t8132_cfg_host_writes[] = {
+	{ 0x0020, 0x000000ff, 0x0000001b },
+};
+
+static const struct dwc3_apple_reg_write dwc3_apple_t8140_cfg_host_writes[] = {
+	{ 0x0024, 0x000000ff, 0x0000001b },
+};
+
+static void dwc3_apple_apply_writes(void __iomem *base,
+				    const struct dwc3_apple_reg_write *writes,
+				    size_t count)
+{
+	if (!base || !writes)
+		return;
+
+	for (size_t i = 0; i < count; i++) {
+		u32 val = readl(base + writes[i].offset);
+
+		val = (val & ~writes[i].mask) | writes[i].value;
+		writel(val, base + writes[i].offset);
+	}
+}
+
 struct dwc3_apple {
 	struct dwc3 dwc;
 
@@ -122,12 +170,15 @@ struct dwc3_apple {
 
 	struct reset_control *reset;
 	struct apple_tunable *host_tunable;
+	const struct dwc3_apple_reg_write *static_host_writes;
+	size_t static_host_writes_count;
 	void __iomem *cfg_regs;
+	const struct dwc3_apple_reg_write *static_cfg_writes;
+	size_t static_cfg_writes_count;
 	void __iomem *link_regs;
 	void __iomem *bulk_regs;
 	struct apple_tunable *link_host_tunable;
 	struct apple_tunable *bulk_tunable;
-	struct apple_tunable *cfg_host_tunable;
 	struct usb_role_switch *role_sw;
 	bool ss_port_disabled;
 	struct dwc3_apple_host_port host_ports[2];
@@ -333,11 +384,18 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 
 	dwc3_apple_setup_suspend_scale(appledwc);
 
-	/* Factory host configuration is needed after every controller reset,
-	 * including USB2-only startup. Values are supplied by the board ADT.
+	/* SoC/board host configuration is needed after every controller reset,
+	 * including USB2-only startup.
 	 */
-	apple_tunable_apply(appledwc->dwc.regs, appledwc->host_tunable);
-	apple_tunable_apply(appledwc->cfg_regs, appledwc->cfg_host_tunable);
+	if (appledwc->host_tunable)
+		apple_tunable_apply(appledwc->dwc.regs, appledwc->host_tunable);
+	else
+		dwc3_apple_apply_writes(appledwc->dwc.regs,
+					appledwc->static_host_writes,
+					appledwc->static_host_writes_count);
+	dwc3_apple_apply_writes(appledwc->cfg_regs,
+				appledwc->static_cfg_writes,
+				appledwc->static_cfg_writes_count);
 	if (appledwc->link_regs && state == DWC3_APPLE_HOST) {
 		/* J616c native host link configuration, then board-specific fields. */
 		writel(APPLE_DWC3_T6040_LINK_HOST_VALUE,
@@ -724,7 +782,30 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	if (of_find_property(dev->of_node, "apple,tunable-host", NULL)) {
+	if (of_device_is_compatible(dev->of_node, "apple,t8140-dwc3") ||
+	    of_device_is_compatible(dev->of_node, "apple,t8132-dwc3")) {
+		struct resource *cfg;
+
+		appledwc->static_host_writes = dwc3_apple_t8132_t8140_host_writes;
+		appledwc->static_host_writes_count =
+			ARRAY_SIZE(dwc3_apple_t8132_t8140_host_writes);
+		if (of_device_is_compatible(dev->of_node, "apple,t8140-dwc3")) {
+			appledwc->static_cfg_writes = dwc3_apple_t8140_cfg_host_writes;
+			appledwc->static_cfg_writes_count =
+				ARRAY_SIZE(dwc3_apple_t8140_cfg_host_writes);
+		} else {
+			appledwc->static_cfg_writes = dwc3_apple_t8132_cfg_host_writes;
+			appledwc->static_cfg_writes_count =
+				ARRAY_SIZE(dwc3_apple_t8132_cfg_host_writes);
+		}
+
+		cfg = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dwc3-cfg");
+		if (cfg) {
+			appledwc->cfg_regs = devm_ioremap_resource(dev, cfg);
+			if (IS_ERR(appledwc->cfg_regs))
+				return PTR_ERR(appledwc->cfg_regs);
+		}
+	} else if (of_find_property(dev->of_node, "apple,tunable-host", NULL)) {
 		struct resource globals = *appledwc->mmio_resource;
 
 		if (resource_size(&globals) <= DWC3_GLOBALS_REGS_START)
@@ -735,22 +816,6 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 		if (IS_ERR(appledwc->host_tunable))
 			return dev_err_probe(dev, PTR_ERR(appledwc->host_tunable),
 					     "Invalid host tunables\n");
-	}
-
-	if (of_find_property(dev->of_node, "apple,tunable-cfg-host", NULL)) {
-		struct resource *cfg;
-
-		cfg = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dwc3-cfg");
-		if (!cfg)
-			return -EINVAL;
-		appledwc->cfg_host_tunable = devm_apple_tunable_parse(dev, dev->of_node,
-						"apple,tunable-cfg-host", cfg);
-		if (IS_ERR(appledwc->cfg_host_tunable))
-			return dev_err_probe(dev, PTR_ERR(appledwc->cfg_host_tunable),
-					     "Invalid host configuration tunables\n");
-		appledwc->cfg_regs = devm_ioremap_resource(dev, cfg);
-		if (IS_ERR(appledwc->cfg_regs))
-			return PTR_ERR(appledwc->cfg_regs);
 	}
 
 	if (of_device_is_compatible(dev->of_node, "apple,t6040-dwc3")) {
