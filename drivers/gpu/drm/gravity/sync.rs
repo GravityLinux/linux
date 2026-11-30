@@ -6,19 +6,14 @@
 //!
 //! Only BOs genuinely exported or imported via PRIME `dma_buf` participate in
 //! `dma_resv` synchronization (never internal `VM_PRIVATE` or unexported BOs),
-//! and fences from the submitting queue's own `drm_sched` entity context are
-//! skipped so same-queue frames pipeline freely while `apple-drm` scanout and
+//! and fences from the submitting queue's own `JobQueue` timeline are skipped
+//! so same-queue frames pipeline freely while `apple-drm` scanout and
 //! cross-process Wayland surfaces stay 100% synchronized.
 
 use kernel::{
     bindings,
-    dma_fence::{
-        Fence,
-        FenceChain,
-        FenceObject,
-        FenceOps,
-        RawDmaFence, //
-    },
+    dma_buf::Fence,
+    dma_fence::FenceChain,
     drm::{
         self,
         gem::IntoGEMObject,
@@ -37,20 +32,6 @@ use crate::{
 
 /// Maximum number of sync items accepted in one `DRM_IOCTL_ASAHI_SUBMIT`.
 pub(crate) const MAX_SYNCS_PER_SUBMIT: u32 = 1024;
-
-/// Driver-specific hardware completion fence payload implementing [`FenceOps`].
-pub(crate) struct GravityHwFence;
-
-#[vtable]
-impl FenceOps for GravityHwFence {
-    fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
-        c"gravity"
-    }
-
-    fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
-        c"agx"
-    }
-}
 
 /// Pre-validated outgoing `drm_syncobj` target and optional pre-allocated
 /// [`FenceChain`] node for timeline syncobjs.
@@ -97,8 +78,8 @@ impl OutSync {
 
     pub(crate) fn install_fence(self, fence: &Fence) {
         match (self.timeline_point, self.chain) {
-            (None, _) => self.syncobj.replace_fence(Some(fence)),
-            (Some(point), Some(chain)) => self.syncobj.add_point(chain, fence, point),
+            (None, _) => self.syncobj.replace_dma_fence(Some(fence)),
+            (Some(point), Some(chain)) => self.syncobj.add_dma_point(chain, fence, point),
             (Some(_), None) => {}
         }
     }
@@ -109,7 +90,7 @@ impl OutSync {
 pub(crate) fn lookup_in_sync(
     file: &drm::File<GravityFile>,
     item: &uapi::drm_asahi_sync,
-) -> Result<Option<Fence>> {
+) -> Result<Option<ARef<Fence>>> {
     let point = match item.sync_type {
         uapi::drm_asahi_sync_type_DRM_ASAHI_SYNC_SYNCOBJ => {
             if item.timeline_value != 0 {
@@ -122,7 +103,7 @@ pub(crate) fn lookup_in_sync(
     };
 
     let syncobj = SyncObj::lookup_handle(file, item.handle)?;
-    let Some(fence) = syncobj.fence_get() else {
+    let Some(fence) = syncobj.dma_fence_get() else {
         return Ok(None);
     };
     if point == 0 {
@@ -177,7 +158,7 @@ impl DrmExecGuard {
             unsafe {
                 bindings::dma_resv_add_fence(
                     (*bo.as_raw()).resv,
-                    finished.raw(),
+                    finished.as_raw(),
                     bindings::dma_resv_usage_DMA_RESV_USAGE_BOOKKEEP,
                 );
             }
