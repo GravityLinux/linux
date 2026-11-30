@@ -1350,10 +1350,14 @@ impl FirmwareSession {
         pt.translate_fw(mem, va)
     }
 
-    /// Wait until firmware has consumed every published control message on `G17G`
-    /// (ensuring the render's `LifetimeTick` is consumed before its work is queued).
+    /// Wait until firmware has consumed every published control message on
+    /// profiles that require strict control-to-render ordering (`G17G` / macOS 27.3).
     pub(crate) fn wait_control_drained(&mut self) -> Result {
-        if !matches!(self.state, BootState::ScheduledG17 { .. }) {
+        if !self
+            .chip
+            .scheduled_profile()
+            .is_some_and(|p| p.drain_control_before_render)
+        {
             return Ok(());
         }
         let ctrl = self.control;

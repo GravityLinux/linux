@@ -199,10 +199,51 @@ const G17P_SEC_EXTRA1_RUNS: &[(usize, &[u8])] = &[
     (0x50, &[0x6a, 0x18]),
 ];
 
-/// Publish a `G17P`/`G17G` `LifetimeTick` (`0x2e`) control housekeeping message,
-/// draining any earlier unconsumed control entry first so ticks stay ordered.
+/// Publish a `G17P`/`G17G` `LifetimeTick` (`0x2e`) control housekeeping message
+/// asynchronously on the 256-slot control ring without stalling the render hot path.
+/// Only backpressures if the control ring has <= 16 free slots remaining.
 pub(super) fn send_lifetime_tick(fw: &mut FirmwareSession, sequence: u32) -> Result {
-    fw.wait_control_drained()?;
+    if fw.has_crashed() {
+        return Err(EIO);
+    }
+    if fw
+        .chip()
+        .scheduled_profile()
+        .is_some_and(|p| p.drain_control_before_render)
+    {
+        fw.wait_control_drained()?;
+    } else {
+        let ctrl = fw.control;
+        let need_wait = {
+            let mem = fw.mem.as_ref().ok_or(ENODEV)?;
+            let pt = fw.pt.as_ref().ok_or(ENODEV)?;
+            ctrl.cursors(mem, pt)?.available() <= 16
+        };
+        if need_wait {
+            let start = Instant::<Monotonic>::now();
+            loop {
+                if fw.has_crashed() {
+                    return Err(EIO);
+                }
+                let avail = {
+                    let mem = fw.mem.as_ref().ok_or(ENODEV)?;
+                    let pt = fw.pt.as_ref().ok_or(ENODEV)?;
+                    ctrl.cursors(mem, pt)?.available()
+                };
+                if avail > 16 {
+                    break;
+                }
+                if start.elapsed().as_millis() >= 250 {
+                    pr_err!(
+                        "gravity: lifetime_tick(seq={}) backpressure timeout\n",
+                        sequence
+                    );
+                    return Err(ETIMEDOUT);
+                }
+                fsleep(Delta::from_micros(50));
+            }
+        }
+    }
     let msg = LifetimeTickMsg::new(sequence);
     {
         let mem = fw.mem.as_mut().ok_or(ENODEV)?;

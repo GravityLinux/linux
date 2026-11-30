@@ -50,8 +50,8 @@ use crate::{
     sched::{
         GravityExecShared,
         GravityJob,
-        GravityJobSlot,
-        GravityJqOps, //
+        GravityJqOps,
+        PendingJobTable, //
     },
     sync::{
         DrmExecGuard,
@@ -218,15 +218,21 @@ impl ScheduledQueueState {
         dev: &Device<Bound>,
         slots: &MmuSlots,
         vm: &Vm<'_>,
+        asid: u16,
         fw: &mut FirmwareSession,
         priority: QueuePriority,
     ) -> Result<&mut RenderLaneState> {
         if self.render.is_none() {
-            let grid_alloc = fw.chip().scheduled_profile().ok_or(EINVAL)?.grid_alloc;
+            let chip = fw.chip();
+            let grid_alloc = chip.scheduled_profile().ok_or(EINVAL)?.grid_alloc;
             let (ta_grid, fr_grid, init_ordinal) = {
                 let pinned = if grid_alloc.pb_slot_per_render_pair {
                     let count = grid_alloc.render_pair_count();
-                    let slot = vm.render_pb_slot_or_alloc(count)?;
+                    let slot = vm.render_pb_slot_or_alloc(
+                        asid,
+                        chip.uat.reserved_boot_asids,
+                        count,
+                    )?;
                     grid_alloc.render_pair_for_slot(slot)
                 } else {
                     None
@@ -315,6 +321,9 @@ pub(crate) struct Queue<'drm> {
     /// inserted into `jq.waiting_jobs` after `jq.kill()` drains it.
     #[pin]
     submit_lock: Mutex<()>,
+    /// Per-queue table holding boxed [`GravityJob`] payloads between `submit()`
+    /// and `run_job()` so `JobQueueOps::JobDataType = u64` (`!needs_drop`).
+    pending: Arc<PendingJobTable<'drm>>,
     /// Per-queue Rust [`JobQueue`] managing explicit `in_sync` dependencies,
     /// credit flow control (`capacity = 64`), and per-queue timeline `DriverFence`s.
     jq: Pin<KBox<JobQueue<GravityJqOps<'drm>>>>,
@@ -355,8 +364,14 @@ impl<'drm> Queue<'drm> {
         let priority = uapi_priority_to_fw(uapi_priority)?;
         let driver_name = CString::try_from_fmt(fmt!("gravity"))?;
         let timeline_name = CString::try_from_fmt(fmt!("agx-q{}", id))?;
+        let pending = PendingJobTable::new()?;
         let jq = KBox::pin_init(
-            JobQueue::new(driver_name, timeline_name, 64, GravityJqOps::new(exec)),
+            JobQueue::new(
+                driver_name,
+                timeline_name,
+                64,
+                GravityJqOps::new(exec, pending.clone()),
+            ),
             GFP_KERNEL,
         )?;
         let channel_idx = ChannelIndex::for_work(priority, Stage::Compute);
@@ -446,6 +461,7 @@ impl<'drm> Queue<'drm> {
                 closed: AtomicBool::new(false),
                 live_job_refs,
                 submit_lock <- new_mutex!(()),
+                pending,
                 jq,
                 inner <- new_mutex!(inner),
             }),
@@ -515,14 +531,16 @@ impl<'drm> Queue<'drm> {
         out_syncs: KVec<OutSync>,
     ) -> Result {
         let exec_guard = DrmExecGuard::prepare_dmabuf_bos(dmabuf_bos)?;
-        let slot = GravityJobSlot::new(KBox::new(job, GFP_KERNEL)?);
+        let job_box = KBox::new(job, GFP_KERNEL)?;
+        self.pending.reserve_one()?;
+        let token = self.pending.alloc_token();
 
         let _sub_guard = self.submit_lock.lock();
         if self.closed.load(Ordering::Acquire) {
             return Err(ENOENT);
         }
         let own_ctx = self.jq.id();
-        let mut jq_job = self.jq.new_job(1, slot)?;
+        let mut jq_job = self.jq.new_job(1, token)?;
         for fence in in_fences {
             // Same-queue jobs are already strictly ordered in FIFO order on
             // `self.jq` and chained via hardware EventGrid / stamp barriers:
@@ -532,6 +550,7 @@ impl<'drm> Queue<'drm> {
                 jq_job.add_dependency(&fence)?;
             }
         }
+        self.pending.insert(token, job_box);
         let finished = jq_job.submit();
         drop(_sub_guard);
 
@@ -559,6 +578,7 @@ impl<'drm> Queue<'drm> {
         self.closed.store(true, Ordering::Release);
         self.inner.lock().killed = true;
         self.jq.kill();
+        self.pending.drain_all();
     }
 
     /// Acquire an RAII [`QueueJobRef`] keeping this queue pinned out of
@@ -630,6 +650,7 @@ impl PinnedDrop for Queue<'_> {
     fn drop(self: Pin<&mut Self>) {
         self.closed.store(true, Ordering::Release);
         self.jq.kill();
+        self.pending.drain_all();
 
         let inner = self.inner.lock();
         let (is_microseq, cl_closed, cl_ordinal, render_release, sched_prof) = {
