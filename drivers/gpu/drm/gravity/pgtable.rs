@@ -501,7 +501,7 @@ impl FirmwarePageTables {
         let pt_base = mem.pagetables_base();
         for root in [pt_base, pt_base + layout::SECONDARY_L0_OFFSET] {
             let link = root + 2 * 8;
-            mem.invalidate_phys(link, 8)?;
+            mem.clean_phys(link, 8)?;
             let val = mem.read_phys_u64(link)?;
             if (val & uat::PTE_BRANCH) != uat::PTE_BRANCH
                 || (val & uat::PTE_ADDR_MASK) != expected_l2
@@ -510,7 +510,7 @@ impl FirmwarePageTables {
             }
         }
         let ttbs = mem.ttbs_base();
-        mem.invalidate_phys(ttbs, 16)?;
+        mem.clean_phys(ttbs, 16)?;
         let t0 = mem.read_phys_u64(ttbs)?;
         let t1 = mem.read_phys_u64(ttbs + 8)?;
         if t0 != (self.ctx_low_roots[0] | uat::TTBAT_VALID)
@@ -998,19 +998,20 @@ impl FirmwarePageTables {
         self.fw_root
     }
 
-    /// Unmap `[va, va + size)` from the firmware high root (`fw_root`),
-    /// invalidating the software `FwTlb` and returning the unmapped physical
-    /// page addresses so callers can reclaim backing DMA blocks.
-    pub(crate) fn unmap_fw_range(
+    /// Unmap `[va, va + size)` from the firmware high root (`fw_root`) without
+    /// heap allocation, invalidating the software `FwTlb` and invoking
+    /// `on_unmapped(pa)` for each cleared leaf page so callers can reclaim DMA
+    /// blocks infallibly.
+    pub(crate) fn unmap_fw_range_with(
         &self,
         mem: &mut FirmwareMemory,
         va: u64,
         size: usize,
-    ) -> Result<KVec<u64>> {
+        mut on_unmapped: impl FnMut(&mut FirmwareMemory, u64),
+    ) -> Result {
         if size == 0 || (va & uat::PAGE_OFFSET_MASK) != 0 || (size & (uat::PAGE_SIZE - 1)) != 0 {
             return Err(EINVAL);
         }
-        let mut unmapped_pas = KVec::with_capacity(size / uat::PAGE_SIZE, GFP_KERNEL)?;
         let mut off = 0usize;
         while off < size {
             let cur_va = va.checked_add(off as u64).ok_or(EINVAL)?;
@@ -1024,14 +1025,14 @@ impl FirmwarePageTables {
                     if (e2 & uat::PTE_VALID) != 0 {
                         let pa = e2 & uat::PTE_ADDR_MASK;
                         mem.write_pte_u64(l2_slot, 0)?;
-                        let _ = unmapped_pas.push(pa, GFP_KERNEL);
+                        on_unmapped(mem, pa);
                     }
                 }
             }
             self.fw_tlb.invalidate_page(cur_va);
             off += uat::PAGE_SIZE;
         }
-        Ok(unmapped_pas)
+        Ok(())
     }
 
     /// Unmap `[va, va + size)` from context `slot`'s low page table (`ctx_low_roots[slot]`).

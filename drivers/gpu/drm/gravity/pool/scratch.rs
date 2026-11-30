@@ -20,6 +20,18 @@ use crate::{
 };
 
 const MAX_CACHED_GEOMETRIES: usize = 32;
+/// Initial physical scratch ring depth mapped per geometry; grows lazily
+/// (`4 -> 8 -> 16 -> 32 -> 64`) in-place inside its reserved VA span on demand.
+const INITIAL_SCRATCH_SLOTS: usize = 4;
+
+#[inline]
+fn free_scratch_va(vm: &Vm<'_>, use_kernel_va: bool, va: u64, span: u64) {
+    if use_kernel_va {
+        vm.free_kernel_va(va, span);
+    } else {
+        vm.free_compact_va(va, span);
+    }
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct GeometryKey {
@@ -33,11 +45,14 @@ struct GeometryKey {
 struct CachedGeometry {
     key: GeometryKey,
     ring_va: u64,
-    ring_alloc_bytes: usize,
+    ring_span: u64,
+    ring_mapped_bytes: usize,
     tpc_va: u64,
-    tpc_alloc_bytes: usize,
+    tpc_span: u64,
+    tpc_mapped_bytes: usize,
     tpc_stride: usize,
-    slot_count: usize,
+    mapped_slots: usize,
+    max_slots: usize,
     scratch_stride: usize,
     heap_offset: usize,
     tpc_size_reg: u64,
@@ -151,6 +166,9 @@ impl RenderScratchCache {
         self.tick = self.tick.wrapping_add(1);
         let now = self.tick;
 
+        let use_kernel_va = matches!(self.spec, ScratchSpec::PerScene { .. });
+        let page = uat::PAGE_SIZE;
+
         let idx = if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             pos
         } else {
@@ -163,21 +181,15 @@ impl RenderScratchCache {
                     .min_by_key(|(_, e)| e.last_used)
                 {
                     if let Ok(old) = self.entries.remove(evict_idx) {
-                        let _ = vm.unmap_and_free_render_region(old.ring_va, old.ring_alloc_bytes);
-                        let _ = vm.unmap_and_free_render_region(old.tpc_va, old.tpc_alloc_bytes);
-                        vm.free_compact_va(
-                            old.ring_va,
-                            old.ring_alloc_bytes as u64 + uat::PAGE_SIZE as u64,
-                        );
-                        vm.free_compact_va(
-                            old.tpc_va,
-                            old.tpc_alloc_bytes as u64 + uat::PAGE_SIZE as u64,
-                        );
+                        let _ =
+                            vm.unmap_and_free_render_region(old.ring_va, old.ring_mapped_bytes);
+                        let _ = vm.unmap_and_free_render_region(old.tpc_va, old.tpc_mapped_bytes);
+                        free_scratch_va(vm, use_kernel_va, old.ring_va, old.ring_span);
+                        free_scratch_va(vm, use_kernel_va, old.tpc_va, old.tpc_span);
                     }
                 }
             }
 
-            let page = uat::PAGE_SIZE;
             let tpc_size_reg = (geom.tpc_bytes as u64)
                 .checked_mul(tpc_mult)
                 .ok_or(ENOMEM)?;
@@ -198,17 +210,25 @@ impl RenderScratchCache {
                 .ok_or(ENOMEM)?;
             let per_slot_bytes = scratch_stride.saturating_add(tpc_stride).max(page);
             let max_fit = (TARGET_SCRATCH_RING_BYTES / per_slot_bytes).max(1);
-            let slot_count = max_fit.min(layout::RENDER_SCRATCH_SLOTS);
-            let ring_raw = scratch_stride.checked_mul(slot_count).ok_or(ENOMEM)?;
-            let ring_alloc_bytes = (ring_raw + page - 1) & !(page - 1);
-            let tpc_alloc_bytes = tpc_stride.checked_mul(slot_count).ok_or(ENOMEM)?;
-            if ring_alloc_bytes.saturating_add(tpc_alloc_bytes) > MAX_SCRATCH_BYTES_PER_GEOM {
+            let max_slots = max_fit.min(layout::RENDER_SCRATCH_SLOTS);
+            let max_ring_raw = scratch_stride.checked_mul(max_slots).ok_or(ENOMEM)?;
+            let max_ring_bytes = (max_ring_raw + page - 1) & !(page - 1);
+            let max_tpc_bytes = tpc_stride.checked_mul(max_slots).ok_or(ENOMEM)?;
+            if max_ring_bytes.saturating_add(max_tpc_bytes) > MAX_SCRATCH_BYTES_PER_GEOM {
                 return Err(ENOMEM);
             }
 
-            let ring_span = (ring_alloc_bytes as u64) + (page as u64);
-            let tpc_span = (tpc_alloc_bytes as u64) + (page as u64);
-            let use_kernel_va = matches!(self.spec, ScratchSpec::PerScene { .. });
+            // Reserve VA for `max_slots` upfront (zero physical RAM), but only
+            // back `INITIAL_SCRATCH_SLOTS` pages initially and grow in-place.
+            let mapped_slots = INITIAL_SCRATCH_SLOTS.min(max_slots);
+            let ring_mapped_raw = scratch_stride.checked_mul(mapped_slots).ok_or(ENOMEM)?;
+            let ring_mapped_bytes = (ring_mapped_raw + page - 1) & !(page - 1);
+            let tpc_mapped_bytes = tpc_stride.checked_mul(mapped_slots).ok_or(ENOMEM)?;
+
+            let ring_span = (max_ring_bytes as u64) + (page as u64);
+            let tpc_span = (max_tpc_bytes as u64) + (page as u64);
+            self.entries.reserve(1, GFP_KERNEL)?;
+
             let ring_va = if use_kernel_va {
                 vm.alloc_kernel_va(ring_span, page as u64)?
             } else {
@@ -221,31 +241,34 @@ impl RenderScratchCache {
             } {
                 Ok(v) => v,
                 Err(e) => {
-                    vm.free_compact_va(ring_va, ring_span);
+                    free_scratch_va(vm, use_kernel_va, ring_va, ring_span);
                     return Err(e);
                 }
             };
-            if let Err(e) = vm.alloc_and_map_render_region(ring_va, ring_alloc_bytes, None) {
-                vm.free_compact_va(ring_va, ring_span);
-                vm.free_compact_va(tpc_va, tpc_span);
+            if let Err(e) = vm.alloc_and_map_render_region(ring_va, ring_mapped_bytes, None) {
+                free_scratch_va(vm, use_kernel_va, ring_va, ring_span);
+                free_scratch_va(vm, use_kernel_va, tpc_va, tpc_span);
                 return Err(e);
             }
-            if let Err(e) = vm.alloc_and_map_render_region(tpc_va, tpc_alloc_bytes, None) {
-                let _ = vm.unmap_and_free_render_region(ring_va, ring_alloc_bytes);
-                vm.free_compact_va(ring_va, ring_span);
-                vm.free_compact_va(tpc_va, tpc_span);
+            if let Err(e) = vm.alloc_and_map_render_region(tpc_va, tpc_mapped_bytes, None) {
+                let _ = vm.unmap_and_free_render_region(ring_va, ring_mapped_bytes);
+                free_scratch_va(vm, use_kernel_va, ring_va, ring_span);
+                free_scratch_va(vm, use_kernel_va, tpc_va, tpc_span);
                 return Err(e);
             }
 
-            self.entries.push(
+            let _ = self.entries.push(
                 CachedGeometry {
                     key,
                     ring_va,
-                    ring_alloc_bytes,
+                    ring_span,
+                    ring_mapped_bytes,
                     tpc_va,
-                    tpc_alloc_bytes,
+                    tpc_span,
+                    tpc_mapped_bytes,
                     tpc_stride,
-                    slot_count,
+                    mapped_slots,
+                    max_slots,
                     scratch_stride,
                     heap_offset: geom.heap_offset,
                     tpc_size_reg,
@@ -255,14 +278,14 @@ impl RenderScratchCache {
                     last_used: now,
                 },
                 GFP_KERNEL,
-            )?;
+            );
             self.entries.len() - 1
         };
 
         let entry = &mut self.entries[idx];
         entry.last_used = now;
 
-        let nslots = entry.slot_count;
+        let mut nslots = entry.mapped_slots;
         let start = (entry.sequence as usize) % nslots;
         let mut chosen = None;
         for off in 0..nslots {
@@ -271,6 +294,24 @@ impl RenderScratchCache {
                 chosen = Some(cand);
                 break;
             }
+        }
+        if chosen.is_none() && entry.mapped_slots < entry.max_slots {
+            let new_slots = (entry.mapped_slots * 2).min(entry.max_slots);
+            let new_ring_raw = entry.scratch_stride.checked_mul(new_slots).ok_or(ENOMEM)?;
+            let new_ring_bytes = (new_ring_raw + page - 1) & !(page - 1);
+            let new_tpc_bytes = entry.tpc_stride.checked_mul(new_slots).ok_or(ENOMEM)?;
+            if new_ring_bytes > entry.ring_mapped_bytes {
+                vm.extend_render_region(entry.ring_va, entry.ring_mapped_bytes, new_ring_bytes)?;
+                entry.ring_mapped_bytes = new_ring_bytes;
+            }
+            if new_tpc_bytes > entry.tpc_mapped_bytes {
+                vm.extend_render_region(entry.tpc_va, entry.tpc_mapped_bytes, new_tpc_bytes)?;
+                entry.tpc_mapped_bytes = new_tpc_bytes;
+            }
+            let first_new = entry.mapped_slots;
+            entry.mapped_slots = new_slots;
+            nslots = new_slots;
+            chosen = Some(first_new);
         }
         let Some(slot) = chosen else {
             return Err(EAGAIN);

@@ -333,53 +333,56 @@ fn sksm_bind_arm_resume_one(
 }
 
 /// Issue an indirect SKSM MMIO bind/arm/resume transaction for one compute event grid.
+///
+/// Always performs the full bind/arm/resume + `SKSM_START` sequence (matching
+/// native multi-context G16C behavior when compute and render queues interleave
+/// across concurrent VMs and high-bank grids `>= 64`).
 pub(crate) fn sksm_kick_compute(
     sgx_io: &SgxIoMem<'_>,
     event_grid: u32,
     work_record_low_va: u64,
-    resume_only: bool,
+    _resume_only: bool,
 ) -> Result {
     sksm_bind_arm_resume_one(
         sgx_io,
         Stage::Compute,
         event_grid,
         work_record_low_va,
-        resume_only,
+        false,
     )?;
-    if !resume_only {
-        sgx_io.try_write_reg(sgx::SKSM_START::zeroed().with_value(sgx::SKSM_START_VALUE))?;
-        dsb_sy();
-    }
+    sgx_io.try_write_reg(sgx::SKSM_START::zeroed().with_value(sgx::SKSM_START_VALUE))?;
+    dsb_sy();
     Ok(())
 }
 
 /// Issue the paired SKSM bind/arm/resume sequence for a 3D render submission:
-/// Fragment (`FR`) first, then Tiling (`TA`) second, followed by `SKSM_START` on first bind.
+/// Fragment (`FR`) first, then Tiling (`TA`) second, followed by `SKSM_START`.
+///
+/// Always performs the full bind/arm/resume + `SKSM_START` sequence (matching
+/// `scheduled_render_submit.rs` `configure_g16c_engines(..., false, true)`).
 pub(crate) fn sksm_kick_render(
     sgx_io: &SgxIoMem<'_>,
     fr_grid: u32,
     fr_scratch_low_va: u64,
     ta_grid: u32,
     ta_scratch_low_va: u64,
-    resume_only: bool,
+    _resume_only: bool,
 ) -> Result {
     sksm_bind_arm_resume_one(
         sgx_io,
         Stage::Fragment,
         fr_grid,
         fr_scratch_low_va,
-        resume_only,
+        false,
     )?;
     sksm_bind_arm_resume_one(
         sgx_io,
         Stage::Tiling,
         ta_grid,
         ta_scratch_low_va,
-        resume_only,
+        false,
     )?;
-    if !resume_only {
-        sgx_io.try_write_reg(sgx::SKSM_START::zeroed().with_value(sgx::SKSM_START_VALUE))?;
-        dsb_sy();
-    }
+    sgx_io.try_write_reg(sgx::SKSM_START::zeroed().with_value(sgx::SKSM_START_VALUE))?;
+    dsb_sy();
     Ok(())
 }

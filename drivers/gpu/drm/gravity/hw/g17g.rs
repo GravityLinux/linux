@@ -479,7 +479,7 @@ pub(crate) const SGX_PHYS_BASE: u64 = 0x5_8000_0000;
 pub(crate) const CTX0_ALIAS_BASE: u64 = 0x72_0000_0000;
 
 /// Reserved single page immediately above the 4 GiB USC heap for kernel-owned
-/// M5 native CDM STOP drain commands (`DRM_ASAHI_FEATURE_G17G_RESERVED_VA`).
+/// M5 native CDM STOP drain commands (excluded from userspace VA allocations).
 pub(crate) const RESERVED_DRAIN_PAGE_VA: u64 = 0x101_0000_0000;
 
 /// Device-wide boot compute operand ring VA (`FW_VA_BASE + 0x015f_0000`).

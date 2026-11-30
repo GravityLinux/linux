@@ -129,6 +129,44 @@ pub(super) const HANDOFF_CLEAR_OFFSET: u64 = 0x640;
 /// retirement (10 seconds).
 pub(super) const BOOT_TIMEOUT_MS: i64 = 10_000;
 
+/// Zero-allocation stack-resident batch of unmapped firmware DMA page addresses
+/// flushed together behind one `tlbi_vmalle1os()` shootdown.
+pub(crate) struct FwUnmapBatch {
+    pas: [u64; 64],
+    len: usize,
+}
+
+impl FwUnmapBatch {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            pas: [0u64; 64],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_or_flush(&mut self, mem: &mut FirmwareMemory, pa: u64) {
+        if self.len == self.pas.len() {
+            self.flush_with_mem(mem);
+        }
+        self.pas[self.len] = pa;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn flush_with_mem(&mut self, mem: &mut FirmwareMemory) {
+        if self.len == 0 {
+            return;
+        }
+        tlbi_vmalle1os();
+        for &pa in &self.pas[..self.len] {
+            mem.free_dma(pa);
+        }
+        self.len = 0;
+    }
+}
+
 /// Generation-agnostic firmware lifecycle hooks invoked by shared `pool/` and
 /// `transport/` codepaths without branching on chip names.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -151,6 +189,7 @@ pub(super) enum BootState {
     ScheduledG16 {
         policy_directory: Option<u64>,
         render_activated: bool,
+        render_ordinal: u32,
     },
     ScheduledG17 {
         render_ordinal: u32,
@@ -639,35 +678,29 @@ impl FirmwareSession {
     }
 
     /// Unmap `[va, va + len)` from the firmware high page table, reclaim all
-    /// backing DMA chunks allocated for it, and shoot down GPU TLBs.
+    /// backing DMA chunks allocated for it, and shoot down GPU TLBs without
+    /// performing any heap allocation (strictly OOM-safe).
     pub(crate) fn unmap_and_free_fw(&mut self, va: u64, len: usize) {
         if va == 0 || len == 0 {
             return;
         }
-        let (Some(mem), Some(pt)) = (self.mem.as_mut(), self.pt.as_ref()) else {
-            return;
-        };
-        if let Ok(pas) = pt.unmap_fw_range(mem, va, len) {
-            tlbi_vmalle1os();
-            for pa in pas {
-                mem.free_dma(pa);
-            }
-        }
+        let mut batch = FwUnmapBatch::new();
+        self.unmap_fw_deferred(va, len, &mut batch);
+        self.finish_fw_unmap_batch(&mut batch);
     }
 
-    /// Unmap firmware high-VA pages without issuing a TLBI yet.
-    pub(crate) fn unmap_fw_deferred(&mut self, va: u64, len: usize, out_pas: &mut KVec<u64>) {
+    /// Unmap firmware high-VA pages without heap allocation, flushing the
+    /// stack-resident DMA reclaim batch whenever it fills.
+    pub(crate) fn unmap_fw_deferred(&mut self, va: u64, len: usize, batch: &mut FwUnmapBatch) {
         if va == 0 || len == 0 {
             return;
         }
         let (Some(mem), Some(pt)) = (self.mem.as_mut(), self.pt.as_ref()) else {
             return;
         };
-        if let Ok(pas) = pt.unmap_fw_range(mem, va, len) {
-            for pa in pas {
-                let _ = out_pas.push(pa, GFP_KERNEL);
-            }
-        }
+        let _ = pt.unmap_fw_range_with(mem, va, len, |m, pa| {
+            batch.push_or_flush(m, pa);
+        });
     }
 
     /// Unmap a `ctx0` low-VA alias without issuing a TLBI yet.
@@ -681,12 +714,14 @@ impl FirmwareSession {
         let _ = pt.unmap_ctx_range(mem, 0, low_va, len);
     }
 
-    /// Issue one firmware-space TLB invalidation and free deferred DMA pages.
-    pub(crate) fn finish_fw_unmap_batch(&mut self, pas: KVec<u64>) {
-        tlbi_vmalle1os();
+    /// Issue one firmware-space TLB invalidation and free any remaining
+    /// deferred DMA pages in `batch`.
+    pub(crate) fn finish_fw_unmap_batch(&mut self, batch: &mut FwUnmapBatch) {
         if let Some(mem) = self.mem.as_mut() {
-            for pa in pas {
-                mem.free_dma(pa);
+            if batch.len > 0 {
+                batch.flush_with_mem(mem);
+            } else {
+                tlbi_vmalle1os();
             }
         }
     }
@@ -898,7 +933,8 @@ impl FirmwareSession {
     /// that track a global render ordinal.
     pub(crate) fn next_render_ordinal(&mut self) -> u32 {
         match &mut self.state {
-            BootState::ScheduledG17 { render_ordinal } => {
+            BootState::ScheduledG16 { render_ordinal, .. }
+            | BootState::ScheduledG17 { render_ordinal } => {
                 let cur = *render_ordinal;
                 *render_ordinal = cur.wrapping_add(1);
                 cur
@@ -946,12 +982,21 @@ impl FirmwareSession {
         };
         let pages = buffers.checked_mul(pages_per_buf).ok_or(EINVAL)?;
         let va = table_va + u64::from(bank) * (crate::fw::render::OperandBankEntry::SIZE as u64);
-        if let Ok(pa) = self.translate_fw(va) {
+        let entry_pa = self.translate_fw(va).ok();
+        // Two 32-byte OperandBankEntry slots share each 64-byte cache line:
+        // never use destructive `dc ivac` (`invalidate_phys`) here, which would
+        // discard a dirty sibling bank entry in the same cache line.
+        if let Some(pa) = entry_pa {
             if let Some(mem) = self.mem.as_ref() {
-                let _ = mem.invalidate_phys(pa & !63, 64);
+                let _ = mem.clean_phys(pa & !63, 64);
             }
         }
         *self.fw_mut(va)? = crate::fw::render::OperandBankEntry::new(tag_bit, directory_va, pages);
+        if let Some(pa) = entry_pa {
+            if let Some(mem) = self.mem.as_ref() {
+                let _ = mem.clean_phys(pa & !63, 64);
+            }
+        }
         dsb_sy();
         if let BootState::ScheduledG16 {
             ref mut policy_directory,
