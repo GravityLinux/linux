@@ -5,6 +5,7 @@
  * Copyright (C) 2023 The Asahi Linux Contributors
  */
 
+#include <linux/interrupt.h>
 #include <linux/iommu.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
@@ -121,12 +122,6 @@ static int apple_isp_init_iommu(struct apple_isp *isp)
 	}
 
 	isp->fw.heap_top = heap_base + heap_size;
-	if (isp->hw->gen == ISP_GEN_T8140) {
-		err = of_property_read_u64(dev->of_node, "apple,firmware-phys",
-					   &isp->fw.image_phys);
-		if (err)
-			return dev_err_probe(dev, err, "Missing ISP firmware physical address\n");
-	}
 
 	err = of_property_read_u64(dev->of_node, "apple,dart-vm-size",
 				   &vm_size);
@@ -324,7 +319,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 	isp->hw = of_device_get_match_data(dev);
 	platform_set_drvdata(pdev, isp);
 	dev_set_drvdata(dev, isp);
-	if (isp->hw->gen == ISP_GEN_T6041) {
+	if (of_property_present(dev->of_node, "apple,pmp-report")) {
 		struct device_node *report_node __free(device_node) =
 			of_parse_phandle(dev->of_node, "apple,pmp-report", 0);
 		struct platform_device *report;
@@ -344,8 +339,9 @@ static int apple_isp_probe(struct platform_device *pdev)
 	 * with unknown firmware.
 	 */
 	isp->fw_compat = isp_check_firmware_version(dev);
-	if (isp->hw->gen == ISP_GEN_T8140 && isp->fw_compat == ISP_FIRMWARE_V_UNKNOWN)
-		isp->fw_compat = ISP_FIRMWARE_V_26_6;
+	if (isp->fw_compat == ISP_FIRMWARE_V_UNKNOWN &&
+	    isp->hw->default_fw_compat)
+		isp->fw_compat = isp->hw->default_fw_compat;
 
 	err = of_property_read_u32(dev->of_node, "apple,platform-id",
 				   &isp->platform_id);
@@ -378,7 +374,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 		goto detach_genpd;
 	}
 
-	if (isp->hw->gen == ISP_GEN_T8140) {
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "boot-control")) {
 		isp->boot_control = devm_platform_ioremap_resource_byname(pdev, "boot-control");
 		if (IS_ERR(isp->boot_control)) {
 			err = PTR_ERR(isp->boot_control);
@@ -386,7 +382,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 		}
 	}
 
-	if (isp->hw->gen == ISP_GEN_T8140) {
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "watchdog")) {
 		isp->watchdog = devm_platform_ioremap_resource_byname(pdev, "watchdog");
 		if (IS_ERR(isp->watchdog)) {
 			err = PTR_ERR(isp->watchdog);
@@ -660,9 +656,13 @@ static const struct apple_isp_hw apple_isp_hw_t6031 = {
 /* Register layout and meta size observed on the Neo's 26.6.x firmware. */
 static const struct apple_isp_hw apple_isp_hw_t8140 = {
 	.gen = ISP_GEN_T8140,
+	.boot_mode = ISP_BOOT_T8140,
+	.default_fw_compat = ISP_FIRMWARE_V_26_6,
+	.irq_flags = IRQF_ONESHOT,
 	.dsid_count = 1,
 	.dsid_clr_base0 = 0x220114000,
 	.dsid_clr_range0 = 0x2fc,
+	.dsid_v2 = true,
 	.clock_scratch = 0x3003d0ca0,
 	.clock_base = 0,
 	.clock_bit = 0,
@@ -672,22 +672,58 @@ static const struct apple_isp_hw apple_isp_hw_t8140 = {
 	.bandwidth_base = 0,
 	.bandwidth_bit = 0,
 	.bandwidth_size = 0,
+	.coproc_ctrl = ISP_COPROC_CONTROL_H16,
+	.coproc_status = ISP_COPROC_STATUS_H16,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 	.meta_size = 0xa040,
+	.bootargs_v2 = true,
+	.bootargs_size = 0x280,
+	.ch_info_cmd_size = 0x190,
+	.cam_cfg_cmd_size = 0x120,
+	.sif_format = 1,
+	.sif_type = 0,
+	.imx558_id = ISP_IMX558_1925_03,
+	.trace_enable = true,
+	.halt_cores = true,
 	.scl1 = false,
 	.lpdp = false,
 };
 
+static const u64 apple_isp_t6041_dsid_bases[8] = {
+	0x2201d4000, 0x2221d4000, 0x2241d4000, 0x2261d4000,
+	0x2281d4000, 0x22a1d4000, 0x22c1d4000, 0x22e1d4000,
+};
+
 static const struct apple_isp_hw apple_isp_hw_t6041 = {
 	.gen = ISP_GEN_T6041,
+	.boot_mode = ISP_BOOT_T6041,
+	.dsid_count = ARRAY_SIZE(apple_isp_t6041_dsid_bases),
+	.dsid_clr_bases = apple_isp_t6041_dsid_bases,
+	.dsid_clr_range0 = 0x2fc,
+	.dsid_v2 = true,
+	.dsid_v2_fixed8 = true,
 	/* Addresses and field widths observed in native PMP_CTRL_SET. */
 	.clock_scratch = 0x5003d0fa8,
 	.clock_size = 8,
 	.bandwidth_scratch = 0x504824000,
 	.bandwidth_size = 8,
+	.coproc_ctrl = ISP_COPROC_CONTROL_H16,
+	.coproc_status = ISP_COPROC_STATUS_H16,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
-	.scl1 = true,
+	.mbox2_doorbell = ISP_MBOX2_IRQ_DOORBELL_H16,
+	.mbox2_ack = ISP_MBOX2_IRQ_ACK_H16,
 	.meta_size = ISP_META_SIZE_T6031,
+	.bootargs_v2 = true,
+	.bootargs_size = 0x180,
+	.bootargs_d0 = 0x10,
+	.ch_info_cmd_size = 0x190,
+	.cam_cfg_cmd_size = 0x120,
+	.imx958_id = ISP_SENSOR_0958,
+	.cmd_outsize_nonzero = true,
+	.mbox_clear_extra_irqs = true,
+	.trace_enable = true,
+	.start_rpc = true,
+	.scl1 = true,
 };
 
 /* T8142 revision 0x110001: common modern boot/mailbox protocol, with
@@ -696,16 +732,32 @@ static const struct apple_isp_hw apple_isp_hw_t6041 = {
 static const struct apple_isp_hw apple_isp_hw_t8142 = {
 	.module_tuning = true,
 	.gen = ISP_GEN_T8140,
+	.boot_mode = ISP_BOOT_T8140,
+	.default_fw_compat = ISP_FIRMWARE_V_26_6,
+	.irq_flags = IRQF_ONESHOT,
 	.dsid_count = 1,
 	.dsid_clr_base0 = 0x220114000,
 	.dsid_clr_range0 = 0x2fc,
+	.dsid_v2 = true,
 	.clock_scratch = 0x3803d01d8,
 	.clock_size = 8,
 	.bandwidth_scratch = 0x382724000,
 	.bandwidth_size = 8,
+	.coproc_ctrl = ISP_COPROC_CONTROL_H16,
+	.coproc_status = ISP_COPROC_STATUS_H16,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 	/* Pool 0 size returned by the firmware's buffer-configuration query. */
 	.meta_size = 0x4d00,
+	.bootargs_v2 = true,
+	.bootargs_size = 0x280,
+	.ch_info_cmd_size = 0x190,
+	.cam_cfg_cmd_size = 0x120,
+	.sif_format = 1,
+	.sif_type = 0,
+	.imx558_id = ISP_IMX558_1925_03,
+	.imx958_id = ISP_IMX958_FACTORY,
+	.trace_enable = true,
+	.halt_cores = true,
 	/* Runtime firmware requires AuxSclProc; the old BES path is absent. */
 	.scl1 = true,
 };
@@ -723,17 +775,34 @@ static const struct apple_isp_hw apple_isp_hw_t8142 = {
  */
 static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.gen = ISP_GEN_T6041,
+	.boot_mode = ISP_BOOT_T6041,
 	.dsid_count = 2,
 	.dsid_clr_base0 = 0x2201d4000,
 	.dsid_clr_base1 = 0x2221d4000,
 	.dsid_clr_range0 = 0x2fc,
+	.dsid_v2 = true,
+	.dsid_v2_fixed8 = true,
 	.clock_scratch = 0,
 	.clock_size = 8,
 	.bandwidth_scratch = 0x382824000,
 	.bandwidth_size = 8,
+	.coproc_ctrl = ISP_COPROC_CONTROL_H16,
+	.coproc_status = ISP_COPROC_STATUS_H16,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
-	.scl1 = true,
+	.mbox2_doorbell = ISP_MBOX2_IRQ_DOORBELL_H16,
+	.mbox2_ack = ISP_MBOX2_IRQ_ACK_H16,
 	.meta_size = ISP_META_SIZE_T6031,
+	.bootargs_v2 = true,
+	.bootargs_size = 0x180,
+	.bootargs_d0 = 0x10,
+	.ch_info_cmd_size = 0x190,
+	.cam_cfg_cmd_size = 0x120,
+	.imx958_id = ISP_SENSOR_0958,
+	.cmd_outsize_nonzero = true,
+	.mbox_clear_extra_irqs = true,
+	.trace_enable = true,
+	.start_rpc = true,
+	.scl1 = true,
 	.halt_cores = true,
 	.setfile_factory_lsc = true,
 };

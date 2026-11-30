@@ -36,6 +36,12 @@ enum isp_generation {
 	ISP_GEN_T6041,
 };
 
+enum isp_boot_mode {
+	ISP_BOOT_T8103 = 0,
+	ISP_BOOT_T6041,
+	ISP_BOOT_T8140,
+};
+
 enum isp_firmware_version {
 	ISP_FIRMWARE_V_UNKNOWN,
 	ISP_FIRMWARE_V_12_3,
@@ -103,44 +109,7 @@ struct isp_preset {
 	struct coord crop_size;
 };
 
-struct apple_isp_hw {
-	/* This profile obtains module processing tuning from board firmware. */
-	bool module_tuning;
-	enum isp_generation gen;
-	u64 pmu_base;
-
-	int dsid_count;
-	u64 dsid_clr_base0;
-	u64 dsid_clr_base1;
-	u64 dsid_clr_base2;
-	u64 dsid_clr_base3;
-	u32 dsid_clr_range0;
-	u32 dsid_clr_range1;
-	u32 dsid_clr_range2;
-	u32 dsid_clr_range3;
-
-	u64 clock_scratch;
-	u64 clock_base;
-	u8 clock_bit;
-	u8 clock_size;
-	u64 bandwidth_scratch;
-	u64 bandwidth_base;
-	u8 bandwidth_bit;
-	u8 bandwidth_size;
-
-	u32 mbox_irq_enable;
-	u32 meta_size;
-	bool scl1;
-	bool lpdp;
-	/* Halt the ISP cores before power-down so that they power up again. */
-	bool halt_cores;
-	/*
-	 * Build the lens shading of setfiles marked factory_lsc from the
-	 * module's factory data before upload; the firmware refuses them as
-	 * shipped.
-	 */
-	bool setfile_factory_lsc;
-};
+struct apple_isp_hw;
 
 enum isp_sensor_id {
 	ISP_IMX248_1820_01,
@@ -196,6 +165,70 @@ enum isp_sensor_id {
 	ISP_IMX958_FACTORY,
 };
 
+struct apple_isp_hw {
+	/* This profile obtains module processing tuning from board firmware. */
+	bool module_tuning;
+	enum isp_generation gen;
+	enum isp_boot_mode boot_mode;
+	enum isp_firmware_version default_fw_compat;
+	unsigned long irq_flags;
+
+	u64 pmu_base;
+
+	int dsid_count;
+	u64 dsid_clr_base0;
+	u64 dsid_clr_base1;
+	u64 dsid_clr_base2;
+	u64 dsid_clr_base3;
+	const u64 *dsid_clr_bases;
+	u32 dsid_clr_range0;
+	u32 dsid_clr_range1;
+	u32 dsid_clr_range2;
+	u32 dsid_clr_range3;
+	bool dsid_v2;
+	bool dsid_v2_fixed8;
+
+	u64 clock_scratch;
+	u64 clock_base;
+	u8 clock_bit;
+	u8 clock_size;
+	u64 bandwidth_scratch;
+	u64 bandwidth_base;
+	u8 bandwidth_bit;
+	u8 bandwidth_size;
+
+	u32 coproc_ctrl;
+	u32 coproc_status;
+	u32 mbox_irq_enable;
+	u32 mbox2_doorbell;
+	u32 mbox2_ack;
+	u32 meta_size;
+	u32 bootargs_size;
+	u64 bootargs_d0;
+	u32 ch_info_cmd_size;
+	u32 cam_cfg_cmd_size;
+	u32 sif_format;
+	u32 sif_type;
+	enum isp_sensor_id imx558_id;
+	enum isp_sensor_id imx958_id;
+
+	bool bootargs_v2;
+	bool cmd_outsize_nonzero;
+	bool mbox_clear_extra_irqs;
+	bool trace_enable;
+	bool start_rpc;
+	bool scl1;
+	bool lpdp;
+	/* Halt the ISP cores before power-down so that they power up again. */
+	bool halt_cores;
+	/*
+	 * Build the lens shading of setfiles marked factory_lsc from the
+	 * module's factory data before upload; the firmware refuses them as
+	 * shipped.
+	 */
+	bool setfile_factory_lsc;
+};
+
 struct isp_format {
 	enum isp_sensor_id id;
 	u32 version;
@@ -249,7 +282,6 @@ struct apple_isp {
 
 	struct isp_firmware {
 		u64 heap_top;
-		u64 image_phys;
 	} fw;
 
 	struct isp_surf *ipc_surf;
