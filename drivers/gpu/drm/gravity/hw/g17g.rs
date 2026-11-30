@@ -706,7 +706,7 @@ pub(crate) const CHIP_T8142_G17G: ChipConfig = ChipConfig {
         usc_base: UscBasePolicy::Fixed(layout::USC_EXEC_BASE),
         needs_handoff_dekker: false,
         ctx0_alias_base: Some(CTX0_ALIAS_BASE),
-        compact_dynamic_size: 0x0700_0000,
+        compact_dynamic_size: 0x0300_0000,
         has_compact_high_overflow: true,
         secondary_l0_mirror: true,
     },

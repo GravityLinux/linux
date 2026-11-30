@@ -660,7 +660,7 @@ pub(crate) const CHIP_T8140_G17P: ChipConfig = ChipConfig {
         usc_base: UscBasePolicy::Fixed(layout::USC_EXEC_BASE),
         needs_handoff_dekker: false,
         ctx0_alias_base: Some(0x70_0000_0000),
-        compact_dynamic_size: 0x0700_0000,
+        compact_dynamic_size: 0x0300_0000,
         has_compact_high_overflow: true,
         secondary_l0_mirror: true,
     },
