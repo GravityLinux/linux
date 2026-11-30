@@ -201,7 +201,7 @@ impl GravityRegistrationData<'_> {
         for file_id in closed {
             let (queues, vms) = self.mmu.drain_file_resources(file_id);
             for queue in queues {
-                queue.close();
+                queue.kill();
                 drop(queue);
             }
             for vm in vms {
@@ -500,9 +500,11 @@ impl PinnedDrop for GravityRegistrationData<'_> {
         //    every DMA allocation and `TTBAT` slot is cleanly released.
         self.mmu.drain_all_resources();
 
-        // 4. Cancel power idle_work off-lock, then shut down power/DVFS before RTKit stops.
+        // 4. Cancel power idle_work off-lock, release cached firmware PBState
+        //    metadata, and shut down power/DVFS before RTKit stops.
         self.power.stop_work();
         let mut fw = self.firmware.lock();
+        self.mmu.slots().release_cached_tvbs(&mut fw);
         self.power.shutdown(Some(&mut fw));
     }
 }

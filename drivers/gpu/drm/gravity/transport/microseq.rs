@@ -281,6 +281,7 @@ pub(crate) struct MicroseqQueueStorage {
     pub(crate) shared_tail_ta_va: u64,
     pub(crate) shared_tail_fr_va: u64,
     pub(crate) cl_save_va: u64,
+    pub(crate) cl_save_size: usize,
     pub(crate) cl_scratch_va: u64,
     pub(crate) cl_marker_va: u64,
     pub(crate) cl_trampoline_va: u64,
@@ -401,6 +402,7 @@ impl MicroseqQueueStorage {
             shared_tail_ta_va,
             shared_tail_fr_va,
             cl_save_va: 0,
+            cl_save_size: 0,
             cl_scratch_va: 0,
             cl_marker_va: 0,
             cl_trampoline_va: 0,
@@ -612,9 +614,11 @@ impl MicroseqQueueStorage {
 
     /// Unmap and reclaim all firmware DMA pages, `ctx0` aliases, and `fw_arena`
     /// VAs owned by this microsequence queue.
-    pub(crate) fn release_fw(&self, slots: &MmuSlots, vm: &Vm<'_>, fw: &mut FirmwareSession) {
-        if fw.has_crashed() {
-            return;
+    pub(crate) fn release_fw(&self, slots: &MmuSlots, vm: &Vm<'_>, fw: &mut FirmwareSession) -> bool {
+        if fw.has_crashed()
+            && (self.cl.counter != 0 || self.ta.counter != 0 || self.fr.counter != 0)
+        {
+            return false;
         }
         let page = uat::PAGE_SIZE;
         let priv_span = 3 * page;
@@ -650,6 +654,32 @@ impl MicroseqQueueStorage {
                 let _ = slots.free_fw_va(va, sz as u64);
             }
         }
+        true
+    }
+
+    /// Unmap and release per-queue compute scratch regions inside `vm`.
+    pub(crate) fn release_vm(&self, vm: &Vm<'_>) {
+        if !self.cl_vm_scratch_init {
+            return;
+        }
+        let page = uat::PAGE_SIZE;
+        let scratch_sz = 0x2_0000usize;
+        if self.cl_save_va != 0 && self.cl_save_size != 0 {
+            vm.unmap_and_free_kernel_region(self.cl_save_va, self.cl_save_size);
+            vm.free_kernel_va(self.cl_save_va, self.cl_save_size as u64);
+        }
+        if self.cl_scratch_va != 0 {
+            vm.unmap_and_free_kernel_region(self.cl_scratch_va, scratch_sz);
+            vm.free_kernel_va(self.cl_scratch_va, scratch_sz as u64);
+        }
+        if self.cl_marker_va != 0 {
+            vm.unmap_and_free_kernel_region(self.cl_marker_va, page);
+            vm.free_kernel_va(self.cl_marker_va, page as u64);
+        }
+        if self.cl_trampoline_va != 0 {
+            vm.unmap_and_free_kernel_region(self.cl_trampoline_va, page);
+            vm.free_kernel_va(self.cl_trampoline_va, page as u64);
+        }
     }
 
     fn ensure_compute_vm_scratch(
@@ -683,6 +713,7 @@ impl MicroseqQueueStorage {
         };
 
         self.cl_save_va = save_va;
+        self.cl_save_size = save_sz;
         self.cl_scratch_va = scratch_va;
         self.cl_marker_va = marker_va;
         self.cl_trampoline_va = trampoline_va;
