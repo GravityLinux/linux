@@ -513,9 +513,11 @@ pub(crate) const SCHEDULED_PROFILE_G17P: ScheduledProfile = ScheduledProfile {
 
 pub(crate) const OPERAND_SPEC_G17P: OperandPoolSpec = OperandPoolSpec::BankedFList {
     bank_format: OperandBankFormat::G17PBankTable,
+    // Power-of-2 buffer counts so total 4 KiB pages (16*256 = 2^12 compute,
+    // 32*256 = 2^13 render) exactly divide the 2^18-entry (2 MiB) directory.
     compute: OperandStageSpec {
-        alloc_buffers: 21,
-        initial_registered: 21,
+        alloc_buffers: 16,
+        initial_registered: 16,
         buffer_size: 0x10_0000,
         buffer_stride: 0x10_8000,
         directory_size: 0x20_0000,
@@ -524,8 +526,8 @@ pub(crate) const OPERAND_SPEC_G17P: OperandPoolSpec = OperandPoolSpec::BankedFLi
         needs_ctrl_registration: false,
     },
     render: OperandStageSpec {
-        alloc_buffers: 28,
-        initial_registered: 28,
+        alloc_buffers: 32,
+        initial_registered: 32,
         buffer_size: 0x10_0000,
         buffer_stride: 0x10_8000,
         directory_size: 0x20_0000,

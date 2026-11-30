@@ -135,6 +135,8 @@ pub(crate) struct MmuSlots {
     #[pin]
     operand_banks: Mutex<OperandBankAllocator>,
     #[pin]
+    operand_bank_tags: Mutex<KBox<[Option<(u64, u32)>; layout::MAX_OPERAND_BANKS]>>,
+    #[pin]
     fw_arena: Mutex<VaAllocator>,
     #[pin]
     shared_compute: Mutex<Option<SharedComputeBacking>>,
@@ -186,6 +188,7 @@ impl MmuSlots {
                 grids <- new_mutex!(EventGridAllocator::new()),
                 pb_slots <- new_mutex!(PbSlotAllocator::new(layout::MAX_PB_SLOTS)),
                 operand_banks <- new_mutex!(operand_banks),
+                operand_bank_tags <- new_mutex!(KBox::new([None; layout::MAX_OPERAND_BANKS], GFP_KERNEL)?),
                 fw_arena <- new_mutex!(fw_arena),
                 shared_compute <- new_mutex!(None),
                 cached_tvbs <- new_mutex!(cached_tvbs),
@@ -281,6 +284,40 @@ impl MmuSlots {
     /// Access the dynamic shader operand bank allocator (`0..512`).
     pub(crate) fn operand_banks(&self) -> &Mutex<OperandBankAllocator> {
         &self.operand_banks
+    }
+
+    /// Allocate a hardware operand bank matching `(directory_va, total_pages)`
+    /// if an idle bank already initialized in hardware exists (returning
+    /// `(bank, true)`), otherwise allocate a fresh untouched bank (`(bank, false)`).
+    pub(crate) fn alloc_operand_bank_tagged(
+        &self,
+        directory_va: u64,
+        total_pages: u32,
+    ) -> Result<(u32, bool)> {
+        let mut alloc = self.operand_banks.lock();
+        let tags = self.operand_bank_tags.lock();
+        for idx in 0..(layout::MAX_OPERAND_BANKS as u32) {
+            if tags[idx as usize] == Some((directory_va, total_pages))
+                && alloc.alloc_exact(idx).is_ok()
+            {
+                return Ok((idx, true));
+            }
+        }
+        for idx in 0..(layout::MAX_OPERAND_BANKS as u32) {
+            if tags[idx as usize].is_none() && alloc.alloc_exact(idx).is_ok() {
+                return Ok((idx, false));
+            }
+        }
+        let bank = alloc.alloc()?;
+        Ok((bank, false))
+    }
+
+    /// Record that `bank` is live in hardware for `(directory_va, total_pages)`.
+    pub(crate) fn mark_operand_bank_tag(&self, bank: u32, directory_va: u64, total_pages: u32) {
+        let mut tags = self.operand_bank_tags.lock();
+        if let Some(slot) = tags.get_mut(bank as usize) {
+            *slot = Some((directory_va, total_pages));
+        }
     }
 
     /// Take a previously retired firmware `PBState` entry cached for `pb_slot`, if present.
@@ -1630,10 +1667,37 @@ impl<'drm> Vm<'drm> {
     /// kernel-reserved `va` (retained for the lifetime of the VM).
     pub(crate) fn alloc_and_map_kernel_region(
         &self,
+        dev: &Device<Bound>,
+        va: u64,
+        size: usize,
+        init_data: Option<&[u8]>,
+    ) -> Result {
+        self.alloc_and_map_kernel_region_inner(dev, va, size, init_data, false)
+    }
+
+    /// Allocate, tile `pattern` across all `size` bytes (`size % pattern.len() == 0`),
+    /// and map a VM-kernel region at `va`. Used for `BankedFList` operand directories
+    /// so every hardware-cached ring cursor maps bijectively onto the VM's unique pages.
+    pub(crate) fn alloc_and_map_kernel_region_tiled(
+        &self,
+        dev: &Device<Bound>,
+        va: u64,
+        size: usize,
+        pattern: &[u8],
+    ) -> Result {
+        if pattern.is_empty() || (size % pattern.len()) != 0 {
+            return Err(EINVAL);
+        }
+        self.alloc_and_map_kernel_region_inner(dev, va, size, Some(pattern), true)
+    }
+
+    fn alloc_and_map_kernel_region_inner(
+        &self,
         _dev: &Device<Bound>,
         va: u64,
         size: usize,
         init_data: Option<&[u8]>,
+        tile: bool,
     ) -> Result {
         if PAGE_SIZE != uat::PAGE_SIZE {
             return Err(EINVAL);
@@ -1653,7 +1717,15 @@ impl<'drm> Vm<'drm> {
             let mut page = KernelPage::alloc_zeroed()?;
             let off = idx * uat::PAGE_SIZE;
             if let Some(src) = init_data {
-                if off < src.len() {
+                if tile {
+                    let mut p_off = 0usize;
+                    while p_off < uat::PAGE_SIZE {
+                        let src_off = (off + p_off) % src.len();
+                        let chunk = (uat::PAGE_SIZE - p_off).min(src.len() - src_off);
+                        page.write_at(p_off, &src[src_off..src_off + chunk])?;
+                        p_off += chunk;
+                    }
+                } else if off < src.len() {
                     let copy_len = (src.len() - off).min(uat::PAGE_SIZE);
                     page.write_at(0, &src[off..off + copy_len])?;
                 }
@@ -2541,6 +2613,9 @@ impl PinnedDrop for Vm<'_> {
         // page tables or observe freed pages, and never wipe a reassigned ASID.
         {
             let mut fw = self.slots.firmware().lock();
+            if render_pools.is_some() || operand_pool.is_some() {
+                fw.quiesce_before_asid_clear();
+            }
             if let Ok(Some(rel_asid)) = self.slots.release_vm_asid(self.vm_id) {
                 let _ = fw.clear_user_context(rel_asid);
             }

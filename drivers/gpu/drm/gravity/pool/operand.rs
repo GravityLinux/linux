@@ -152,6 +152,8 @@ impl RenderOperandPool {
             }
         }
 
+        let is_banked_flist = !upper_render && bank_fmt.is_some();
+        let total_4k_pages = num_bufs * (pages_per_buf as u32);
         if upper_render {
             vm.alloc_and_map_upper_region(directory_va, dir_size, Some(&dir_bytes), true, false)?;
             vm.alloc_and_map_upper_region(table_va, page, Some(&table_bytes), true, false)?;
@@ -171,7 +173,11 @@ impl RenderOperandPool {
                 true,
             )?;
         } else {
-            vm.alloc_and_map_kernel_region(dev, directory_va, dir_size, Some(&dir_bytes))?;
+            if is_banked_flist {
+                vm.alloc_and_map_kernel_region_tiled(dev, directory_va, dir_size, &dir_bytes)?;
+            } else {
+                vm.alloc_and_map_kernel_region(dev, directory_va, dir_size, Some(&dir_bytes))?;
+            }
             vm.alloc_and_map_kernel_region(dev, table_va, table_size, Some(&table_bytes))?;
             for i in 0..(num_bufs as usize) {
                 let buf_va = first_buf_va + (i as u64) * buf_stride;
@@ -179,13 +185,17 @@ impl RenderOperandPool {
             }
         }
 
-        let (operand_bank, owns_operand_bank, direct_flist_slot) =
+        let (operand_bank, owns_operand_bank, direct_flist_slot, bank_already_live) =
             if let Some((slot_start, slot_end)) = direct_slot_range {
                 let max_slots = slot_end.saturating_sub(slot_start);
                 let bank = slots.operand_banks().lock().alloc_below(max_slots)?;
-                (bank, true, Some(slot_start + bank))
+                (bank, true, Some(slot_start + bank), false)
+            } else if is_banked_flist {
+                let (bank, reused) =
+                    slots.alloc_operand_bank_tagged(directory_va, total_4k_pages)?;
+                (bank, true, None, reused)
             } else {
-                (slots.operand_banks().lock().alloc()?, true, None)
+                (slots.operand_banks().lock().alloc()?, true, None, false)
             };
 
         let support_va = match slots.alloc_fw_va(page as u64, page as u64) {
@@ -265,7 +275,7 @@ impl RenderOperandPool {
             cleanup(slots, fw);
             return Err(EINVAL);
         };
-        if !upper_render {
+        if !upper_render && !bank_already_live {
             if let Err(e) = fw.init_operand_bank(
                 bank_format,
                 operand_bank,
@@ -281,13 +291,18 @@ impl RenderOperandPool {
             cleanup(slots, fw);
             return Err(EINVAL);
         };
+        let support_registered = if bank_already_live {
+            num_bufs
+        } else {
+            stage_spec.initial_registered
+        };
         let support_bytes = match (prof.codec.encode_render_operand_support)(
             operand_bank,
             directory_va,
             table_va,
             aux_va,
             num_bufs,
-            stage_spec.initial_registered,
+            support_registered,
         ) {
             Ok(b) => b,
             Err(_) => {
@@ -300,7 +315,10 @@ impl RenderOperandPool {
             return Err(e);
         }
 
-        if stage_spec.needs_ctrl_registration && num_bufs > stage_spec.initial_registered {
+        if !bank_already_live
+            && stage_spec.needs_ctrl_registration
+            && num_bufs > stage_spec.initial_registered
+        {
             let added = num_bufs - stage_spec.initial_registered;
             let (req, expected) = match OperandPoolRequest::prepare(
                 u32::from(asid),
@@ -321,6 +339,9 @@ impl RenderOperandPool {
                 cleanup(slots, fw);
                 return Err(e);
             }
+        }
+        if is_banked_flist && !bank_already_live {
+            slots.mark_operand_bank_tag(operand_bank, directory_va, total_4k_pages);
         }
 
         Ok(Self {

@@ -744,7 +744,7 @@ pub(crate) fn ensure_vm_operand_pool(
         }
     }
 
-    vm.alloc_and_map_kernel_region(dev, directory_va, dir_size, Some(&dir_bytes))?;
+    vm.alloc_and_map_kernel_region_tiled(dev, directory_va, dir_size, &dir_bytes)?;
     vm.alloc_and_map_kernel_region(dev, table_va, table_size, Some(&table_bytes))?;
     vm.alloc_and_map_kernel_region(dev, state_va, state_size, None)?;
     for i in 0..(num_buffers as usize) {
@@ -752,7 +752,9 @@ pub(crate) fn ensure_vm_operand_pool(
         vm.alloc_and_map_kernel_region(dev, buf_va, buf_size, None)?;
     }
 
-    let operand_bank = slots.operand_banks().lock().alloc()?;
+    let total_4k_pages = num_buffers * (pages_per_buf as u32);
+    let (operand_bank, bank_already_live) =
+        slots.alloc_operand_bank_tagged(directory_va, total_4k_pages)?;
     let owns_operand_bank = true;
     let support_va = match slots.alloc_fw_va(page as u64, page as u64) {
         Ok(va) => va,
@@ -810,9 +812,12 @@ pub(crate) fn ensure_vm_operand_pool(
         return Err(e);
     }
 
-    if let Err(e) = fw.init_operand_bank(bank_format, operand_bank, directory_va, num_buffers) {
-        cleanup(slots, fw);
-        return Err(e);
+    if !bank_already_live {
+        if let Err(e) = fw.init_operand_bank(bank_format, operand_bank, directory_va, num_buffers) {
+            cleanup(slots, fw);
+            return Err(e);
+        }
+        slots.mark_operand_bank_tag(operand_bank, directory_va, total_4k_pages);
     }
 
     let pool = VmOperandPool {

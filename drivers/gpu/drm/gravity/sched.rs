@@ -1129,7 +1129,13 @@ impl<'drm> GravityExecShared<'drm> {
         let vm = queue.vm();
         let mut q_inner = queue.lock_inner();
         if q_inner.killed {
-            return Err(ECANCELED);
+            // Retain only RenderL2Flush commands for already-kicked renders so
+            // hardware drains cleanly before canceling remaining user commands.
+            job.remaining_cmds
+                .retain(|c| matches!(c, ParsedCmd::RenderL2Flush { .. }));
+            if job.remaining_cmds.is_empty() {
+                return Err(ECANCELED);
+            }
         }
         let is_microseq = matches!(q_inner.backend, QueueBackend::Microsequence(_));
         job.is_microseq = is_microseq;
