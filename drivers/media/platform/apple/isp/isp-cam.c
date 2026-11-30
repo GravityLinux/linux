@@ -125,7 +125,7 @@ static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 		id = ISP_IMX514_2820_01;
 		break;
 	case 0x558:
-		id = isp->hw->gen == ISP_GEN_T8140 ? ISP_IMX558_1925_03 : ISP_IMX558_1921_01;
+		id = isp->hw->imx558_id ?: ISP_IMX558_1921_01;
 		break;
 	case 0x603:
 		id = ISP_IMX603_7920_01;
@@ -161,14 +161,10 @@ static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 		id = ISP_IMX913_7523_01;
 		break;
 	case 0x958:
-		if (isp->hw->gen == ISP_GEN_T6041)
-			id = ISP_SENSOR_0958;
-		else if (isp->hw->module_tuning)
-			id = ISP_IMX958_FACTORY;
-		else {
+		if (isp->hw->imx958_id)
+			id = isp->hw->imx958_id;
+		else
 			err = -EINVAL;
-			break;
-		}
 		break;
 	case 0xd56:
 		id = ISP_VD56G0_6221_01;
@@ -450,13 +446,14 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 			return err;
 	}
 
-	if (isp->hw->gen == ISP_GEN_T8140) {
+	if (of_property_present(isp->dev->of_node, "apple,aciphy-fuses")) {
 		u32 fuses[2];
+
 		err = of_property_read_u32_array(isp->dev->of_node,
 						 "apple,aciphy-fuses", fuses, 2);
 		if (err)
 			return err;
-		err = isp_cmd_neo_sensor_config(isp, ch, fuses[0], fuses[1]);
+		err = isp_cmd_ch_aciphy_tuning_set(isp, ch, fuses[0], fuses[1]);
 		if (err)
 			return err;
 	}

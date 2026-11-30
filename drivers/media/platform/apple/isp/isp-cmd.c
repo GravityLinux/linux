@@ -31,7 +31,7 @@ static int cisp_send(struct apple_isp *isp, void *args, u32 insize, u32 outsize,
 	req->arg0 = isp->cmd_iova;
 	req->arg1 = insize;
 	req->arg2 = outsize;
-	if (isp->hw->gen == ISP_GEN_T6041 && !outsize)
+	if (isp->hw->cmd_outsize_nonzero && !outsize)
 		req->arg2 = insize;
 
 	memcpy(isp->cmd_virt, args, insize);
@@ -62,8 +62,8 @@ static int cisp_send_read(struct apple_isp *isp, void *args, u32 insize,
 }
 
 /* The modern response appends fields; the common prefix is unchanged. */
-static int cisp_send_neo_read(struct apple_isp *isp, void *args,
-			    u32 prefix_size, u32 response_size)
+static int cisp_send_padded_read(struct apple_isp *isp, void *args,
+				 u32 prefix_size, u32 response_size)
 {
 	u8 response[0x190] = {};
 	int err;
@@ -77,10 +77,9 @@ static int cisp_send_neo_read(struct apple_isp *isp, void *args,
 	return err;
 }
 
-/* Native Neo setup preceding capture configuration. Firmware logs identify
- * 0x0632 as CISP_CMD_CH_STATUS_LED_THR_GET; PHY tuning uses per-unit ADT fuses.
- */
-int isp_cmd_neo_sensor_config(struct apple_isp *isp, u32 chan, u32 fuse0, u32 fuse1)
+/* Status-LED threshold query followed by per-unit ADT ACIPHY fuse tuning. */
+int isp_cmd_ch_aciphy_tuning_set(struct apple_isp *isp, u32 chan, u32 fuse0,
+				 u32 fuse1)
 {
 	struct {
 		u64 opcode;
@@ -221,80 +220,68 @@ int isp_cmd_pmp_ctrl_set(struct apple_isp *isp, u64 clock_scratch,
 	return CISP_SEND_IN(isp, args);
 }
 
-int isp_cmd_neo_dsid_config(struct apple_isp *isp)
+int isp_cmd_set_dsid_clr_req_v2(struct apple_isp *isp)
 {
-	struct {
-		u64 opcode;
-		u32 count;
-		u32 range;
-		u64 base;
-	} __packed args = {
-		.opcode = CISP_OPCODE(0x3206),
-		.count = 1,
-		.range = isp->hw->dsid_clr_range0,
-		.base = isp->hw->dsid_clr_base0,
-	};
-	return CISP_SEND_IN(isp, args);
+	if (!isp->hw->dsid_count || isp->hw->dsid_count > 8)
+		return -EINVAL;
+
+	if (isp->hw->dsid_v2_fixed8) {
+		struct {
+			u64 opcode;
+			u32 count;
+			u32 range;
+			u64 bases[8];
+		} __packed dsid = {
+			.opcode = CISP_OPCODE(0x3206),
+			.count = isp->hw->dsid_count,
+			.range = isp->hw->dsid_clr_range0,
+		};
+
+		static_assert(sizeof(dsid) == 0x50);
+		if (isp->hw->dsid_clr_bases) {
+			memcpy(dsid.bases, isp->hw->dsid_clr_bases,
+			       isp->hw->dsid_count * sizeof(u64));
+		} else {
+			const u64 bases[] = {
+				isp->hw->dsid_clr_base0, isp->hw->dsid_clr_base1,
+				isp->hw->dsid_clr_base2, isp->hw->dsid_clr_base3,
+			};
+
+			if (isp->hw->dsid_count > ARRAY_SIZE(bases))
+				return -EINVAL;
+			memcpy(dsid.bases, bases,
+			       isp->hw->dsid_count * sizeof(u64));
+		}
+		return CISP_SEND_INOUT(isp, dsid);
+	} else {
+		struct {
+			u64 opcode;
+			u32 count;
+			u32 range;
+			u64 base;
+		} __packed args = {
+			.opcode = CISP_OPCODE(0x3206),
+			.count = 1,
+			.range = isp->hw->dsid_clr_range0,
+			.base = isp->hw->dsid_clr_base0,
+		};
+
+		return CISP_SEND_IN(isp, args);
+	}
 }
 
-int isp_cmd_t6041_start(struct apple_isp *isp)
+int isp_cmd_start_rpc(struct apple_isp *isp, s32 value)
 {
-	/* Native 26.6.2 publishes eight DSID ranges through opcode 0x3206. */
-	struct {
-		u64 opcode;
-		u32 count;
-		u32 range;
-		u64 bases[8];
-	} __packed dsid = {
-		.opcode = CISP_OPCODE(0x3206), .count = 8, .range = 0x2fc,
-		.bases = { 0x2201d4000, 0x2221d4000, 0x2241d4000, 0x2261d4000,
-			   0x2281d4000, 0x22a1d4000, 0x22c1d4000, 0x22e1d4000 },
-	};
 	struct {
 		u64 opcode;
 		s32 value;
-	} __packed rpc = { .opcode = CISP_OPCODE(0x13), .value = -3 };
-	int ret;
+	} __packed rpc = {
+		.opcode = CISP_OPCODE(0x13),
+		.value = value,
+	};
 
-	static_assert(sizeof(dsid) == 0x50);
 	static_assert(sizeof(rpc) == 0xc);
-
-	/* Other H16 SoCs list their own MCC ranges in the hw data. */
-	if (isp->hw->dsid_count) {
-		const u64 bases[] = { isp->hw->dsid_clr_base0,
-				      isp->hw->dsid_clr_base1,
-				      isp->hw->dsid_clr_base2,
-				      isp->hw->dsid_clr_base3 };
-
-		if (isp->hw->dsid_count > ARRAY_SIZE(bases))
-			return -EINVAL;
-		memset(dsid.bases, 0, sizeof(dsid.bases));
-		memcpy(dsid.bases, bases, isp->hw->dsid_count * sizeof(u64));
-		dsid.count = isp->hw->dsid_count;
-		dsid.range = isp->hw->dsid_clr_range0;
-	}
-	ret = isp_cmd_print_enable(isp, 1);
-	if (ret)
-		return ret;
-	ret = isp_cmd_trace_enable(isp, 0x18);
-	if (ret)
-		return ret;
-	ret = CISP_SEND_INOUT(isp, dsid);
-	if (ret)
-		return ret;
-	/* Without a known clock scratch, leave the PMP request unconfigured. */
-	if (isp->hw->clock_scratch) {
-		ret = isp_cmd_pmp_ctrl_set(isp, isp->hw->clock_scratch, 0, 0,
-					   isp->hw->clock_size,
-					   isp->hw->bandwidth_scratch, 0, 0,
-					   isp->hw->bandwidth_size);
-		if (ret)
-			return ret;
-	}
-	ret = CISP_SEND_IN(isp, rpc);
-	if (ret)
-		return ret;
-	return isp_cmd_start(isp, 0);
+	return CISP_SEND_IN(isp, rpc);
 }
 
 int isp_cmd_fid_enter(struct apple_isp *isp)
@@ -343,52 +330,23 @@ int isp_cmd_flicker_sensor_set(struct apple_isp *isp, u32 mode)
 int isp_cmd_ch_info_get(struct apple_isp *isp, u32 chan,
 			struct cmd_ch_info *args)
 {
-	if (isp->hw->gen == ISP_GEN_T6041) {
-		struct {
-			struct cmd_ch_info prefix;
-			u8 tail[0x190 - sizeof(struct cmd_ch_info)];
-		} __packed native = { .prefix = {
-			.opcode = CISP_OPCODE(CISP_CMD_CH_INFO_GET), .chan = chan,
-		} };
-		int ret;
-
-		static_assert(sizeof(native) == 0x190);
-		ret = cisp_send_read(isp, &native, sizeof(native), sizeof(native));
-		if (!ret)
-			memcpy(args, &native.prefix, sizeof(*args));
-		return ret;
-	}
 	args->opcode = CISP_OPCODE(CISP_CMD_CH_INFO_GET);
 	args->chan = chan;
-	if (isp->hw->gen == ISP_GEN_T8140)
-		return cisp_send_neo_read(isp, args, sizeof(*args), 0x190);
+	if (isp->hw->ch_info_cmd_size)
+		return cisp_send_padded_read(isp, args, sizeof(*args),
+					     isp->hw->ch_info_cmd_size);
 	return CISP_SEND_OUT(isp, args);
 }
 
 int isp_cmd_ch_camera_config_get(struct apple_isp *isp, u32 chan, u32 preset,
 				 struct cmd_ch_camera_config *args)
 {
-	if (isp->hw->gen == ISP_GEN_T6041) {
-		struct {
-			struct cmd_ch_camera_config prefix;
-			u8 tail[0x120 - sizeof(struct cmd_ch_camera_config)];
-		} __packed native = { .prefix = {
-			.opcode = CISP_OPCODE(CISP_CMD_CH_CAMERA_CONFIG_GET),
-			.chan = chan, .preset = preset,
-		} };
-		int ret;
-
-		static_assert(sizeof(native) == 0x120);
-		ret = cisp_send_read(isp, &native, sizeof(native), sizeof(native));
-		if (!ret)
-			memcpy(args, &native.prefix, sizeof(*args));
-		return ret;
-	}
 	args->opcode = CISP_OPCODE(CISP_CMD_CH_CAMERA_CONFIG_GET);
 	args->preset = preset;
 	args->chan = chan;
-	if (isp->hw->gen == ISP_GEN_T8140)
-		return cisp_send_neo_read(isp, args, sizeof(*args), 0x120);
+	if (isp->hw->cam_cfg_cmd_size)
+		return cisp_send_padded_read(isp, args, sizeof(*args),
+					     isp->hw->cam_cfg_cmd_size);
 	return CISP_SEND_OUT(isp, args);
 }
 
@@ -532,8 +490,8 @@ int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan)
 	struct cmd_ch_sif_pixel_format_set args = {
 		.opcode = CISP_OPCODE(CISP_CMD_CH_SIF_PIXEL_FORMAT_SET),
 		.chan = chan,
-		.format = isp->hw->gen == ISP_GEN_T8140 ? 1 : 3,
-		.type = isp->hw->gen == ISP_GEN_T8140 ? 0 : 1,
+		.format = isp->hw->sif_format ?: 3,
+		.type = isp->hw->sif_format ? isp->hw->sif_type : 1,
 		.compress = 0,
 		.unk_10 = 0,
 	};

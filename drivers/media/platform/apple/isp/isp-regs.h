@@ -15,6 +15,9 @@
 #define ISP_COPROC_EDPRCR      0x1010310
 #define ISP_COPROC_CONTROL     0x1400044
 #define ISP_COPROC_STATUS      0x1400048
+#define ISP_COPROC_HALT_H16    0x1600040
+#define ISP_COPROC_CONTROL_H16 0x1600044
+#define ISP_COPROC_STATUS_H16  0x1600048
 
 #define ISP_COPROC_IRQ_MASK_0  0x1400a00
 #define ISP_COPROC_IRQ_MASK_1  0x1400a04
@@ -23,11 +26,13 @@
 #define ISP_COPROC_IRQ_MASK_4  0x1400a10
 #define ISP_COPROC_IRQ_MASK_5  0x1400a14
 
-#define ISP_MBOX_IRQ_INTERRUPT    0x00
-#define ISP_MBOX_IRQ_ENABLE       0x04
-#define ISP_MBOX_IRQ_ENABLE_T6031 0x08
-#define ISP_MBOX2_IRQ_DOORBELL    0x00
-#define ISP_MBOX2_IRQ_ACK         0x0c
+#define ISP_MBOX_IRQ_INTERRUPT       0x00
+#define ISP_MBOX_IRQ_ENABLE          0x04
+#define ISP_MBOX_IRQ_ENABLE_T6031    0x08
+#define ISP_MBOX2_IRQ_DOORBELL       0x00
+#define ISP_MBOX2_IRQ_ACK            0x0c
+#define ISP_MBOX2_IRQ_DOORBELL_H16   0x0c
+#define ISP_MBOX2_IRQ_ACK_H16        0x18
 
 #define ISP_GPIO_0	       0x00
 #define ISP_GPIO_1	       0x04
@@ -49,15 +54,28 @@ static inline void isp_mbox_write32(struct apple_isp *isp, u32 reg, u32 val)
 	writel(val, isp->mbox + reg);
 }
 
+static inline u32 isp_coproc_ctrl_reg(const struct apple_isp *isp)
+{
+	return isp->hw->coproc_ctrl ?: ISP_COPROC_CONTROL;
+}
+
+static inline u32 isp_coproc_status_reg(const struct apple_isp *isp)
+{
+	return isp->hw->coproc_status ?: ISP_COPROC_STATUS;
+}
+
+static inline u32 isp_mbox2_doorbell_reg(const struct apple_isp *isp)
+{
+	return isp->hw->mbox2_doorbell ?: ISP_MBOX2_IRQ_DOORBELL;
+}
+
+static inline u32 isp_mbox2_ack_reg(const struct apple_isp *isp)
+{
+	return isp->hw->mbox2_ack ?: ISP_MBOX2_IRQ_ACK;
+}
+
 static inline void isp_mbox2_write32(struct apple_isp *isp, u32 reg, u32 val)
 {
-	/* T6041 uses notify +0xc and IRQ acknowledge +0x18. */
-	if (isp->hw->gen == ISP_GEN_T6041) {
-		if (reg == ISP_MBOX2_IRQ_DOORBELL)
-			reg = 0x0c;
-		else if (reg == ISP_MBOX2_IRQ_ACK)
-			reg = 0x18;
-	}
 	writel(val, isp->mbox2 + reg);
 }
 

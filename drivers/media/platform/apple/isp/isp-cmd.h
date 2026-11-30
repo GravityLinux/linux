@@ -238,7 +238,8 @@ struct cmd_flicker_sensor_set {
 } __packed;
 static_assert(sizeof(struct cmd_flicker_sensor_set) == 0xc);
 
-int isp_cmd_neo_sensor_config(struct apple_isp *isp, u32 chan, u32 fuse0, u32 fuse1);
+int isp_cmd_ch_aciphy_tuning_set(struct apple_isp *isp, u32 chan, u32 fuse0,
+				 u32 fuse1);
 int isp_cmd_start(struct apple_isp *isp, u32 mode);
 int isp_cmd_stop(struct apple_isp *isp, u32 mode);
 int isp_cmd_power_down(struct apple_isp *isp);
@@ -258,7 +259,8 @@ int isp_cmd_pmp_ctrl_set(struct apple_isp *isp, u64 clock_scratch,
 			 u64 clock_base, u8 clock_bit, u8 clock_size,
 			 u64 bandwidth_scratch, u64 bandwidth_base,
 			 u8 bandwidth_bit, u8 bandwidth_size);
-int isp_cmd_neo_dsid_config(struct apple_isp *isp);
+int isp_cmd_set_dsid_clr_req_v2(struct apple_isp *isp);
+int isp_cmd_start_rpc(struct apple_isp *isp, s32 value);
 int isp_cmd_fid_enter(struct apple_isp *isp);
 int isp_cmd_fid_exit(struct apple_isp *isp);
 int isp_cmd_flicker_sensor_set(struct apple_isp *isp, u32 mode);
@@ -723,7 +725,6 @@ struct cmd_ch_lsc_grid {
 } __packed;
 static_assert(sizeof(struct cmd_ch_lsc_grid) == 0x620);
 
-int isp_cmd_t6041_start(struct apple_isp *isp);
 int isp_cmd_ch_lsc_info_get(struct apple_isp *isp, u32 chan,
 			    struct cmd_ch_lsc_info *args);
 int isp_cmd_ch_lsc_grid_get(struct apple_isp *isp, u32 chan,
