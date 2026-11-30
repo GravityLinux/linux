@@ -185,16 +185,21 @@ impl RenderScratchCache {
                 ((tpc_size_reg as usize).checked_add(page - 1).ok_or(ENOMEM)?) & !(page - 1);
             const TARGET_SCRATCH_RING_BYTES: usize = 32 * 1024 * 1024;
             const MAX_SCRATCH_BYTES_PER_GEOM: usize = 128 * 1024 * 1024;
-            let per_slot_bytes = geom
+            let extra_meta = if geom.layers > 1 {
+                usize::try_from(layered_heap_off).map_err(|_| ENOMEM)?
+            } else {
+                0
+            };
+            let scratch_stride = geom
                 .scratch_stride
-                .saturating_add(tpc_stride)
-                .max(page);
+                .checked_add(extra_meta)
+                .and_then(|s| s.checked_add(0x1ff))
+                .map(|s| s & !0x1ff)
+                .ok_or(ENOMEM)?;
+            let per_slot_bytes = scratch_stride.saturating_add(tpc_stride).max(page);
             let max_fit = (TARGET_SCRATCH_RING_BYTES / per_slot_bytes).max(1);
             let slot_count = max_fit.min(layout::RENDER_SCRATCH_SLOTS);
-            let ring_raw = geom
-                .scratch_stride
-                .checked_mul(slot_count)
-                .ok_or(ENOMEM)?;
+            let ring_raw = scratch_stride.checked_mul(slot_count).ok_or(ENOMEM)?;
             let ring_alloc_bytes = (ring_raw + page - 1) & !(page - 1);
             let tpc_alloc_bytes = tpc_stride.checked_mul(slot_count).ok_or(ENOMEM)?;
             if ring_alloc_bytes.saturating_add(tpc_alloc_bytes) > MAX_SCRATCH_BYTES_PER_GEOM {
@@ -241,7 +246,7 @@ impl RenderScratchCache {
                     tpc_alloc_bytes,
                     tpc_stride,
                     slot_count,
-                    scratch_stride: geom.scratch_stride,
+                    scratch_stride,
                     heap_offset: geom.heap_offset,
                     tpc_size_reg,
                     sequence: 0,
