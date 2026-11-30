@@ -262,6 +262,16 @@ impl MicroseqWorkSlot {
     }
 }
 
+/// Shared per-batch render notifier state (`threshold = 2 * count`) spanning
+/// consecutive G16G renders staged before a single [`MicroseqQueueStorage::flush_staged`].
+#[derive(Copy, Clone)]
+struct StagedRenderNotifier {
+    notifier_va: u64,
+    threshold_va: u64,
+    count: u32,
+    asid: u32,
+}
+
 /// Persistent firmware queue state for one microsequence client queue, owning
 /// dedicated compute, tiling, and fragment inner-ring lanes plus a rotating
 /// cool-down pool of per-flight work VA slots sized to hardware ring limits.
@@ -274,8 +284,10 @@ pub(crate) struct MicroseqQueueStorage {
     pub(crate) work_slots: KVec<MicroseqWorkSlot>,
     pub(crate) free_slots: KVec<usize>,
     pub(crate) next_slot_id: usize,
-    pub(crate) in_flight: usize,
-    pub(crate) max_inflight: usize,
+    pub(crate) cl_in_flight: usize,
+    pub(crate) rd_in_flight: usize,
+    pub(crate) max_cl_inflight: usize,
+    pub(crate) max_rd_inflight: usize,
     pub(crate) slot_pool: usize,
     pub(crate) dual_alias_work_slots: bool,
     pub(crate) shared_tail_ta_va: u64,
@@ -286,13 +298,13 @@ pub(crate) struct MicroseqQueueStorage {
     pub(crate) cl_marker_va: u64,
     pub(crate) cl_trampoline_va: u64,
     pub(crate) cl_vm_scratch_init: bool,
-    pub(crate) bm_initialized: bool,
     pub(crate) base_uuid: u32,
     pub(crate) work_stage: KVVec<u8>,
     pub(crate) ms_stage: KVVec<u8>,
     pub(crate) pending_fr: Option<(usize, bool)>,
     pub(crate) pending_ta: Option<(usize, bool)>,
     pub(crate) pending_cl: Option<(usize, bool)>,
+    staged_render_notifier: Option<StagedRenderNotifier>,
 }
 
 impl MicroseqQueueStorage {
@@ -361,11 +373,12 @@ impl MicroseqQueueStorage {
             false,
         )?;
 
-        // Hardware ring holds `ring_capacity` items (up to 4 items per render);
-        // allow up to 64 concurrent in-flight slots when the ring permits, with
-        // a FIFO cool-down pool allocated lazily on demand.
-        let max_inflight = ((prof.codec.ring_capacity / 4) as usize).clamp(1, 64);
-        let slot_pool = (max_inflight * 2).min(72);
+        // Hardware ring holds `ring_capacity` items (up to 3-4 items per render
+        // and 1-3 per compute); split render and compute in-flight limits up to
+        // 112 each when ring capacity permits, allocating work slots lazily.
+        let max_cl_inflight = ((prof.codec.ring_capacity / 3) as usize).clamp(1, 112);
+        let max_rd_inflight = ((prof.codec.ring_capacity / 4) as usize).clamp(1, 112);
+        let slot_pool = (max_cl_inflight + max_rd_inflight + 8).min(240);
         let mut work_slots = KVec::with_capacity(slot_pool, GFP_KERNEL)?;
         let slot0 = MicroseqWorkSlot::allocate(dev, slots, vm, fw, prof.dual_alias_work_slots)?;
         work_slots.push(slot0, GFP_KERNEL)?;
@@ -395,8 +408,10 @@ impl MicroseqQueueStorage {
             work_slots,
             free_slots,
             next_slot_id: 1,
-            in_flight: 0,
-            max_inflight,
+            cl_in_flight: 0,
+            rd_in_flight: 0,
+            max_cl_inflight,
+            max_rd_inflight,
             slot_pool,
             dual_alias_work_slots: prof.dual_alias_work_slots,
             shared_tail_ta_va,
@@ -407,13 +422,13 @@ impl MicroseqQueueStorage {
             cl_marker_va: 0,
             cl_trampoline_va: 0,
             cl_vm_scratch_init: false,
-            bm_initialized: false,
             base_uuid,
             work_stage,
             ms_stage,
             pending_fr: None,
             pending_ta: None,
             pending_cl: None,
+            staged_render_notifier: None,
         })
     }
 
@@ -467,6 +482,11 @@ impl MicroseqQueueStorage {
         }
         if self.pending_cl.is_some() {
             self.cl.commit_inner_head(fw)?;
+        }
+        // Once inner heads are visible to firmware, close the current shared
+        // render-notifier batch so later renders start a fresh notifier.
+        if self.pending_ta.is_some() || self.pending_fr.is_some() {
+            self.staged_render_notifier = None;
         }
         dsb_sy();
 
@@ -576,23 +596,38 @@ impl MicroseqQueueStorage {
         Ok(())
     }
 
-    /// Acquire a reusable per-flight work VA slot with FIFO cool-down rotation.
-    /// When `exclusive` is true (first `InitBM` render), requires `in_flight == 0`.
+    /// Acquire a reusable per-flight work VA slot with FIFO cool-down rotation
+    /// and independent render vs compute in-flight caps.
+    /// When `exclusive` is true (first `InitBM` render), requires zero in-flight
+    /// work across both lanes.
     pub(crate) fn acquire_work_slot(
         &mut self,
         dev: &Device<Bound>,
         slots: &MmuSlots,
         vm: &Vm<'_>,
         fw: &mut FirmwareSession,
+        is_render: bool,
         exclusive: bool,
     ) -> Result<(usize, MicroseqWorkSlot)> {
-        if self.in_flight >= self.max_inflight || (exclusive && self.in_flight != 0) {
+        let lane_full = if is_render {
+            self.rd_in_flight >= self.max_rd_inflight
+        } else {
+            self.cl_in_flight >= self.max_cl_inflight
+        };
+        if lane_full || (exclusive && (self.cl_in_flight != 0 || self.rd_in_flight != 0)) {
             return Err(EBUSY);
         }
+        let inc = |s: &mut Self| {
+            if is_render {
+                s.rd_in_flight += 1;
+            } else {
+                s.cl_in_flight += 1;
+            }
+        };
         if !self.free_slots.is_empty() {
             let idx = self.free_slots.remove(0).map_err(|_| EBUSY)?;
             let slot = self.work_slots[idx];
-            self.in_flight += 1;
+            inc(self);
             return Ok((idx, slot));
         }
         if self.next_slot_id < self.slot_pool {
@@ -600,15 +635,19 @@ impl MicroseqQueueStorage {
             let idx = self.work_slots.len();
             self.work_slots.push(slot, GFP_KERNEL)?;
             self.next_slot_id += 1;
-            self.in_flight += 1;
+            inc(self);
             return Ok((idx, slot));
         }
         Err(EBUSY)
     }
 
     /// Return a quiescent microsequence work VA slot to the back of the FIFO ring.
-    pub(crate) fn release_work_slot(&mut self, idx: usize) {
-        self.in_flight = self.in_flight.saturating_sub(1);
+    pub(crate) fn release_work_slot(&mut self, idx: usize, is_render: bool) {
+        if is_render {
+            self.rd_in_flight = self.rd_in_flight.saturating_sub(1);
+        } else {
+            self.cl_in_flight = self.cl_in_flight.saturating_sub(1);
+        }
         let _ = self.free_slots.push(idx, GFP_KERNEL);
     }
 
@@ -791,7 +830,9 @@ pub(crate) fn stage_and_kick_microseq_compute(
     let ordinal = storage.cl.ordinal.wrapping_add(1);
     let uuid = storage.base_uuid.wrapping_add(ordinal);
 
-    // 1. Stage external WaitBarrier items for any upstream Stamp dependencies.
+    // 1. Stage external WaitBarrier items for any cross-lane upstream Stamp
+    //    dependencies (same-lane CL->CL dependencies execute in strict inner-ring
+    //    FIFO order and are elided).
     let mut cl_items = [0u64; 3];
     let mut cl_n = 0usize;
     let mut bar_off = 0u64;
@@ -804,6 +845,9 @@ pub(crate) fn stage_and_kick_microseq_compute(
             ..
         } = *dep
         {
+            if fw_stamp_va == storage.cl.fw_stamp_va {
+                continue;
+            }
             let blen = (codec.encode_barrier)(
                 &MicroseqBarrierParams {
                     wait_stamp_va: fw_stamp_va,
@@ -958,6 +1002,8 @@ pub(crate) fn stage_and_kick_microseq_compute(
         quiescent: false,
         scratch_ring_va: 0,
         scratch_slot_idx: 0,
+        is_render: false,
+        is_init_bm: false,
     };
     Ok((flight, token))
 }
@@ -1011,6 +1057,9 @@ pub(crate) fn stage_and_kick_microseq_render(
         let mut fr_items = [0u64; 4];
         let mut fr_n = 0usize;
         let mut item_off = 0u64;
+        if !input.pools.tvb.initialized && input.pools.tvb.init_in_flight {
+            return Err(EBUSY);
+        }
         let need_init_bm = !input.pools.tvb.initialized;
 
         // 1. Stage InitBuffer / tiling_prelude once per VM TVB pool.
@@ -1034,7 +1083,9 @@ pub(crate) fn stage_and_kick_microseq_render(
             item_off += 0x40;
         }
 
-        // 2. Stage external WaitBarrier items on TA and FR for upstream Stamp deps.
+        // 2. Stage external WaitBarrier items on TA and FR for cross-lane upstream
+        //    Stamp deps (same-lane TA->TA and FR->FR execute in strict inner-ring
+        //    FIFO order and are elided, matching macOS Metal).
         let mut bbuf = [0u8; MICROSEQ_MAX_BARRIER_BYTES];
         for dep in input.ta_deps {
             if let DepToken::Stamp {
@@ -1044,6 +1095,9 @@ pub(crate) fn stage_and_kick_microseq_render(
                 ..
             } = *dep
             {
+                if fw_stamp_va == storage.ta.fw_stamp_va {
+                    continue;
+                }
                 let blen = (codec.encode_barrier)(
                     &MicroseqBarrierParams {
                         wait_stamp_va: fw_stamp_va,
@@ -1072,6 +1126,9 @@ pub(crate) fn stage_and_kick_microseq_render(
                 ..
             } = *dep
             {
+                if fw_stamp_va == storage.fr.fw_stamp_va {
+                    continue;
+                }
                 let blen = (codec.encode_barrier)(
                     &MicroseqBarrierParams {
                         wait_stamp_va: fw_stamp_va,
@@ -1112,25 +1169,36 @@ pub(crate) fn stage_and_kick_microseq_render(
         fr_items[fr_n] = fr_pre_va;
         fr_n += 1;
 
-        // 4. Encode shared Notifier + Threshold + TA & FR work descriptors & microsequences.
-        fw.write_fw_u64(threshold_va, 2)?;
-        if fw.chip().abi == crate::hw::ChipAbi::G16G {
-            fw.fw_mut::<NotifierG16G>(notifier_va)?.write_header(
-                threshold_va,
-                next_fr_stamp,
-                u32::from(input.asid),
-            );
+        // 4. Select shared per-batch render Notifier on G16G (threshold = 2 * N
+        //    across consecutive renders staged before `flush_staged()`, keeping
+        //    `InitBM` solo). All flights in the batch keep `notifier_va` so
+        //    `slot_0` cannot recycle until `NotifierG16G::active_links == 0`.
+        let is_g16g = fw.chip().abi == crate::hw::ChipAbi::G16G;
+        let (eff_notifier_va, eff_threshold_va, batch_count) = if is_g16g && !need_init_bm {
+            if let Some(sn) = storage.staged_render_notifier {
+                if sn.asid == u32::from(input.asid) {
+                    (sn.notifier_va, sn.threshold_va, sn.count.saturating_add(1))
+                } else {
+                    (notifier_va, threshold_va, 1u32)
+                }
+            } else {
+                (notifier_va, threshold_va, 1u32)
+            }
         } else {
+            (notifier_va, threshold_va, 1u32)
+        };
+        if !is_g16g {
+            fw.write_fw_u64(eff_threshold_va, 2)?;
             let mut nbuf = [0u8; MICROSEQ_MAX_NOTIFIER_BYTES];
             let nlen = (codec.encode_notifier)(
-                threshold_va,
+                eff_threshold_va,
                 next_ta_cnt as u32,
                 2,
                 u32::from(input.asid),
                 &mut nbuf,
             )
             .map_err(|_| EINVAL)?;
-            fw.write_fw_bytes(notifier_va, &nbuf[..nlen])?;
+            fw.write_fw_bytes(eff_notifier_va, &nbuf[..nlen])?;
         }
         fw.write_fw_u64(ts_ta_start_va, 0)?;
         fw.write_fw_u64(ts_ta_end_va, 0)?;
@@ -1169,7 +1237,7 @@ pub(crate) fn stage_and_kick_microseq_render(
             fr_microseq_va: fr_ms_va,
             fr_queue_va: storage.fr.queue_va,
             fr_stats_va: fw.stage_stats_va(Stage::Fragment),
-            notifier_va,
+            notifier_va: eff_notifier_va,
             support_va: input.pools.operand.support_va,
             shared_tail_ta_va: storage.shared_tail_ta_va,
             shared_tail_fr_va: storage.shared_tail_fr_va,
@@ -1238,7 +1306,13 @@ pub(crate) fn stage_and_kick_microseq_render(
         fw.write_fw_bytes(fr_work_va, &storage.work_stage[..fr_wlen])?;
         fw.write_fw_bytes(fr_ms_va, &storage.ms_stage[..fr_mlen])?;
 
-        if fw.chip().abi == crate::hw::ChipAbi::G16G {
+        if is_g16g {
+            fw.write_fw_u64(eff_threshold_va, u64::from(batch_count) * 2)?;
+            fw.fw_mut::<NotifierG16G>(eff_notifier_va)?.write_header(
+                eff_threshold_va,
+                next_fr_stamp,
+                u32::from(input.asid),
+            );
             let next = fw.read_fw_u32(input.pools.operand.aux_va)?.wrapping_add(2);
             fw.write_fw_u32(input.pools.operand.aux_va, next)?;
             input.pools.tvb.increment_submissions(fw)?;
@@ -1253,10 +1327,19 @@ pub(crate) fn stage_and_kick_microseq_render(
         }
         let _ = storage.fr.push_inner_item(fw, fr_work_va)?;
 
-        if need_init_bm {
-            input.pools.tvb.initialized = true;
+        if is_g16g && !need_init_bm {
+            storage.staged_render_notifier = Some(StagedRenderNotifier {
+                notifier_va: eff_notifier_va,
+                threshold_va: eff_threshold_va,
+                count: batch_count,
+                asid: u32::from(input.asid),
+            });
+        } else {
+            storage.staged_render_notifier = None;
         }
-        storage.bm_initialized = true;
+        if need_init_bm {
+            input.pools.tvb.init_in_flight = true;
+        }
 
         let ta_first = storage.ta.stamp_value == 0;
         let fr_first = storage.fr.stamp_value == 0;
@@ -1287,7 +1370,7 @@ pub(crate) fn stage_and_kick_microseq_render(
             driver_stamp_va: storage.fr.driver_stamp_va,
             secondary_driver_stamp_va: storage.ta.driver_stamp_va,
             secondary_target_stamp: next_ta_stamp,
-            notifier_va,
+            notifier_va: eff_notifier_va,
             target_stamp: next_fr_stamp,
             ts_start_va: ts_ta_start_va,
             ts_end_va: ts_ta_end_va,
@@ -1302,6 +1385,8 @@ pub(crate) fn stage_and_kick_microseq_render(
             quiescent: false,
             scratch_ring_va: scratch.ring_va,
             scratch_slot_idx: scratch.slot_idx,
+            is_render: true,
+            is_init_bm: need_init_bm,
         };
         Ok((flight, token))
     })();

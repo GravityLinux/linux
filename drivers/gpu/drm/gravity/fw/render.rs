@@ -1384,7 +1384,7 @@ impl TilingDescriptor {
         raw.meta.fragment_event = p.fragment_event_grid.to_le_bytes();
         raw.meta.fragment_stamp = p.stamp.to_le_bytes();
         raw.meta.next_item = next.to_le_bytes();
-        raw.meta.submission_tag = next.wrapping_mul(0x101).to_le_bytes();
+        raw.meta.submission_tag = (next & 0xff).wrapping_mul(0x101).to_le_bytes();
         raw.meta.deflake = p.deflake_1_off.to_le_bytes();
 
         raw.samplers
@@ -1398,7 +1398,7 @@ impl TilingDescriptor {
         raw.tail.event_grid = p.event_grid.to_le_bytes();
         raw.tail.stage_flag = 0u32.to_le_bytes();
         raw.tail.next_work = next.to_le_bytes();
-        raw.tail.secondary_stamp = p.stamp.to_le_bytes();
+        raw.tail.secondary_stamp = (p.stamp & 0xffff).to_le_bytes();
         raw.tail.uuid = p.uuid.to_le_bytes();
         raw.tail.descriptor_ordinal = 0u32.to_le_bytes();
         raw.tail.queue_ordinal = p.item_milestone.to_le_bytes();
@@ -1681,7 +1681,7 @@ impl FragmentDescriptor {
         raw.tail.stamp = p.stamp.to_le_bytes();
         raw.tail.event_grid = p.event_grid.to_le_bytes();
         raw.tail.next_work = (p.item_milestone + 1).to_le_bytes();
-        raw.tail.secondary_stamp = p.stamp.to_le_bytes();
+        raw.tail.secondary_stamp = (p.stamp & 0xffff).to_le_bytes();
         raw.tail.uuid = p.uuid.to_le_bytes();
         raw.tail.descriptor_ordinal = p.descriptor_ordinal.to_le_bytes();
         raw.tail.timestamps.encode(p.ts_start_va, p.ts_end_va, 0, 0);

@@ -2073,7 +2073,10 @@ fn encode_fragment_work_g16g(
     let tile_config = 0x280u64
         | u64::from(layers > 1)
         | if proc_empty { 0x1_0000 } else { 0 };
-    let aux_fb_flags = 0xc000u64 | dbias_is_int;
+    let few_primitives = u64::from(
+        (c.flags & kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES) != 0,
+    );
+    let aux_fb_flags = 0xc000u64 | dbias_is_int | few_primitives;
     let aux_fb_pages = 0x10_0000u64;
 
     let regs: [(u32, u64); 87] = [

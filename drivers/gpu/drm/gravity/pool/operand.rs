@@ -104,6 +104,7 @@ impl RenderOperandPool {
         let buf_stride = stage_spec.buffer_stride;
         let dir_size = stage_spec.directory_size;
         let table_size = OPERAND_TABLE_SIZE as usize;
+        let pages_per_buf = buf_size / 0x1000;
 
         let (directory_va, table_va, first_buf_va) = if upper_render {
             // Upper-root render operand layout (`ttb1`): fixed ctx0-band VAs addressed
@@ -127,7 +128,6 @@ impl RenderOperandPool {
             (dir, tbl, bufs)
         };
 
-        let pages_per_buf = buf_size / 0x1000;
         let dir_populated_bytes =
             ((num_bufs as usize) * pages_per_buf * 8 + (page - 1)) & !(page - 1);
         let mut dir_bytes = KVVec::new();
@@ -179,19 +179,21 @@ impl RenderOperandPool {
             }
         }
 
-        let (operand_bank, direct_flist_slot) = if let Some((slot_start, slot_end)) = direct_slot_range
-        {
-            let max_slots = slot_end.saturating_sub(slot_start);
-            let bank = slots.operand_banks().lock().alloc_below(max_slots)?;
-            (bank, Some(slot_start + bank))
-        } else {
-            (slots.operand_banks().lock().alloc()?, None)
-        };
+        let (operand_bank, owns_operand_bank, direct_flist_slot) =
+            if let Some((slot_start, slot_end)) = direct_slot_range {
+                let max_slots = slot_end.saturating_sub(slot_start);
+                let bank = slots.operand_banks().lock().alloc_below(max_slots)?;
+                (bank, true, Some(slot_start + bank))
+            } else {
+                (slots.operand_banks().lock().alloc()?, true, None)
+            };
 
         let support_va = match slots.alloc_fw_va(page as u64, page as u64) {
             Ok(va) => va,
             Err(e) => {
-                let _ = slots.operand_banks().lock().free(operand_bank);
+                if owns_operand_bank {
+                    let _ = slots.operand_banks().lock().free(operand_bank);
+                }
                 return Err(e);
             }
         };
@@ -199,7 +201,9 @@ impl RenderOperandPool {
             Ok(va) => va,
             Err(e) => {
                 let _ = slots.free_fw_va(support_va, page as u64);
-                let _ = slots.operand_banks().lock().free(operand_bank);
+                if owns_operand_bank {
+                    let _ = slots.operand_banks().lock().free(operand_bank);
+                }
                 return Err(e);
             }
         };
@@ -208,7 +212,9 @@ impl RenderOperandPool {
             fw.unmap_and_free_fw(aux_va, page);
             let _ = slots.free_fw_va(support_va, page as u64);
             let _ = slots.free_fw_va(aux_va, page as u64);
-            let _ = slots.operand_banks().lock().free(operand_bank);
+            if owns_operand_bank {
+                let _ = slots.operand_banks().lock().free(operand_bank);
+            }
         };
         if let Err(e) = fw.alloc_and_map_fw(dev, support_va, page, uat::PTE_FW_SHARED_RW) {
             cleanup(slots, fw);
@@ -250,7 +256,7 @@ impl RenderOperandPool {
                 aux_va,
                 num_buffers: num_bufs,
                 operand_bank,
-                owns_operand_bank: true,
+                owns_operand_bank,
                 last_asid: asid,
             });
         }
@@ -324,7 +330,7 @@ impl RenderOperandPool {
             aux_va,
             num_buffers: num_bufs,
             operand_bank,
-            owns_operand_bank: true,
+            owns_operand_bank,
             last_asid: asid,
         })
     }

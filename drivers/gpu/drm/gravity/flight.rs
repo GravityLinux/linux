@@ -224,4 +224,8 @@ pub(crate) struct MicroseqFlight {
     pub(crate) quiescent: bool,
     pub(crate) scratch_ring_va: u64,
     pub(crate) scratch_slot_idx: u8,
+    /// `true` for 3D render flights, `false` for compute flights (split lane caps).
+    pub(crate) is_render: bool,
+    /// `true` if this flight staged the VM's one-time `InitBM` prelude.
+    pub(crate) is_init_bm: bool,
 }

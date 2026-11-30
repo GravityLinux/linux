@@ -9,7 +9,9 @@
 
 use core::ptr::NonNull;
 use core::sync::atomic::{
+    AtomicBool,
     AtomicU32,
+    AtomicU64,
     Ordering, //
 };
 
@@ -337,6 +339,12 @@ struct QueueEntry<'drm> {
 pub(crate) struct MmuManager<'drm> {
     #[pin]
     queues: Mutex<KVec<QueueEntry<'drm>>>,
+    /// Closed/destroyed queues parked until their final `GravityJob` drops from
+    /// `drm_gpu_scheduler::work_free_job`, guaranteeing `Queue::drop` ->
+    /// `drm_sched_fini()` never executes from inside `work_tdr` / `work_free_job`
+    /// or `poll_active_jobs()`.
+    #[pin]
+    retiring_queues: Mutex<KVec<Arc<Queue<'drm>>>>,
     #[pin]
     vms: Mutex<KVec<VmEntry<'drm>>>,
     slots: Arc<MmuSlots>,
@@ -347,6 +355,7 @@ impl<'drm> MmuManager<'drm> {
     pub(crate) fn new(slots: Arc<MmuSlots>) -> impl PinInit<Self> {
         pin_init!(Self {
             queues <- new_mutex!(KVec::new()),
+            retiring_queues <- new_mutex!(KVec::new()),
             vms <- new_mutex!(KVec::new()),
             slots,
         })
@@ -434,6 +443,15 @@ impl<'drm> MmuManager<'drm> {
         if !vm_live {
             return Err(ENOENT);
         }
+        // Pre-reserve retirement capacity so retiring every live queue is OOM-safe.
+        {
+            let mut retiring = self.retiring_queues.lock();
+            let cur_len = retiring.len();
+            let needed = cur_len.saturating_add(queues.len()).saturating_add(1);
+            if retiring.capacity() < needed {
+                retiring.reserve(needed - cur_len, GFP_KERNEL)?;
+            }
+        }
         queues.push(
             QueueEntry {
                 owner_file_id: file_id,
@@ -464,23 +482,81 @@ impl<'drm> MmuManager<'drm> {
         Ok(queues.remove(idx).map_err(|_| ENOENT)?.queue)
     }
 
-    /// Close every registered queue and tear down its `drm_sched` entity
-    /// synchronously (called during driver unbind before `drm_sched_fini`).
-    pub(crate) fn close_all_queues(&self) {
-        let mut to_close = KVec::new();
-        {
-            let queues = self.queues.lock();
-            for entry in queues.iter() {
-                let _ = to_close.push(entry.queue.clone(), GFP_KERNEL);
-            }
+    /// Park a closed/killed queue until all `ActiveJob` and `GravityJob` refs
+    /// have dropped (`!queue.has_live_job_refs()`). Capacity was pre-reserved in
+    /// [`Self::register_queue`].
+    ///
+    /// Uses a `SeqCst` Dekker pair with `QueueJobRef::drop()` +
+    /// `schedule_reap_if_retiring()` while holding `self.retiring_queues` so
+    /// `retiring_queues_pending` can never underflow or miss a wake-up.
+    pub(crate) fn retire_queue(
+        &self,
+        driver_data: &crate::driver::GravityDriverData,
+        queue: Arc<Queue<'drm>>,
+    ) {
+        if !queue.has_live_job_refs() {
+            drop(queue);
+            return;
         }
-        for queue in to_close {
-            queue.kill();
+        let mut retiring = self.retiring_queues.lock();
+        driver_data.note_retiring_queue();
+        if !queue.has_live_job_refs() {
+            driver_data.clear_retiring_queues(1);
+            drop(retiring);
+            drop(queue);
+            return;
+        }
+        if retiring.push(queue, GFP_KERNEL).is_err() {
+            // `register_queue()` pre-reserves capacity so this branch is unreachable.
+            driver_data.clear_retiring_queues(1);
         }
     }
 
-    /// Drain and drop every registered queue and VM while `firmware` is still
-    /// live (called during driver unbind before `FirmwareSession` shuts down).
+    /// Drop any retired queues whose `drm_gpu_scheduler` jobs have all freed
+    /// (`!q.has_live_job_refs()`), strictly off-lock on a safe context
+    /// (`reap_work` or ioctl boundary, never `work_tdr`/`work_free_job`).
+    pub(crate) fn sweep_retiring_queues(&self, driver_data: &crate::driver::GravityDriverData) {
+        loop {
+            let ready = {
+                let mut retiring = self.retiring_queues.lock();
+                if let Some(idx) = retiring.iter().position(|q| !q.has_live_job_refs()) {
+                    let removed = retiring.remove(idx).ok();
+                    if removed.is_some() {
+                        driver_data.clear_retiring_queues(1);
+                    }
+                    removed
+                } else {
+                    None
+                }
+            };
+            match ready {
+                Some(q) => drop(q),
+                None => break,
+            }
+        }
+    }
+
+    /// Close every registered queue and tear down its `drm_sched` entity
+    /// synchronously (called during driver unbind before `drm_sched_fini`).
+    pub(crate) fn close_all_queues(&self) {
+        let mut idx = 0usize;
+        loop {
+            let next = {
+                let queues = self.queues.lock();
+                let q = queues.get(idx).map(|e| e.queue.clone());
+                idx += 1;
+                q
+            };
+            match next {
+                Some(queue) => queue.kill(),
+                None => break,
+            }
+        }
+    }
+
+    /// Drain and drop every registered queue, retired queue, and VM while
+    /// `firmware` is still live (called during driver unbind before
+    /// `FirmwareSession` shuts down).
     pub(crate) fn drain_all_resources(&self) {
         let queues = {
             let mut q = self.queues.lock();
@@ -489,6 +565,14 @@ impl<'drm> MmuManager<'drm> {
         for entry in queues {
             entry.queue.kill();
             drop(entry.queue);
+        }
+        let retiring = {
+            let mut r = self.retiring_queues.lock();
+            core::mem::replace(&mut *r, KVec::new())
+        };
+        for queue in retiring {
+            queue.kill();
+            drop(queue);
         }
         let vms = {
             let mut v = self.vms.lock();
@@ -499,41 +583,28 @@ impl<'drm> MmuManager<'drm> {
         }
     }
 
-    /// Detach all queues and VMs owned by a closed DRM file so the caller can
-    /// mark queues closed, clear hardware ASIDs, unmap, and drop them off-lock.
-    pub(crate) fn drain_file_resources(
-        &self,
-        file_id: u64,
-    ) -> (KVec<Arc<Queue<'drm>>>, KVec<Arc<Vm<'drm>>>) {
-        let mut removed_queues = KVec::new();
-        {
-            let mut queues = self.queues.lock();
-            let mut i = 0;
-            while i < queues.len() {
-                if queues[i].owner_file_id == file_id {
-                    if let Ok(entry) = queues.remove(i) {
-                        let _ = removed_queues.push(entry.queue, GFP_KERNEL);
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        let mut removed_vms = KVec::new();
-        {
-            let mut vms = self.vms.lock();
-            let mut i = 0;
-            while i < vms.len() {
-                if vms[i].owner_file_id == file_id {
-                    if let Ok(entry) = vms.remove(i) {
-                        let _ = removed_vms.push(entry.vm, GFP_KERNEL);
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        (removed_queues, removed_vms)
+    /// Pop one queue owned by `file_id` without allocating (strictly OOM-safe).
+    pub(crate) fn pop_file_queue(&self, file_id: u64) -> Option<Arc<Queue<'drm>>> {
+        let mut queues = self.queues.lock();
+        let idx = queues.iter().position(|e| e.owner_file_id == file_id)?;
+        queues.remove(idx).ok().map(|e| e.queue)
+    }
+
+    /// Pop one VM owned by `file_id` without allocating (strictly OOM-safe).
+    pub(crate) fn pop_file_vm(&self, file_id: u64) -> Option<Arc<Vm<'drm>>> {
+        let mut vms = self.vms.lock();
+        let idx = vms.iter().position(|e| e.owner_file_id == file_id)?;
+        vms.remove(idx).ok().map(|e| e.vm)
+    }
+
+    /// Total bytes of driver-owned `KernelPage` pool memory currently backing
+    /// all live VMs owned by `file_id` (reported via `/proc/<pid>/fdinfo`).
+    pub(crate) fn file_kernel_pool_bytes(&self, file_id: u64) -> u64 {
+        let vms = self.vms.lock();
+        vms.iter()
+            .filter(|e| e.owner_file_id == file_id)
+            .map(|e| e.vm.kernel_pool_bytes())
+            .fold(0u64, u64::saturating_add)
     }
 }
 
@@ -595,6 +666,9 @@ pub(crate) struct VmOperandPool {
     /// `true` if `operand_bank` was leased from [`MmuManager::operand_banks`] and
     /// must be released when this VM drops.
     pub(crate) owns_operand_bank: bool,
+    /// `true` if `support_va` and `aux_va` are private to this VM and must be
+    /// unmapped/freed when this VM drops.
+    pub(crate) owns_support_pages: bool,
     /// Last ASID on which `0x20` registration was completed (`G16S`/`G16C`),
     /// or `Some(asid)` once initialized on `G17P`.
     pub(crate) registered_asid: Option<u16>,
@@ -769,6 +843,7 @@ struct VmInner<'drm> {
     mappings: KVec<VmMapping>,
     deferred_unmaps: KVec<DeferredUnmap>,
     pinned_bos: Arc<KVec<ARef<Bo>>>,
+    pinned_bos_dirty: bool,
     dmabuf_bos: Arc<KVec<(ARef<Bo>, bool)>>,
     dmabuf_gen: u64,
     in_flight_works: u32,
@@ -783,6 +858,7 @@ impl VmInner<'_> {
             list.push(m.bo.clone(), GFP_KERNEL)?;
         }
         self.pinned_bos = Arc::new(list, GFP_KERNEL)?;
+        self.pinned_bos_dirty = false;
         Ok(())
     }
 
@@ -899,7 +975,7 @@ impl VmInner<'_> {
                 }
             }
             self.dmabuf_gen = 0;
-            self.rebuild_pinned_bos()?;
+            self.pinned_bos_dirty = true;
         }
         Ok(())
     }
@@ -977,6 +1053,11 @@ pub(crate) struct Vm<'drm> {
     /// and `0x10_0800_0000` on `G17P`, matching Mesa's `context_heap` base).
     compact_reserved_end: u64,
     slots: Arc<MmuSlots>,
+    /// Set once any kernel/alias/overflow allocation falls outside the static
+    /// excluded windows checked locklessly in [`Self::is_valid_user_va`].
+    has_extra_user_exclusions: AtomicBool,
+    /// Resident bytes backed by driver-owned `KernelPage` regions in this VM.
+    kernel_pool_bytes: AtomicU64,
     #[pin]
     inner: Mutex<VmInner<'drm>>,
 }
@@ -1043,6 +1124,11 @@ impl<'drm> Vm<'drm> {
             } else {
                 None
             };
+        let dummy_bytes = if dummy_unk_page.is_some() {
+            uat::PAGE_SIZE as u64
+        } else {
+            0
+        };
         let pinned_bos = Arc::new(KVec::new(), GFP_KERNEL)?;
         let dmabuf_bos = Arc::new(KVec::new(), GFP_KERNEL)?;
 
@@ -1054,6 +1140,8 @@ impl<'drm> Vm<'drm> {
                 kernel_end,
                 compact_reserved_end,
                 slots,
+                has_extra_user_exclusions: AtomicBool::new(false),
+                kernel_pool_bytes: AtomicU64::new(dummy_bytes),
                 inner <- new_mutex!(VmInner {
                     pgtable,
                     upper_pgtable,
@@ -1071,6 +1159,7 @@ impl<'drm> Vm<'drm> {
                     mappings: KVec::new(),
                     deferred_unmaps: KVec::new(),
                     pinned_bos,
+                    pinned_bos_dirty: false,
                     dmabuf_bos,
                     dmabuf_gen: crate::gem::export_generation(),
                     in_flight_works: 0,
@@ -1128,6 +1217,32 @@ impl<'drm> Vm<'drm> {
         ) && self.uat_cfg.compact_dynamic_size != 0
     }
 
+    /// Resident bytes of driver-owned `KernelPage` pools in this VM.
+    #[inline]
+    pub(crate) fn kernel_pool_bytes(&self) -> u64 {
+        self.kernel_pool_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn is_in_static_excluded_window(&self, va: u64, end: u64) -> bool {
+        (va >= self.kernel_start && end <= self.kernel_end)
+            || (self.reserves_low_compact_window()
+                && va >= COMPACT_RESERVED_START
+                && end <= self.compact_reserved_end)
+            || self
+                .uat_cfg
+                .reserved_user_va
+                .is_some_and(|(rb, rs)| va >= rb && end <= rb.saturating_add(rs))
+    }
+
+    #[inline]
+    fn note_extra_exclusion_if_needed(&self, va: u64, len: u64) {
+        if !self.is_in_static_excluded_window(va, va.saturating_add(len)) {
+            self.has_extra_user_exclusions
+                .store(true, Ordering::Release);
+        }
+    }
+
     /// Validate that a single userspace GPU virtual address (e.g. a submit
     /// control stream, sampler heap, depth/stencil target, or helper buffer)
     /// falls inside the user-controlled VA space and never points into kernel-
@@ -1151,6 +1266,9 @@ impl<'drm> Vm<'drm> {
         {
             return false;
         }
+        if !self.has_extra_user_exclusions.load(Ordering::Acquire) {
+            return true;
+        }
         let inner = self.inner.lock();
         if inner
             .kernel_regions
@@ -1160,6 +1278,10 @@ impl<'drm> Vm<'drm> {
                 .aliased_render_ranges
                 .iter()
                 .any(|&(r_va, r_len)| va >= r_va && va < r_va.saturating_add(r_len))
+            || inner
+                .compact_high_allocs
+                .iter()
+                .any(|&(c_va, c_len)| va >= c_va && va < c_va.saturating_add(c_len))
         {
             return false;
         }
@@ -1315,7 +1437,9 @@ impl<'drm> Vm<'drm> {
 
         // Complete break-before-make with a targeted VA+ASID TLB invalidation
         // after installing replacement/additive PTEs into a resident VM.
-        if let Some(a) = asid {
+        // Re-check ASID ownership after mapping so a concurrent `pin_vm_asid()`
+        // cannot miss the invalidation.
+        if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
             crate::mem::tlbi_va_range(a, addr, range);
         }
 
@@ -1337,7 +1461,7 @@ impl<'drm> Vm<'drm> {
         }
 
         inner.dmabuf_gen = 0;
-        inner.rebuild_pinned_bos()?;
+        inner.pinned_bos_dirty = true;
         Ok(())
     }
 
@@ -1373,9 +1497,14 @@ impl<'drm> Vm<'drm> {
         self.inner.lock().pgtable.translate(va)
     }
 
-    /// Fast O(1) snapshot of all currently bound BOs for submission pinning.
-    pub(crate) fn snapshot_bos(&self) -> Arc<KVec<ARef<Bo>>> {
-        self.inner.lock().pinned_bos.clone()
+    /// Fast O(1) snapshot of all currently bound BOs, refreshing lazily only
+    /// when bindings changed since the previous snapshot.
+    pub(crate) fn snapshot_bos(&self) -> Result<Arc<KVec<ARef<Bo>>>> {
+        let mut inner = self.inner.lock();
+        if inner.pinned_bos_dirty {
+            inner.rebuild_pinned_bos()?;
+        }
+        Ok(inner.pinned_bos.clone())
     }
 
     /// Fast O(1) snapshot of PRIME-exported/imported `dma_buf` BOs currently
@@ -1451,6 +1580,8 @@ impl<'drm> Vm<'drm> {
                 crate::mem::tlbi_va_range(a, va, size as u64);
             }
             let _ = inner.kernel_regions.remove(pos);
+            self.kernel_pool_bytes
+                .fetch_sub(size as u64, Ordering::Relaxed);
         }
     }
 
@@ -1562,6 +1693,9 @@ impl<'drm> Vm<'drm> {
             },
             GFP_KERNEL,
         )?;
+        self.note_extra_exclusion_if_needed(va, size as u64);
+        self.kernel_pool_bytes
+            .fetch_add(size as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1645,6 +1779,7 @@ impl<'drm> Vm<'drm> {
             crate::mem::tlbi_va_range(a, va, total);
         }
         inner.aliased_render_ranges.push((va, total), GFP_KERNEL)?;
+        self.note_extra_exclusion_if_needed(va, total);
         Ok(())
     }
 
@@ -1779,6 +1914,8 @@ impl<'drm> Vm<'drm> {
             },
             GFP_KERNEL,
         )?;
+        self.kernel_pool_bytes
+            .fetch_add(size as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1819,6 +1956,8 @@ impl<'drm> Vm<'drm> {
                 let _ = high.free(va, size);
                 return Err(ENOMEM);
             }
+            self.has_extra_user_exclusions
+                .store(true, Ordering::Release);
             return Ok(va);
         }
         Err(ENOSPC)
@@ -1859,6 +1998,8 @@ impl<'drm> Vm<'drm> {
                     let _ = high.free(va, size);
                     return Err(ENOMEM);
                 }
+                self.has_extra_user_exclusions
+                    .store(true, Ordering::Release);
                 return Ok(());
             }
         }
@@ -1968,6 +2109,9 @@ impl<'drm> Vm<'drm> {
             },
             GFP_KERNEL,
         )?;
+        self.note_extra_exclusion_if_needed(va, size as u64);
+        self.kernel_pool_bytes
+            .fetch_add(size as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1993,14 +2137,16 @@ impl<'drm> Vm<'drm> {
             if let Some(a) = asid {
                 crate::mem::tlbi_va_range(a, va, size as u64);
             }
-            if let Some(pos) = inner
-                .upper_regions
-                .iter()
-                .position(|r| r.va == va && r.size == size as u64)
-            {
-                let _ = inner.upper_regions.remove(pos);
-            }
-            return Ok(());
+        if let Some(pos) = inner
+            .upper_regions
+            .iter()
+            .position(|r| r.va == va && r.size == size as u64)
+        {
+            let _ = inner.upper_regions.remove(pos);
+            self.kernel_pool_bytes
+                .fetch_sub(size as u64, Ordering::Relaxed);
+        }
+        return Ok(());
         }
         let _ = inner.pgtable.unmap_range(va, size as u64)?;
         if let Some(a) = asid {
@@ -2012,7 +2158,152 @@ impl<'drm> Vm<'drm> {
             .position(|r| r.va == va && r.size == size as u64)
         {
             let _ = inner.kernel_regions.remove(pos);
+            self.kernel_pool_bytes
+                .fetch_sub(size as u64, Ordering::Relaxed);
         }
+        Ok(())
+    }
+
+    /// Grow an existing render scratch region `[va, va + old_size)` in-place
+    /// to `[va, va + new_size)` by allocating and mapping only the incremental
+    /// pages, keeping it a single contiguous `KernelRegion` so `zero_kernel_region`
+    /// and eviction work across slot boundaries.
+    pub(crate) fn extend_render_region(
+        &self,
+        va: u64,
+        old_size: usize,
+        new_size: usize,
+    ) -> Result {
+        if PAGE_SIZE != uat::PAGE_SIZE {
+            return Err(EINVAL);
+        }
+        if new_size < old_size
+            || (va & uat::PAGE_OFFSET_MASK) != 0
+            || (old_size & (uat::PAGE_SIZE - 1)) != 0
+            || (new_size & (uat::PAGE_SIZE - 1)) != 0
+        {
+            return Err(EINVAL);
+        }
+        if new_size == old_size {
+            return Ok(());
+        }
+        let delta = new_size - old_size;
+        let map_va = va.checked_add(old_size as u64).ok_or(EINVAL)?;
+        let end = va.checked_add(new_size as u64).ok_or(EINVAL)?;
+        if !self.is_valid_render_va(va, end) {
+            return Err(EINVAL);
+        }
+
+        let num_pages = delta / uat::PAGE_SIZE;
+        let mut pages: KVVec<KernelPage> = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
+        let mut phys_addrs: KVVec<u64> = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
+        for _ in 0..num_pages {
+            let page = KernelPage::alloc_zeroed()?;
+            let phys = page.phys();
+            if (phys & !uat::PTE_ADDR_MASK) != 0 {
+                return Err(ERANGE);
+            }
+            pages.push(page, GFP_KERNEL)?;
+            phys_addrs.push(phys, GFP_KERNEL)?;
+        }
+        crate::mem::dmb_oshst();
+
+        let iommu_prot = user_leaf_iommu_prot(true, true).ok_or(EINVAL)?;
+        let asid = self.slots.lookup_vm_asid(self.vm_id);
+        let page_u64 = uat::PAGE_SIZE as u64;
+        let mut inner = self.inner.lock();
+
+        if matches!(
+            self.uat_cfg.upper_root,
+            UpperRootPolicy::PerVmUpperTable { .. }
+        ) {
+            let reg_idx = inner
+                .upper_regions
+                .iter()
+                .position(|r| r.va == va && r.size == old_size as u64)
+                .ok_or(ENOENT)?;
+            inner.upper_regions[reg_idx]
+                .pages
+                .reserve(num_pages, GFP_KERNEL)?;
+            let Some(ref mut upper) = inner.upper_pgtable else {
+                return Err(EINVAL);
+            };
+            let mut cur_va = map_va;
+            for &phys in phys_addrs.iter() {
+                if let Err(e) = upper.map_range(cur_va, phys, page_u64, iommu_prot) {
+                    if cur_va > map_va {
+                        let _ = upper.unmap_range(map_va, cur_va - map_va);
+                    }
+                    return Err(e);
+                }
+                cur_va += page_u64;
+            }
+            if let Some(rel_base) = va.checked_sub(TVB_CONTEXT_BASE) {
+                let rel_map_va = rel_base + old_size as u64;
+                let mut cur_rel = rel_map_va;
+                for &phys in phys_addrs.iter() {
+                    if let Err(e) = upper.map_range(cur_rel, phys, page_u64, iommu_prot) {
+                        if cur_rel > rel_map_va {
+                            let _ = upper.unmap_range(rel_map_va, cur_rel - rel_map_va);
+                        }
+                        let _ = upper.unmap_range(map_va, delta as u64);
+                        return Err(e);
+                    }
+                    cur_rel += page_u64;
+                }
+                if let Some(a) = asid {
+                    crate::mem::tlbi_va_range(a, rel_map_va, delta as u64);
+                }
+                if let Some(entry) = inner
+                    .upper_aliased_ranges
+                    .iter_mut()
+                    .find(|(a, l)| *a == rel_base && *l == old_size as u64)
+                {
+                    entry.1 = new_size as u64;
+                }
+            }
+            if let Some(a) = asid {
+                crate::mem::tlbi_va_range(a, map_va, delta as u64);
+            }
+            let reg = &mut inner.upper_regions[reg_idx];
+            for page in pages {
+                let _ = reg.pages.push(page, GFP_KERNEL);
+            }
+            reg.size = new_size as u64;
+            self.kernel_pool_bytes
+                .fetch_add(delta as u64, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let reg_idx = inner
+            .kernel_regions
+            .iter()
+            .position(|r| r.va == va && r.size == old_size as u64)
+            .ok_or(ENOENT)?;
+        inner.kernel_regions[reg_idx]
+            .pages
+            .reserve(num_pages, GFP_KERNEL)?;
+        let mut cur_va = map_va;
+        for &phys in phys_addrs.iter() {
+            if let Err(e) = inner.pgtable.map_range(cur_va, phys, page_u64, iommu_prot) {
+                if cur_va > map_va {
+                    let _ = inner.pgtable.unmap_range(map_va, cur_va - map_va);
+                }
+                return Err(e);
+            }
+            cur_va += page_u64;
+        }
+        if let Some(a) = asid {
+            crate::mem::tlbi_va_range(a, map_va, delta as u64);
+        }
+        let reg = &mut inner.kernel_regions[reg_idx];
+        for page in pages {
+            let _ = reg.pages.push(page, GFP_KERNEL);
+        }
+        reg.size = new_size as u64;
+        self.note_extra_exclusion_if_needed(map_va, delta as u64);
+        self.kernel_pool_bytes
+            .fetch_add(delta as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -2070,6 +2361,7 @@ impl<'drm> Vm<'drm> {
             crate::mem::tlbi_va_range(a, va, total);
         }
         inner.aliased_render_ranges.push((va, total), GFP_KERNEL)?;
+        self.note_extra_exclusion_if_needed(va, total);
         Ok(())
     }
 
@@ -2122,6 +2414,7 @@ impl<'drm> Vm<'drm> {
             crate::mem::tlbi_va_range(a, va, total);
         }
         inner.aliased_render_ranges.push((va, total), GFP_KERNEL)?;
+        self.note_extra_exclusion_if_needed(va, total);
         Ok(())
     }
 
@@ -2203,6 +2496,9 @@ impl<'drm> Vm<'drm> {
     /// an O(1) pinned snapshot of all currently bound user BOs.
     pub(crate) fn begin_work(&self) -> Result<(u64, Arc<KVec<ARef<Bo>>>)> {
         let mut inner = self.inner.lock();
+        if inner.pinned_bos_dirty {
+            inner.rebuild_pinned_bos()?;
+        }
         let next_works = inner.in_flight_works.checked_add(1).ok_or(EOVERFLOW)?;
         let seq = inner.work_seq.wrapping_add(1).max(1);
         inner.active_work_seqs.push(seq, GFP_KERNEL)?;
@@ -2252,7 +2548,7 @@ impl PinnedDrop for Vm<'_> {
                 pools.lock().release(&self.slots, &mut fw);
             }
             if let Some(pool) = operand_pool {
-                if pool.owns_operand_bank {
+                if pool.owns_support_pages {
                     if pool.support_va != 0 {
                         fw.unmap_and_free_fw(pool.support_va, uat::PAGE_SIZE);
                         let _ = self.slots.free_fw_va(pool.support_va, uat::PAGE_SIZE as u64);
@@ -2261,6 +2557,8 @@ impl PinnedDrop for Vm<'_> {
                         fw.unmap_and_free_fw(pool.aux_va, uat::PAGE_SIZE);
                         let _ = self.slots.free_fw_va(pool.aux_va, uat::PAGE_SIZE as u64);
                     }
+                }
+                if pool.owns_operand_bank {
                     let _ = self.slots.operand_banks().lock().free(pool.operand_bank);
                 }
             }

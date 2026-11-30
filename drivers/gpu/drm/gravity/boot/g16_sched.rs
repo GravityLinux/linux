@@ -419,6 +419,7 @@ pub(super) fn boot_g16_sched(
         BootState::ScheduledG16 {
             policy_directory: None,
             render_activated: false,
+            render_ordinal: 0,
         },
     )?;
     let mut mem = FirmwareMemory::new(&dt.regions)?;

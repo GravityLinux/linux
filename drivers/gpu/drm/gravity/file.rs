@@ -175,7 +175,8 @@ impl GravityFile {
         // SAFETY: `drm_asahi_params_global` is a plain C UAPI POD struct; zero
         // initialization guarantees all padding bytes are zeroed.
         let mut params: uapi::drm_asahi_params_global = unsafe { core::mem::zeroed() };
-        params.features = u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIER);
+        params.features = u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIER)
+            | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FEW_PRIMITIVES);
         if chip.abi == crate::hw::ChipAbi::G16G {
             params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SOFT_FAULTS);
         }
@@ -512,7 +513,7 @@ impl GravityFile {
             .mmu
             .remove_queue(file.inner().file_id, data.queue_id)?;
         removed.close();
-        drop(removed);
+        reg_data.retire_and_sweep_queue(dev, removed);
         Ok(0)
     }
 
@@ -559,8 +560,9 @@ impl drm::file::DriverFile for GravityFile {
     type Driver = GravityDrmDriver;
 
     fn open(dev: &drm::Device<GravityDrmDriver, drm::Registered>) -> Result<Pin<KBox<Self>>> {
+        dev.reserve_open_file()?;
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
-        KBox::try_pin_init(
+        let res = KBox::try_pin_init(
             try_pin_init!(Self {
                 file_id,
                 drm_dev: ARef::from(&**dev),
@@ -568,10 +570,32 @@ impl drm::file::DriverFile for GravityFile {
                 next_object_handle: AtomicU32::new(1),
             }),
             GFP_KERNEL,
-        )
+        );
+        if res.is_err() {
+            dev.cancel_open_file();
+        }
+        res
     }
 
     fn as_raw(&self) -> *mut kernel::bindings::drm_file {
         core::ptr::null_mut()
+    }
+
+    const HAS_SHOW_FDINFO: bool = true;
+
+    fn show_fdinfo(&self, file: &drm::File<Self>, printer: &mut drm::file::Printer) {
+        printer.gem_memory_stats(file);
+        let mut pool_bytes = 0u64;
+        if let Some(guard) = self.drm_dev.registration_guard() {
+            guard.registration_data_with(|data| {
+                pool_bytes = data.mmu.file_kernel_pool_bytes(self.file_id);
+            });
+        }
+        let stats = drm::file::MemoryStats {
+            private: pool_bytes,
+            resident: pool_bytes,
+            ..Default::default()
+        };
+        printer.memory_stats(&stats, true, c"kernel-pool");
     }
 }

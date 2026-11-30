@@ -1808,8 +1808,12 @@ fn encode_fragment_work_v(
     } else {
         u64::from(cmd.isp_bgobjvals) | 0x400
     };
+    let few_primitives = u32::from(
+        (cmd.flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES as u32) != 0,
+    );
     let isp_ctl: u32 = 0xc000
-        | (cmd.flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT as u32);
+        | (cmd.flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT as u32)
+        | few_primitives;
     let mtile_stride_dwords: u64 = (4 * geom.size1) << 24;
     let tiles_per_mtile_x = (((geom.tiles_x + 3) / 4 + 3) & !3) as u16;
     let tiles_per_mtile_y = (((geom.tiles_y + 3) / 4 + 3) & !3) as u16;

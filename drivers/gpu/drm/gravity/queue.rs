@@ -5,7 +5,9 @@
 //! / `DRM_IOCTL_ASAHI_QUEUE_DESTROY`) supporting both Scheduled
 //! (`G16S`/`G16C`/`G17P`/`G17G`) and Microsequence (`G13`/`G14`/`G16G`) chips.
 
+use core::ops::Deref;
 use core::sync::atomic::{
+    AtomicU32,
     AtomicU64,
     Ordering, //
 };
@@ -255,7 +257,7 @@ impl ScheduledQueueState {
                 ta_channel_idx: ChannelIndex::for_work(priority, Stage::Tiling),
                 fr_channel_idx: ChannelIndex::for_work(priority, Stage::Fragment),
                 storage,
-                free_slots: KVec::new(),
+                free_slots: KVec::with_capacity(8, GFP_KERNEL)?,
                 next_slot_id: 0,
                 in_flight: 0,
                 ordinal: init_ordinal,
@@ -298,6 +300,11 @@ pub(crate) struct Queue<'drm> {
     event_grid: u8,
     hw_fence_ctx: FenceContexts,
     sched_fence_ctx: AtomicU64,
+    /// Separate refcounted counter of live async scheduler/execution jobs
+    /// (`GravityJob`, `ActiveJob`, `QuarantinedJob`) holding a [`QueueJobRef`].
+    /// Dropped AFTER the job's `Arc<Queue>` drops so `sweep_retiring_queues()`
+    /// never drops the final `Arc<Queue>` from `work_free_job` or `work_tdr`.
+    live_job_refs: Arc<AtomicU32>,
     #[pin]
     entity: Mutex<Option<sched::Entity<GravityJob<'drm>>>>,
     /// Per-queue `drm_gpu_scheduler`: ensures independent per-queue credits
@@ -373,7 +380,7 @@ impl<'drm> Queue<'drm> {
                 };
                 QueueBackend::Scheduled(ScheduledQueueState {
                     storage,
-                    free_slots: KVec::new(),
+                    free_slots: KVec::with_capacity(8, GFP_KERNEL)?,
                     next_slot_id: 0,
                     in_flight: 0,
                     ordinal: init_ordinal,
@@ -405,6 +412,7 @@ impl<'drm> Queue<'drm> {
             }
         };
 
+        let live_job_refs = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
         let inner = QueueInner {
             backend,
             last_compute_dep: None,
@@ -424,6 +432,7 @@ impl<'drm> Queue<'drm> {
                 event_grid,
                 hw_fence_ctx,
                 sched_fence_ctx: AtomicU64::new(0),
+                live_job_refs,
                 entity <- new_mutex!(Some(entity)),
                 _sched: scheduler,
                 inner <- new_mutex!(inner),
@@ -481,7 +490,9 @@ impl<'drm> Queue<'drm> {
 
     /// Enqueue a [`GravityJob`] onto this queue's `drm_gpu_scheduler` entity,
     /// attaching all explicit `in_fences` as async dependencies and installing
-    /// `s_fence->finished` onto every `out_sync`.
+    /// `s_fence->finished` onto every `out_sync` (plus `DMA_RESV_USAGE_BOOKKEEP`
+    /// on mapped PRIME `dma_buf` BOs for lifetime tracking without implicit
+    /// cross-process read/write stalls).
     pub(crate) fn submit_job(
         &self,
         job: GravityJob<'drm>,
@@ -491,17 +502,10 @@ impl<'drm> Queue<'drm> {
     ) -> Result {
         let own_ctx = self.sched_fence_ctx.load(Ordering::Relaxed);
         let exec_guard = DrmExecGuard::prepare_dmabuf_bos(dmabuf_bos)?;
-        let resv_dep = match &exec_guard {
-            Some(g) => g.collect_foreign_dep_fence(dmabuf_bos, own_ctx)?,
-            None => None,
-        };
 
         let mut ent_guard = self.entity.lock();
         let entity = (*ent_guard).as_mut().ok_or(ENOENT)?;
         let mut pending = entity.new_job(1, job)?;
-        if let Some(fence) = resv_dep {
-            pending.add_dependency(fence)?;
-        }
         for fence in in_fences {
             pending.add_dependency(fence)?;
         }
@@ -513,7 +517,7 @@ impl<'drm> Queue<'drm> {
             self.sched_fence_ctx.store(ctx, Ordering::Relaxed);
         }
         if let Some(ref g) = exec_guard {
-            g.attach_finished_fence(dmabuf_bos, &finished);
+            g.attach_bookkeep_fence(dmabuf_bos, &finished);
         }
         for out in out_syncs {
             out.install_fence(&finished);
@@ -539,6 +543,70 @@ impl<'drm> Queue<'drm> {
         if let Some(entity) = self.entity.lock().take() {
             entity.kill();
         }
+    }
+
+    /// Acquire an RAII [`QueueJobRef`] keeping this queue pinned out of
+    /// `MmuManager::sweep_retiring_queues()` until the job drops its `Arc<Queue>`.
+    pub(crate) fn acquire_job_ref(queue: &Arc<Self>) -> QueueJobRef<'drm> {
+        queue.live_job_refs.fetch_add(1, Ordering::SeqCst);
+        QueueJobRef {
+            queue: queue.clone(),
+            _guard: QueueJobCounterGuard(queue.live_job_refs.clone()),
+        }
+    }
+
+    /// Returns `true` while any `GravityJob`, `ActiveJob`, or `QuarantinedJob`
+    /// still holds a [`QueueJobRef`] to this queue.
+    #[inline]
+    pub(crate) fn has_live_job_refs(&self) -> bool {
+        self.live_job_refs.load(Ordering::SeqCst) != 0
+    }
+}
+
+struct QueueJobCounterGuard(Arc<AtomicU32>);
+
+impl Drop for QueueJobCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// RAII handle to a [`Queue`] held by async scheduler/execution jobs
+/// (`GravityJob`, `ActiveJob`, `QuarantinedJob`).
+///
+/// Field declaration order is load-bearing: `queue` drops BEFORE `_guard`
+/// decrements `live_job_refs`, guaranteeing `MmuManager::sweep_retiring_queues`
+/// keeps a ref until after our `Arc<Queue>` is gone so `Queue::drop`
+/// (`drm_sched_fini`) never runs inside `work_free_job`, `work_tdr`, or
+/// `poll_active_jobs`.
+pub(crate) struct QueueJobRef<'drm> {
+    queue: Arc<Queue<'drm>>,
+    _guard: QueueJobCounterGuard,
+}
+
+impl<'drm> QueueJobRef<'drm> {
+    #[inline]
+    pub(crate) fn clone_arc(&self) -> Arc<Queue<'drm>> {
+        self.queue.clone()
+    }
+}
+
+impl<'drm> Clone for QueueJobRef<'drm> {
+    fn clone(&self) -> Self {
+        self._guard.0.fetch_add(1, Ordering::SeqCst);
+        Self {
+            queue: self.queue.clone(),
+            _guard: QueueJobCounterGuard(self._guard.0.clone()),
+        }
+    }
+}
+
+impl<'drm> Deref for QueueJobRef<'drm> {
+    type Target = Queue<'drm>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.queue
     }
 }
 

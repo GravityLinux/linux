@@ -4,6 +4,10 @@
 //! Platform driver probe/unbind and DRM device registration for Gravity.
 
 use core::marker::PhantomPinned;
+use core::sync::atomic::{
+    AtomicU32,
+    Ordering, //
+};
 
 use crate::power::PowerController;
 
@@ -86,15 +90,21 @@ pub(crate) struct GravityPlatformData<'bound> {
     reg: Mutex<Option<drm::Registration<'bound, GravityDrmDriver>>>,
 }
 
+struct ClosedFilesState {
+    open_count: usize,
+    ids: KVec<u64>,
+}
+
 /// Long-lived DRM device data shared across open files so closed client file
-/// IDs are recorded on `postclose` and immediately reaped via `reap_work`
-/// without waiting for another ioctl.
+/// IDs are recorded on `postclose` without allocating (strictly OOM-safe) and
+/// immediately reaped via `reap_work` without waiting for another ioctl.
 #[pin_data]
 pub(crate) struct GravityDriverData {
     #[pin]
-    closed_files: Mutex<KVec<u64>>,
+    closed_files: Mutex<ClosedFilesState>,
     #[pin]
     reap_hook: SpinLockIrq<Option<*mut bindings::work_struct>>,
+    retiring_queues_pending: AtomicU32,
 }
 
 // SAFETY: `reap_hook` is synchronized by `SpinLockIrq` and cleared before
@@ -105,9 +115,33 @@ unsafe impl Sync for GravityDriverData {}
 impl GravityDriverData {
     fn new() -> impl PinInit<Self, Error> {
         try_pin_init!(Self {
-            closed_files <- new_mutex!(KVec::new()),
+            closed_files <- new_mutex!(ClosedFilesState {
+                open_count: 0,
+                ids: KVec::new(),
+            }),
             reap_hook <- new_spinlock_irq!(None, "gravity_reap_hook"),
+            retiring_queues_pending: AtomicU32::new(0),
         })
+    }
+
+    /// Pre-reserve capacity for one newly opened DRM file so `postclose`
+    /// (`record_closed_file`) can never fail under OOM.
+    pub(crate) fn reserve_open_file(&self) -> Result {
+        let mut st = self.closed_files.lock();
+        let needed = st.ids.len().saturating_add(st.open_count).saturating_add(1);
+        let cur_len = st.ids.len();
+        if st.ids.capacity() < needed {
+            st.ids.reserve(needed - cur_len, GFP_KERNEL)?;
+        }
+        st.open_count += 1;
+        Ok(())
+    }
+
+    /// Roll back a pre-reserved open-file slot if `GravityFile::open` fails
+    /// before constructing the `GravityFile`.
+    pub(crate) fn cancel_open_file(&self) {
+        let mut st = self.closed_files.lock();
+        st.open_count = st.open_count.saturating_sub(1);
     }
 
     /// Register the pinned `work_struct` that immediately reaps closed files.
@@ -122,15 +156,8 @@ impl GravityDriverData {
         *self.reap_hook.lock() = None;
     }
 
-    pub(crate) fn record_closed_file(&self, file_id: u64) {
-        {
-            let mut closed = self.closed_files.lock();
-            if closed.push(file_id, GFP_KERNEL).is_err() {
-                // Retry with __GFP_NOFAIL-equivalent fallback avoided; mark overflow
-                // won't happen for normal Vec growth, log clearly if kernel OOMs.
-                pr_warn!("gravity: OOM recording closed file_id={}\n", file_id);
-            }
-        }
+    /// Queue `reap_work` on `system_dfl_wq` to sweep closed files and retiring queues.
+    pub(crate) fn schedule_reap(&self) {
         let hook = self.reap_hook.lock();
         if let Some(work) = *hook {
             // SAFETY: `work` is pinned and valid while registered under `reap_hook`.
@@ -144,9 +171,38 @@ impl GravityDriverData {
         }
     }
 
-    pub(crate) fn take_closed_files(&self) -> KVec<u64> {
-        let mut closed = self.closed_files.lock();
-        core::mem::replace(&mut *closed, KVec::new())
+    pub(crate) fn record_closed_file(&self, file_id: u64) {
+        {
+            let mut st = self.closed_files.lock();
+            st.open_count = st.open_count.saturating_sub(1);
+            // Capacity was pre-reserved in `reserve_open_file()` during `open()`.
+            if st.ids.push(file_id, GFP_KERNEL).is_err() {
+                pr_warn!("gravity: OOM recording closed file_id={}\n", file_id);
+            }
+        }
+        self.schedule_reap();
+    }
+
+    pub(crate) fn note_retiring_queue(&self) {
+        self.retiring_queues_pending.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn clear_retiring_queues(&self, count: u32) {
+        self.retiring_queues_pending
+            .fetch_sub(count, Ordering::SeqCst);
+    }
+
+    /// Queue `reap_work` if any retired queues are waiting for their final
+    /// `Arc<Queue>` reference to drain. Paired with [`Self::note_retiring_queue`]
+    /// via `SeqCst` ordering so no retired queue can be stranded.
+    pub(crate) fn schedule_reap_if_retiring(&self) {
+        if self.retiring_queues_pending.load(Ordering::SeqCst) != 0 {
+            self.schedule_reap();
+        }
+    }
+
+    pub(crate) fn pop_closed_file(&self) -> Option<u64> {
+        self.closed_files.lock().ids.pop()
     }
 }
 
@@ -184,7 +240,7 @@ pub(crate) struct GravityRegistrationData<'drm> {
 unsafe impl Send for GravityRegistrationData<'_> {}
 unsafe impl Sync for GravityRegistrationData<'_> {}
 
-impl GravityRegistrationData<'_> {
+impl<'drm> GravityRegistrationData<'drm> {
     unsafe extern "C" fn reap_work_cb(work: *mut bindings::work_struct) {
         let opaque_ptr: *const Opaque<bindings::work_struct> = work.cast();
         // SAFETY: `opaque_ptr` points to `reap_work` inside a pinned
@@ -194,21 +250,32 @@ impl GravityRegistrationData<'_> {
         reg.reap_closed_files(&reg._drm_dev);
     }
 
+    /// Park a closed queue for off-scheduler teardown and immediately sweep any
+    /// retired queues whose `GravityJob` / `ActiveJob` refs have all dropped.
+    pub(crate) fn retire_and_sweep_queue(
+        &self,
+        driver_data: &GravityDriverData,
+        queue: Arc<crate::queue::Queue<'drm>>,
+    ) {
+        self.mmu.retire_queue(driver_data, queue);
+        self.mmu.sweep_retiring_queues(driver_data);
+    }
+
     /// Tear down queues and VMs belonging to DRM client files closed without
-    /// explicit `QUEUE_DESTROY` / `VM_DESTROY`.
+    /// explicit `QUEUE_DESTROY` / `VM_DESTROY`, and sweep any previously
+    /// retired queues whose `drm_gpu_scheduler` jobs have finished freeing.
     pub(crate) fn reap_closed_files(&self, driver_data: &GravityDriverData) {
-        let closed = driver_data.take_closed_files();
-        for file_id in closed {
-            let (queues, vms) = self.mmu.drain_file_resources(file_id);
-            for queue in queues {
+        while let Some(file_id) = driver_data.pop_closed_file() {
+            while let Some(queue) = self.mmu.pop_file_queue(file_id) {
                 queue.kill();
-                drop(queue);
+                self.mmu.retire_queue(driver_data, queue);
             }
-            for vm in vms {
+            while let Some(vm) = self.mmu.pop_file_vm(file_id) {
                 // `Vm::drop` clears `TTBAT[asid]`, releases FW DMA/VAs, and unmaps.
                 drop(vm);
             }
         }
+        self.mmu.sweep_retiring_queues(driver_data);
     }
 }
 
@@ -365,6 +432,9 @@ impl GravityPlatformDriver {
         let firmware = Arc::pin_init(new_mutex!(firmware), GFP_KERNEL)?;
         let slots = MmuSlots::new(chip, firmware.clone())?;
         let power = PowerController::new(chip, dt.core_opps.len(), firmware.clone())?;
+        let unreg_dev =
+            drm::UnregisteredDevice::<GravityDrmDriver>::new(pdev, GravityDriverData::new())?;
+        let drm_dev = ARef::from(&*unreg_dev);
         let exec = GravityExecShared::new(
             pdev,
             chip,
@@ -373,10 +443,8 @@ impl GravityPlatformDriver {
             power.clone(),
             slots.clone(),
             notify_hub,
+            drm_dev.clone(),
         )?;
-        let unreg_dev =
-            drm::UnregisteredDevice::<GravityDrmDriver>::new(pdev, GravityDriverData::new())?;
-        let drm_dev = ARef::from(&*unreg_dev);
         let reap_key = kernel::static_lock_class!();
 
         let reg_data = pin_init!(GravityRegistrationData {
