@@ -1075,7 +1075,7 @@ fn build_tiling_program_g16(p: &TilingProgramParams) -> Result<TilingProgram, Wi
     let enc_off = compact_offset(p.vdm_ctrl_stream_va)?;
 
     let target_layers = if p.geom.layers > 1 {
-        0xd000u64 | u64::from(p.geom.layers - 1)
+        0xe000u64 | u64::from(p.geom.layers - 1)
     } else {
         0x8000u64
     };
