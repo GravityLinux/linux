@@ -209,7 +209,9 @@ static int neo_secure_probe(struct platform_device *pdev)
 }
 static const struct of_device_id neo_secure_of_match[] = {
 	{ .compatible = "apple,t8142-aop-second-host", .data = &neo_secure_t8142_hw },
-	{ .compatible = "apple,t8140-neo-aop-second-host", .data = &neo_secure_t8140_hw }, {}
+	{ .compatible = "apple,t8140-aop-second-host", .data = &neo_secure_t8140_hw },
+	{ .compatible = "apple,t8140-neo-aop-second-host", .data = &neo_secure_t8140_hw },
+	{}
 };
 MODULE_DEVICE_TABLE(of, neo_secure_of_match);
 static struct platform_driver neo_secure_driver = {
