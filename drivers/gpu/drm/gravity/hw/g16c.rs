@@ -725,7 +725,7 @@ pub(crate) const SCHEDULED_PROFILE_G16: ScheduledProfile = ScheduledProfile {
     render_scheduler_hint: 2,
     render_ta_ts_end_separate: false,
     render_ctrl_waits_rx: true,
-    render_needs_drain: false,
+    render_needs_drain: true,
 };
 
 pub(crate) const OPERAND_SPEC_G16: OperandPoolSpec = OperandPoolSpec::BankedFList {

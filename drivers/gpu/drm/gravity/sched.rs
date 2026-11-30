@@ -207,6 +207,9 @@ pub(crate) struct ParsedRenderCmd {
 pub(crate) enum ParsedCmd {
     Compute(ParsedComputeCmd),
     Render(KBox<ParsedRenderCmd>),
+    /// Post-render hardware GPU L2 cache flush via bare `CDM_BARRIER` +
+    /// `CDM_STREAM_TERMINATE` chained after the last fragment grid.
+    RenderL2Flush { vdm_barrier: u16 },
 }
 
 /// Resolve an optional `drm_asahi_timestamp` (`handle == 0` -> `None`) via `file`.
@@ -1388,6 +1391,101 @@ impl<'drm> GravityExecShared<'drm> {
                     }
                 }
             }
+            ParsedCmd::RenderL2Flush { vdm_barrier } => {
+                let vdm_dep =
+                    resolve_barrier(vdm_barrier, job.prior_vdm_dep, &job.batch_vdm_deps);
+                if let QueueBackend::Scheduled(sched_q) = &mut q_inner.backend {
+                    if sched_q.ordinal >= layout::MAX_WORK_GENERATION {
+                        return Err(EOVERFLOW);
+                    }
+                    let (slot_idx, slot) = match sched_q.acquire_slot(dev, &self.slots, vm, fw) {
+                        Ok(s) => s,
+                        Err(e) if e == EBUSY => {
+                            return Ok(Some(ParsedCmd::RenderL2Flush { vdm_barrier }));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let ordinal = sched_q.ordinal;
+                    let wrap_reuse =
+                        sched_q.local_submits >= (layout::WORK_RECORD_SLOTS as u32);
+                    let inner_write = sched_q.inner_write;
+                    let first_on_queue = sched_q.first_on_queue;
+                    let sksm_bound = sched_q.sksm_bound;
+
+                    let mut extra_deps = [GridDependency {
+                        grid: 0,
+                        milestone: 0,
+                    }; 1];
+                    let mut dep_count = 0usize;
+                    if let Some(g) = vdm_dep.and_then(|t| t.as_grid()) {
+                        if g.grid != job.queue.event_grid() {
+                            extra_deps[0] = g;
+                            dep_count = 1;
+                        }
+                    }
+
+                    let Some(pool) = job.compute_pool else {
+                        sched_q.release_slot(slot_idx);
+                        return Err(EINVAL);
+                    };
+                    // SAFETY: All-zero `drm_asahi_cmd_compute` is valid; only the
+                    // kernel-owned 12-byte CDM barrier/terminate stream range is set.
+                    let mut flush_cmd: uapi::drm_asahi_cmd_compute =
+                        unsafe { core::mem::zeroed() };
+                    flush_cmd.cdm_ctrl_stream_base = sched_q.storage.cdm_flush_va;
+                    flush_cmd.cdm_ctrl_stream_end = sched_q.storage.cdm_flush_va + 12;
+
+                    let kicked = stage_and_kick_compute(
+                        fw,
+                        &self.sgx,
+                        ComputeKickInput {
+                            vm,
+                            cmd: &flush_cmd,
+                            asid: job.asid,
+                            priority: job.queue.priority(),
+                            channel_idx: job.queue.channel_idx(),
+                            uuid: job.queue.uuid(),
+                            event_grid: u16::from(job.queue.event_grid()),
+                            usc_exec_base: job.queue.usc_exec_base(),
+                            pool,
+                            storage: &mut sched_q.storage,
+                            slot,
+                            slot_idx,
+                            ordinal,
+                            wrap_reuse,
+                            inner_write,
+                            first_on_queue,
+                            sksm_bound,
+                            user_ts_start: None,
+                            user_ts_end: None,
+                            extra_deps: &extra_deps[..dep_count],
+                            pinned_bos: job.pinned_bos.clone(),
+                        },
+                    );
+                    match kicked {
+                        Ok(res) => {
+                            let done_dep = DepToken::Grid(GridDependency {
+                                grid: job.queue.event_grid(),
+                                milestone: ordinal + 1,
+                            });
+                            sched_q.ordinal += 1;
+                            sched_q.local_submits = sched_q.local_submits.saturating_add(1);
+                            sched_q.inner_write = res.new_inner_write;
+                            sched_q.first_on_queue = false;
+                            sched_q.sksm_bound = true;
+                            q_inner.last_compute_dep = Some(done_dep);
+                            job.compute_flights.push(res.flight, GFP_KERNEL)?;
+                            Ok(None)
+                        }
+                        Err(e) => {
+                            sched_q.release_slot(slot_idx);
+                            Err(e)
+                        }
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
             ParsedCmd::Render(parsed) => {
                 let vdm_dep = resolve_barrier(
                     parsed.vdm_barrier,
@@ -2414,7 +2512,7 @@ impl<'drm> GravityExecShared<'drm> {
         let (timed_out_jobs, mut to_quarantine) = {
             let mut st = self.state.lock();
             if !st.active.iter().any(|j| j.job_id == timed_out_id) {
-                return sched::Status::Nominal;
+                return sched::Status::NoHang;
             }
             let active = core::mem::replace(&mut st.active, KVec::new());
             let mut q = core::mem::replace(&mut st.quarantine_scratch, KVec::new());
@@ -2731,9 +2829,23 @@ impl<'drm> GravityJob<'drm> {
         let mut rd_count = 0usize;
         for c in cmds.iter() {
             match c {
-                ParsedCmd::Compute(_) => cl_count += 1,
+                ParsedCmd::Compute(_) | ParsedCmd::RenderL2Flush { .. } => cl_count += 1,
                 ParsedCmd::Render(_) => rd_count += 1,
             }
+        }
+        if rd_count != 0
+            && shared
+                .chip
+                .scheduled_profile()
+                .is_some_and(|p| p.render_needs_drain)
+        {
+            cmds.push(
+                ParsedCmd::RenderL2Flush {
+                    vdm_barrier: (rd_count - 1) as u16,
+                },
+                GFP_KERNEL,
+            )?;
+            cl_count += 1;
         }
         let has_compute = cl_count != 0;
         let has_render = rd_count != 0;
