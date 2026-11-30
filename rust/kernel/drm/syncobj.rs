@@ -4,7 +4,15 @@
 //!
 //! C header: [`include/drm/drm_syncobj.h`](../../../../include/drm/drm_syncobj.h)
 
-use crate::{bindings, dma_fence::*, drm, error::Result, prelude::*};
+use crate::{
+    bindings,
+    dma_buf::dma_fence as dma_buf_fence,
+    dma_fence::*,
+    drm,
+    error::Result,
+    prelude::*,
+    sync::aref::ARef, //
+};
 
 /// A DRM Sync Object
 ///
@@ -75,6 +83,41 @@ impl SyncObj {
         // SAFETY: All arguments should be valid per the respective type invariants.
         // This takes over the FenceChain ownership.
         unsafe { bindings::drm_syncobj_add_point(self.ptr, chain.into_raw(), fence.raw(), point) };
+    }
+
+    /// Resolve a binary fence or an existing timeline point as a [`dma_buf_fence::Fence`].
+    pub fn find_dma_fence<T: drm::file::DriverFile>(
+        file: &drm::File<T>,
+        handle: u32,
+        point: u64,
+    ) -> Result<ARef<dma_buf_fence::Fence>> {
+        let mut fence = core::ptr::null_mut();
+        // SAFETY: The file and output pointer are valid. With flags zero this
+        // lookup does not wait for userspace to make the point available.
+        crate::error::to_result(unsafe {
+            bindings::drm_syncobj_find_fence(file.as_raw(), handle, point, 0, &mut fence)
+        })?;
+        // SAFETY: `drm_syncobj_find_fence` returns one owned reference on success.
+        Ok(unsafe { ARef::from_raw(core::ptr::NonNull::new_unchecked(fence.cast())) })
+    }
+
+    /// Replace the syncobj's fence with a [`dma_buf_fence::Fence`] (or clear if `None`).
+    pub fn replace_dma_fence(&self, fence: Option<&dma_buf_fence::Fence>) {
+        // SAFETY: `self.ptr` and `fence` are valid per type invariants.
+        unsafe {
+            bindings::drm_syncobj_replace_fence(
+                self.ptr,
+                fence.map_or(core::ptr::null_mut(), |f| f.as_raw()),
+            )
+        };
+    }
+
+    /// Add a new timeline point backed by a [`dma_buf_fence::Fence`].
+    pub fn add_dma_point(&self, chain: FenceChain, fence: &dma_buf_fence::Fence, point: u64) {
+        // SAFETY: `self.ptr`, `chain`, and `fence` are valid per type invariants.
+        unsafe {
+            bindings::drm_syncobj_add_point(self.ptr, chain.into_raw(), fence.as_raw(), point)
+        };
     }
 }
 
