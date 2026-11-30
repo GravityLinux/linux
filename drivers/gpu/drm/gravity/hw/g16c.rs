@@ -730,9 +730,13 @@ pub(crate) const SCHEDULED_PROFILE_G16: ScheduledProfile = ScheduledProfile {
 
 pub(crate) const OPERAND_SPEC_G16: OperandPoolSpec = OperandPoolSpec::BankedFList {
     bank_format: OperandBankFormat::G16PolicyTable,
+    // Power-of-2 buffer counts so total 4 KiB pages (16*2048 = 2^15 compute,
+    // 32*2048 = 2^16 render) exactly divide the 2^21-entry (16 MiB) directory.
+    // Tiling the directory with these pages keeps every hardware-cached FList
+    // ring cursor an exact bijection across VM bank reuse and ring wraparound.
     compute: OperandStageSpec {
-        alloc_buffers: 20,
-        initial_registered: 20,
+        alloc_buffers: 16,
+        initial_registered: 16,
         buffer_size: 0x80_0000,
         buffer_stride: 0x80_8000,
         directory_size: OPERAND_DIRECTORY_SIZE as usize,
@@ -741,8 +745,8 @@ pub(crate) const OPERAND_SPEC_G16: OperandPoolSpec = OperandPoolSpec::BankedFLis
         needs_ctrl_registration: false,
     },
     render: OperandStageSpec {
-        alloc_buffers: 28,
-        initial_registered: 23,
+        alloc_buffers: 32,
+        initial_registered: 27,
         buffer_size: 0x80_0000,
         buffer_stride: 0x80_8000,
         directory_size: OPERAND_DIRECTORY_SIZE as usize,
