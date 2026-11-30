@@ -835,7 +835,7 @@ const UAT_CONFIG_G16_SCHED: UatConfig = UatConfig {
     needs_handoff_dekker: false,
     ctx0_alias_base: Some(0x70_0000_0000),
     compact_dynamic_size: 0x0300_0000,
-    has_compact_high_overflow: false,
+    has_compact_high_overflow: true,
     secondary_l0_mirror: false,
 };
 
