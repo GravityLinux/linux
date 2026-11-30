@@ -475,7 +475,7 @@ impl<'drm> MmuManager<'drm> {
             }
         }
         for queue in to_close {
-            queue.close();
+            queue.kill();
         }
     }
 
@@ -487,7 +487,7 @@ impl<'drm> MmuManager<'drm> {
             core::mem::replace(&mut *q, KVec::new())
         };
         for entry in queues {
-            entry.queue.close();
+            entry.queue.kill();
             drop(entry.queue);
         }
         let vms = {

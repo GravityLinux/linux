@@ -201,7 +201,7 @@ impl GravityRegistrationData<'_> {
         for file_id in closed {
             let (queues, vms) = self.mmu.drain_file_resources(file_id);
             for queue in queues {
-                queue.close();
+                queue.kill();
                 drop(queue);
             }
             for vm in vms {

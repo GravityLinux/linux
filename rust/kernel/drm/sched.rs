@@ -240,13 +240,16 @@ struct EntityInner<T: JobImpl> {
     // TODO: Allow users to share guilty flag between entities
     sched: Arc<SchedulerInner<T>>,
     guilty: bindings::atomic_t,
+    finished: bool,
     _p: PhantomData<T>,
 }
 
 impl<T: JobImpl> Drop for EntityInner<T> {
     fn drop(&mut self) {
-        // SAFETY: The EntityInner is initialized. This will cancel/free all jobs.
-        unsafe { bindings::drm_sched_entity_destroy(&mut self.entity) };
+        if !self.finished {
+            // SAFETY: The EntityInner is initialized and not yet finalized.
+            unsafe { bindings::drm_sched_entity_destroy(&mut self.entity) };
+        }
     }
 }
 
@@ -278,10 +281,29 @@ impl<T: JobImpl> Entity<T> {
         };
 
         // SAFETY: The Box is allocated above and valid.
-        unsafe { addr_of_mut!((*entity.as_mut_ptr()).sched).write(sched.0.clone()) };
+        unsafe {
+            addr_of_mut!((*entity.as_mut_ptr()).sched).write(sched.0.clone());
+            addr_of_mut!((*entity.as_mut_ptr()).finished).write(false);
+        }
 
         // SAFETY: entity is now initialized.
         Ok(Self(Pin::from(unsafe { entity.assume_init() })))
+    }
+
+    /// Immediately cancel all unscheduled jobs and finalize this entity without
+    /// blocking in `drm_sched_entity_flush()`.
+    ///
+    /// Safe from kworker / file-reap / driver-unbind contexts where `current`
+    /// is neither `PF_EXITING` nor killable by userspace signals.
+    pub fn kill(mut self) {
+        // SAFETY: `self.0` is pinned and initialized; setting `finished`
+        // prevents `Drop` from calling `drm_sched_entity_destroy` again.
+        let inner = unsafe { self.0.as_mut().get_unchecked_mut() };
+        if !inner.finished {
+            inner.finished = true;
+            // SAFETY: `inner.entity` is initialized and not yet finalized.
+            unsafe { bindings::drm_sched_entity_fini(&mut inner.entity) };
+        }
     }
 
     /// Create a new job on this entity.
