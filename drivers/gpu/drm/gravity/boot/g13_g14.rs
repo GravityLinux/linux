@@ -1226,8 +1226,8 @@ fn encode_globals(
     w.pad(0x188)?; // unk_10e88
     w.u64_packed(0)?; // idle_ts
     w.u64_packed(0)?; // idle_unk
-    w.u32(40)?; // progress_check_interval_3d
-    w.u32(10)?; // progress_check_interval_ta
+    w.u32(250)?; // progress_check_interval_3d
+    w.u32(250)?; // progress_check_interval_ta
     w.u32(250)?; // progress_check_interval_cl
     w.u32(1)?; // unk_1102c_0
     w.u32(1)?; // unk_1102c_4

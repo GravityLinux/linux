@@ -384,9 +384,9 @@ pub(crate) const REGION_C_DEFAULTS: &[(usize, u32)] = &[
     (0x07f0, 0x0000_0001),
     (0x07f4, 0x0000_0064), // 100
     (0x07f8, 0x0000_0064), // 100
-    // Idle & residency policy thresholds
-    (0x0998, 0x0000_0028),
-    (0x099c, 0x0000_000a),
+    // Idle & residency policy thresholds (250 ms progress watchdog across 3D/TA/CL)
+    (0x0998, 0x0000_00fa),
+    (0x099c, 0x0000_00fa),
     (0x09a0, 0x0000_00fa),
     (0x09a4, 0x0000_0001),
     (0x09b8, 0x0009_27c0), // 600000
