@@ -460,6 +460,9 @@ pub(crate) struct ScheduledProfile {
     pub(crate) render_needs_drain: bool,
     /// Control opcode of `CloseContext`, or `None` if firmware cannot retire a queue context.
     pub(crate) close_context_opcode: Option<crate::fw::proto::ControlOpcode>,
+    /// Rotating work-slot pool depth per scheduled compute/render lane (`8` on
+    /// `G16S`/`G16C`/`G17P`, `64` on `G17G` to match hardware slot cool-down).
+    pub(crate) slot_pool_depth: usize,
 }
 
 /// Microsequence backend flavor (shared by M1/M2 and Base M4 `G16G`).

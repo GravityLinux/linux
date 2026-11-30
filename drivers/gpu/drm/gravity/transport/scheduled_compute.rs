@@ -308,8 +308,40 @@ impl QueueStorage {
     pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) -> bool {
         let page = uat::PAGE_SIZE;
         if !fw.close_queue_context(self.queue_va + QUEUE_CONTEXT_OFFSET) {
-            // Retain work slots, scratch arrays, and queue rings if firmware did
-            // not synchronously acknowledge CloseContext (prevents post-retire UAF).
+            // On chips without `CloseContext` (e.g. `G17G`), retain only the
+            // tiny queue/pointers/ring header and schedule deferred reclamation
+            // (1000 ms) of the multi-MiB work-slot pool and scratch array once
+            // all flights have quiesced.
+            if !fw.has_crashed()
+                && fw
+                    .chip()
+                    .scheduled_profile()
+                    .is_some_and(|p| p.close_context_opcode.is_none())
+            {
+                let mut fw_unmaps = KVec::new();
+                let mut ctx0_unmaps = KVec::new();
+                let mut free_vas = KVec::new();
+                for slot in self.slots.iter() {
+                    let _ = ctx0_unmaps.push((slot.desc_alias_va, page), GFP_KERNEL);
+                    for off in [
+                        SLOT_DESC_OFFSET,
+                        SLOT_PRELUDE_OFFSET,
+                        SLOT_SCHEDULER_OFFSET,
+                        SLOT_SHARED_OFFSET,
+                        SLOT_ZERO_PAGE_OFFSET,
+                    ] {
+                        let _ = fw_unmaps.push((slot.base_va + off, page), GFP_KERNEL);
+                    }
+                    let _ = free_vas.push((slot.base_va, COMPUTE_WORK_SLOT_SIZE), GFP_KERNEL);
+                }
+                let _ = ctx0_unmaps.push((self.scratch_low_va, WORK_SCRATCH_ARRAY_SIZE), GFP_KERNEL);
+                let _ = fw_unmaps.push((self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE), GFP_KERNEL);
+                let _ = free_vas.push(
+                    (self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE as u64),
+                    GFP_KERNEL,
+                );
+                fw.schedule_deferred_release(1_000, fw_unmaps, ctx0_unmaps, free_vas);
+            }
             return false;
         }
         let mut batch = crate::boot::FwUnmapBatch::new();

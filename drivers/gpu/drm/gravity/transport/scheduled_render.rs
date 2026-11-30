@@ -319,8 +319,42 @@ impl RenderQueueStorage {
     pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) -> bool {
         let page = uat::PAGE_SIZE;
         if !fw.close_queue_context(self.context_va) {
-            // Retain work slots, scratch arrays, and TA/FR rings if firmware did
-            // not synchronously acknowledge CloseContext (prevents post-retire UAF).
+            // On chips without `CloseContext` (e.g. `G17G`), retain only the
+            // tiny queue/pointers/ring/context headers and schedule deferred
+            // reclamation (1000 ms) of the multi-MiB work slots & scratch arrays.
+            if !fw.has_crashed()
+                && fw
+                    .chip()
+                    .scheduled_profile()
+                    .is_some_and(|p| p.close_context_opcode.is_none())
+            {
+                let mut fw_unmaps = KVec::new();
+                let mut ctx0_unmaps = KVec::new();
+                let mut free_vas = KVec::new();
+                for slot in self.slots.iter() {
+                    let _ = ctx0_unmaps
+                        .push((slot.ta_desc_alias_va - SLOT_TA_DESC_OFFSET, page), GFP_KERNEL);
+                    let _ = ctx0_unmaps.push(
+                        (
+                            slot.fr_desc_alias_va - (SLOT_FR_DESC_OFFSET - SLOT_FR_PAGE_OFFSET),
+                            page,
+                        ),
+                        GFP_KERNEL,
+                    );
+                    let _ = fw_unmaps
+                        .push((slot.base_va, RENDER_WORK_SLOT_SIZE as usize), GFP_KERNEL);
+                    let _ = free_vas.push((slot.base_va, RENDER_WORK_SLOT_STRIDE), GFP_KERNEL);
+                }
+                for (high, low) in [
+                    (self.ta_scratch_high_va, self.ta_scratch_low_va),
+                    (self.fr_scratch_high_va, self.fr_scratch_low_va),
+                ] {
+                    let _ = ctx0_unmaps.push((low, WORK_SCRATCH_ARRAY_SIZE), GFP_KERNEL);
+                    let _ = fw_unmaps.push((high, WORK_SCRATCH_ARRAY_SIZE), GFP_KERNEL);
+                    let _ = free_vas.push((high, WORK_SCRATCH_ARRAY_SIZE as u64), GFP_KERNEL);
+                }
+                fw.schedule_deferred_release(1_000, fw_unmaps, ctx0_unmaps, free_vas);
+            }
             return false;
         }
         let mut batch = crate::boot::FwUnmapBatch::new();
@@ -474,10 +508,45 @@ pub(crate) fn stage_and_kick_render(
     )
     .map_err(|_| EINVAL)?;
 
+    let tvb_spec = match chip.tvb {
+        TvbSpec::Compact(c) => c,
+        TvbSpec::BufferManager { .. } => return Err(EINVAL),
+    };
     let scratch = input.pools.acquire_scratch(input.vm, &geom)?;
     let mut input = input;
-    let res = stage_and_kick_render_with_scratch(fw, sgx_io, &mut input, geom, scratch);
+    let scene_idx = match input.pools.tvb.acquire_scene_slot(tvb_spec.scene_table_slots) {
+        Ok(idx) => idx,
+        Err(e) => {
+            input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
+            return Err(e);
+        }
+    };
+    let pool_a_idx = if tvb_spec.pool_a_entries > 0 {
+        match input.pools.tvb.acquire_pool_a_slot(tvb_spec.pool_a_entries) {
+            Ok(idx) => Some(idx),
+            Err(e) => {
+                input.pools.tvb.release_scene_slot(scene_idx);
+                input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let res = stage_and_kick_render_with_scratch(
+        fw,
+        sgx_io,
+        &mut input,
+        geom,
+        scratch,
+        scene_idx,
+        pool_a_idx,
+    );
     if res.is_err() {
+        if let Some(pidx) = pool_a_idx {
+            input.pools.tvb.release_pool_a_slot(pidx);
+        }
+        input.pools.tvb.release_scene_slot(scene_idx);
         input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
     }
     res
@@ -489,6 +558,8 @@ fn stage_and_kick_render_with_scratch(
     input: &mut RenderKickInput<'_, '_>,
     geom: RenderGeometry,
     scratch: crate::pool::scratch::ScratchBinding,
+    scene_idx: usize,
+    pool_a_idx: Option<usize>,
 ) -> Result<RenderKickResult> {
     let chip = fw.chip();
     let prof = chip.scheduled_profile().ok_or(EINVAL)?;
@@ -513,7 +584,6 @@ fn stage_and_kick_render_with_scratch(
     let global_ordinal = fw.next_render_ordinal();
     let is_first_opening = prof.render_uses_global_ordinal && global_ordinal == 0;
 
-    let scene_idx = (tvb_ordinal as usize) % tvb_spec.scene_table_slots;
     let scene_slot = if tvb_spec.scene_slot0_separate || tvb_spec.scene_table_slots < 80 {
         scene_idx + 1
     } else {
@@ -565,11 +635,9 @@ fn stage_and_kick_render_with_scratch(
     };
     let event_counter_va = slot_base + SLOT_EVENT_COUNTER_OFFSET;
 
-    let uses_pool_a = tvb_spec.pool_a_entries > 0;
     let (event_control_va, ta_status_low_va, fr_status_low_va, ta_shared_tail_va, fr_shared_tail_va) =
-        if uses_pool_a {
-            let pool_a_idx = ((2 * tvb_ordinal) as usize) % tvb_spec.pool_a_entries;
-            let ec_va = input.pools.tvb.pool_a_va + ((pool_a_idx + 1) as u64) * 0x100;
+        if let Some(pidx) = pool_a_idx {
+            let ec_va = input.pools.tvb.pool_a_va + ((pidx + 1) as u64) * 0x100;
             let status_off = u64::from(tvb_ordinal & 0xff) * 0x40;
             (
                 ec_va,
@@ -853,9 +921,8 @@ fn stage_and_kick_render_with_scratch(
     fw.write_fw_u64(fr_ts_end_va, 0)?;
 
 
-    if uses_pool_a {
-        let pool_a_idx = ((2 * tvb_ordinal) as usize) % tvb_spec.pool_a_entries;
-        let pool_a_slot_va = input.pools.tvb.pool_a_slots_va + 4 + (pool_a_idx as u64) * 4;
+    if let Some(pidx) = pool_a_idx {
+        let pool_a_slot_va = input.pools.tvb.pool_a_slots_va + 4 + (pidx as u64) * 4;
         let pool_a_reused = fw.fw_ref::<EventControl>(event_control_va)?.pool_a_reused.get() != 0;
         let pool_a_cur = fw.read_fw_u32(pool_a_slot_va)?;
         let phase_base = if pool_a_reused { pool_a_cur } else { 0 };
@@ -1231,6 +1298,8 @@ fn stage_and_kick_render_with_scratch(
         oom_reported: false,
         scratch_ring_va: scratch.ring_va,
         scratch_slot_idx: scratch.slot_idx,
+        tvb_scene_idx: Some(scene_idx as u8),
+        tvb_pool_a_idx: pool_a_idx.map(|i| i as u8),
         event_grid_ta: input.ta_grid,
         event_grid_fr: input.fr_grid,
     };

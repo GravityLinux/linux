@@ -1035,6 +1035,7 @@ pub(crate) fn stage_and_kick_microseq_compute(
         quiescent: false,
         scratch_ring_va: 0,
         scratch_slot_idx: 0,
+        tvb_scene_idx: None,
         is_render: false,
         is_init_bm: false,
     };
@@ -1053,6 +1054,20 @@ pub(crate) fn stage_and_kick_microseq_render(
     let codec = prof.codec;
     let geom = RenderGeometry::from_cmd(input.cmd, false, 9).map_err(|_| EINVAL)?;
     let scratch = input.pools.scratch.acquire(input.vm, &geom)?;
+    let tracked_scene_idx = if input.pools.tvb.scenes_va != 0 {
+        match input.pools.tvb.acquire_scene_slot(80) {
+            Ok(idx) => Some(idx),
+            Err(e) => {
+                input
+                    .pools
+                    .scratch
+                    .release(scratch.ring_va, scratch.slot_idx);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     let orig_ta_write = storage.ta.write_idx;
     let orig_fr_write = storage.fr.write_idx;
 
@@ -1238,7 +1253,13 @@ pub(crate) fn stage_and_kick_microseq_render(
         fw.write_fw_u64(ts_fr_start_va, 0)?;
         fw.write_fw_u64(ts_fr_end_va, 0)?;
 
-        let scene_slot = u64::from(input.pools.tvb.next_tvb_ordinal() % 80);
+        let scene_slot = match tracked_scene_idx {
+            Some(idx) => {
+                let _ = input.pools.tvb.next_tvb_ordinal();
+                idx as u64
+            }
+            None => u64::from(input.pools.tvb.next_tvb_ordinal() % 80),
+        };
         let scene_va = if input.pools.tvb.scenes_va != 0 {
             input.pools.tvb.scenes_va + scene_slot * 0x80
         } else {
@@ -1465,6 +1486,7 @@ pub(crate) fn stage_and_kick_microseq_render(
             quiescent: false,
             scratch_ring_va: scratch.ring_va,
             scratch_slot_idx: scratch.slot_idx,
+            tvb_scene_idx: tracked_scene_idx.map(|i| i as u8),
             is_render: true,
             is_init_bm: need_init_bm,
         };
@@ -1474,6 +1496,9 @@ pub(crate) fn stage_and_kick_microseq_render(
     if stage_res.is_err() {
         storage.ta.write_idx = orig_ta_write;
         storage.fr.write_idx = orig_fr_write;
+        if let Some(sidx) = tracked_scene_idx {
+            input.pools.tvb.release_scene_slot(sidx);
+        }
         input
             .pools
             .scratch

@@ -476,7 +476,19 @@ pub(super) struct AscPeer {
 struct RetiredTsMapping {
     va: u64,
     len: usize,
+    _sgt_pin: Option<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
     _bo: Option<ARef<crate::gem::Bo>>,
+}
+
+/// Deferred firmware DMA/VA release entry (e.g. `G17G` destroyed queue work
+/// slots & scratch arrays, which lack a synchronous `CloseContext` opcode and
+/// are reclaimed after a 1000 ms safety cooldown).
+struct DeferredFwRelease {
+    scheduled_at: Instant<Monotonic>,
+    delay_ms: i64,
+    fw_unmaps: KVec<(u64, usize)>,
+    ctx0_unmaps: KVec<(u64, usize)>,
+    free_vas: KVec<(u64, u64)>,
 }
 
 /// Lock-leaf retirement queue fed by [`TimestampAlias::drop`] without taking
@@ -509,6 +521,7 @@ pub(crate) struct TimestampAlias {
     fw_base_va: u64,
     page_off: u64,
     map_len: usize,
+    sgt_pin: Option<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
     bo: Option<ARef<crate::gem::Bo>>,
     retire_queue: Arc<TimestampRetireQueue>,
 }
@@ -535,6 +548,7 @@ impl Drop for TimestampAlias {
         let _ = q.push_within_capacity(RetiredTsMapping {
             va: self.fw_base_va,
             len: self.map_len,
+            _sgt_pin: self.sgt_pin.take(),
             _bo: self.bo.take(),
         });
     }
@@ -635,6 +649,7 @@ pub(crate) struct FirmwareSession {
     pending_work_reports: KVec<RxReport>,
     ts_aperture: TimestampAperture,
     ts_retire_queue: Arc<TimestampRetireQueue>,
+    deferred_releases: KVec<DeferredFwRelease>,
 }
 
 impl FirmwareSession {
@@ -841,7 +856,14 @@ impl FirmwareSession {
             Err(_) => return Ok(None),
         };
 
-        let sgt = match bo.sg_table(dev) {
+        let sgt_pin = match bo.pin_sg_table(dev) {
+            Ok(p) => p,
+            Err(e) => {
+                self.ts_aperture.free(fw_base_va);
+                return Err(e);
+            }
+        };
+        let sgt = match sgt_pin.as_sg_table(dev) {
             Ok(s) => s,
             Err(e) => {
                 self.ts_aperture.free(fw_base_va);
@@ -901,12 +923,75 @@ impl FirmwareSession {
                 fw_base_va,
                 page_off,
                 map_len,
+                sgt_pin: Some(sgt_pin),
                 bo: Some(bo),
                 retire_queue: self.ts_retire_queue.clone(),
             },
             GFP_KERNEL,
         )?;
         Ok(Some(alias))
+    }
+
+    /// Schedule firmware pages and `ctx0` aliases (e.g. `G17G` destroyed queue
+    /// work slots and scratch arrays) to be unmapped and reclaimed after
+    /// `delay_ms` milliseconds of safety cooldown.
+    pub(crate) fn schedule_deferred_release(
+        &mut self,
+        delay_ms: i64,
+        fw_unmaps: KVec<(u64, usize)>,
+        ctx0_unmaps: KVec<(u64, usize)>,
+        free_vas: KVec<(u64, u64)>,
+    ) {
+        if fw_unmaps.is_empty() && ctx0_unmaps.is_empty() && free_vas.is_empty() {
+            return;
+        }
+        let scheduled_at = Instant::<Monotonic>::now();
+        let _ = self.deferred_releases.push(
+            DeferredFwRelease {
+                scheduled_at,
+                delay_ms,
+                fw_unmaps,
+                ctx0_unmaps,
+                free_vas,
+            },
+            GFP_KERNEL,
+        );
+    }
+
+    /// Reclaim any [`DeferredFwRelease`] entries whose cooldown has expired.
+    pub(crate) fn reap_deferred_releases(&mut self, slots: &crate::mmu::MmuSlots) {
+        if self.deferred_releases.is_empty() || self.has_crashed() {
+            return;
+        }
+        let mut ready: KVec<DeferredFwRelease> = KVec::new();
+        let mut i = 0usize;
+        while i < self.deferred_releases.len() {
+            if self.deferred_releases[i].scheduled_at.elapsed().as_millis()
+                >= self.deferred_releases[i].delay_ms
+            {
+                if let Ok(item) = self.deferred_releases.remove(i) {
+                    let _ = ready.push(item, GFP_NOWAIT);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let mut batch = FwUnmapBatch::new();
+        for item in ready.iter() {
+            for &(low_va, len) in item.ctx0_unmaps.iter() {
+                self.unmap_ctx0_alias_deferred(low_va, len);
+            }
+            for &(va, len) in item.fw_unmaps.iter() {
+                self.unmap_fw_deferred(va, len, &mut batch);
+            }
+            for &(va, span) in item.free_vas.iter() {
+                let _ = slots.free_fw_va(va, span);
+            }
+        }
+        self.finish_fw_unmap_batch(&mut batch);
     }
 
     /// Chip configuration for this live firmware session.
@@ -1734,6 +1819,7 @@ impl FirmwareSession {
                 pending_work_reports: KVec::new(),
                 ts_aperture,
                 ts_retire_queue,
+                deferred_releases: KVec::new(),
             },
             GFP_KERNEL,
         )

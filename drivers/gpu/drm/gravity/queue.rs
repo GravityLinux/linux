@@ -119,7 +119,7 @@ pub(crate) struct RenderLaneState {
 
 impl RenderLaneState {
     /// Acquire a reusable render work slot with FIFO cool-down rotation
-    /// (up to 4 concurrently in flight across an 8-slot rotating ring).
+    /// (up to 4 concurrently in flight across `prof.slot_pool_depth` slots).
     pub(crate) fn acquire_slot(
         &mut self,
         dev: &Device<Bound>,
@@ -127,11 +127,14 @@ impl RenderLaneState {
         fw: &mut FirmwareSession,
     ) -> Result<(usize, RenderWorkSlot)> {
         const MAX_RENDER_INFLIGHT: usize = 4;
-        const RENDER_SLOT_POOL: usize = 8;
+        let slot_pool = fw
+            .chip()
+            .scheduled_profile()
+            .map_or(8, |p| p.slot_pool_depth);
         if self.opening_in_flight || self.in_flight >= MAX_RENDER_INFLIGHT {
             return Err(EBUSY);
         }
-        if self.next_slot_id < RENDER_SLOT_POOL {
+        if self.next_slot_id < slot_pool {
             let idx = self.next_slot_id;
             let slot = self.storage.get_or_alloc_slot(dev, slots, fw, idx)?;
             self.next_slot_id += 1;
@@ -157,7 +160,7 @@ impl RenderLaneState {
     pub(crate) fn release_slot(&mut self, idx: usize) {
         self.in_flight = self.in_flight.saturating_sub(1);
         self.opening_in_flight = false;
-        let _ = self.free_slots.push(idx, GFP_KERNEL);
+        let _ = self.free_slots.push_within_capacity(idx);
     }
 }
 
@@ -178,7 +181,7 @@ pub(crate) struct ScheduledQueueState {
 
 impl ScheduledQueueState {
     /// Acquire a reusable compute work slot with FIFO cool-down rotation
-    /// (up to 4 concurrently in flight across an 8-slot rotating ring).
+    /// (up to 4 concurrently in flight across `prof.slot_pool_depth` slots).
     pub(crate) fn acquire_slot(
         &mut self,
         dev: &Device<Bound>,
@@ -187,11 +190,14 @@ impl ScheduledQueueState {
         fw: &mut FirmwareSession,
     ) -> Result<(usize, ComputeWorkSlot)> {
         const MAX_COMPUTE_INFLIGHT: usize = 4;
-        const COMPUTE_SLOT_POOL: usize = 8;
+        let slot_pool = fw
+            .chip()
+            .scheduled_profile()
+            .map_or(8, |p| p.slot_pool_depth);
         if self.opening_in_flight || self.in_flight >= MAX_COMPUTE_INFLIGHT {
             return Err(EBUSY);
         }
-        if self.next_slot_id < COMPUTE_SLOT_POOL {
+        if self.next_slot_id < slot_pool {
             let idx = self.next_slot_id;
             let slot = self.storage.get_or_alloc_slot(dev, slots, vm, fw, idx)?;
             self.next_slot_id += 1;
@@ -216,7 +222,7 @@ impl ScheduledQueueState {
     pub(crate) fn release_slot(&mut self, idx: usize) {
         self.in_flight = self.in_flight.saturating_sub(1);
         self.opening_in_flight = false;
-        let _ = self.free_slots.push(idx, GFP_KERNEL);
+        let _ = self.free_slots.push_within_capacity(idx);
     }
 
     /// Lazily initialize the paired TA + FR render lane driven by
@@ -262,13 +268,17 @@ impl ScheduledQueueState {
                     }
                 };
 
+            let slot_pool = fw
+                .chip()
+                .scheduled_profile()
+                .map_or(8, |p| p.slot_pool_depth);
             self.render = Some(RenderLaneState {
                 ta_grid,
                 fr_grid,
                 ta_channel_idx: ChannelIndex::for_work(priority, Stage::Tiling),
                 fr_channel_idx: ChannelIndex::for_work(priority, Stage::Fragment),
                 storage,
-                free_slots: KVec::with_capacity(8, GFP_KERNEL)?,
+                free_slots: KVec::with_capacity(slot_pool, GFP_KERNEL)?,
                 next_slot_id: 0,
                 in_flight: 0,
                 ordinal: init_ordinal,
@@ -389,9 +399,10 @@ impl<'drm> Queue<'drm> {
                         return Err(e);
                     }
                 };
+                let slot_pool = chip.scheduled_profile().map_or(8, |p| p.slot_pool_depth);
                 QueueBackend::Scheduled(ScheduledQueueState {
                     storage,
-                    free_slots: KVec::with_capacity(8, GFP_KERNEL)?,
+                    free_slots: KVec::with_capacity(slot_pool, GFP_KERNEL)?,
                     next_slot_id: 0,
                     in_flight: 0,
                     ordinal: init_ordinal,
@@ -630,6 +641,7 @@ impl PinnedDrop for Queue<'_> {
         let inner = self.inner.lock();
         let (is_microseq, cl_closed, cl_ordinal, render_release, sched_prof) = {
             let mut fw = self.slots.firmware().lock();
+            fw.reap_deferred_releases(&self.slots);
             let prof = fw.chip().scheduled_profile();
             match &inner.backend {
                 QueueBackend::Scheduled(s) => {

@@ -551,6 +551,7 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
     render_ctrl_waits_rx: false,
     render_needs_drain: false,
     close_context_opcode: None,
+    slot_pool_depth: 64,
 };
 
 /// M5 (`G17G`) operand pool specification: shared device-wide compute ring (`11 × 2 MiB`)

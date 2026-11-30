@@ -526,10 +526,12 @@ impl GravityFile {
         }
         reg_data.reap_closed_files(dev);
         let file_id = file.inner().file_id;
+        reg_data.mmu.check_queue_quota(file_id, reg_data.chip)?;
         let vm = reg_data.mmu.find_vm(file_id, data.vm_id)?;
         let queue_id = reg_data.mmu.slots().alloc_queue_id()?;
 
         let mut fw = reg_data.firmware.lock();
+        fw.reap_deferred_releases(reg_data.mmu.slots());
         let queue = Queue::new(
             reg_data.pdev.as_ref(),
             queue_id,
@@ -541,7 +543,9 @@ impl GravityFile {
         )?;
         drop(fw);
 
-        reg_data.mmu.register_queue(file_id, queue)?;
+        reg_data
+            .mmu
+            .register_queue(file_id, reg_data.chip, queue)?;
         data.queue_id = queue_id;
         Ok(0)
     }

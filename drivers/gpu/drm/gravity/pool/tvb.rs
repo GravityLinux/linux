@@ -163,6 +163,11 @@ pub(crate) struct TvbPool {
     pub(crate) submissions: u32,
     first_grow_maint_sent: bool,
     next_ordinal: u32,
+    /// In-use bitmask covering up to 128 compact TVB scene slots (`0..80`).
+    scene_in_use: [u64; 2],
+    /// In-use bitmask covering up to 64 Pool-A EventControl slots (`0..36`).
+    pool_a_in_use: u64,
+    pool_a_cursor: usize,
 }
 
 impl TvbPool {
@@ -470,6 +475,9 @@ impl TvbPool {
             submissions: 0,
             first_grow_maint_sent: false,
             next_ordinal: 0,
+            scene_in_use: [0; 2],
+            pool_a_in_use: 0,
+            pool_a_cursor: 0,
         })
     }
 
@@ -570,6 +578,9 @@ impl TvbPool {
             submissions: cached.submissions,
             first_grow_maint_sent: cached.first_grow_maint_sent,
             next_ordinal: cached.next_ordinal,
+            scene_in_use: [0; 2],
+            pool_a_in_use: 0,
+            pool_a_cursor: 0,
         })
     }
 
@@ -887,6 +898,9 @@ impl TvbPool {
             submissions: 0,
             first_grow_maint_sent: false,
             next_ordinal: 0,
+            scene_in_use: [0; 2],
+            pool_a_in_use: 0,
+            pool_a_cursor: 0,
         })
     }
 
@@ -899,13 +913,68 @@ impl TvbPool {
     }
 
     /// Allocate a monotonically increasing per-VM TVB/scene/status ordinal so
-    /// concurrent render queues on the same VM never collide on scene slots,
-    /// pool-A entries, or status offsets.
+    /// concurrent render queues on the same VM never collide on status offsets.
     #[inline]
     pub(crate) fn next_tvb_ordinal(&mut self) -> u32 {
         let ord = self.next_ordinal;
         self.next_ordinal = self.next_ordinal.wrapping_add(1);
         ord
+    }
+
+    /// Acquire a free compact TVB scene index in `0..max_slots` (up to 128),
+    /// returning `EAGAIN` if every scene slot is currently occupied in flight.
+    pub(crate) fn acquire_scene_slot(&mut self, max_slots: usize) -> Result<usize> {
+        let limit = max_slots.min(128);
+        if limit == 0 {
+            return Err(EINVAL);
+        }
+        let start = (self.next_ordinal as usize) % limit;
+        for off in 0..limit {
+            let cand = (start + off) % limit;
+            let word = cand / 64;
+            let bit = 1u64 << (cand % 64);
+            if (self.scene_in_use[word] & bit) == 0 {
+                self.scene_in_use[word] |= bit;
+                return Ok(cand);
+            }
+        }
+        Err(EAGAIN)
+    }
+
+    /// Release a previously acquired scene index back to the in-use bitmask.
+    #[inline]
+    pub(crate) fn release_scene_slot(&mut self, idx: usize) {
+        if idx < 128 {
+            self.scene_in_use[idx / 64] &= !(1u64 << (idx % 64));
+        }
+    }
+
+    /// Acquire a free Pool-A `EventControl` slot in `0..max_entries` (all 36
+    /// slots, not even-only), returning `EAGAIN` if all entries are in flight.
+    pub(crate) fn acquire_pool_a_slot(&mut self, max_entries: usize) -> Result<usize> {
+        let limit = max_entries.min(64);
+        if limit == 0 {
+            return Err(EINVAL);
+        }
+        let start = self.pool_a_cursor % limit;
+        for off in 0..limit {
+            let cand = (start + off) % limit;
+            let bit = 1u64 << cand;
+            if (self.pool_a_in_use & bit) == 0 {
+                self.pool_a_in_use |= bit;
+                self.pool_a_cursor = (cand + 1) % limit;
+                return Ok(cand);
+            }
+        }
+        Err(EAGAIN)
+    }
+
+    /// Release a previously acquired Pool-A slot index back to the bitmask.
+    #[inline]
+    pub(crate) fn release_pool_a_slot(&mut self, idx: usize) {
+        if idx < 64 {
+            self.pool_a_in_use &= !(1u64 << idx);
+        }
     }
 
     /// Release PB slot and either cache compact firmware `PBState` metadata for

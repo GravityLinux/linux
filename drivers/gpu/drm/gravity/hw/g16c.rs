@@ -732,6 +732,7 @@ pub(crate) const SCHEDULED_PROFILE_G16: ScheduledProfile = ScheduledProfile {
     render_ctrl_waits_rx: true,
     render_needs_drain: true,
     close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
+    slot_pool_depth: 8,
 };
 
 pub(crate) const OPERAND_SPEC_G16: OperandPoolSpec = OperandPoolSpec::BankedFList {
