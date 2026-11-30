@@ -98,10 +98,6 @@
 	};
 };
 
-&{/aliases} {
-	atcphy2 = &atcphy2;
-};
-
 &{/soc} {
 	acio_phy2_mbox: mailbox@393148000 {
 		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
