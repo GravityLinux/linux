@@ -780,6 +780,28 @@ impl<T: JobQueueOps + Send + Sync> JobQueue<T> {
         self.check_start_run_worker();
     }
 
+    /// Park the queue, wait for any in-progress `run_job()` callback to finish,
+    /// and immediately cancel and drop all queued `waiting_jobs` with `ECANCELED`.
+    ///
+    /// Must be called in non-atomic process context (e.g. file-close reaping or
+    /// driver teardown so a process waiting on an unsignaled dependency fence
+    /// cannot block teardown).
+    pub fn kill(&self) {
+        self.parked.store(true, Release);
+        self.srcu.synchronize();
+        self.with_inner(|inner| {
+            let mut inner_locked = inner.lock();
+            let mut waiting_jobs = core::mem::take(&mut inner_locked.waiting_jobs);
+            drop(inner_locked);
+
+            while let Some(job) = waiting_jobs.pop_front() {
+                let fence = job.fence.as_ref().expect("fence not present");
+                fence.signal(Err(ECANCELED));
+            }
+            drop(waiting_jobs);
+        })
+    }
+
     /// Returns `true` if any job is still waiting or running on this queue.
     pub fn has_pending_jobs(&self) -> bool {
         self.with_inner(|inner| {

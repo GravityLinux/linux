@@ -581,6 +581,39 @@ impl Fence {
         unsafe { (*self.as_raw()).seqno }
     }
 
+    /// Get the fence's context identifier.
+    #[inline]
+    pub fn context(&self) -> u64 {
+        // SAFETY: Valid because `self` is valid.
+        unsafe { (*self.as_raw()).context }
+    }
+
+    /// Resolve `point` on a `dma_fence_chain` timeline fence, returning `Ok(None)`
+    /// if the point is already signaled.
+    pub fn chain_find_seqno(&self, point: u64) -> Result<Option<ARef<Self>>> {
+        let mut raw = self.as_raw();
+        // SAFETY: `dma_fence_chain_find_seqno` borrows/replaces `raw` with an
+        // owned reference (taking one ref on `self` first to match its contract).
+        unsafe { bindings::dma_fence_get(raw) };
+        // SAFETY: `raw` is a valid owned fence pointer.
+        let rc = unsafe { bindings::dma_fence_chain_find_seqno(&mut raw, point) };
+        if rc != 0 {
+            if !raw.is_null() {
+                // SAFETY: Drop the reference we took above on error.
+                unsafe { bindings::dma_fence_put(raw) };
+            }
+            return Err(Error::from_errno(rc));
+        }
+        if raw.is_null() {
+            Ok(None)
+        } else {
+            // SAFETY: `dma_fence_chain_find_seqno` returned an owned reference.
+            Ok(Some(unsafe {
+                ARef::from_raw(NonNull::new_unchecked(raw.cast()))
+            }))
+        }
+    }
+
     /// Return the raw C `struct dma_fence *` pointer.
     #[inline]
     pub fn as_raw(&self) -> *mut bindings::dma_fence {

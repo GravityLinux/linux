@@ -85,6 +85,18 @@ impl SyncObj {
         unsafe { bindings::drm_syncobj_add_point(self.ptr, chain.into_raw(), fence.raw(), point) };
     }
 
+    /// Return the current [`dma_buf_fence::Fence`] attached to this syncobj, if any.
+    pub fn dma_fence_get(&self) -> Option<ARef<dma_buf_fence::Fence>> {
+        // SAFETY: `self.ptr` is valid per type invariants.
+        let fence = unsafe { bindings::drm_syncobj_fence_get(self.ptr) };
+        if fence.is_null() {
+            None
+        } else {
+            // SAFETY: `drm_syncobj_fence_get` returns an owned reference.
+            Some(unsafe { ARef::from_raw(core::ptr::NonNull::new_unchecked(fence.cast())) })
+        }
+    }
+
     /// Resolve a binary fence or an existing timeline point as a [`dma_buf_fence::Fence`].
     pub fn find_dma_fence<T: drm::file::DriverFile>(
         file: &drm::File<T>,
