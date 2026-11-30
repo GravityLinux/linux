@@ -538,6 +538,11 @@ pub(crate) struct MicroseqProfile {
     pub(crate) has_attachments: bool,
     pub(crate) cdm_save_size: usize,
     pub(crate) tiling_control: u32,
+    /// `true` when microsequences emit firmware `OP_TIMESTAMP` user-timestamp
+    /// writes directly into `TimestampSpec::FirmwareAperture`.
+    pub(crate) has_fw_user_timestamp_ops: bool,
+    /// Native object/mesh shader payload spec when supported on this chip.
+    pub(crate) native_mesh: Option<NativeMeshSpec>,
 }
 
 /// Shader operand pool (`FList`) hardware entry format.

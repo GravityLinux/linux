@@ -1183,6 +1183,7 @@ fn stage_and_kick_render_with_scratch(
         }
     }
 
+    let event_counter_va = event_control_va + 0x0c;
     let flight = RenderFlight {
         slot_idx: input.slot_idx,
         ta_channel_idx: input.ta_channel_idx,
@@ -1191,7 +1192,7 @@ fn stage_and_kick_render_with_scratch(
         fr_pointers_va: input.storage.fr_pointers_va,
         ta_driver_stamp_va,
         fr_driver_stamp_va,
-        event_counter_va: event_control_va + 0x0c,
+        event_counter_va,
         target_stamp: stamp,
         ta_status_fw_va: ta_shared_tail_va,
         fr_status_fw_va: fr_shared_tail_va,
@@ -1199,6 +1200,19 @@ fn stage_and_kick_render_with_scratch(
         ta_ts_end_va,
         fr_ts_start_va,
         fr_ts_end_va,
+        ptr_ta_done: fw.cache_fw_u32(input.storage.ta_pointers_va + POINTER_DONE_OFFSET),
+        ptr_ta_read: fw.cache_fw_u32(input.storage.ta_pointers_va + POINTER_READ_OFFSET),
+        ptr_fr_done: fw.cache_fw_u32(input.storage.fr_pointers_va + POINTER_DONE_OFFSET),
+        ptr_fr_read: fw.cache_fw_u32(input.storage.fr_pointers_va + POINTER_READ_OFFSET),
+        ptr_ta_driver_stamp: fw.cache_fw_u32(ta_driver_stamp_va),
+        ptr_fr_driver_stamp: fw.cache_fw_u32(fr_driver_stamp_va),
+        ptr_event_counter: fw.cache_fw_u32(event_counter_va),
+        ptr_ta_status: fw.cache_fw_bytes(ta_shared_tail_va, 0x40),
+        ptr_fr_status: fw.cache_fw_bytes(fr_shared_tail_va, 0x40),
+        ptr_ta_ts_start: fw.cache_fw_u64(ta_ts_start_va),
+        ptr_ta_ts_end: fw.cache_fw_u64(ta_ts_end_va),
+        ptr_fr_ts_start: fw.cache_fw_u64(fr_ts_start_va),
+        ptr_fr_ts_end: fw.cache_fw_u64(fr_ts_end_va),
         ta_inner_target_head: new_ta_inner_write,
         fr_inner_target_head: new_fr_inner_write,
         ta_outer_target_total: ta_outer_total,
@@ -1228,9 +1242,13 @@ fn stage_and_kick_render_with_scratch(
     })
 }
 
-fn status_record_nonzero(fw: &FirmwareSession, va: u64) -> Result<bool> {
+fn status_record_nonzero(
+    fw: &FirmwareSession,
+    ptr: crate::mem::CachedFwPtr,
+    va: u64,
+) -> Result<bool> {
     let mut raw = [0u8; 0x40];
-    fw.read_fw_bytes(va, &mut raw)?;
+    fw.read_cached_bytes(ptr, va, &mut raw)?;
     Ok(raw.iter().any(|&b| b != 0))
 }
 
@@ -1247,10 +1265,14 @@ pub(crate) fn poll_render_flight_no_rx(
         return Err(EIO);
     }
 
-    let ta_done = fw.read_fw_u32(flight.ta_pointers_va + POINTER_DONE_OFFSET)?;
-    let ta_read = fw.read_fw_u32(flight.ta_pointers_va + POINTER_READ_OFFSET)?;
-    let fr_done = fw.read_fw_u32(flight.fr_pointers_va + POINTER_DONE_OFFSET)?;
-    let fr_read = fw.read_fw_u32(flight.fr_pointers_va + POINTER_READ_OFFSET)?;
+    let ta_done =
+        fw.read_cached_u32(flight.ptr_ta_done, flight.ta_pointers_va + POINTER_DONE_OFFSET)?;
+    let ta_read =
+        fw.read_cached_u32(flight.ptr_ta_read, flight.ta_pointers_va + POINTER_READ_OFFSET)?;
+    let fr_done =
+        fw.read_cached_u32(flight.ptr_fr_done, flight.fr_pointers_va + POINTER_DONE_OFFSET)?;
+    let fr_read =
+        fw.read_cached_u32(flight.ptr_fr_read, flight.fr_pointers_va + POINTER_READ_OFFSET)?;
     let (ta_outer_read_total, ta_outer_done_total) = fw.work_tx_totals(flight.ta_channel_idx)?;
     let (fr_outer_read_total, fr_outer_done_total) = fw.work_tx_totals(flight.fr_channel_idx)?;
 
@@ -1289,8 +1311,10 @@ pub(crate) fn poll_render_flight_no_rx(
         let done_now = match flight.completion_mode {
             ScheduledCompletionMode::DirectRingAndStatus
             | ScheduledCompletionMode::DirectRingAndTimestampEcho => {
-                let ta_drv = fw.read_fw_u32(flight.ta_driver_stamp_va)?;
-                let fr_drv = fw.read_fw_u32(flight.fr_driver_stamp_va)?;
+                let ta_drv =
+                    fw.read_cached_u32(flight.ptr_ta_driver_stamp, flight.ta_driver_stamp_va)?;
+                let fr_drv =
+                    fw.read_cached_u32(flight.ptr_fr_driver_stamp, flight.fr_driver_stamp_va)?;
                 ta_inner_done
                     && fr_inner_done
                     && ta_outer_done
@@ -1300,8 +1324,12 @@ pub(crate) fn poll_render_flight_no_rx(
                     && (flight.oom_reported
                         || (stamp_reached(ta_drv, flight.target_stamp)
                             && stamp_reached(fr_drv, flight.target_stamp)
-                            && status_record_nonzero(fw, flight.ta_status_fw_va)?
-                            && status_record_nonzero(fw, flight.fr_status_fw_va)?))
+                            && status_record_nonzero(fw, flight.ptr_ta_status, flight.ta_status_fw_va)?
+                            && status_record_nonzero(
+                                fw,
+                                flight.ptr_fr_status,
+                                flight.fr_status_fw_va,
+                            )?))
             }
             ScheduledCompletionMode::DriverStampAndPhase => {
                 if flight.oom_reported {
@@ -1312,9 +1340,12 @@ pub(crate) fn poll_render_flight_no_rx(
                         && fr_outer_done
                         && fr_outer_read
                 } else {
-                    let ta_drv = fw.read_fw_u32(flight.ta_driver_stamp_va)?;
-                    let fr_drv = fw.read_fw_u32(flight.fr_driver_stamp_va)?;
-                    let ev_cnt = fw.read_fw_u32(flight.event_counter_va)?;
+                    let ta_drv = fw
+                        .read_cached_u32(flight.ptr_ta_driver_stamp, flight.ta_driver_stamp_va)?;
+                    let fr_drv = fw
+                        .read_cached_u32(flight.ptr_fr_driver_stamp, flight.fr_driver_stamp_va)?;
+                    let ev_cnt =
+                        fw.read_cached_u32(flight.ptr_event_counter, flight.event_counter_va)?;
                     stamp_reached(ta_drv, flight.target_stamp)
                         && stamp_reached(fr_drv, flight.target_stamp)
                         && stamp_reached(ev_cnt, 2)
@@ -1324,14 +1355,14 @@ pub(crate) fn poll_render_flight_no_rx(
 
         if done_now {
             flight.completed = true;
-            let ta_start = fw.read_fw_u64(flight.ta_ts_start_va)?;
+            let ta_start = fw.read_cached_u64(flight.ptr_ta_ts_start, flight.ta_ts_start_va)?;
             let ta_end = if flight.ta_ts_end_va != 0 {
-                fw.read_fw_u64(flight.ta_ts_end_va)?
+                fw.read_cached_u64(flight.ptr_ta_ts_end, flight.ta_ts_end_va)?
             } else {
                 ta_start
             };
-            let fr_start = fw.read_fw_u64(flight.fr_ts_start_va)?;
-            let fr_end = fw.read_fw_u64(flight.fr_ts_end_va)?;
+            let fr_start = fw.read_cached_u64(flight.ptr_fr_ts_start, flight.fr_ts_start_va)?;
+            let fr_end = fw.read_cached_u64(flight.ptr_fr_ts_end, flight.fr_ts_end_va)?;
 
             if let Some(ref ts) = flight.user_ts_vtx_start {
                 ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(ta_start))?;

@@ -1204,6 +1204,14 @@ pub(crate) fn stage_and_kick_compute(
         target_stamp: stamp,
         ts_start_va,
         ts_end_va,
+        ptr_done: fw.cache_fw_u32(input.storage.pointers_va + POINTER_DONE_OFFSET),
+        ptr_read: fw.cache_fw_u32(input.storage.pointers_va + POINTER_READ_OFFSET),
+        ptr_queue_limit: fw.cache_fw_u32(input.storage.queue_va + 0x1c),
+        ptr_sched_phase: fw.cache_fw_u32(sched_va + 0x0c),
+        ptr_driver_stamp: fw.cache_fw_u32(driver_stamp_va),
+        ptr_ts_start: fw.cache_fw_u64(ts_start_va),
+        ptr_ts_end: fw.cache_fw_u64(ts_end_va),
+        ptr_desc_echo: fw.cache_fw_bytes(desc_va + 0xf2c, 16),
         inner_target_head: new_inner_write,
         outer_target_total: outer_total,
         completion_mode: prof.completion_mode,
@@ -1234,8 +1242,8 @@ pub(crate) fn poll_compute_flight_no_rx(
         return Err(EIO);
     }
 
-    let q_done = fw.read_fw_u32(flight.pointers_va + POINTER_DONE_OFFSET)?;
-    let q_read = fw.read_fw_u32(flight.pointers_va + POINTER_READ_OFFSET)?;
+    let q_done = fw.read_cached_u32(flight.ptr_done, flight.pointers_va + POINTER_DONE_OFFSET)?;
+    let q_read = fw.read_cached_u32(flight.ptr_read, flight.pointers_va + POINTER_READ_OFFSET)?;
     let (outer_read_total, outer_done_total) = fw.work_tx_totals(flight.channel_idx)?;
 
     let inner_done = ring_reached(
@@ -1260,20 +1268,20 @@ pub(crate) fn poll_compute_flight_no_rx(
     if !flight.completed {
         let done_now = match flight.completion_mode {
             ScheduledCompletionMode::DirectRingAndStatus => {
-                let phase = fw.read_fw_u32(flight.scheduler_va + 0x0c)?;
+                let phase = fw.read_cached_u32(flight.ptr_sched_phase, flight.scheduler_va + 0x0c)?;
                 inner_done && outer_read && outer_done && phase >= 1
             }
             ScheduledCompletionMode::DirectRingAndTimestampEcho => {
-                let q_limit = fw.read_fw_u32(flight.queue_va + 0x1c)?;
+                let q_limit = fw.read_cached_u32(flight.ptr_queue_limit, flight.queue_va + 0x1c)?;
                 let limit_done = ring_reached(
                     q_limit,
                     flight.inner_target_head,
                     layout::INNER_RING_CAPACITY,
                 );
-                let start = fw.read_fw_u64(flight.ts_start_va)?;
-                let end = fw.read_fw_u64(flight.ts_end_va)?;
+                let start = fw.read_cached_u64(flight.ptr_ts_start, flight.ts_start_va)?;
+                let end = fw.read_cached_u64(flight.ptr_ts_end, flight.ts_end_va)?;
                 let mut echo = [0u8; 16];
-                fw.read_fw_bytes(flight.desc_va + 0xf2c, &mut echo)?;
+                fw.read_cached_bytes(flight.ptr_desc_echo, flight.desc_va + 0xf2c, &mut echo)?;
                 let echo_start = u64::from_le_bytes([
                     echo[0], echo[1], echo[2], echo[3], echo[4], echo[5], echo[6], echo[7],
                 ]);
@@ -1291,8 +1299,8 @@ pub(crate) fn poll_compute_flight_no_rx(
                     && echo_end == end
             }
             ScheduledCompletionMode::DriverStampAndPhase => {
-                let drv = fw.read_fw_u32(flight.driver_stamp_va)?;
-                let phase = fw.read_fw_u32(flight.scheduler_va + 0x0c)?;
+                let drv = fw.read_cached_u32(flight.ptr_driver_stamp, flight.driver_stamp_va)?;
+                let phase = fw.read_cached_u32(flight.ptr_sched_phase, flight.scheduler_va + 0x0c)?;
                 stamp_reached(drv, flight.target_stamp) && phase >= 1
             }
         };
@@ -1300,11 +1308,11 @@ pub(crate) fn poll_compute_flight_no_rx(
         if done_now {
             flight.completed = true;
             if let Some(ref ts) = flight.user_ts_start {
-                let raw_ticks = fw.read_fw_u64(flight.ts_start_va)?;
+                let raw_ticks = fw.read_cached_u64(flight.ptr_ts_start, flight.ts_start_va)?;
                 ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(raw_ticks))?;
             }
             if let Some(ref ts) = flight.user_ts_end {
-                let raw_ticks = fw.read_fw_u64(flight.ts_end_va)?;
+                let raw_ticks = fw.read_cached_u64(flight.ptr_ts_end, flight.ts_end_va)?;
                 ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(raw_ticks))?;
             }
         }

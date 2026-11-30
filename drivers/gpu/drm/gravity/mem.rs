@@ -656,6 +656,108 @@ impl Drop for ReservedMem {
     }
 }
 
+/// Direct CPU pointer into coherent DMA or `MEMREMAP_WB` firmware RAM,
+/// bypassing 3-level firmware UAT page-table walks and `FirmwareMemory::locate`
+/// binary searches on hot polling and ring-cursor paths.
+///
+/// Valid only while the owning firmware mapping has not been unmapped/freed
+/// (e.g. session-lifetime outer channels or active in-flight work slots).
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct CachedFwPtr {
+    ptr: Option<NonNull<u8>>,
+}
+
+// SAFETY: Points strictly into `FirmwareSession`-owned coherent DMA or
+// `MEMREMAP_WB` RAM; all accesses are synchronized by the session lock.
+unsafe impl Send for CachedFwPtr {}
+// SAFETY: Shared references only perform volatile reads synchronized by the
+// session lock.
+unsafe impl Sync for CachedFwPtr {}
+
+impl CachedFwPtr {
+    /// Empty uncached pointer (always falls back to full firmware VA translation).
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self { ptr: None }
+    }
+
+    /// Wrap a validated direct CPU pointer into firmware RAM.
+    #[inline]
+    pub(crate) fn from_raw(ptr: *mut u8) -> Self {
+        Self {
+            ptr: NonNull::new(ptr),
+        }
+    }
+
+    /// Resolve a 4-byte-aligned firmware `u32` pointer directly from `(mem, pt)`.
+    #[inline]
+    pub(crate) fn resolve_u32(
+        mem: &FirmwareMemory,
+        pt: &crate::pgtable::FirmwarePageTables,
+        va: u64,
+    ) -> Self {
+        if va == 0 || (va & 3) != 0 {
+            return Self::default();
+        }
+        let Ok(pa) = pt.translate_fw(mem, va) else {
+            return Self::default();
+        };
+        match mem.phys_ptr(pa, 4) {
+            Ok(p) => Self::from_raw(p.cast_mut()),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Read a little-endian `u32` directly via volatile load if cached.
+    #[inline]
+    pub(crate) fn read_u32_fast(&self) -> Option<u32> {
+        let p = self.ptr?;
+        // SAFETY: Constructor verified 4-byte alignment and bounds in live
+        // coherent DMA / `MEMREMAP_WB` firmware memory.
+        let val = u32::from_le(unsafe { core::ptr::read_volatile(p.as_ptr().cast::<u32>()) });
+        dmb_oshld();
+        Some(val)
+    }
+
+    /// Read a little-endian `u64` directly via volatile load if cached.
+    #[inline]
+    pub(crate) fn read_u64_fast(&self) -> Option<u64> {
+        let p = self.ptr?;
+        // SAFETY: Constructor verified 8-byte alignment and bounds in live
+        // coherent DMA / `MEMREMAP_WB` firmware memory.
+        let val = u64::from_le(unsafe { core::ptr::read_volatile(p.as_ptr().cast::<u64>()) });
+        dmb_oshld();
+        Some(val)
+    }
+
+    /// Write a little-endian `u32` directly via volatile store if cached.
+    #[inline]
+    pub(crate) fn write_u32_fast(&self, val: u32) -> bool {
+        let Some(p) = self.ptr else {
+            return false;
+        };
+        // SAFETY: Constructor verified 4-byte alignment and bounds in live
+        // coherent DMA / `MEMREMAP_WB` firmware memory; caller holds session lock.
+        unsafe { core::ptr::write_volatile(p.as_ptr().cast::<u32>(), val.to_le()) };
+        true
+    }
+
+    /// Copy `dst.len()` contiguous bytes directly if cached.
+    #[inline]
+    pub(crate) fn read_bytes_fast(&self, dst: &mut [u8]) -> bool {
+        let Some(p) = self.ptr else {
+            return false;
+        };
+        dmb_oshld();
+        // SAFETY: Constructor verified `dst.len()` contiguous bytes in live
+        // coherent DMA / `MEMREMAP_WB` firmware memory.
+        unsafe {
+            core::ptr::copy_nonoverlapping(p.as_ptr(), dst.as_mut_ptr(), dst.len());
+        }
+        true
+    }
+}
+
 /// Session-owned firmware backing store unifying bootloader-reserved carveouts
 /// (`ttbs`, `pagetables`, `l2`, `handoff`) and driver-allocated coherent DMA
 /// pages so every firmware physical address is bounds-checked and cache-safe.

@@ -2312,7 +2312,7 @@ pub(crate) fn encode_bundle_g16g(
         .unwrap_or(chip.boot_profile.fast_die0_release_temp)
         .clamp(40, 105);
     let release_001c = release_c * 100;
-    let limit_001c = (release_c + 30).min(110) * 100;
+    let limit_001c = 11_000u32;
     pc.fast_die_sensor_mask =
         ((1u64 << 3) | (1 << 4) | (1 << 6) | (1 << 8) | (1 << 11) | (1 << 13) | (1 << 14)).into();
     pc.fast_die_release = release_001c.into();
