@@ -462,13 +462,55 @@ impl<'drm> MmuManager<'drm> {
         Ok(vms.remove(idx).map_err(|_| ENOENT)?.vm)
     }
 
+    /// Compute the fair per-file queue limit for the calling process.
+    ///
+    /// Privileged processes (`CAP_SYS_ADMIN`, e.g. compositor/display server)
+    /// may open up to `MAX_QUEUES_PER_FILE` queues; unprivileged clients are
+    /// capped to half the chip's total queue budget so one client cannot starve
+    /// KWin or sibling apps on 32-queue (`G16G`/`G17G`) hardware.
+    pub(crate) fn per_file_queue_limit(&self, chip: &crate::hw::ChipConfig) -> usize {
+        // SAFETY: `capable()` is safe to call from ioctl process context.
+        if unsafe { bindings::capable(bindings::CAP_SYS_ADMIN as i32) } {
+            return MAX_QUEUES_PER_FILE;
+        }
+        let hw_total = if let Some(sp) = chip.scheduled_profile() {
+            (sp.grid_alloc.render_pair_count() as usize).max(16)
+        } else if let Some(mp) = chip.microseq_profile() {
+            ((mp.max_event_slots.saturating_sub(mp.first_event_slot)) / 3) as usize
+        } else {
+            MAX_QUEUES_PER_FILE
+        };
+        MAX_QUEUES_PER_FILE.min((hw_total / 2).max(8))
+    }
+
+    /// Pre-check per-file queue quota before allocating firmware queue storage.
+    pub(crate) fn check_queue_quota(&self, file_id: u64, chip: &crate::hw::ChipConfig) -> Result {
+        let limit = self.per_file_queue_limit(chip);
+        let count = self
+            .queues
+            .lock()
+            .iter()
+            .filter(|e| e.owner_file_id == file_id)
+            .count();
+        if count >= limit {
+            return Err(ENOSPC);
+        }
+        Ok(())
+    }
+
     /// Register a newly created [`Queue`] owned by `file_id`, verifying atomically
     /// under `queues -> vms` lock order that the target VM is still live and
-    /// enforcing `MAX_QUEUES_PER_FILE`.
-    pub(crate) fn register_queue(&self, file_id: u64, queue: Arc<Queue<'drm>>) -> Result {
+    /// enforcing the fair per-file queue cap.
+    pub(crate) fn register_queue(
+        &self,
+        file_id: u64,
+        chip: &crate::hw::ChipConfig,
+        queue: Arc<Queue<'drm>>,
+    ) -> Result {
+        let limit = self.per_file_queue_limit(chip);
         let mut queues = self.queues.lock();
         let count = queues.iter().filter(|e| e.owner_file_id == file_id).count();
-        if count >= MAX_QUEUES_PER_FILE {
+        if count >= limit {
             return Err(ENOSPC);
         }
         let vm_id = queue.vm().id();
@@ -650,6 +692,7 @@ struct VmMapping {
     va: u64,
     range: u64,
     bo: ARef<Bo>,
+    sgt_pin: Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
     bo_offset: u64,
     iommu_prot: u32,
     single_page: bool,
@@ -670,6 +713,7 @@ struct DeferredUnmap {
     /// Work sequence active at unmap time; safe to unmap once all active works
     /// have `seq > retire_after_seq` (or `active_work_seqs` is empty).
     retire_after_seq: u64,
+    _sgt_pin: Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
     _bo: ARef<Bo>,
 }
 
@@ -936,17 +980,27 @@ pub(crate) struct VmTlbBatch {
     len: usize,
     flush_asid: bool,
     observed_asid: Option<u16>,
+    retired_pins: KVec<Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>>,
 }
 
 impl VmTlbBatch {
     #[inline]
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             ranges: [(0, 0); 8],
             len: 0,
             flush_asid: false,
             observed_asid: None,
+            retired_pins: KVec::new(),
         }
+    }
+
+    #[inline]
+    fn defer_pin(
+        &mut self,
+        pin: Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
+    ) {
+        let _ = self.retired_pins.push(pin, GFP_KERNEL);
     }
 
     #[inline]
@@ -978,25 +1032,27 @@ impl VmTlbBatch {
         }
     }
 
-    /// Issue one coalesced GPU TLB invalidation for all recorded VA ranges.
+    /// Issue one coalesced GPU TLB invalidation for all recorded VA ranges,
+    /// then drop any retired shmem SGTable pins so unbound BOs become evictable
+    /// only after GPU TLBs have been shot down.
     #[inline]
     pub(crate) fn flush(&mut self, vm: &Vm<'_>) {
-        if self.len == 0 && !self.flush_asid {
-            return;
-        }
-        let live_asid = vm.slots.lookup_vm_asid(vm.vm_id).or(self.observed_asid);
-        if let Some(a) = live_asid {
-            if self.flush_asid {
-                crate::mem::tlbi_aside1os(a);
-            } else {
-                for &(va, range) in &self.ranges[..self.len] {
-                    crate::mem::tlbi_va_range(a, va, range);
+        if self.len != 0 || self.flush_asid {
+            let live_asid = vm.slots.lookup_vm_asid(vm.vm_id).or(self.observed_asid);
+            if let Some(a) = live_asid {
+                if self.flush_asid {
+                    crate::mem::tlbi_aside1os(a);
+                } else {
+                    for &(va, range) in &self.ranges[..self.len] {
+                        crate::mem::tlbi_va_range(a, va, range);
+                    }
                 }
             }
+            self.len = 0;
+            self.flush_asid = false;
+            self.observed_asid = None;
         }
-        self.len = 0;
-        self.flush_asid = false;
-        self.observed_asid = None;
+        self.retired_pins.clear();
     }
 }
 
@@ -1047,6 +1103,9 @@ impl VmInner<'_> {
 
         let mut idx = start_idx;
         let mut mutated = false;
+        let mut local_retired_pins: KVec<
+            Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
+        > = KVec::new();
 
         while idx < self.mappings.len() {
             let m_va = self.mappings[idx].va;
@@ -1077,6 +1136,7 @@ impl VmInner<'_> {
                         va: m_va,
                         range: left_len,
                         bo: old.bo.clone(),
+                        sgt_pin: old.sgt_pin.clone(),
                         bo_offset: old.bo_offset,
                         iommu_prot: old.iommu_prot,
                         single_page: old.single_page,
@@ -1100,6 +1160,7 @@ impl VmInner<'_> {
                         va: overlap_end,
                         range: right_len,
                         bo: old.bo.clone(),
+                        sgt_pin: old.sgt_pin.clone(),
                         bo_offset: right_bo_offset,
                         iommu_prot: old.iommu_prot,
                         single_page: old.single_page,
@@ -1109,13 +1170,18 @@ impl VmInner<'_> {
 
             if self.in_flight_works == 0 {
                 let _ = self.pgtable.unmap_range(overlap_start, overlap_len)?;
-                // `old.bo` drops here when no prefix/suffix/other ref remains.
+                if let Some(ref mut b) = batch {
+                    b.defer_pin(old.sgt_pin);
+                } else {
+                    let _ = local_retired_pins.push(old.sgt_pin, GFP_KERNEL);
+                }
             } else {
                 self.deferred_unmaps.push(
                     DeferredUnmap {
                         va: overlap_start,
                         range: overlap_len,
                         retire_after_seq: self.work_seq,
+                        _sgt_pin: old.sgt_pin,
                         _bo: old.bo,
                     },
                     GFP_KERNEL,
@@ -1126,7 +1192,8 @@ impl VmInner<'_> {
         if mutated {
             if self.in_flight_works == 0 {
                 // Break-before-make: shoot down cached `nG = 1` GPU UAT TLB
-                // entries for this VM's resident ASID before reusing the VA.
+                // entries for this VM's resident ASID before reusing the VA or
+                // unpinning backing shmem pages.
                 if let Some(ref mut b) = batch {
                     b.record(asid, addr, end - addr);
                 } else if let Some(a) = asid {
@@ -1138,6 +1205,7 @@ impl VmInner<'_> {
             self.dmabuf_gen = 0;
             self.pinned_bos_dirty = true;
         }
+        drop(local_retired_pins);
         Ok(())
     }
 
@@ -1148,6 +1216,7 @@ impl VmInner<'_> {
         let min_active = self.active_work_seqs.iter().copied().min();
         let mut idx = 0usize;
         let mut unmapped_any = false;
+        let mut retired: KVec<DeferredUnmap> = KVec::new();
         while idx < self.deferred_unmaps.len() {
             let can_drain = match min_active {
                 None => true,
@@ -1160,6 +1229,7 @@ impl VmInner<'_> {
                         crate::mem::tlbi_va_range(a, item.va, item.range);
                     }
                     unmapped_any = true;
+                    let _ = retired.push(item, GFP_NOWAIT);
                 }
             } else {
                 idx += 1;
@@ -1168,6 +1238,7 @@ impl VmInner<'_> {
         if unmapped_any && asid.is_none() {
             crate::mem::tlbi_vmalle1os();
         }
+        drop(retired);
         Ok(())
     }
 
@@ -1522,8 +1593,10 @@ impl<'drm> Vm<'drm> {
             return Err(EINVAL);
         }
 
-        // Pin and obtain the DMA scatter-gather table outside the VM mutex.
-        let sgt = bo.sg_table(dev)?;
+        // Pin and obtain a reversible DMA scatter-gather table outside the VM mutex
+        // so pages automatically unpin when the final VM mapping drops.
+        let sgt_pin = Arc::new(bo.pin_sg_table(dev)?, GFP_KERNEL)?;
+        let sgt = sgt_pin.as_sg_table(dev)?;
         let asid = self.slots.lookup_vm_asid(self.vm_id);
 
         let wait_start = kernel::time::Instant::<kernel::time::Monotonic>::now();
@@ -1620,6 +1693,7 @@ impl<'drm> Vm<'drm> {
                 va: addr,
                 range,
                 bo,
+                sgt_pin,
                 bo_offset,
                 iommu_prot,
                 single_page,
@@ -2698,7 +2772,11 @@ impl<'drm> Vm<'drm> {
             .checked_mul(page_u64)
             .ok_or(EINVAL)?;
         let end = va.checked_add(total).ok_or(EINVAL)?;
-        let iommu_prot = user_leaf_iommu_prot(true, false).ok_or(EINVAL)?;
+        // Enforce strictly Read-Only, Non-Executable (`APPLE_UAT_PTE_AP_RO | UXN`)
+        // so user shaders can never write or execute aliased firmware work pages.
+        let iommu_prot = kernel::iommu::pgtable::prot::READ
+            | kernel::iommu::pgtable::prot::CACHE
+            | bindings::IOMMU_NOEXEC;
         let asid = self.slots.lookup_vm_asid(self.vm_id);
         let mut inner = self.inner.lock();
         if inner.mappings.iter().any(|m| va < m.end() && end > m.va)

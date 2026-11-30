@@ -266,28 +266,25 @@ impl RenderScratchCache {
                 return Err(e);
             }
 
-            let _ = self.entries.push(
-                CachedGeometry {
-                    key,
-                    ring_va,
-                    ring_span,
-                    ring_mapped_bytes,
-                    tpc_va,
-                    tpc_span,
-                    tpc_mapped_bytes,
-                    tpc_stride,
-                    mapped_slots,
-                    max_slots,
-                    scratch_stride,
-                    heap_offset: geom.heap_offset,
-                    tpc_size_reg,
-                    sequence: 0,
-                    in_use_mask: 0,
-                    dirty_mask: 0,
-                    last_used: now,
-                },
-                GFP_KERNEL,
-            );
+            let _ = self.entries.push_within_capacity(CachedGeometry {
+                key,
+                ring_va,
+                ring_span,
+                ring_mapped_bytes,
+                tpc_va,
+                tpc_span,
+                tpc_mapped_bytes,
+                tpc_stride,
+                mapped_slots,
+                max_slots,
+                scratch_stride,
+                heap_offset: geom.heap_offset,
+                tpc_size_reg,
+                sequence: 0,
+                in_use_mask: 0,
+                dirty_mask: 0,
+                last_used: now,
+            });
             self.entries.len() - 1
         };
 
@@ -371,6 +368,36 @@ impl RenderScratchCache {
         }
         if let Some(entry) = self.entries.iter_mut().find(|e| e.ring_va == ring_va) {
             entry.in_use_mask &= !(1u64 << slot_idx);
+        }
+    }
+
+    /// Reclaim idle scratch geometries beyond a small warm keep-set when the VM
+    /// drains to idle (`in_flight_works == 0`), returning unused tilemap/TPC
+    /// pages to the OS without hurting steady-state single-window rendering.
+    pub(crate) fn reclaim_idle(&mut self, vm: &Vm<'_>) {
+        const IDLE_WARM_GEOMETRIES: usize = 2;
+        if self.entries.len() <= IDLE_WARM_GEOMETRIES {
+            return;
+        }
+        let use_kernel_va = matches!(self.spec, ScratchSpec::PerScene { .. });
+        while self.entries.len() > IDLE_WARM_GEOMETRIES {
+            let Some((evict_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.in_use_mask == 0)
+                .min_by_key(|(_, e)| e.last_used)
+            else {
+                break;
+            };
+            if let Ok(old) = self.entries.remove(evict_idx) {
+                let _ = vm.unmap_and_free_render_region(old.ring_va, old.ring_mapped_bytes);
+                let _ = vm.unmap_and_free_render_region(old.tpc_va, old.tpc_mapped_bytes);
+                free_scratch_va(vm, use_kernel_va, old.ring_va, old.ring_span);
+                free_scratch_va(vm, use_kernel_va, old.tpc_va, old.tpc_span);
+            } else {
+                break;
+            }
         }
     }
 }
