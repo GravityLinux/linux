@@ -742,8 +742,10 @@
 
 		dwc3_0: usb@40a280000 {
 			compatible = "apple,t8140-dwc3", "apple,t8103-dwc3";
-			reg = <0x4 0x0a280000 0x0 0xcd00>, <0x4 0x0a28cd00 0x0 0x3200>;
-			reg-names = "dwc3-core", "dwc3-apple";
+			reg = <0x4 0x0a280000 0x0 0xcd00>,
+			      <0x4 0x0a28cd00 0x0 0x3200>,
+			      <0x4 0x0a200000 0x0 0x4000>;
+			reg-names = "dwc3-core", "dwc3-apple", "dwc3-cfg";
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1244 IRQ_TYPE_LEVEL_HIGH>;
 			dr_mode = "host"; /* USB2-only isolation: no PD role dependency. */
