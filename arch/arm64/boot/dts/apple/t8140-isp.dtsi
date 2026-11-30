@@ -187,3 +187,5 @@
 		power-domains = <&ps_isp_cvd>;
 	};
 };
+
+#include "isp-common.dtsi"
