@@ -5,12 +5,6 @@
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/spmi/spmi.h>
 
-&{/aliases} {
-	atcphy1 = &atcphy1;
-	usb0 = &dwc3_0;
-	usb1 = &dwc3_1;
-};
-
 /* --- Left-back port (ATC0): add USB host + full USB2/USB3 PHY regs --- */
 
 &pmgr3 {
