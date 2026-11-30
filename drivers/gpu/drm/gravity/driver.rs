@@ -208,8 +208,8 @@ impl GravityDriverData {
 
 /// Device state owned by the active DRM [`drm::Registration`].
 ///
-/// [`PinnedDrop::drop`] stops the async file-reaper and IRQ completion worker,
-/// closes all queue entities, destroys `drm_gpu_scheduler`, and drains all
+/// [`PinnedDrop::drop`] stops the async file-reaper, kills all per-queue
+/// `drm::JobQueue` instances, stops the IRQ completion worker, and drains all
 /// remaining queues/VMs *before* `power` shuts down, `firmware` stops RTKit,
 /// and MMIO unmaps.
 #[pin_data(PinnedDrop)]
@@ -559,10 +559,11 @@ impl PinnedDrop for GravityRegistrationData<'_> {
             bindings::cancel_work_sync(self.reap_work.get());
         }
 
-        // 2. Stop IRQ completion work and signal any in-flight hardware fence
-        //    before tearing down `drm_sched` entities and the scheduler.
-        self.exec.stop();
+        // 2. Kill every queue's `drm::JobQueue` (parking its worker and
+        //    canceling queued jobs), then stop the IRQ completion engine and
+        //    cancel any remaining in-flight hardware work.
         self.mmu.close_all_queues();
+        self.exec.stop();
 
         // 3. Drain all remaining queues/VMs while `firmware` is still live so
         //    every DMA allocation and `TTBAT` slot is cleanly released.

@@ -537,6 +537,7 @@ impl GravityFile {
             queue_id,
             vm,
             reg_data.mmu.slots().clone(),
+            reg_data.exec.clone(),
             &mut fw,
             data.priority,
             data.usc_exec_base,
