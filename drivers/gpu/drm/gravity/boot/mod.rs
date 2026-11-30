@@ -785,6 +785,15 @@ impl FirmwareSession {
         Ok(())
     }
 
+    /// Drain pending `G16S`/`G16C` hardware TVB and operand-pool writebacks
+    /// via `EngineMaintenance` (`0x1b`) before tearing down a VM's `TTBAT[asid]`
+    /// entry so asynchronous writebacks never fault against a cleared root.
+    pub(crate) fn quiesce_before_asid_clear(&mut self) {
+        if !self.has_crashed() && matches!(self.state, BootState::ScheduledG16 { .. }) {
+            let _ = g16_sched::send_maintenance_6(self);
+        }
+    }
+
     /// Clear a user VM's slot in `TTBAT[asid]` and issue TLB invalidation.
     pub(crate) fn clear_user_context(&mut self, asid: u16) -> Result {
         let idx = usize::from(asid);
