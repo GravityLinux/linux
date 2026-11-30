@@ -1,67 +1,66 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
-/* Three independent T6041 CPU DVFS domains. m1n1 fills the frequencies from
- * each board's PMGR SRAM table; Linux consumes only standard FDT OPPs.
+/* Three independent T6041 CPU DVFS domains.
  * Keep the last E step and the last two P steps behind the boost switch.
  */
 / {
 	cpu_e_opp: opp-table-cpu-e {
 		compatible = "operating-points-v2";
 		opp-shared;
-		opp01 { opp-hz = /bits/ 64 <0>; opp-level = <1>; };
-		opp02 { opp-hz = /bits/ 64 <0>; opp-level = <2>; };
-		opp03 { opp-hz = /bits/ 64 <0>; opp-level = <3>; };
-		opp04 { opp-hz = /bits/ 64 <0>; opp-level = <4>; };
-		opp05 { opp-hz = /bits/ 64 <0>; opp-level = <5>; };
-		opp06 { opp-hz = /bits/ 64 <0>; opp-level = <6>; };
-		opp07 { opp-hz = /bits/ 64 <0>; opp-level = <7>; turbo-mode; };
+		opp01 { opp-hz = /bits/ 64 <1020000000>; opp-level = <1>; };
+		opp02 { opp-hz = /bits/ 64 <1404000000>; opp-level = <2>; };
+		opp03 { opp-hz = /bits/ 64 <1788000000>; opp-level = <3>; };
+		opp04 { opp-hz = /bits/ 64 <2112000000>; opp-level = <4>; };
+		opp05 { opp-hz = /bits/ 64 <2352000000>; opp-level = <5>; };
+		opp06 { opp-hz = /bits/ 64 <2532000000>; opp-level = <6>; };
+		opp07 { opp-hz = /bits/ 64 <2592000000>; opp-level = <7>; turbo-mode; };
 	};
 	cpu_p0_opp: opp-table-cpu-p0 {
 		compatible = "operating-points-v2";
 		opp-shared;
-		opp01 { opp-hz = /bits/ 64 <0>; opp-level = <1>; };
-		opp02 { opp-hz = /bits/ 64 <0>; opp-level = <2>; };
-		opp03 { opp-hz = /bits/ 64 <0>; opp-level = <3>; };
-		opp04 { opp-hz = /bits/ 64 <0>; opp-level = <4>; };
-		opp05 { opp-hz = /bits/ 64 <0>; opp-level = <5>; };
-		opp06 { opp-hz = /bits/ 64 <0>; opp-level = <6>; };
-		opp07 { opp-hz = /bits/ 64 <0>; opp-level = <7>; };
-		opp08 { opp-hz = /bits/ 64 <0>; opp-level = <8>; };
-		opp09 { opp-hz = /bits/ 64 <0>; opp-level = <9>; };
-		opp10 { opp-hz = /bits/ 64 <0>; opp-level = <10>; };
-		opp11 { opp-hz = /bits/ 64 <0>; opp-level = <11>; };
-		opp12 { opp-hz = /bits/ 64 <0>; opp-level = <12>; };
-		opp13 { opp-hz = /bits/ 64 <0>; opp-level = <13>; };
-		opp14 { opp-hz = /bits/ 64 <0>; opp-level = <14>; };
-		opp15 { opp-hz = /bits/ 64 <0>; opp-level = <15>; };
-		opp16 { opp-hz = /bits/ 64 <0>; opp-level = <16>; };
-		opp17 { opp-hz = /bits/ 64 <0>; opp-level = <17>; };
-		opp18 { opp-hz = /bits/ 64 <0>; opp-level = <18>; };
-		opp19 { opp-hz = /bits/ 64 <0>; opp-level = <19>; turbo-mode; };
-		opp20 { opp-hz = /bits/ 64 <0>; opp-level = <20>; turbo-mode; };
+		opp01 { opp-hz = /bits/ 64 <1260000000>; opp-level = <1>; };
+		opp02 { opp-hz = /bits/ 64 <1512000000>; opp-level = <2>; };
+		opp03 { opp-hz = /bits/ 64 <1800000000>; opp-level = <3>; };
+		opp04 { opp-hz = /bits/ 64 <2088000000>; opp-level = <4>; };
+		opp05 { opp-hz = /bits/ 64 <2352000000>; opp-level = <5>; };
+		opp06 { opp-hz = /bits/ 64 <2616000000>; opp-level = <6>; };
+		opp07 { opp-hz = /bits/ 64 <2868000000>; opp-level = <7>; };
+		opp08 { opp-hz = /bits/ 64 <3096000000>; opp-level = <8>; };
+		opp09 { opp-hz = /bits/ 64 <3300000000>; opp-level = <9>; };
+		opp10 { opp-hz = /bits/ 64 <3468000000>; opp-level = <10>; };
+		opp11 { opp-hz = /bits/ 64 <3624000000>; opp-level = <11>; };
+		opp12 { opp-hz = /bits/ 64 <3756000000>; opp-level = <12>; };
+		opp13 { opp-hz = /bits/ 64 <3828000000>; opp-level = <13>; };
+		opp14 { opp-hz = /bits/ 64 <3888000000>; opp-level = <14>; };
+		opp15 { opp-hz = /bits/ 64 <3948000000>; opp-level = <15>; };
+		opp16 { opp-hz = /bits/ 64 <3996000000>; opp-level = <16>; };
+		opp17 { opp-hz = /bits/ 64 <4044000000>; opp-level = <17>; };
+		opp18 { opp-hz = /bits/ 64 <4104000000>; opp-level = <18>; };
+		opp19 { opp-hz = /bits/ 64 <4416000000>; opp-level = <19>; turbo-mode; };
+		opp20 { opp-hz = /bits/ 64 <4512000000>; opp-level = <20>; turbo-mode; };
 	};
 	cpu_p1_opp: opp-table-cpu-p1 {
 		compatible = "operating-points-v2";
 		opp-shared;
-		opp01 { opp-hz = /bits/ 64 <0>; opp-level = <1>; };
-		opp02 { opp-hz = /bits/ 64 <0>; opp-level = <2>; };
-		opp03 { opp-hz = /bits/ 64 <0>; opp-level = <3>; };
-		opp04 { opp-hz = /bits/ 64 <0>; opp-level = <4>; };
-		opp05 { opp-hz = /bits/ 64 <0>; opp-level = <5>; };
-		opp06 { opp-hz = /bits/ 64 <0>; opp-level = <6>; };
-		opp07 { opp-hz = /bits/ 64 <0>; opp-level = <7>; };
-		opp08 { opp-hz = /bits/ 64 <0>; opp-level = <8>; };
-		opp09 { opp-hz = /bits/ 64 <0>; opp-level = <9>; };
-		opp10 { opp-hz = /bits/ 64 <0>; opp-level = <10>; };
-		opp11 { opp-hz = /bits/ 64 <0>; opp-level = <11>; };
-		opp12 { opp-hz = /bits/ 64 <0>; opp-level = <12>; };
-		opp13 { opp-hz = /bits/ 64 <0>; opp-level = <13>; };
-		opp14 { opp-hz = /bits/ 64 <0>; opp-level = <14>; };
-		opp15 { opp-hz = /bits/ 64 <0>; opp-level = <15>; };
-		opp16 { opp-hz = /bits/ 64 <0>; opp-level = <16>; };
-		opp17 { opp-hz = /bits/ 64 <0>; opp-level = <17>; };
-		opp18 { opp-hz = /bits/ 64 <0>; opp-level = <18>; };
-		opp19 { opp-hz = /bits/ 64 <0>; opp-level = <19>; turbo-mode; };
-		opp20 { opp-hz = /bits/ 64 <0>; opp-level = <20>; turbo-mode; };
+		opp01 { opp-hz = /bits/ 64 <1260000000>; opp-level = <1>; };
+		opp02 { opp-hz = /bits/ 64 <1512000000>; opp-level = <2>; };
+		opp03 { opp-hz = /bits/ 64 <1800000000>; opp-level = <3>; };
+		opp04 { opp-hz = /bits/ 64 <2088000000>; opp-level = <4>; };
+		opp05 { opp-hz = /bits/ 64 <2352000000>; opp-level = <5>; };
+		opp06 { opp-hz = /bits/ 64 <2616000000>; opp-level = <6>; };
+		opp07 { opp-hz = /bits/ 64 <2868000000>; opp-level = <7>; };
+		opp08 { opp-hz = /bits/ 64 <3096000000>; opp-level = <8>; };
+		opp09 { opp-hz = /bits/ 64 <3300000000>; opp-level = <9>; };
+		opp10 { opp-hz = /bits/ 64 <3468000000>; opp-level = <10>; };
+		opp11 { opp-hz = /bits/ 64 <3624000000>; opp-level = <11>; };
+		opp12 { opp-hz = /bits/ 64 <3756000000>; opp-level = <12>; };
+		opp13 { opp-hz = /bits/ 64 <3828000000>; opp-level = <13>; };
+		opp14 { opp-hz = /bits/ 64 <3888000000>; opp-level = <14>; };
+		opp15 { opp-hz = /bits/ 64 <3948000000>; opp-level = <15>; };
+		opp16 { opp-hz = /bits/ 64 <3996000000>; opp-level = <16>; };
+		opp17 { opp-hz = /bits/ 64 <4044000000>; opp-level = <17>; };
+		opp18 { opp-hz = /bits/ 64 <4104000000>; opp-level = <18>; };
+		opp19 { opp-hz = /bits/ 64 <4416000000>; opp-level = <19>; turbo-mode; };
+		opp20 { opp-hz = /bits/ 64 <4512000000>; opp-level = <20>; turbo-mode; };
 	};
 };
 
