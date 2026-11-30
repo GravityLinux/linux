@@ -64,33 +64,95 @@ use crate::{
     }, //
 };
 
-/// Maximum hardware PB slots usable concurrently on compact-aperture chips
-/// (`16 KiB PB_TABLE / 16 B = 1024`, matching the 10-bit WorkRecord `pb_slot` field).
-pub(crate) const MAX_ACTIVE_PB_SLOTS: u32 = crate::fw::proto::layout::MAX_PB_SLOTS as u32;
+/// Maximum hardware PB slots usable concurrently on compact-aperture chips.
+///
+/// While `PB_TABLE` spans 16 KiB (`1024 × 16 B`), Apple9/10 firmware's internal
+/// `PBState` table holds 128 entries (`0..128`); indexing past slot 127 panics
+/// the primary ASC.
+pub(crate) const MAX_ACTIVE_PB_SLOTS: u32 = 128;
 /// Relative TVB block/page ID flag selecting the per-VM upper translation root (`ttb1`).
 const TVB_UPPER_ROOT_ID_TAG: u32 = 1u32 << 24;
 /// Timeout waiting for firmware to converge `ParameterManager` after `TvbGrowthReply`.
 const TVB_GROWTH_TIMEOUT_MS: i64 = 5_000;
 
-/// Per-VM Parameter Buffer / TVB state.
-pub(crate) struct TvbPool {
-    spec: TvbSpec,
+/// Retired compact-aperture firmware `PBState` metadata cached per `pb_slot` in
+/// [`MmuSlots`].
+///
+/// Apple9/10 firmware binds `PBState[pb_slot]` to `manager_va` and asserts
+/// `PBState must be unbind, before being rebound to different PB state` if a
+/// slot is rebound to a newly allocated `ParameterManager`. Retaining only the
+/// small (~560–624 KiB) firmware-VA metadata per active slot while allocating
+/// and freeing all per-VM backing pages (`KernelPage`s) fresh on every VM
+/// avoids both firmware assertions and unbounded memory growth.
+pub(crate) struct CachedCompactTvb {
     pub(crate) pb_slot: u32,
-    pub(crate) owns_pb_slot: bool,
+    pub(crate) bound_asid: u16,
     pub(crate) blocks: u32,
     pub(crate) max_blocks: u32,
     pub(crate) manager_va: u64,
+    pub(crate) page_list_va: u64,
     pub(crate) block_list_va: u64,
     pub(crate) block_control_va: u64,
     pub(crate) counter_va: u64,
     pub(crate) scenes_va: u64,
     pub(crate) empty_scene_va: u64,
+    pub(crate) scene_list_va: u64,
     pub(crate) pool_a_va: u64,
     pub(crate) pool_a_slots_va: u64,
     pub(crate) ta_status_fw_va: u64,
     pub(crate) fr_status_fw_va: u64,
-    /// Firmware `(va, size)` ranges owned by this pool, reclaimed on VM drop.
+    pub(crate) fw_allocs: KVec<(u64, usize)>,
+    pub(crate) block_ids: KVec<u32>,
+    pub(crate) initialized: bool,
+    pub(crate) submissions: u32,
+    pub(crate) first_grow_maint_sent: bool,
+    pub(crate) next_ordinal: u32,
+}
+
+impl CachedCompactTvb {
+    /// Unmap and reclaim all cached firmware DMA pages and `fw_arena` VAs
+    /// during driver unbind.
+    pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+        release_fw_allocs(slots, fw, &self.fw_allocs);
+    }
+}
+
+fn release_fw_allocs(slots: &MmuSlots, fw: &mut FirmwareSession, fw_allocs: &[(u64, usize)]) {
+    if fw_allocs.is_empty() {
+        return;
+    }
+    let mut deferred_pas = KVec::new();
+    for &(va, sz) in fw_allocs {
+        fw.unmap_fw_deferred(va, sz, &mut deferred_pas);
+        let _ = slots.free_fw_va(va, sz as u64);
+    }
+    fw.finish_fw_unmap_batch(deferred_pas);
+}
+
+/// Per-VM Parameter Buffer / TVB state.
+pub(crate) struct TvbPool {
+    spec: TvbSpec,
+    pub(crate) pb_slot: u32,
+    pub(crate) bound_asid: u16,
+    pub(crate) owns_pb_slot: bool,
+    pub(crate) blocks: u32,
+    pub(crate) max_blocks: u32,
+    pub(crate) manager_va: u64,
+    pub(crate) page_list_va: u64,
+    pub(crate) block_list_va: u64,
+    pub(crate) block_control_va: u64,
+    pub(crate) counter_va: u64,
+    pub(crate) scenes_va: u64,
+    pub(crate) empty_scene_va: u64,
+    pub(crate) scene_list_va: u64,
+    pub(crate) pool_a_va: u64,
+    pub(crate) pool_a_slots_va: u64,
+    pub(crate) ta_status_fw_va: u64,
+    pub(crate) fr_status_fw_va: u64,
+    /// Firmware `(va, size)` ranges owned by this pool, reclaimed or cached on VM drop.
     fw_allocs: KVec<(u64, usize)>,
+    /// Raw compact TVB block IDs currently registered in `block_list_va`.
+    block_ids: KVec<u32>,
     pub(crate) initialized: bool,
     pub(crate) submissions: u32,
     first_grow_maint_sent: bool,
@@ -98,35 +160,134 @@ pub(crate) struct TvbPool {
 }
 
 impl TvbPool {
-    /// Allocate a PB slot, firmware PB structures, aliased VM page-list/scene-list,
-    /// and initial TVB backing blocks driven entirely by `fw.chip().tvb`.
+    /// Allocate a PB slot, firmware PB structures (or reattach a cached
+    /// firmware-bound `PBState`), aliased VM page-list/scene-list, and fresh
+    /// per-VM TVB backing blocks driven entirely by `fw.chip().tvb`.
     pub(crate) fn create(
         dev: &Device<Bound>,
         slots: &MmuSlots,
         vm: &Vm<'_>,
+        asid: u16,
         fw: &mut FirmwareSession,
     ) -> Result<Self> {
         let spec = fw.chip().tvb;
-        let max_slot = match spec {
-            TvbSpec::BufferManager { max_slots, .. } => max_slots,
-            TvbSpec::Compact(_) => MAX_ACTIVE_PB_SLOTS,
-        };
-        let pb_slot = slots.pb_slots().lock().alloc_below(max_slot)?;
-
-        let res = match spec {
+        match spec {
             TvbSpec::BufferManager {
+                max_slots,
                 block_size,
                 init_blocks,
                 ..
-            } => Self::create_buffer_manager(dev, slots, vm, fw, spec, pb_slot, block_size, init_blocks),
-            TvbSpec::Compact(compact) => {
-                Self::create_compact(dev, slots, vm, fw, spec, &compact, pb_slot)
+            } => {
+                let pb_slot = slots.pb_slots().lock().alloc_below(max_slots)?;
+                let res = Self::create_buffer_manager(
+                    dev,
+                    slots,
+                    vm,
+                    fw,
+                    spec,
+                    pb_slot,
+                    asid,
+                    block_size,
+                    init_blocks,
+                );
+                if res.is_err() {
+                    let _ = slots.pb_slots().lock().free(pb_slot);
+                }
+                res
             }
-        };
-        if res.is_err() {
-            let _ = slots.pb_slots().lock().free(pb_slot);
+            TvbSpec::Compact(compact) => {
+                // Firmware binds `PBState[pb_slot]` to `(asid, manager_va)`, so
+                // pair each hardware user ASID `1..=63` 1:1 with `pb_slot = asid`.
+                let primary_slot = u32::from(asid);
+                if primary_slot > 0
+                    && primary_slot < MAX_ACTIVE_PB_SLOTS
+                    && slots.pb_slots().lock().alloc_exact(primary_slot).is_ok()
+                {
+                    if let Some(cached) = slots.take_cached_tvb(primary_slot) {
+                        if cached.bound_asid == asid {
+                            match Self::reattach_compact(vm, fw, spec, &compact, cached) {
+                                Ok(pool) => return Ok(pool),
+                                Err((cached, err)) => {
+                                    if let Some(evicted) = slots.put_cached_tvb(cached) {
+                                        evicted.release_fw(slots, fw);
+                                    }
+                                    let _ = slots.pb_slots().lock().free(primary_slot);
+                                    if err != ENOSPC && err != EBUSY {
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                        } else {
+                            if let Some(evicted) = slots.put_cached_tvb(cached) {
+                                evicted.release_fw(slots, fw);
+                            }
+                            let _ = slots.pb_slots().lock().free(primary_slot);
+                        }
+                    } else {
+                        let res = Self::create_compact(
+                            dev,
+                            slots,
+                            vm,
+                            fw,
+                            spec,
+                            &compact,
+                            primary_slot,
+                            asid,
+                        );
+                        if res.is_err() {
+                            let _ = slots.pb_slots().lock().free(primary_slot);
+                        }
+                        return res;
+                    }
+                }
+
+                // Overflow path (e.g. >63 live VMs or a grown primary slot whose
+                // dynamic VA range cannot fit in this VM): search slots 64..128,
+                // reusing only entries bound to the same `asid` or brand-new slots.
+                let mut min_slot = 64u32;
+                loop {
+                    let pb_slot = slots
+                        .pb_slots()
+                        .lock()
+                        .alloc_below_from(min_slot, MAX_ACTIVE_PB_SLOTS)?;
+                    if let Some(cached) = slots.take_cached_tvb(pb_slot) {
+                        if cached.bound_asid != asid {
+                            if let Some(evicted) = slots.put_cached_tvb(cached) {
+                                evicted.release_fw(slots, fw);
+                            }
+                            let _ = slots.pb_slots().lock().free(pb_slot);
+                            if pb_slot + 1 < MAX_ACTIVE_PB_SLOTS {
+                                min_slot = pb_slot + 1;
+                                continue;
+                            }
+                            return Err(ENOSPC);
+                        }
+                        match Self::reattach_compact(vm, fw, spec, &compact, cached) {
+                            Ok(pool) => return Ok(pool),
+                            Err((cached, err)) => {
+                                if let Some(evicted) = slots.put_cached_tvb(cached) {
+                                    evicted.release_fw(slots, fw);
+                                }
+                                let _ = slots.pb_slots().lock().free(pb_slot);
+                                if (err == ENOSPC || err == EBUSY)
+                                    && pb_slot + 1 < MAX_ACTIVE_PB_SLOTS
+                                {
+                                    min_slot = pb_slot + 1;
+                                    continue;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                    let res =
+                        Self::create_compact(dev, slots, vm, fw, spec, &compact, pb_slot, asid);
+                    if res.is_err() {
+                        let _ = slots.pb_slots().lock().free(pb_slot);
+                    }
+                    return res;
+                }
+            }
         }
-        res
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -137,6 +298,7 @@ impl TvbPool {
         fw: &mut FirmwareSession,
         spec: TvbSpec,
         pb_slot: u32,
+        asid: u16,
         block_size: u64,
         init_blocks: u32,
     ) -> Result<Self> {
@@ -262,20 +424,24 @@ impl TvbPool {
         Ok(Self {
             spec,
             pb_slot,
+            bound_asid: asid,
             owns_pb_slot: true,
             blocks: init_blocks,
             max_blocks: MAX_BLOCKS,
             manager_va,
+            page_list_va: 0,
             block_list_va,
             block_control_va,
             counter_va,
             scenes_va,
             empty_scene_va: kernel_buf_va,
+            scene_list_va: 0,
             pool_a_va: 0,
             pool_a_slots_va: 0,
             ta_status_fw_va: 0,
             fr_status_fw_va: 0,
             fw_allocs,
+            block_ids: KVec::new(),
             initialized: false,
             submissions: 0,
             first_grow_maint_sent: false,
@@ -283,6 +449,106 @@ impl TvbPool {
         })
     }
 
+    /// Reattach a previously retired firmware-bound `PBState` to a fresh VM.
+    ///
+    /// Firmware-owned `ParameterManager`, `page_list`, `block_list`,
+    /// `block_control`, `counter`, `scenes`, `scene_list`, and `PB_TABLE[pb_slot]`
+    /// are preserved verbatim while every per-VM backing page (`gpu_aux`,
+    /// `gpu_scene_base`, and all TVB blocks) is allocated fresh and zeroed.
+    fn reattach_compact(
+        vm: &Vm<'_>,
+        fw: &FirmwareSession,
+        spec: TvbSpec,
+        c: &CompactTvbSpec,
+        cached: CachedCompactTvb,
+    ) -> core::result::Result<Self, (CachedCompactTvb, Error)> {
+        let page = uat::PAGE_SIZE;
+        let fixed_cap: u32 = if c.block_id_skip_6 { 32 } else { 23 };
+
+        // Reserve any dynamically grown block VAs first so a VM whose layout
+        // cannot host this slot's grown blocks cleanly falls back to another slot.
+        let mut reserved_dyn: KVec<u64> = KVec::new();
+        for (idx, &block_id) in cached.block_ids.iter().enumerate() {
+            if (idx as u32) >= fixed_cap {
+                let block_va = TVB_CONTEXT_BASE + u64::from(block_id) * c.page_size;
+                if let Err(e) = vm.alloc_compact_va_fixed(block_va, c.block_stride) {
+                    for &va in reserved_dyn.iter() {
+                        vm.free_compact_va(va, c.block_stride);
+                    }
+                    return Err((cached, e));
+                }
+                if let Err(e) = reserved_dyn.push(block_va, GFP_KERNEL) {
+                    vm.free_compact_va(block_va, c.block_stride);
+                    for &va in reserved_dyn.iter() {
+                        vm.free_compact_va(va, c.block_stride);
+                    }
+                    return Err((cached, e.into()));
+                }
+            }
+        }
+
+        let map_res: Result = (|| {
+            alias_fw_pages_to_vm(
+                fw,
+                vm,
+                cached.page_list_va,
+                c.gpu_page_list_va,
+                c.page_list_size,
+                true,
+            )?;
+            alias_fw_pages_to_vm(fw, vm, cached.scene_list_va, c.gpu_scene_slots_va, page, true)?;
+            if c.pool_a_entries > 0 {
+                alias_fw_pages_to_vm(fw, vm, cached.ta_status_fw_va, c.ta_status_low_va, page, true)?;
+                alias_fw_pages_to_vm(fw, vm, cached.fr_status_fw_va, c.fr_status_low_va, page, true)?;
+            }
+
+            vm.alloc_and_map_render_region(c.gpu_aux_va, c.gpu_aux_size, None)?;
+            vm.alloc_and_map_render_region(c.gpu_scene_base_va, c.gpu_scene_base_size, None)?;
+
+            for &block_id in cached.block_ids.iter() {
+                let block_va = TVB_CONTEXT_BASE + u64::from(block_id) * c.page_size;
+                vm.alloc_and_map_render_region(block_va, c.block_size as usize, None)?;
+            }
+            dsb_sy();
+            Ok(())
+        })();
+
+        if let Err(e) = map_res {
+            for &va in reserved_dyn.iter() {
+                vm.free_compact_va(va, c.block_stride);
+            }
+            return Err((cached, e));
+        }
+
+        Ok(Self {
+            spec,
+            pb_slot: cached.pb_slot,
+            bound_asid: cached.bound_asid,
+            owns_pb_slot: true,
+            blocks: cached.blocks,
+            max_blocks: cached.max_blocks,
+            manager_va: cached.manager_va,
+            page_list_va: cached.page_list_va,
+            block_list_va: cached.block_list_va,
+            block_control_va: cached.block_control_va,
+            counter_va: cached.counter_va,
+            scenes_va: cached.scenes_va,
+            empty_scene_va: cached.empty_scene_va,
+            scene_list_va: cached.scene_list_va,
+            pool_a_va: cached.pool_a_va,
+            pool_a_slots_va: cached.pool_a_slots_va,
+            ta_status_fw_va: cached.ta_status_fw_va,
+            fr_status_fw_va: cached.fr_status_fw_va,
+            fw_allocs: cached.fw_allocs,
+            block_ids: cached.block_ids,
+            initialized: cached.initialized,
+            submissions: cached.submissions,
+            first_grow_maint_sent: cached.first_grow_maint_sent,
+            next_ordinal: cached.next_ordinal,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
     fn create_compact(
         dev: &Device<Bound>,
         slots: &MmuSlots,
@@ -291,32 +557,66 @@ impl TvbPool {
         spec: TvbSpec,
         c: &CompactTvbSpec,
         pb_slot: u32,
+        asid: u16,
+    ) -> Result<Self> {
+        let mut fw_allocs = KVec::new();
+        let res = Self::create_compact_inner(
+            dev,
+            slots,
+            vm,
+            fw,
+            spec,
+            c,
+            pb_slot,
+            asid,
+            &mut fw_allocs,
+        );
+        if res.is_err() {
+            release_fw_allocs(slots, fw, &fw_allocs);
+        }
+        res
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn create_compact_inner(
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        vm: &Vm<'_>,
+        fw: &mut FirmwareSession,
+        spec: TvbSpec,
+        c: &CompactTvbSpec,
+        pb_slot: u32,
+        asid: u16,
+        fw_allocs: &mut KVec<(u64, usize)>,
     ) -> Result<Self> {
         let page = uat::PAGE_SIZE;
         let init_blocks = c.init_blocks;
 
-        let manager_va = slots.alloc_fw_va(page as u64, page as u64)?;
-        let page_list_va = slots.alloc_fw_va(c.page_list_size as u64, page as u64)?;
-        let block_list_va = slots.alloc_fw_va(c.block_list_size as u64, page as u64)?;
-        let block_control_va = slots.alloc_fw_va(page as u64, page as u64)?;
-        let counter_va = slots.alloc_fw_va(page as u64, page as u64)?;
-        let scenes_va = slots.alloc_fw_va(page as u64, page as u64)?;
-        let empty_scene_va = scenes_va + 0x2800;
-        let scene_list_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let alloc_fw_region = |fw: &mut FirmwareSession,
+                               fw_allocs: &mut KVec<(u64, usize)>,
+                               sz: usize|
+         -> Result<u64> {
+            let va = slots.alloc_fw_va(sz as u64, page as u64)?;
+            if let Err(e) = fw.alloc_and_map_fw(dev, va, sz, uat::PTE_FW_SHARED_RW) {
+                let _ = slots.free_fw_va(va, sz as u64);
+                return Err(e);
+            }
+            if let Err(e) = fw_allocs.push((va, sz), GFP_KERNEL) {
+                fw.unmap_and_free_fw(va, sz);
+                let _ = slots.free_fw_va(va, sz as u64);
+                return Err(e.into());
+            }
+            Ok(va)
+        };
 
-        let mut fw_allocs = KVec::new();
-        for (va, sz) in [
-            (manager_va, page),
-            (page_list_va, c.page_list_size),
-            (block_list_va, c.block_list_size),
-            (block_control_va, page),
-            (counter_va, page),
-            (scenes_va, page),
-            (scene_list_va, page),
-        ] {
-            fw.alloc_and_map_fw(dev, va, sz, uat::PTE_FW_SHARED_RW)?;
-            fw_allocs.push((va, sz), GFP_KERNEL)?;
-        }
+        let manager_va = alloc_fw_region(fw, fw_allocs, page)?;
+        let page_list_va = alloc_fw_region(fw, fw_allocs, c.page_list_size)?;
+        let block_list_va = alloc_fw_region(fw, fw_allocs, c.block_list_size)?;
+        let block_control_va = alloc_fw_region(fw, fw_allocs, page)?;
+        let counter_va = alloc_fw_region(fw, fw_allocs, page)?;
+        let scenes_va = alloc_fw_region(fw, fw_allocs, page)?;
+        let empty_scene_va = scenes_va + 0x2800;
+        let scene_list_va = alloc_fw_region(fw, fw_allocs, page)?;
 
         // Hardware TVB Parameter Manager (UAT unit 0xe0) writes `gpu_page_list_va`
         // through the VM UAT context during tiling/fragment execution, so it must
@@ -338,6 +638,7 @@ impl TvbPool {
         page_list_buf.extend_with((init_blocks * c.pages_per_block * 4) as usize, 0, GFP_KERNEL)?;
         let mut block_list_buf = KVVec::new();
         block_list_buf.extend_with((init_blocks * 8) as usize, 0, GFP_KERNEL)?;
+        let mut block_ids = KVec::with_capacity(init_blocks as usize, GFP_KERNEL)?;
         let id_root_tag = if c.uses_upper_root {
             TVB_UPPER_ROOT_ID_TAG
         } else {
@@ -359,6 +660,7 @@ impl TvbPool {
                 (va, bid)
             };
             vm.alloc_and_map_render_region(block_va, c.block_size as usize, None)?;
+            block_ids.push(block_id, GFP_KERNEL)?;
             let wire_id = block_id | id_root_tag;
             put_u64(&mut block_list_buf, (i as usize) * 8, u64::from(wire_id));
             for pg in 0..c.pages_per_block {
@@ -469,15 +771,10 @@ impl TvbPool {
 
         let (pool_a_va, pool_a_slots_va, ta_status_fw_va, fr_status_fw_va) =
             if c.pool_a_entries > 0 {
-                let pa_va = slots.alloc_fw_va(page as u64, page as u64)?;
-                let pa_slots_va = slots.alloc_fw_va(page as u64, page as u64)?;
-                let ta_st_va = slots.alloc_fw_va(page as u64, page as u64)?;
-                let fr_st_va = slots.alloc_fw_va(page as u64, page as u64)?;
-
-                for va in [pa_va, pa_slots_va, ta_st_va, fr_st_va] {
-                    fw.alloc_and_map_fw(dev, va, page, uat::PTE_FW_SHARED_RW)?;
-                    fw_allocs.push((va, page), GFP_KERNEL)?;
-                }
+                let pa_va = alloc_fw_region(fw, fw_allocs, page)?;
+                let pa_slots_va = alloc_fw_region(fw, fw_allocs, page)?;
+                let ta_st_va = alloc_fw_region(fw, fw_allocs, page)?;
+                let fr_st_va = alloc_fw_region(fw, fw_allocs, page)?;
 
                 use crate::fw::{render::PoolADirectoryEntry, WireStruct};
                 let mut pa_buf = KVVec::new();
@@ -504,20 +801,24 @@ impl TvbPool {
         Ok(Self {
             spec,
             pb_slot,
+            bound_asid: asid,
             owns_pb_slot: true,
             blocks: init_blocks,
             max_blocks: c.max_blocks,
             manager_va,
+            page_list_va,
             block_list_va,
             block_control_va,
             counter_va,
             scenes_va,
             empty_scene_va,
+            scene_list_va,
             pool_a_va,
             pool_a_slots_va,
             ta_status_fw_va,
             fr_status_fw_va,
-            fw_allocs,
+            fw_allocs: core::mem::take(fw_allocs),
+            block_ids,
             initialized: false,
             submissions: 0,
             first_grow_maint_sent: false,
@@ -543,15 +844,48 @@ impl TvbPool {
         ord
     }
 
-    /// Release PB slot and reclaim all firmware DMA pages + `fw_arena` VAs.
-    pub(crate) fn release(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
-        let mut deferred_pas = KVec::new();
-        for &(va, sz) in self.fw_allocs.iter() {
-            fw.unmap_fw_deferred(va, sz, &mut deferred_pas);
-            let _ = slots.free_fw_va(va, sz as u64);
+    /// Release PB slot and either cache compact firmware `PBState` metadata for
+    /// future VM reuse or reclaim all `BufferManager` firmware DMA pages + VAs.
+    pub(crate) fn release(&mut self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+        if matches!(self.spec, TvbSpec::Compact(_))
+            && self.owns_pb_slot
+            && !self.fw_allocs.is_empty()
+        {
+            let cached = CachedCompactTvb {
+                pb_slot: self.pb_slot,
+                bound_asid: self.bound_asid,
+                blocks: self.blocks,
+                max_blocks: self.max_blocks,
+                manager_va: self.manager_va,
+                page_list_va: self.page_list_va,
+                block_list_va: self.block_list_va,
+                block_control_va: self.block_control_va,
+                counter_va: self.counter_va,
+                scenes_va: self.scenes_va,
+                empty_scene_va: self.empty_scene_va,
+                scene_list_va: self.scene_list_va,
+                pool_a_va: self.pool_a_va,
+                pool_a_slots_va: self.pool_a_slots_va,
+                ta_status_fw_va: self.ta_status_fw_va,
+                fr_status_fw_va: self.fr_status_fw_va,
+                fw_allocs: core::mem::take(&mut self.fw_allocs),
+                block_ids: core::mem::take(&mut self.block_ids),
+                initialized: self.initialized,
+                submissions: self.submissions,
+                first_grow_maint_sent: self.first_grow_maint_sent,
+                next_ordinal: self.next_ordinal,
+            };
+            if let Some(evicted) = slots.put_cached_tvb(cached) {
+                evicted.release_fw(slots, fw);
+            }
+            self.owns_pb_slot = false;
+            let _ = slots.pb_slots().lock().free(self.pb_slot);
+            return;
         }
-        fw.finish_fw_unmap_batch(deferred_pas);
+        release_fw_allocs(slots, fw, &self.fw_allocs);
+        self.fw_allocs.clear();
         if self.owns_pb_slot {
+            self.owns_pb_slot = false;
             let _ = slots.pb_slots().lock().free(self.pb_slot);
         }
     }
@@ -600,7 +934,9 @@ impl TvbPool {
 
         let mut granted = 0u32;
         if additional > 0 {
+            let _ = self.block_ids.reserve(additional as usize, GFP_KERNEL);
             let mut new_ids = KVec::new();
+            let mut new_raw_ids = KVec::new();
             for _ in 0..additional {
                 let Ok(block_va) = vm.alloc_compact_va(c.block_stride, c.page_size) else {
                     break;
@@ -617,8 +953,13 @@ impl TvbPool {
                 } else {
                     0
                 };
-                let block_id = (((block_va - TVB_CONTEXT_BASE) / c.page_size) as u32) | id_root_tag;
-                if new_ids.push(block_id, GFP_KERNEL).is_err() {
+                let raw_id = ((block_va - TVB_CONTEXT_BASE) / c.page_size) as u32;
+                let block_id = raw_id | id_root_tag;
+                if new_ids.push(block_id, GFP_KERNEL).is_err()
+                    || new_raw_ids.push(raw_id, GFP_KERNEL).is_err()
+                {
+                    let _ = vm.unmap_and_free_render_region(block_va, c.block_size as usize);
+                    vm.free_compact_va(block_va, c.block_stride);
                     break;
                 }
                 granted += 1;
@@ -641,6 +982,9 @@ impl TvbPool {
                 ctrl.blocks_mirror = new_total.into();
                 dsb_sy();
                 self.blocks = new_total;
+                for &raw_id in new_raw_ids.iter() {
+                    let _ = self.block_ids.push(raw_id, GFP_KERNEL);
+                }
             }
         }
 

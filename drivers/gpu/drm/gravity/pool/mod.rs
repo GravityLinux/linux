@@ -54,7 +54,7 @@ impl VmRenderPools {
         fw: &mut FirmwareSession,
     ) -> Result<Self> {
         let operand = RenderOperandPool::create(dev, slots, vm, asid, fw)?;
-        let tvb = match TvbPool::create(dev, slots, vm, fw) {
+        let mut tvb = match TvbPool::create(dev, slots, vm, asid, fw) {
             Ok(t) => t,
             Err(e) => {
                 operand.release(slots, fw);
@@ -78,7 +78,7 @@ impl VmRenderPools {
 
     /// Release hardware PB slot, operand bank leases, and all firmware DMA +
     /// `fw_arena` allocations when the owning VM drops.
-    pub(crate) fn release(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+    pub(crate) fn release(&mut self, slots: &MmuSlots, fw: &mut FirmwareSession) {
         self.tvb.release(slots, fw);
         self.operand.release(slots, fw);
     }

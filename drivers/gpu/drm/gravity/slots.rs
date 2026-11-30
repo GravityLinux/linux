@@ -46,7 +46,6 @@ struct AsidSlot {
 pub(crate) struct AsidAllocator {
     slots: [AsidSlot; USER_ASID_COUNT],
     clock: u64,
-    next_idx: usize,
 }
 
 impl AsidAllocator {
@@ -59,7 +58,6 @@ impl AsidAllocator {
                 last_used: 0,
             }; USER_ASID_COUNT],
             clock: 0,
-            next_idx: 0,
         }
     }
 
@@ -117,16 +115,15 @@ impl AsidAllocator {
             });
         }
 
-        // Next: take a free slot in round-robin order to avoid immediate ASID churn.
-        for step in 0..USER_ASID_COUNT {
-            let idx = (self.next_idx + step) % USER_ASID_COUNT;
+        // Next: take the lowest free slot so sequential processes reuse the
+        // same hardware ASID and its cached firmware PBState binding.
+        for idx in 0..USER_ASID_COUNT {
             if self.slots[idx].owner_vm.is_none() {
                 self.slots[idx] = AsidSlot {
                     owner_vm: Some(vm_id),
                     pin_count: 1,
                     last_used: tick,
                 };
-                self.next_idx = (idx + 1) % USER_ASID_COUNT;
                 return Ok(AsidAcquire {
                     asid: Self::idx_to_asid(idx),
                     needs_ttbat_update: true,
@@ -436,7 +433,6 @@ pub(crate) struct BitmapSlotAllocator<const WORDS: usize> {
     bits: [u64; WORDS],
     limit: usize,
     used: usize,
-    next_slot: usize,
 }
 
 impl<const WORDS: usize> BitmapSlotAllocator<WORDS> {
@@ -447,34 +443,52 @@ impl<const WORDS: usize> BitmapSlotAllocator<WORDS> {
             bits: [0u64; WORDS],
             limit,
             used: 0,
-            next_slot: 0,
         }
     }
 
-    /// Allocate a free slot index in round-robin order.
+    /// Allocate the lowest free slot index.
     pub(crate) fn alloc(&mut self) -> Result<u32> {
         self.alloc_below(self.limit as u32)
     }
 
-    /// Allocate a free slot index strictly below `max_slot` in round-robin order.
+    /// Allocate the lowest free slot index strictly below `max_slot`.
     pub(crate) fn alloc_below(&mut self, max_slot: u32) -> Result<u32> {
+        self.alloc_below_from(0, max_slot)
+    }
+
+    /// Allocate the lowest free slot index in `min_slot..max_slot`.
+    pub(crate) fn alloc_below_from(&mut self, min_slot: u32, max_slot: u32) -> Result<u32> {
         let cap = self.limit.min(max_slot as usize);
-        if cap == 0 {
+        let start = min_slot as usize;
+        if start >= cap {
             return Err(ENOSPC);
         }
-        let start = self.next_slot % cap;
-        for step in 0..cap {
-            let slot = (start + step) % cap;
+        for slot in start..cap {
             let word = &mut self.bits[slot / 64];
             let mask = 1u64 << (slot % 64);
             if (*word & mask) == 0 {
                 *word |= mask;
                 self.used += 1;
-                self.next_slot = (slot + 1) % cap;
                 return Ok(slot as u32);
             }
         }
         Err(ENOSPC)
+    }
+
+    /// Allocate a specific `slot` index if currently free.
+    pub(crate) fn alloc_exact(&mut self, slot: u32) -> Result {
+        let idx = slot as usize;
+        if idx >= self.limit {
+            return Err(EINVAL);
+        }
+        let word = &mut self.bits[idx / 64];
+        let mask = 1u64 << (idx % 64);
+        if (*word & mask) != 0 {
+            return Err(EBUSY);
+        }
+        *word |= mask;
+        self.used += 1;
+        Ok(())
     }
 
     /// Release a previously allocated slot index.
