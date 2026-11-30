@@ -35,4 +35,29 @@ bool rust_helper_dma_fence_is_signaled(struct dma_fence *fence)
 	return dma_fence_is_signaled(fence);
 }
 
+bool rust_helper_dma_fence_begin_signalling(void)
+{
+	return dma_fence_begin_signalling();
+}
+
+void rust_helper_dma_fence_end_signalling(bool cookie)
+{
+	dma_fence_end_signalling(cookie);
+}
+
+bool rust_helper_dma_fence_test_signaled_flag(struct dma_fence *fence)
+{
+	return dma_fence_test_signaled_flag(fence);
+}
+
+void rust_helper_dma_fence_lock_irqsave(struct dma_fence *fence, unsigned long *flags)
+{
+	dma_fence_lock_irqsave(fence, *flags);
+}
+
+void rust_helper_dma_fence_unlock_irqrestore(struct dma_fence *fence, unsigned long *flags)
+{
+	dma_fence_unlock_irqrestore(fence, *flags);
+}
+
 #endif
