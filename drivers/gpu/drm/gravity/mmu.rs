@@ -2111,14 +2111,32 @@ impl<'drm> Vm<'drm> {
     /// Allocate zeroed coherent RAM pages and map them into this VM's per-VM
     /// upper page table (`TTBAT[asid].ttb1`), optionally also mirroring at
     /// `va - TVB_CONTEXT_BASE` when `also_map_relative` is true.
-    /// Return this VM's pinned render PB slot, allocating one below `max_slots`
-    /// on first use (used when `GridAllocSpec::pb_slot_per_render_pair` is set).
-    pub(crate) fn render_pb_slot_or_alloc(&self, max_slots: u32) -> Result<u32> {
+    /// Return this VM's pinned render PB slot, pairing 1:1 with `asid` below
+    /// `max_slots` (`slot = asid - (reserved_boot_asids + 1)`) so firmware's
+    /// `(asid, PBState[slot])` binding stays invariant across VM reuse on
+    /// `pb_slot_per_render_pair` chips (`G17G`).
+    pub(crate) fn render_pb_slot_or_alloc(
+        &self,
+        asid: u16,
+        reserved_boot_asids: u16,
+        max_slots: u32,
+    ) -> Result<u32> {
         let mut inner = self.inner.lock();
         if let Some(slot) = inner.render_pb_slot {
             return Ok(slot);
         }
-        let slot = self.slots.pb_slots().lock().alloc_below(max_slots)?;
+        let first_user_asid = u32::from(reserved_boot_asids).saturating_add(1);
+        let preferred = u32::from(asid).checked_sub(first_user_asid);
+        let mut pb = self.slots.pb_slots().lock();
+        let slot = if let Some(p) = preferred {
+            if p < max_slots && pb.alloc_exact(p).is_ok() {
+                p
+            } else {
+                pb.alloc_below(max_slots)?
+            }
+        } else {
+            pb.alloc_below(max_slots)?
+        };
         inner.render_pb_slot = Some(slot);
         Ok(slot)
     }

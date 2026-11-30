@@ -1229,8 +1229,9 @@ fn stage_and_kick_render_with_scratch(
         Stage::Tiling,
     );
 
-    // On G17G the LifetimeTick published before staging must be consumed before this render is queued.
-    fw.wait_control_drained()?;
+    if prof.drain_control_before_render {
+        fw.wait_control_drained()?;
+    }
     let fr_outer_total = fw.push_work_tx(input.fr_channel_idx, &fr_outer)?;
     let ta_outer_total = fw.push_work_tx(input.ta_channel_idx, &ta_outer)?;
     dsb_sy();

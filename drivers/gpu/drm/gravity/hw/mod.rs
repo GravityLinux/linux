@@ -457,6 +457,10 @@ pub(crate) struct ScheduledProfile {
     /// at per-slot scratch when userspace requested none.
     pub(crate) render_fw_user_timestamps: bool,
     pub(crate) render_ctrl_waits_rx: bool,
+    /// True on macOS 27.3 (`G17G`) where pending control-ring commands (such as
+    /// `RegisterOperandPool` / `LifetimeTick`) must be consumed by firmware
+    /// before subsequent render work or ticks are published.
+    pub(crate) drain_control_before_render: bool,
     pub(crate) render_needs_drain: bool,
     /// Control opcode of `CloseContext`, or `None` if firmware cannot retire a queue context.
     pub(crate) close_context_opcode: Option<crate::fw::proto::ControlOpcode>,

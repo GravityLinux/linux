@@ -549,6 +549,7 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
     render_ta_ts_end_separate: true,
     render_fw_user_timestamps: true,
     render_ctrl_waits_rx: false,
+    drain_control_before_render: true,
     render_needs_drain: false,
     close_context_opcode: None,
     slot_pool_depth: 64,

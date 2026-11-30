@@ -217,7 +217,32 @@ impl TvbPool {
                     } else {
                         MAX_ACTIVE_PB_SLOTS
                     };
-                    let pb_slot = vm.render_pb_slot_or_alloc(max_slots)?;
+                    let pb_slot = vm.render_pb_slot_or_alloc(
+                        asid,
+                        fw.chip().uat.reserved_boot_asids,
+                        max_slots,
+                    )?;
+                    if let Some(cached) = slots.take_cached_tvb(pb_slot) {
+                        if cached.bound_asid == asid {
+                            match Self::reattach_compact(vm, fw, spec, &compact, cached) {
+                                Ok(mut pool) => {
+                                    pool.owns_pb_slot = false;
+                                    return Ok(pool);
+                                }
+                                Err((cached, err)) => {
+                                    if let Some(evicted) = slots.put_cached_tvb(cached) {
+                                        evicted.release_fw(slots, fw);
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        } else {
+                            if let Some(evicted) = slots.put_cached_tvb(cached) {
+                                evicted.release_fw(slots, fw);
+                            }
+                            return Err(EBUSY);
+                        }
+                    }
                     let mut pool = Self::create_compact(
                         dev, slots, vm, fw, spec, &compact, pb_slot, asid,
                     )?;
@@ -532,6 +557,17 @@ impl TvbPool {
             if c.pool_a_entries > 0 {
                 alias_fw_pages_to_vm(fw, vm, cached.ta_status_fw_va, c.ta_status_low_va, page, true)?;
                 alias_fw_pages_to_vm(fw, vm, cached.fr_status_fw_va, c.fr_status_low_va, page, true)?;
+                if c.status_in_primary_root {
+                    for (fw_va, vm_va) in [
+                        (cached.ta_status_fw_va, c.ta_status_low_va),
+                        (cached.fr_status_fw_va, c.fr_status_low_va),
+                    ] {
+                        vm.map_existing_kernel_pages(vm_va, &[fw.translate_fw(fw_va)?], true)?;
+                    }
+                }
+                for &va in c.extra_status_low_vas {
+                    vm.alloc_and_map_render_region(va, page, None)?;
+                }
             }
 
             vm.alloc_and_map_render_region(c.gpu_aux_va, c.gpu_aux_size, None)?;
@@ -980,10 +1016,7 @@ impl TvbPool {
     /// Release PB slot and either cache compact firmware `PBState` metadata for
     /// future VM reuse or reclaim all `BufferManager` firmware DMA pages + VAs.
     pub(crate) fn release(&mut self, slots: &MmuSlots, fw: &mut FirmwareSession) {
-        if matches!(self.spec, TvbSpec::Compact(_))
-            && self.owns_pb_slot
-            && !self.fw_allocs.is_empty()
-        {
+        if matches!(self.spec, TvbSpec::Compact(_)) && !self.fw_allocs.is_empty() {
             let cached = CachedCompactTvb {
                 pb_slot: self.pb_slot,
                 bound_asid: self.bound_asid,
@@ -1011,8 +1044,10 @@ impl TvbPool {
             if let Some(evicted) = slots.put_cached_tvb(cached) {
                 evicted.release_fw(slots, fw);
             }
-            self.owns_pb_slot = false;
-            let _ = slots.pb_slots().lock().free(self.pb_slot);
+            if self.owns_pb_slot {
+                self.owns_pb_slot = false;
+                let _ = slots.pb_slots().lock().free(self.pb_slot);
+            }
             return;
         }
         release_fw_allocs(slots, fw, &self.fw_allocs);

@@ -513,6 +513,7 @@ pub(crate) const SCHEDULED_PROFILE_G17P: ScheduledProfile = ScheduledProfile {
     render_ta_ts_end_separate: true,
     render_fw_user_timestamps: false,
     render_ctrl_waits_rx: false,
+    drain_control_before_render: false,
     render_needs_drain: false,
     close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
     slot_pool_depth: 8,
