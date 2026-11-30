@@ -63,6 +63,8 @@
 };
 
 &port00 {
+	pwren-gpios = <&smc_pcio_gpio 0x8 GPIO_ACTIVE_HIGH>;
+
 	wifi0: wifi@0,0 {
 		compatible = "pci14c3,7932";
 		reg = <0 0 0 0 0>;
