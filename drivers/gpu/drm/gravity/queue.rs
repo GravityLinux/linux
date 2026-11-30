@@ -283,7 +283,7 @@ pub(crate) struct QueueInner {
     pub(crate) backend: QueueBackend,
     pub(crate) last_compute_dep: Option<DepToken>,
     pub(crate) last_render_dep: Option<DepToken>,
-    pub(crate) closed: bool,
+    pub(crate) killed: bool,
 }
 
 /// Persistent GPU submission queue owned by [`crate::mmu::MmuManager`] for
@@ -417,7 +417,7 @@ impl<'drm> Queue<'drm> {
             backend,
             last_compute_dep: None,
             last_render_dep: None,
-            closed: false,
+            killed: false,
         };
 
         Arc::pin_init(
@@ -526,20 +526,19 @@ impl<'drm> Queue<'drm> {
         Ok(())
     }
 
-    /// Mark the queue closed and tear down its `drm_gpu_scheduler` entity so
-    /// no new submissions can start and any unscheduled jobs are flushed.
+    /// Tear down this queue's `drm_gpu_scheduler` entity so no new submissions
+    /// can enter while any already-submitted jobs finish cleanly.
     pub(crate) fn close(&self) {
-        self.inner.lock().closed = true;
         let entity = self.entity.lock().take();
         drop(entity);
     }
 
-    /// Mark the queue closed and immediately cancel any unscheduled jobs
+    /// Mark the queue killed and immediately cancel any unscheduled jobs
     /// without blocking in `drm_sched_entity_flush()` (used from `reap_work`
     /// and driver unbind so a dead process with an unsignaled `in_fence` can
     /// never wedge closed-file reaping).
     pub(crate) fn kill(&self) {
-        self.inner.lock().closed = true;
+        self.inner.lock().killed = true;
         if let Some(entity) = self.entity.lock().take() {
             entity.kill();
         }

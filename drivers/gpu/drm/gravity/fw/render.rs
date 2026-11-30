@@ -813,10 +813,10 @@ impl RenderGeometry {
             return Err(WireError::Invalid);
         }
         let utile_bytes = sb * uw * uh * s;
-        if utile_bytes > 32_768 {
+        let tib_blocks = utile_bytes.div_ceil(2048).max(1);
+        if tib_blocks > 128 {
             return Err(WireError::Invalid);
         }
-        let tib_blocks = utile_bytes.div_ceil(2048).max(1);
         let utile_config = ((uw / 16) << 12) | ((uh / 16) << 14) | sample_bits;
 
         let tx = (w + 31) / 32;
@@ -899,7 +899,9 @@ pub(crate) fn encode_tib_config_quantum(
         return blocks;
     }
     let quantum = ((utile_width * utile_height * samples * samples + 2047) / 2048).max(1);
-    let groups = ((tib_blocks * samples + 32 * quantum - 1) / (32 * quantum)).max(1);
+    let groups = ((tib_blocks * samples + 32 * quantum - 1) / (32 * quantum))
+        .max(1)
+        .next_power_of_two();
     ((quantum * groups) << 16) | blocks
 }
 

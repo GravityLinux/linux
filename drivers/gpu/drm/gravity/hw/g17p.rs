@@ -710,7 +710,13 @@ fn encode_tib_config_g17p(g: &RenderGeometry) -> u64 {
     if samples <= 1 {
         return blocks;
     }
-    let banks = if g.tib_blocks > 32 { 2 } else { 1 };
+    let banks = if g.tib_blocks > 64 {
+        4
+    } else if g.tib_blocks > 32 {
+        2
+    } else {
+        1
+    };
     ((samples * banks) << 16) | blocks
 }
 
