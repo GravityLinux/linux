@@ -277,6 +277,9 @@ pub(crate) enum ScheduledCompletionMode {
     DriverStampAndPhase,
     /// Check `inner_done && outer_done && outer_read` + `dispatch_a`/`status_record_nonzero`.
     DirectRingAndStatus,
+    /// Check `inner_done && inner_read && queue_limit && outer_read && outer_done` +
+    /// non-zero hardware timestamps echoed into `ComputeDescriptor + 0xf2c..0xf3c` (`G17G`).
+    DirectRingAndTimestampEcho,
 }
 
 /// Event-grid allocation window & firmware-reserved bitmask for Scheduled queues.
@@ -286,6 +289,46 @@ pub(crate) struct GridAllocSpec {
     pub(crate) render_reserved_mask: u32,
     pub(crate) compute_min_grid: u8,
     pub(crate) compute_max_grid: u8,
+    /// Each VM owns one PB slot and its render lane always uses the grid pair mapped to
+    /// that slot ([`Self::render_pair_for_slot`]).
+    pub(crate) pb_slot_per_render_pair: bool,
+    /// Additional render grid range `[start, end)` (even `start`) beyond `render_max_grid`,
+    /// used for pairs tied to PB slots; `(0, 0)` for none.
+    pub(crate) render_extra_grids: (u8, u8),
+}
+
+impl GridAllocSpec {
+    fn render_pair_valid(&self, ta_grid: usize) -> bool {
+        let lim = crate::fw::proto::layout::MAX_EVENT_GRIDS;
+        let max = usize::from(self.render_max_grid).min(lim - 1) & !1;
+        let (xs, xe) = (
+            usize::from(self.render_extra_grids.0),
+            usize::from(self.render_extra_grids.1).min(lim),
+        );
+        ta_grid % 2 == 0
+            && ((ta_grid < max
+                && !(ta_grid < 32 && ((self.render_reserved_mask >> ta_grid) & 1) != 0))
+                || (ta_grid >= xs && ta_grid + 1 < xe))
+    }
+
+    fn render_grid_scan_end(&self) -> usize {
+        usize::from(self.render_max_grid).max(usize::from(self.render_extra_grids.1))
+    }
+
+    /// Number of usable render grid pairs.
+    pub(crate) fn render_pair_count(&self) -> u32 {
+        (0..self.render_grid_scan_end())
+            .filter(|&g| self.render_pair_valid(g))
+            .count() as u32
+    }
+
+    /// TA grid of the `slot`-th usable render grid pair.
+    pub(crate) fn render_pair_for_slot(&self, slot: u32) -> Option<u8> {
+        (0..self.render_grid_scan_end())
+            .filter(|&g| self.render_pair_valid(g))
+            .nth(slot as usize)
+            .map(|g| g as u8)
+    }
 }
 
 use crate::fw::{
@@ -368,11 +411,22 @@ impl core::fmt::Debug for ScheduledCodec {
     }
 }
 
+/// Native object/mesh rendering: per-render-queue object payload region.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct NativeMeshSpec {
+    pub(crate) payload_size: usize,
+    pub(crate) payload_align: u64,
+}
+
 /// Complete data-driven profile for the Scheduled submission backend (`G16S`/`G16C`/`G17P`/`G17G`).
 /// Eliminates scattered `if direct_mode` / `if is_g17` checks in `transport/`.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ScheduledProfile {
     pub(crate) codec: ScheduledCodec,
+    /// Native mesh support (`DRM_ASAHI_FEATURE_NATIVE_MESH`), `None` = unsupported.
+    pub(crate) native_mesh: Option<NativeMeshSpec>,
+    /// `drm_asahi_cmd_compute::flags` bits this chip accepts (per-dispatch unit enables).
+    pub(crate) compute_unit_flags: u32,
     pub(crate) kick_mode: ScheduledKickMode,
     pub(crate) framing: ScheduledFraming,
     pub(crate) completion_mode: ScheduledCompletionMode,
@@ -399,8 +453,20 @@ pub(crate) struct ScheduledProfile {
     pub(crate) render_uses_global_ordinal: bool,
     pub(crate) render_scheduler_hint: u16,
     pub(crate) render_ta_ts_end_separate: bool,
+    /// Firmware dereferences render user-timestamp words unconditionally; point them
+    /// at per-slot scratch when userspace requested none.
+    pub(crate) render_fw_user_timestamps: bool,
     pub(crate) render_ctrl_waits_rx: bool,
+    /// True on macOS 27.3 (`G17G`) where pending control-ring commands (such as
+    /// `RegisterOperandPool` / `LifetimeTick`) must be consumed by firmware
+    /// before subsequent render work or ticks are published.
+    pub(crate) drain_control_before_render: bool,
     pub(crate) render_needs_drain: bool,
+    /// Control opcode of `CloseContext`, or `None` if firmware cannot retire a queue context.
+    pub(crate) close_context_opcode: Option<crate::fw::proto::ControlOpcode>,
+    /// Rotating work-slot pool depth per scheduled compute/render lane (`8` on
+    /// `G16S`/`G16C`/`G17P`, `64` on `G17G` to match hardware slot cool-down).
+    pub(crate) slot_pool_depth: usize,
 }
 
 /// Microsequence backend flavor (shared by M1/M2 and Base M4 `G16G`).
@@ -479,6 +545,11 @@ pub(crate) struct MicroseqProfile {
     pub(crate) has_attachments: bool,
     pub(crate) cdm_save_size: usize,
     pub(crate) tiling_control: u32,
+    /// `true` when microsequences emit firmware `OP_TIMESTAMP` user-timestamp
+    /// writes directly into `TimestampSpec::FirmwareAperture`.
+    pub(crate) has_fw_user_timestamp_ops: bool,
+    /// Native object/mesh shader payload spec when supported on this chip.
+    pub(crate) native_mesh: Option<NativeMeshSpec>,
 }
 
 /// Shader operand pool (`FList`) hardware entry format.
@@ -502,6 +573,9 @@ pub(crate) struct OperandStageSpec {
     /// `Some(offset)` allocates at `kernel_start + offset`; `None` uses dynamic `alloc_kernel_va`.
     pub(crate) fixed_vm_offset: Option<u64>,
     pub(crate) needs_ctrl_registration: bool,
+    /// Tile every directory entry across the full directory span so any live
+    /// hardware ring cursor maps bijectively onto the VM's unique pages.
+    pub(crate) repeat_directory: bool,
 }
 
 /// Shader operand pool (`FList`) backend selection & parameters.
@@ -541,6 +615,8 @@ pub(crate) enum TvbGrowthMode {
 /// Compact-aperture ParameterManager / TVB sizing & protocol parameters (`G16`/`G17`).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct CompactTvbSpec {
+    /// Maximum hardware PB slots usable concurrently (`0` = default 128).
+    pub(crate) max_pb_slots: u32,
     pub(crate) block_size: u64,
     pub(crate) block_stride: u64,
     pub(crate) page_size: u64,
@@ -574,6 +650,12 @@ pub(crate) struct CompactTvbSpec {
     pub(crate) wait_manager_convergence: bool,
     pub(crate) uses_upper_root: bool,
     pub(crate) oom_echoes_cookie: bool,
+    pub(crate) extra_status_low_vas: &'static [u64],
+    pub(crate) status_in_primary_root: bool,
+    pub(crate) extra_control_regions: &'static [(u64, usize)],
+    pub(crate) scene_record1_word: u64,
+    pub(crate) pool_a_hdr_word: u64,
+    pub(crate) seed_pool_a_ready: bool,
 }
 
 /// TVB / Parameter Buffer pool selection.
@@ -605,6 +687,7 @@ pub(crate) struct CompactScratchSpec {
     pub(crate) maps_status_in_scratch: bool,
     pub(crate) tpc_multiplier: u64,
     pub(crate) layered_heapmeta_offset: u64,
+    pub(crate) layered_layermeta_after_heapmeta: u64,
     pub(crate) uses_upper_root: bool,
 }
 

@@ -181,6 +181,7 @@ pub(crate) struct MicroseqRenderParams<'a> {
     pub(crate) frag_attachments: &'a [MicroseqAttachment],
     pub(crate) core_mask: u64,
     pub(crate) tiling_control: u32,
+    pub(crate) mesh_payload_va: Option<u64>,
 }
 
 /// 24-byte (`0x18`) `NotifierList` / `Jobs` intrusive list head shared by M1/M2 and `G16G`.

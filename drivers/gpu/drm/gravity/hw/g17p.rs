@@ -476,6 +476,8 @@ pub(crate) const DOORBELLS_G17P: DoorbellMap = DoorbellMap {
 
 pub(crate) const SCHEDULED_PROFILE_G17P: ScheduledProfile = ScheduledProfile {
     codec: CODEC_G17P,
+    native_mesh: None,
+    compute_unit_flags: 0,
     kick_mode: ScheduledKickMode::PlainDoorbell,
     framing: ScheduledFraming::DirectWithEventSignal,
     completion_mode: ScheduledCompletionMode::DirectRingAndStatus,
@@ -484,6 +486,8 @@ pub(crate) const SCHEDULED_PROFILE_G17P: ScheduledProfile = ScheduledProfile {
         render_reserved_mask: 1u32 << 4,
         compute_min_grid: 64,
         compute_max_grid: 128,
+        pb_slot_per_render_pair: false,
+        render_extra_grids: (0, 0),
     },
     save_span: 0x44_0000,
     save_stride: 0x8_0000,
@@ -507,8 +511,12 @@ pub(crate) const SCHEDULED_PROFILE_G17P: ScheduledProfile = ScheduledProfile {
     render_uses_global_ordinal: true,
     render_scheduler_hint: 0,
     render_ta_ts_end_separate: true,
+    render_fw_user_timestamps: false,
     render_ctrl_waits_rx: false,
+    drain_control_before_render: false,
     render_needs_drain: false,
+    close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
+    slot_pool_depth: 8,
 };
 
 pub(crate) const OPERAND_SPEC_G17P: OperandPoolSpec = OperandPoolSpec::BankedFList {
@@ -524,6 +532,7 @@ pub(crate) const OPERAND_SPEC_G17P: OperandPoolSpec = OperandPoolSpec::BankedFLi
         table_flag: 1u64 << 60,
         fixed_vm_offset: Some(0),
         needs_ctrl_registration: false,
+        repeat_directory: true,
     },
     render: OperandStageSpec {
         alloc_buffers: 32,
@@ -534,10 +543,12 @@ pub(crate) const OPERAND_SPEC_G17P: OperandPoolSpec = OperandPoolSpec::BankedFLi
         table_flag: 1u64 << 60,
         fixed_vm_offset: Some(0x0200_0000),
         needs_ctrl_registration: false,
+        repeat_directory: true,
     },
 };
 
 pub(crate) const TVB_SPEC_G17P: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
+    max_pb_slots: 0,
     block_size: TVB_BLOCK_SIZE as u64,
     block_stride: TVB_BLOCK_STRIDE,
     page_size: TVB_PAGE_SIZE,
@@ -571,6 +582,12 @@ pub(crate) const TVB_SPEC_G17P: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
     wait_manager_convergence: false,
     uses_upper_root: false,
     oom_echoes_cookie: false,
+    extra_status_low_vas: &[],
+    status_in_primary_root: false,
+    extra_control_regions: &[],
+    scene_record1_word: 0,
+    pool_a_hdr_word: 0,
+    seed_pool_a_ready: false,
 });
 
 pub(crate) const SCRATCH_SPEC_G17P: ScratchSpec = ScratchSpec::Compact(CompactScratchSpec {
@@ -585,6 +602,7 @@ pub(crate) const SCRATCH_SPEC_G17P: ScratchSpec = ScratchSpec::Compact(CompactSc
     maps_status_in_scratch: false,
     tpc_multiplier: 1,
     layered_heapmeta_offset: 0,
+    layered_layermeta_after_heapmeta: 0,
     uses_upper_root: false,
 });
 

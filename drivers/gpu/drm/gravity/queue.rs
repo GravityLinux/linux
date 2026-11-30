@@ -7,8 +7,8 @@
 
 use core::ops::Deref;
 use core::sync::atomic::{
+    AtomicBool,
     AtomicU32,
-    AtomicU64,
     Ordering, //
 };
 
@@ -17,14 +17,10 @@ use kernel::{
         Bound,
         Device, //
     },
-    dma_fence::{
-        Fence,
-        FenceContexts,
-        RawDmaFence,
-        UniqueFence, //
-    },
-    drm::sched,
+    dma_buf::Fence,
+    drm::JobQueue,
     prelude::*,
+    str::CString,
     sync::{
         aref::ARef,
         new_mutex,
@@ -52,12 +48,13 @@ use crate::{
         Vm, //
     },
     sched::{
+        GravityExecShared,
         GravityJob,
-        SCHED_TIMEOUT_MS, //
+        GravityJqOps,
+        PendingJobTable, //
     },
     sync::{
         DrmExecGuard,
-        GravityHwFence,
         OutSync, //
     },
     transport::{
@@ -87,17 +84,6 @@ pub(crate) fn uapi_priority_to_fw(uapi_prio: u32) -> Result<QueuePriority> {
     }
 }
 
-/// Map UAPI `drm_asahi_priority` to `drm_gpu_scheduler` [`sched::Priority`].
-pub(crate) fn uapi_priority_to_sched(uapi_prio: u32) -> Result<sched::Priority> {
-    match uapi_prio {
-        uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_LOW => Ok(sched::Priority::Low),
-        uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_MEDIUM => Ok(sched::Priority::Normal),
-        uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_HIGH => Ok(sched::Priority::High),
-        uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME => Ok(sched::Priority::Kernel),
-        _ => Err(EINVAL),
-    }
-}
-
 /// Lazily initialized paired TA + FR render lane belonging to a Scheduled [`Queue`].
 pub(crate) struct RenderLaneState {
     pub(crate) ta_grid: u8,
@@ -119,7 +105,7 @@ pub(crate) struct RenderLaneState {
 
 impl RenderLaneState {
     /// Acquire a reusable render work slot with FIFO cool-down rotation
-    /// (up to 4 concurrently in flight across an 8-slot rotating ring).
+    /// (up to 4 concurrently in flight across `prof.slot_pool_depth` slots).
     pub(crate) fn acquire_slot(
         &mut self,
         dev: &Device<Bound>,
@@ -127,11 +113,14 @@ impl RenderLaneState {
         fw: &mut FirmwareSession,
     ) -> Result<(usize, RenderWorkSlot)> {
         const MAX_RENDER_INFLIGHT: usize = 4;
-        const RENDER_SLOT_POOL: usize = 8;
+        let slot_pool = fw
+            .chip()
+            .scheduled_profile()
+            .map_or(8, |p| p.slot_pool_depth);
         if self.opening_in_flight || self.in_flight >= MAX_RENDER_INFLIGHT {
             return Err(EBUSY);
         }
-        if self.next_slot_id < RENDER_SLOT_POOL {
+        if self.next_slot_id < slot_pool {
             let idx = self.next_slot_id;
             let slot = self.storage.get_or_alloc_slot(dev, slots, fw, idx)?;
             self.next_slot_id += 1;
@@ -157,7 +146,7 @@ impl RenderLaneState {
     pub(crate) fn release_slot(&mut self, idx: usize) {
         self.in_flight = self.in_flight.saturating_sub(1);
         self.opening_in_flight = false;
-        let _ = self.free_slots.push(idx, GFP_KERNEL);
+        let _ = self.free_slots.push_within_capacity(idx);
     }
 }
 
@@ -178,7 +167,7 @@ pub(crate) struct ScheduledQueueState {
 
 impl ScheduledQueueState {
     /// Acquire a reusable compute work slot with FIFO cool-down rotation
-    /// (up to 4 concurrently in flight across an 8-slot rotating ring).
+    /// (up to 4 concurrently in flight across `prof.slot_pool_depth` slots).
     pub(crate) fn acquire_slot(
         &mut self,
         dev: &Device<Bound>,
@@ -187,11 +176,14 @@ impl ScheduledQueueState {
         fw: &mut FirmwareSession,
     ) -> Result<(usize, ComputeWorkSlot)> {
         const MAX_COMPUTE_INFLIGHT: usize = 4;
-        const COMPUTE_SLOT_POOL: usize = 8;
+        let slot_pool = fw
+            .chip()
+            .scheduled_profile()
+            .map_or(8, |p| p.slot_pool_depth);
         if self.opening_in_flight || self.in_flight >= MAX_COMPUTE_INFLIGHT {
             return Err(EBUSY);
         }
-        if self.next_slot_id < COMPUTE_SLOT_POOL {
+        if self.next_slot_id < slot_pool {
             let idx = self.next_slot_id;
             let slot = self.storage.get_or_alloc_slot(dev, slots, vm, fw, idx)?;
             self.next_slot_id += 1;
@@ -216,7 +208,7 @@ impl ScheduledQueueState {
     pub(crate) fn release_slot(&mut self, idx: usize) {
         self.in_flight = self.in_flight.saturating_sub(1);
         self.opening_in_flight = false;
-        let _ = self.free_slots.push(idx, GFP_KERNEL);
+        let _ = self.free_slots.push_within_capacity(idx);
     }
 
     /// Lazily initialize the paired TA + FR render lane driven by
@@ -225,17 +217,34 @@ impl ScheduledQueueState {
         &mut self,
         dev: &Device<Bound>,
         slots: &MmuSlots,
+        vm: &Vm<'_>,
+        asid: u16,
         fw: &mut FirmwareSession,
         priority: QueuePriority,
     ) -> Result<&mut RenderLaneState> {
         if self.render.is_none() {
-            let grid_alloc = fw.chip().scheduled_profile().ok_or(EINVAL)?.grid_alloc;
+            let chip = fw.chip();
+            let grid_alloc = chip.scheduled_profile().ok_or(EINVAL)?.grid_alloc;
             let (ta_grid, fr_grid, init_ordinal) = {
+                let pinned = if grid_alloc.pb_slot_per_render_pair {
+                    let count = grid_alloc.render_pair_count();
+                    let slot = vm.render_pb_slot_or_alloc(
+                        asid,
+                        chip.uat.reserved_boot_asids,
+                        count,
+                    )?;
+                    grid_alloc.render_pair_for_slot(slot)
+                } else {
+                    None
+                };
                 let mut grids = slots.grids().lock();
-                let (g0, g1) = grids.alloc_pair_below(
-                    grid_alloc.render_max_grid,
-                    grid_alloc.render_reserved_mask,
-                )?;
+                let (g0, g1) = match pinned.map(|g| grids.alloc_render_pair_at(g)) {
+                    Some(Ok(pair)) => pair,
+                    _ => grids.alloc_pair_below(
+                        grid_alloc.render_max_grid,
+                        grid_alloc.render_reserved_mask,
+                    )?,
+                };
                 let ord = grids.milestone(g0).max(grids.milestone(g1));
                 (g0, g1, ord)
             };
@@ -251,13 +260,17 @@ impl ScheduledQueueState {
                     }
                 };
 
+            let slot_pool = fw
+                .chip()
+                .scheduled_profile()
+                .map_or(8, |p| p.slot_pool_depth);
             self.render = Some(RenderLaneState {
                 ta_grid,
                 fr_grid,
                 ta_channel_idx: ChannelIndex::for_work(priority, Stage::Tiling),
                 fr_channel_idx: ChannelIndex::for_work(priority, Stage::Fragment),
                 storage,
-                free_slots: KVec::with_capacity(8, GFP_KERNEL)?,
+                free_slots: KVec::with_capacity(slot_pool, GFP_KERNEL)?,
                 next_slot_id: 0,
                 in_flight: 0,
                 ordinal: init_ordinal,
@@ -298,33 +311,36 @@ pub(crate) struct Queue<'drm> {
     usc_exec_base: u64,
     uuid: u16,
     event_grid: u8,
-    hw_fence_ctx: FenceContexts,
-    sched_fence_ctx: AtomicU64,
-    /// Separate refcounted counter of live async scheduler/execution jobs
-    /// (`GravityJob`, `ActiveJob`, `QuarantinedJob`) holding a [`QueueJobRef`].
-    /// Dropped AFTER the job's `Arc<Queue>` drops so `sweep_retiring_queues()`
-    /// never drops the final `Arc<Queue>` from `work_free_job` or `work_tdr`.
+    closed: AtomicBool,
+    /// Separate refcounted counter of live async jobs (`GravityJob`, `ActiveJob`,
+    /// `QuarantinedJob`) holding a [`QueueJobRef`]. Dropped AFTER the job's
+    /// `Arc<Queue>` drops so `sweep_retiring_queues()` never drops the final
+    /// `Arc<Queue>` from `RunWorker` or `poll_active_jobs`.
     live_job_refs: Arc<AtomicU32>,
+    /// Serializes `submit_job()` against `close()`/`kill()` so no job can be
+    /// inserted into `jq.waiting_jobs` after `jq.kill()` drains it.
     #[pin]
-    entity: Mutex<Option<sched::Entity<GravityJob<'drm>>>>,
-    /// Per-queue `drm_gpu_scheduler`: ensures independent per-queue credits
-    /// and guarantees cross-queue / cross-process explicit `in_sync` fences
-    /// always wait for `s_fence->finished` instead of being downgraded to
-    /// `s_fence->scheduled` by `drm_sched_entity_add_dependency_cb()`.
-    _sched: sched::Scheduler<GravityJob<'drm>>,
+    submit_lock: Mutex<()>,
+    /// Per-queue table holding boxed [`GravityJob`] payloads between `submit()`
+    /// and `run_job()` so `JobQueueOps::JobDataType = u64` (`!needs_drop`).
+    pending: Arc<PendingJobTable<'drm>>,
+    /// Per-queue Rust [`JobQueue`] managing explicit `in_sync` dependencies,
+    /// credit flow control (`capacity = 64`), and per-queue timeline `DriverFence`s.
+    jq: Pin<KBox<JobQueue<GravityJqOps<'drm>>>>,
     #[pin]
     inner: Mutex<QueueInner>,
 }
 
 impl<'drm> Queue<'drm> {
     /// Create a new persistent GPU queue bound to `vm` and backed by a
-    /// `drm_gpu_scheduler` [`sched::Entity`].
+    /// [`drm::JobQueue`].
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         dev: &Device<Bound>,
         id: u32,
         vm: Arc<Vm<'drm>>,
         slots: Arc<MmuSlots>,
+        exec: Arc<GravityExecShared<'drm>>,
         fw: &mut FirmwareSession,
         uapi_priority: u32,
         usc_exec_base: u64,
@@ -346,18 +362,29 @@ impl<'drm> Queue<'drm> {
             }
         }
         let priority = uapi_priority_to_fw(uapi_priority)?;
-        let sched_priority = uapi_priority_to_sched(uapi_priority)?;
-        let scheduler = sched::Scheduler::new(dev, 4, 64, 0, SCHED_TIMEOUT_MS, c"gravity_q")?;
-        let entity = sched::Entity::new(&scheduler, sched_priority)?;
-        let fence_key = kernel::static_lock_class!();
-        let hw_fence_ctx = FenceContexts::new(1, c"gravity_hw_q", fence_key)?;
+        let driver_name = CString::try_from_fmt(fmt!("gravity"))?;
+        let timeline_name = CString::try_from_fmt(fmt!("agx-q{}", id))?;
+        let pending = PendingJobTable::new()?;
+        let jq = KBox::pin_init(
+            JobQueue::new(
+                driver_name,
+                timeline_name,
+                64,
+                GravityJqOps::new(exec, pending.clone()),
+            ),
+            GFP_KERNEL,
+        )?;
         let channel_idx = ChannelIndex::for_work(priority, Stage::Compute);
 
         let (event_grid, init_ordinal) = match chip.submission {
             SubmissionModel::Scheduled => {
                 let ga = chip.scheduled_profile().ok_or(EINVAL)?.grid_alloc;
                 let mut grids = slots.grids().lock();
-                let g = grids.alloc_single_in_range(ga.compute_min_grid, ga.compute_max_grid, ga.render_reserved_mask)?;
+                let g = grids.alloc_single_in_range(
+                    ga.compute_min_grid,
+                    ga.compute_max_grid,
+                    ga.render_reserved_mask,
+                )?;
                 (g, grids.milestone(g))
             }
             SubmissionModel::Microsequence => {
@@ -378,9 +405,10 @@ impl<'drm> Queue<'drm> {
                         return Err(e);
                     }
                 };
+                let slot_pool = chip.scheduled_profile().map_or(8, |p| p.slot_pool_depth);
                 QueueBackend::Scheduled(ScheduledQueueState {
                     storage,
-                    free_slots: KVec::with_capacity(8, GFP_KERNEL)?,
+                    free_slots: KVec::with_capacity(slot_pool, GFP_KERNEL)?,
                     next_slot_id: 0,
                     in_flight: 0,
                     ordinal: init_ordinal,
@@ -430,11 +458,11 @@ impl<'drm> Queue<'drm> {
                 usc_exec_base,
                 uuid,
                 event_grid,
-                hw_fence_ctx,
-                sched_fence_ctx: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
                 live_job_refs,
-                entity <- new_mutex!(Some(entity)),
-                _sched: scheduler,
+                submit_lock <- new_mutex!(()),
+                pending,
+                jq,
                 inner <- new_mutex!(inner),
             }),
             GFP_KERNEL,
@@ -476,9 +504,11 @@ impl<'drm> Queue<'drm> {
         self.event_grid
     }
 
+    /// Signal completion of all running jobs up to `seqno` on this queue's
+    /// [`JobQueue`] with `status` (`Ok(())` or an error code).
     #[inline]
-    pub(crate) fn new_hw_fence(&self) -> Result<UniqueFence<GravityHwFence>> {
-        self.hw_fence_ctx.new_fence(0, GravityHwFence)
+    pub(crate) fn complete_job(&self, seqno: u64, status: Result) {
+        self.jq.complete_jobs_up_to_seqno_with_status(seqno, status);
     }
 
     #[inline]
@@ -488,60 +518,67 @@ impl<'drm> Queue<'drm> {
         self.inner.lock()
     }
 
-    /// Enqueue a [`GravityJob`] onto this queue's `drm_gpu_scheduler` entity,
-    /// attaching all explicit `in_fences` as async dependencies and installing
-    /// `s_fence->finished` onto every `out_sync` (plus `DMA_RESV_USAGE_BOOKKEEP`
-    /// on mapped PRIME `dma_buf` BOs for lifetime tracking without implicit
-    /// cross-process read/write stalls).
+    /// Enqueue a [`GravityJob`] onto this queue's [`JobQueue`], attaching all
+    /// cross-queue explicit `in_fences` as async dependencies and installing
+    /// the job's completion [`Fence`] onto every `out_sync` (plus
+    /// `DMA_RESV_USAGE_BOOKKEEP` on mapped PRIME `dma_buf` BOs for lifetime
+    /// tracking without implicit cross-process read/write stalls).
     pub(crate) fn submit_job(
         &self,
         job: GravityJob<'drm>,
         dmabuf_bos: &[(ARef<Bo>, bool)],
-        in_fences: KVec<Fence>,
+        in_fences: KVec<ARef<Fence>>,
         out_syncs: KVec<OutSync>,
     ) -> Result {
-        let own_ctx = self.sched_fence_ctx.load(Ordering::Relaxed);
         let exec_guard = DrmExecGuard::prepare_dmabuf_bos(dmabuf_bos)?;
+        let job_box = KBox::new(job, GFP_KERNEL)?;
+        self.pending.reserve_one()?;
+        let token = self.pending.alloc_token();
 
-        let mut ent_guard = self.entity.lock();
-        let entity = (*ent_guard).as_mut().ok_or(ENOENT)?;
-        let mut pending = entity.new_job(1, job)?;
+        let _sub_guard = self.submit_lock.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ENOENT);
+        }
+        let own_ctx = self.jq.id();
+        let mut jq_job = self.jq.new_job(1, token)?;
         for fence in in_fences {
-            pending.add_dependency(fence)?;
+            // Same-queue jobs are already strictly ordered in FIFO order on
+            // `self.jq` and chained via hardware EventGrid / stamp barriers:
+            // skip same-context dependencies so back-to-back submits pipeline
+            // freely (matching `drm_sched` same-entity optimization).
+            if fence.context() != own_ctx {
+                jq_job.add_dependency(&fence)?;
+            }
         }
-        let mut armed = pending.arm();
-        let finished = armed.fences().finished();
-        if own_ctx == 0 {
-            // SAFETY: `finished.raw()` is a live `dma_fence` on this entity's context.
-            let ctx = unsafe { (*finished.raw()).context };
-            self.sched_fence_ctx.store(ctx, Ordering::Relaxed);
-        }
+        self.pending.insert(token, job_box);
+        let finished = jq_job.submit();
+        drop(_sub_guard);
+
         if let Some(ref g) = exec_guard {
             g.attach_bookkeep_fence(dmabuf_bos, &finished);
         }
         for out in out_syncs {
             out.install_fence(&finished);
         }
-        armed.push();
         Ok(())
     }
 
-    /// Tear down this queue's `drm_gpu_scheduler` entity so no new submissions
-    /// can enter while any already-submitted jobs finish cleanly.
+    /// Mark this queue closed so no new submissions can enter while any
+    /// already-submitted jobs finish cleanly through [`JobQueue`].
     pub(crate) fn close(&self) {
-        let entity = self.entity.lock().take();
-        drop(entity);
+        let _sub_guard = self.submit_lock.lock();
+        self.closed.store(true, Ordering::Release);
     }
 
-    /// Mark the queue killed and immediately cancel any unscheduled jobs
-    /// without blocking in `drm_sched_entity_flush()` (used from `reap_work`
-    /// and driver unbind so a dead process with an unsignaled `in_fence` can
-    /// never wedge closed-file reaping).
+    /// Mark the queue killed and immediately cancel any queued waiting jobs
+    /// (used from `reap_work` and driver unbind so a dead process with an
+    /// unsignaled `in_fence` can never wedge closed-file reaping).
     pub(crate) fn kill(&self) {
+        let _sub_guard = self.submit_lock.lock();
+        self.closed.store(true, Ordering::Release);
         self.inner.lock().killed = true;
-        if let Some(entity) = self.entity.lock().take() {
-            entity.kill();
-        }
+        self.jq.kill();
+        self.pending.drain_all();
     }
 
     /// Acquire an RAII [`QueueJobRef`] keeping this queue pinned out of
@@ -555,10 +592,10 @@ impl<'drm> Queue<'drm> {
     }
 
     /// Returns `true` while any `GravityJob`, `ActiveJob`, or `QuarantinedJob`
-    /// still holds a [`QueueJobRef`] to this queue.
+    /// still holds a [`QueueJobRef`] or `JobQueue` still has pending/running jobs.
     #[inline]
     pub(crate) fn has_live_job_refs(&self) -> bool {
-        self.live_job_refs.load(Ordering::SeqCst) != 0
+        self.live_job_refs.load(Ordering::SeqCst) != 0 || self.jq.has_pending_jobs()
     }
 }
 
@@ -576,8 +613,7 @@ impl Drop for QueueJobCounterGuard {
 /// Field declaration order is load-bearing: `queue` drops BEFORE `_guard`
 /// decrements `live_job_refs`, guaranteeing `MmuManager::sweep_retiring_queues`
 /// keeps a ref until after our `Arc<Queue>` is gone so `Queue::drop`
-/// (`drm_sched_fini`) never runs inside `work_free_job`, `work_tdr`, or
-/// `poll_active_jobs`.
+/// (`JobQueue::drop`) never runs inside `RunWorker` or `poll_active_jobs`.
 pub(crate) struct QueueJobRef<'drm> {
     queue: Arc<Queue<'drm>>,
     _guard: QueueJobCounterGuard,
@@ -612,13 +648,14 @@ impl<'drm> Deref for QueueJobRef<'drm> {
 #[pinned_drop]
 impl PinnedDrop for Queue<'_> {
     fn drop(self: Pin<&mut Self>) {
-        if let Some(entity) = self.entity.lock().take() {
-            entity.kill();
-        }
+        self.closed.store(true, Ordering::Release);
+        self.jq.kill();
+        self.pending.drain_all();
 
         let inner = self.inner.lock();
         let (is_microseq, cl_closed, cl_ordinal, render_release, sched_prof) = {
             let mut fw = self.slots.firmware().lock();
+            fw.reap_deferred_releases(&self.slots);
             let prof = fw.chip().scheduled_profile();
             match &inner.backend {
                 QueueBackend::Scheduled(s) => {

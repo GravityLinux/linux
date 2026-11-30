@@ -12,7 +12,6 @@ config DRM_GRAVITY
 	default n
 	select IOMMU_IO_PGTABLE_APPLE_UAT
 	select DRM_EXEC
-	select DRM_SCHED
 	select RUST_APPLE_RTKIT
 	select RUST_DRM_GEM_SHMEM_HELPER
 	help

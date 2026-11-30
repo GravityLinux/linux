@@ -2310,6 +2310,8 @@ pub(crate) const MICROSEQ_PROFILE_G13G: MicroseqProfile = MicroseqProfile {
     has_attachments: true,
     cdm_save_size: 0x4_0000,
     tiling_control: 0xa041,
+    has_fw_user_timestamp_ops: false,
+    native_mesh: None,
 };
 
 pub(crate) const MICROSEQ_PROFILE_G13X: MicroseqProfile = MicroseqProfile {
@@ -2335,6 +2337,8 @@ pub(crate) const MICROSEQ_PROFILE_G14X: MicroseqProfile = MicroseqProfile {
     has_attachments: true,
     cdm_save_size: 0x6_0000,
     tiling_control: 0x180340,
+    has_fw_user_timestamp_ops: false,
+    native_mesh: None,
 };
 
 // ============================================================================

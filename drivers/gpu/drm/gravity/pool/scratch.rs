@@ -150,11 +150,15 @@ impl RenderScratchCache {
         }
     }
 
-    /// Look up or allocate the 8-slot tilemap ring + persistent TPC buffer for `geom`.
+    /// Look up or allocate the rotating tilemap ring + persistent TPC buffer for `geom`.
     pub(crate) fn acquire(&mut self, vm: &Vm<'_>, geom: &RenderGeometry) -> Result<ScratchBinding> {
-        let (tpc_mult, layered_heap_off) = match self.spec {
-            ScratchSpec::PerScene { .. } => (1u64, 0u64),
-            ScratchSpec::Compact(c) => (c.tpc_multiplier, c.layered_heapmeta_offset),
+        let (tpc_mult, layered_heap_off, layermeta_after) = match self.spec {
+            ScratchSpec::PerScene { .. } => (1u64, 0u64, 0u64),
+            ScratchSpec::Compact(c) => (
+                c.tpc_multiplier,
+                c.layered_heapmeta_offset,
+                c.layered_layermeta_after_heapmeta,
+            ),
         };
         let key = GeometryKey {
             tiles_x: geom.tiles_x,
@@ -198,7 +202,12 @@ impl RenderScratchCache {
             const TARGET_SCRATCH_RING_BYTES: usize = 32 * 1024 * 1024;
             const MAX_SCRATCH_BYTES_PER_GEOM: usize = 128 * 1024 * 1024;
             let extra_meta = if geom.layers > 1 {
-                usize::try_from(layered_heap_off).map_err(|_| ENOMEM)?
+                if layermeta_after != 0 {
+                    usize::try_from(layermeta_after.saturating_sub(0x200) + 0x100)
+                        .map_err(|_| ENOMEM)?
+                } else {
+                    usize::try_from(layered_heap_off).map_err(|_| ENOMEM)?
+                }
             } else {
                 0
             };
@@ -257,28 +266,25 @@ impl RenderScratchCache {
                 return Err(e);
             }
 
-            let _ = self.entries.push(
-                CachedGeometry {
-                    key,
-                    ring_va,
-                    ring_span,
-                    ring_mapped_bytes,
-                    tpc_va,
-                    tpc_span,
-                    tpc_mapped_bytes,
-                    tpc_stride,
-                    mapped_slots,
-                    max_slots,
-                    scratch_stride,
-                    heap_offset: geom.heap_offset,
-                    tpc_size_reg,
-                    sequence: 0,
-                    in_use_mask: 0,
-                    dirty_mask: 0,
-                    last_used: now,
-                },
-                GFP_KERNEL,
-            );
+            let _ = self.entries.push_within_capacity(CachedGeometry {
+                key,
+                ring_va,
+                ring_span,
+                ring_mapped_bytes,
+                tpc_va,
+                tpc_span,
+                tpc_mapped_bytes,
+                tpc_stride,
+                mapped_slots,
+                max_slots,
+                scratch_stride,
+                heap_offset: geom.heap_offset,
+                tpc_size_reg,
+                sequence: 0,
+                in_use_mask: 0,
+                dirty_mask: 0,
+                last_used: now,
+            });
             self.entries.len() - 1
         };
 
@@ -329,11 +335,13 @@ impl RenderScratchCache {
         entry.dirty_mask |= slot_bit;
         entry.sequence = ((slot + 1) % nslots) as u64;
 
-        let layermeta_va = tilemap_va + (entry.heap_offset as u64);
-        let heapmeta_va = if layered_heap_off != 0 && geom.layers > 1 {
-            layermeta_va + layered_heap_off
+        let base_meta_va = tilemap_va + (entry.heap_offset as u64);
+        let (heapmeta_va, layermeta_va) = if geom.layers > 1 && layermeta_after != 0 {
+            (base_meta_va, base_meta_va + layermeta_after)
+        } else if geom.layers > 1 && layered_heap_off != 0 {
+            (base_meta_va + layered_heap_off, base_meta_va)
         } else {
-            layermeta_va
+            (base_meta_va, base_meta_va)
         };
 
         Ok(ScratchBinding {
@@ -360,6 +368,36 @@ impl RenderScratchCache {
         }
         if let Some(entry) = self.entries.iter_mut().find(|e| e.ring_va == ring_va) {
             entry.in_use_mask &= !(1u64 << slot_idx);
+        }
+    }
+
+    /// Reclaim idle scratch geometries beyond a small warm keep-set when the VM
+    /// drains to idle (`in_flight_works == 0`), returning unused tilemap/TPC
+    /// pages to the OS without hurting steady-state single-window rendering.
+    pub(crate) fn reclaim_idle(&mut self, vm: &Vm<'_>) {
+        const IDLE_WARM_GEOMETRIES: usize = 2;
+        if self.entries.len() <= IDLE_WARM_GEOMETRIES {
+            return;
+        }
+        let use_kernel_va = matches!(self.spec, ScratchSpec::PerScene { .. });
+        while self.entries.len() > IDLE_WARM_GEOMETRIES {
+            let Some((evict_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.in_use_mask == 0)
+                .min_by_key(|(_, e)| e.last_used)
+            else {
+                break;
+            };
+            if let Ok(old) = self.entries.remove(evict_idx) {
+                let _ = vm.unmap_and_free_render_region(old.ring_va, old.ring_mapped_bytes);
+                let _ = vm.unmap_and_free_render_region(old.tpc_va, old.tpc_mapped_bytes);
+                free_scratch_va(vm, use_kernel_va, old.ring_va, old.ring_span);
+                free_scratch_va(vm, use_kernel_va, old.tpc_va, old.tpc_span);
+            } else {
+                break;
+            }
         }
     }
 }

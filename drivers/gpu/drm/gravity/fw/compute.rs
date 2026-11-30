@@ -72,10 +72,15 @@ pub(crate) struct ComputeProgramParams {
     pub(crate) helper_config: u64,
     pub(crate) execution_gate: u64,
     pub(crate) pipeline_mode: u64,
+    /// Enable the neural-accelerator (matrix) unit for this command's dispatches.
+    pub(crate) neural_unit: bool,
 }
 
-/// Maximum entries in a [`ComputeProgram`] (`36`/`40` on G16/G17P, `44` on G17G).
-pub(crate) const MAX_COMPUTE_PROGRAM_REGS: usize = 44;
+/// `DRM_ASAHI_COMPUTE_NEURAL`: the command's shaders use the matrix (MMA) instructions.
+pub(crate) const COMPUTE_FLAG_NEURAL: u32 = 1 << 0;
+
+/// Maximum entries in a [`ComputeProgram`] (`36`/`40` on G16/G17P, `44`/`46` on G17G).
+pub(crate) const MAX_COMPUTE_PROGRAM_REGS: usize = 46;
 
 /// Fixed-capacity compute register program (`36`, `40`, or `44` entries).
 #[derive(Copy, Clone)]

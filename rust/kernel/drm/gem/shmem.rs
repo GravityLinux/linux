@@ -91,6 +91,13 @@ impl<'a, T: DriverObject> Default for ObjectConfig<'a, T> {
     }
 }
 
+/// Dynamic SGTable pin state supporting reversible unpinning when all
+/// [`PinnedSGTable`] guards drop while keeping legacy [`Object::sg_table`] sound.
+struct SgtPinState<T: DriverObject> {
+    res: Option<Devres<SGTableMap<T>>>,
+    pin_count: usize,
+}
+
 /// A shmem-backed GEM object.
 ///
 /// # Invariants
@@ -110,11 +117,11 @@ pub struct Object<T: DriverObject> {
     obj: Opaque<bindings::drm_gem_shmem_object>,
     /// Parent object that owns this object's DMA reservation object.
     parent_resv_obj: Option<ARef<Object<T>>>,
-    /// Devres object for unmapping any SGTable on driver-unbind.
+    /// Devres object for unmapping a permanently pinned SGTable on driver-unbind.
     sgt_res: ManuallyDrop<SetOnce<Devres<SGTableMap<T>>>>,
     #[pin]
-    /// Lock for protecting initialization of `sgt_res`.
-    sgt_lock: Mutex<()>,
+    /// Lock protecting initialization of `sgt_res` and dynamic `PinnedSGTable` state.
+    sgt_lock: Mutex<SgtPinState<T>>,
     #[pin]
     inner: T,
 }
@@ -188,6 +195,11 @@ impl<T: DriverObject> Object<T> {
         // - We are in free_callback, guaranteeing we have exclusive access to `this` and that
         //   `sgt_res` will not be used after dropping it here.
         unsafe { ManuallyDrop::drop(&mut (*this).sgt_res) };
+        // Also drop any dynamic pin mapping if still present (should already be None since
+        // every `PinnedSGTable` holds an `ARef<Self>`).
+        // SAFETY: `this` is valid and exclusively owned here.
+        let dyn_sgt = unsafe { (*this).sgt_lock.lock().res.take() };
+        drop(dyn_sgt);
 
         // SAFETY:
         // - We're in free_callback - so this function is safe to call.
@@ -297,23 +309,56 @@ impl<T: DriverObject> Object<T> {
             }
 
             // Slow path: Grab the lock and see if we need to initialize sgt_res.
-            let _guard = self.sgt_lock.lock();
+            let mut state = self.sgt_lock.lock();
 
             // If someone initialized it while we were waiting, we can exit early.
             if let Some(sgt_res) = self.sgt_res.as_ref() {
                 break 'out sgt_res;
             }
 
-            // If not, finish initializing and return. `populate()` cannot return false, as
-            // `sgt_res` must be unpopulated, and we must hold `sgt_lock` to reach this point.
-            self.sgt_res
-                .populate(Devres::new(dev, SGTableMap::new(self))?);
+            // Promote any active dynamic `PinnedSGTable` mapping into `sgt_res`, or create one.
+            let devres = match state.res.take() {
+                Some(existing) => existing,
+                None => Devres::new(dev, SGTableMap::new(self))?,
+            };
+            self.sgt_res.populate(devres);
 
             // SAFETY: We just populated sgt_res above.
             unsafe { self.sgt_res.as_ref().unwrap_unchecked() }
         };
 
         Ok(sgt_res.access(dev)?)
+    }
+
+    /// Pin this shmem object's backing pages and DMA scatter-gather table for
+    /// the lifetime of the returned [`PinnedSGTable`] RAII guard.
+    ///
+    /// When the last [`PinnedSGTable`] for this object drops (and permanent
+    /// [`Self::sg_table`] has not been called), the DMA mapping is unmapped and
+    /// backing pages are unpinned so the kernel VM can reclaim or swap them.
+    pub fn pin_sg_table(&self, dev: &device::Device<Bound>) -> Result<PinnedSGTable<T>> {
+        let parent = self.dev().as_ref();
+        if dev.as_raw() != parent.as_ref().as_raw() {
+            return Err(EINVAL);
+        }
+
+        // SAFETY: `self.as_raw()` is valid for the lifetime of `self`.
+        if !unsafe { (*self.as_raw()).import_attach }.is_null() {
+            return Ok(PinnedSGTable {
+                obj: self.into(),
+                imported: true,
+            });
+        }
+
+        let mut state = self.sgt_lock.lock();
+        if self.sgt_res.as_ref().is_none() && state.res.is_none() {
+            state.res = Some(Devres::new(dev, SGTableMap::new(self))?);
+        }
+        state.pin_count = state.pin_count.checked_add(1).ok_or(EOVERFLOW)?;
+        Ok(PinnedSGTable {
+            obj: self.into(),
+            imported: false,
+        })
     }
 
     /// Create a new shmem-backed DRM object of the given size.
@@ -330,7 +375,10 @@ impl<T: DriverObject> Object<T> {
                 obj <- Opaque::init_zeroed(),
                 parent_resv_obj: config.parent_resv_obj.map(|p| p.into()),
                 sgt_res: ManuallyDrop::new(SetOnce::new()),
-                sgt_lock <- new_mutex!(()),
+                sgt_lock <- new_mutex!(SgtPinState {
+                    res: None,
+                    pin_count: 0,
+                }),
                 inner <- T::new(dev, size, args),
             }),
             GFP_KERNEL,
@@ -384,7 +432,10 @@ impl<T: DriverObject> Object<T> {
                 obj <- Opaque::init_zeroed(),
                 parent_resv_obj: None,
                 sgt_res: ManuallyDrop::new(SetOnce::new()),
-                sgt_lock <- new_mutex!(()),
+                sgt_lock <- new_mutex!(SgtPinState {
+                    res: None,
+                    pin_count: 0,
+                }),
                 inner <- T::create_imported(dev, size),
             }),
             GFP_KERNEL,
@@ -608,6 +659,67 @@ impl<T: DriverObject> Deref for SGTableMap<T> {
     }
 }
 
+/// RAII guard holding a scoped DMA scatter-gather table pin on a shmem GEM
+/// [`Object`], releasing the DMA mapping and unpinning backing pages when the
+/// last guard drops.
+pub struct PinnedSGTable<T: DriverObject> {
+    obj: ARef<Object<T>>,
+    imported: bool,
+}
+
+impl<T: DriverObject> PinnedSGTable<T> {
+    /// Borrow the pinned [`scatterlist::SGTable`] while `dev` remains bound.
+    pub fn as_sg_table<'a>(
+        &'a self,
+        dev: &'a device::Device<Bound>,
+    ) -> Result<&'a scatterlist::SGTable> {
+        let parent = self.obj.dev().as_ref();
+        if dev.as_raw() != parent.as_ref().as_raw() {
+            return Err(EINVAL);
+        }
+        if self.imported {
+            // SAFETY: For an imported object `sgt` is valid until object release.
+            return Ok(unsafe { scatterlist::SGTable::from_raw((*self.obj.as_raw_shmem()).sgt) });
+        }
+        if let Some(sgt_res) = self.obj.sgt_res.as_ref() {
+            return Ok(sgt_res.access(dev)?);
+        }
+        let state = self.obj.sgt_lock.lock();
+        let res = state.res.as_ref().ok_or(ENODEV)?;
+        // Verify `dev` still owns the live Devres before dropping `state`.
+        let _ = res.access(dev)?;
+        // SAFETY: `self` holds `pin_count >= 1` for `'a` (preventing `res` from
+        // being dropped) and `dev: &'a Device<Bound>` prevents device unbind for
+        // `'a`, so `shmem->sgt` remains valid and immutable for `'a`.
+        let raw_sgt = unsafe { (*self.obj.as_raw_shmem()).sgt };
+        drop(state);
+        Ok(unsafe { scatterlist::SGTable::from_raw(raw_sgt) })
+    }
+}
+
+impl<T: DriverObject> Drop for PinnedSGTable<T> {
+    fn drop(&mut self) {
+        if self.imported {
+            return;
+        }
+        let to_drop = {
+            let mut state = self.obj.sgt_lock.lock();
+            state.pin_count = state.pin_count.saturating_sub(1);
+            if state.pin_count == 0 {
+                state.res.take()
+            } else {
+                None
+            }
+        };
+        drop(to_drop);
+    }
+}
+
+// SAFETY: `ARef<Object<T>>` is `Send` and `Sync`.
+unsafe impl<T: DriverObject> Send for PinnedSGTable<T> {}
+// SAFETY: Shared references only access thread-safe `Object<T>` state.
+unsafe impl<T: DriverObject> Sync for PinnedSGTable<T> {}
+
 impl<T: DriverObject> Drop for SGTableMap<T> {
     fn drop(&mut self) {
         // SAFETY: `obj` is always valid via our type invariants
@@ -615,8 +727,15 @@ impl<T: DriverObject> Drop for SGTableMap<T> {
         if !obj.is_imported() {
             let _lock = DmaResvGuard::new(obj);
 
-            // SAFETY: We acquired the lock needed for calling this function above
-            unsafe { bindings::__drm_gem_shmem_free_sgt_locked(obj.as_raw_shmem()) };
+            // SAFETY: We acquired `dma_resv` lock above; free `sgt` and drop the
+            // `pages_use_count` reference acquired by `drm_gem_shmem_get_pages_sgt()`
+            // so unbound shmem pages become evictable immediately.
+            unsafe {
+                if !(*obj.as_raw_shmem()).sgt.is_null() {
+                    bindings::__drm_gem_shmem_free_sgt_locked(obj.as_raw_shmem());
+                    bindings::drm_gem_shmem_put_pages_locked(obj.as_raw_shmem());
+                }
+            }
         }
     }
 }

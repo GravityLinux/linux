@@ -23,20 +23,25 @@ use kernel::{
 };
 
 use crate::{
+    boot::TimestampAlias,
     gem::{
         Bo,
         BoData, //
     },
-    hw::ScheduledCompletionMode, //
+    hw::ScheduledCompletionMode,
+    mem::CachedFwPtr, //
 };
 
 /// One userspace timestamp destination resolved from a `DRM_IOCTL_ASAHI_GEM_BIND_OBJECT`
-/// timestamp handle + byte offset, backed by a persistent kernel `vmap` so
-/// completion writeback performs a direct store without per-submit `vmap`/`vunmap`.
+/// timestamp handle + byte offset, backed by a persistent kernel `vmap` (and an
+/// optional direct firmware-aperture alias on `TimestampSpec::FirmwareAperture`
+/// chips so firmware writes timestamps without stalling the pipeline).
 #[derive(Clone)]
 pub(crate) struct BoundTimestamp {
     pub(crate) vmap: Arc<shmem::VMapOwned<BoData, 0>>,
     pub(crate) byte_offset: u64,
+    pub(crate) fw_va: Option<u64>,
+    pub(crate) fw_alias: Option<Arc<TimestampAlias>>,
 }
 
 impl BoundTimestamp {
@@ -84,6 +89,10 @@ pub(crate) struct ComputeFlight {
     pub(crate) channel_idx: usize,
     /// Firmware VA of the queue's `QueuePointers` block.
     pub(crate) pointers_va: u64,
+    /// Firmware VA of the queue's `QueueRecord` (`+0x1c` = `queue_limit` on `G17G`).
+    pub(crate) queue_va: u64,
+    /// Firmware VA of this work's `ComputeDescriptor` (`+0xf2c` = echoed timestamps on `G17G`).
+    pub(crate) desc_va: u64,
     /// Firmware VA of this work's `ComputeScheduler` (`+0x0c` increments to `1`).
     pub(crate) scheduler_va: u64,
     /// Firmware VA of this work's `driver_stamp` word.
@@ -93,6 +102,16 @@ pub(crate) struct ComputeFlight {
     /// Firmware VA of hardware start/end timestamp words (`status_vas[0..2]`).
     pub(crate) ts_start_va: u64,
     pub(crate) ts_end_va: u64,
+    /// Direct CPU pointers into firmware RAM cached at kick time to avoid
+    /// per-poll 3-level firmware UAT walks.
+    pub(crate) ptr_done: CachedFwPtr,
+    pub(crate) ptr_read: CachedFwPtr,
+    pub(crate) ptr_queue_limit: CachedFwPtr,
+    pub(crate) ptr_sched_phase: CachedFwPtr,
+    pub(crate) ptr_driver_stamp: CachedFwPtr,
+    pub(crate) ptr_ts_start: CachedFwPtr,
+    pub(crate) ptr_ts_end: CachedFwPtr,
+    pub(crate) ptr_desc_echo: CachedFwPtr,
     /// Target inner ring head (`0..INNER_RING_CAPACITY`).
     pub(crate) inner_target_head: u32,
     /// Target outer TX channel producer (`0..256`).
@@ -165,6 +184,21 @@ pub(crate) struct RenderFlight {
     pub(crate) ta_ts_end_va: u64,
     pub(crate) fr_ts_start_va: u64,
     pub(crate) fr_ts_end_va: u64,
+    /// Direct CPU pointers into firmware RAM cached at kick time to avoid
+    /// per-poll 3-level firmware UAT walks.
+    pub(crate) ptr_ta_done: CachedFwPtr,
+    pub(crate) ptr_ta_read: CachedFwPtr,
+    pub(crate) ptr_fr_done: CachedFwPtr,
+    pub(crate) ptr_fr_read: CachedFwPtr,
+    pub(crate) ptr_ta_driver_stamp: CachedFwPtr,
+    pub(crate) ptr_fr_driver_stamp: CachedFwPtr,
+    pub(crate) ptr_event_counter: CachedFwPtr,
+    pub(crate) ptr_ta_status: CachedFwPtr,
+    pub(crate) ptr_fr_status: CachedFwPtr,
+    pub(crate) ptr_ta_ts_start: CachedFwPtr,
+    pub(crate) ptr_ta_ts_end: CachedFwPtr,
+    pub(crate) ptr_fr_ts_start: CachedFwPtr,
+    pub(crate) ptr_fr_ts_end: CachedFwPtr,
     /// Target inner ring heads (`0..INNER_RING_CAPACITY`).
     pub(crate) ta_inner_target_head: u32,
     pub(crate) fr_inner_target_head: u32,
@@ -195,6 +229,9 @@ pub(crate) struct RenderFlight {
     /// Scratch geometry ring VA and rotating slot index to release on retirement.
     pub(crate) scratch_ring_va: u64,
     pub(crate) scratch_slot_idx: u8,
+    /// Compact TVB scene index (`0..80`) and Pool-A index (`0..36`) to release on retirement.
+    pub(crate) tvb_scene_idx: Option<u8>,
+    pub(crate) tvb_pool_a_idx: Option<u8>,
     /// TA and FR hardware EventGrids for matching OOM reports.
     pub(crate) event_grid_ta: u8,
     pub(crate) event_grid_fr: u8,
@@ -215,15 +252,27 @@ pub(crate) struct MicroseqFlight {
     pub(crate) ts_end_va: u64,
     pub(crate) ts_secondary_start_va: u64,
     pub(crate) ts_secondary_end_va: u64,
+    /// Direct CPU pointers into firmware RAM cached at kick time.
+    pub(crate) ptr_driver_stamp: CachedFwPtr,
+    pub(crate) ptr_secondary_driver_stamp: CachedFwPtr,
+    pub(crate) ptr_notifier_active_links: CachedFwPtr,
+    pub(crate) ptr_ts_start: CachedFwPtr,
+    pub(crate) ptr_ts_end: CachedFwPtr,
+    pub(crate) ptr_ts_secondary_start: CachedFwPtr,
+    pub(crate) ptr_ts_secondary_end: CachedFwPtr,
     pub(crate) user_ts_start: Option<BoundTimestamp>,
     pub(crate) user_ts_end: Option<BoundTimestamp>,
     pub(crate) user_ts_secondary_start: Option<BoundTimestamp>,
     pub(crate) user_ts_secondary_end: Option<BoundTimestamp>,
+    /// Pinned firmware timestamp-aperture mappings held until flight retirement.
+    pub(crate) _ts_aliases: [Option<Arc<TimestampAlias>>; 4],
     pub(crate) _pinned_bos: Arc<KVec<ARef<Bo>>>,
     pub(crate) completed: bool,
     pub(crate) quiescent: bool,
     pub(crate) scratch_ring_va: u64,
     pub(crate) scratch_slot_idx: u8,
+    /// Compact TVB scene index (`0..80`) to release on retirement (`G16G`).
+    pub(crate) tvb_scene_idx: Option<u8>,
     /// `true` for 3D render flights, `false` for compute flights (split lane caps).
     pub(crate) is_render: bool,
     /// `true` if this flight staged the VM's one-time `InitBM` prelude.

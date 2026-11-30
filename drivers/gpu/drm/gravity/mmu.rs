@@ -462,13 +462,55 @@ impl<'drm> MmuManager<'drm> {
         Ok(vms.remove(idx).map_err(|_| ENOENT)?.vm)
     }
 
+    /// Compute the fair per-file queue limit for the calling process.
+    ///
+    /// Privileged processes (`CAP_SYS_ADMIN`, e.g. compositor/display server)
+    /// may open up to `MAX_QUEUES_PER_FILE` queues; unprivileged clients are
+    /// capped to half the chip's total queue budget so one client cannot starve
+    /// KWin or sibling apps on 32-queue (`G16G`/`G17G`) hardware.
+    pub(crate) fn per_file_queue_limit(&self, chip: &crate::hw::ChipConfig) -> usize {
+        // SAFETY: `capable()` is safe to call from ioctl process context.
+        if unsafe { bindings::capable(bindings::CAP_SYS_ADMIN as i32) } {
+            return MAX_QUEUES_PER_FILE;
+        }
+        let hw_total = if let Some(sp) = chip.scheduled_profile() {
+            (sp.grid_alloc.render_pair_count() as usize).max(16)
+        } else if let Some(mp) = chip.microseq_profile() {
+            ((mp.max_event_slots.saturating_sub(mp.first_event_slot)) / 3) as usize
+        } else {
+            MAX_QUEUES_PER_FILE
+        };
+        MAX_QUEUES_PER_FILE.min((hw_total / 2).max(8))
+    }
+
+    /// Pre-check per-file queue quota before allocating firmware queue storage.
+    pub(crate) fn check_queue_quota(&self, file_id: u64, chip: &crate::hw::ChipConfig) -> Result {
+        let limit = self.per_file_queue_limit(chip);
+        let count = self
+            .queues
+            .lock()
+            .iter()
+            .filter(|e| e.owner_file_id == file_id)
+            .count();
+        if count >= limit {
+            return Err(ENOSPC);
+        }
+        Ok(())
+    }
+
     /// Register a newly created [`Queue`] owned by `file_id`, verifying atomically
     /// under `queues -> vms` lock order that the target VM is still live and
-    /// enforcing `MAX_QUEUES_PER_FILE`.
-    pub(crate) fn register_queue(&self, file_id: u64, queue: Arc<Queue<'drm>>) -> Result {
+    /// enforcing the fair per-file queue cap.
+    pub(crate) fn register_queue(
+        &self,
+        file_id: u64,
+        chip: &crate::hw::ChipConfig,
+        queue: Arc<Queue<'drm>>,
+    ) -> Result {
+        let limit = self.per_file_queue_limit(chip);
         let mut queues = self.queues.lock();
         let count = queues.iter().filter(|e| e.owner_file_id == file_id).count();
-        if count >= MAX_QUEUES_PER_FILE {
+        if count >= limit {
             return Err(ENOSPC);
         }
         let vm_id = queue.vm().id();
@@ -650,6 +692,7 @@ struct VmMapping {
     va: u64,
     range: u64,
     bo: ARef<Bo>,
+    sgt_pin: Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
     bo_offset: u64,
     iommu_prot: u32,
     single_page: bool,
@@ -670,6 +713,7 @@ struct DeferredUnmap {
     /// Work sequence active at unmap time; safe to unmap once all active works
     /// have `seq > retire_after_seq` (or `active_work_seqs` is empty).
     retire_after_seq: u64,
+    _sgt_pin: Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
     _bo: ARef<Bo>,
 }
 
@@ -802,6 +846,44 @@ const COMPACT_HIGH_OVERFLOW_SIZE: u64 = 0x4000_0000;
 impl SharedComputeBacking {
     /// Allocate a new page-backed span, optionally initialized with `init_data`,
     /// returning its physical page addresses and appending ownership to `self._pages`.
+    /// Allocate a tiled physical span repeating `pattern` across `size` bytes
+    /// (used for `G17G` shared compute operand directory tiling).
+    pub(crate) fn alloc_span_tiled(
+        pages_store: &mut KVec<KVVec<KernelPage>>,
+        size: usize,
+        pattern: &[u8],
+    ) -> Result<KVVec<u64>> {
+        if size == 0
+            || (size & (uat::PAGE_SIZE - 1)) != 0
+            || pattern.is_empty()
+            || (pattern.len() & (uat::PAGE_SIZE - 1)) != 0
+            || (size % pattern.len()) != 0
+        {
+            return Err(EINVAL);
+        }
+        let pat_pages = pattern.len() / uat::PAGE_SIZE;
+        let num_pages = size / uat::PAGE_SIZE;
+        let mut pages = KVVec::with_capacity(pat_pages, GFP_KERNEL)?;
+        let mut pat_phys = KVVec::with_capacity(pat_pages, GFP_KERNEL)?;
+        for idx in 0..pat_pages {
+            let mut page = KernelPage::alloc_zeroed()?;
+            let off = idx * uat::PAGE_SIZE;
+            page.write_at(0, &pattern[off..off + uat::PAGE_SIZE])?;
+            let pa = page.phys();
+            if (pa & !uat::PTE_ADDR_MASK) != 0 {
+                return Err(ERANGE);
+            }
+            pages.push(page, GFP_KERNEL)?;
+            pat_phys.push(pa, GFP_KERNEL)?;
+        }
+        let mut phys = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
+        for idx in 0..num_pages {
+            phys.push(pat_phys[idx % pat_pages], GFP_KERNEL)?;
+        }
+        pages_store.push(pages, GFP_KERNEL)?;
+        Ok(phys)
+    }
+
     pub(crate) fn alloc_span(
         pages_store: &mut KVec<KVVec<KernelPage>>,
         size: usize,
@@ -877,6 +959,9 @@ struct VmInner<'drm> {
     upper_aliased_ranges: KVec<(u64, u64)>,
     operand_pool: Option<VmOperandPool>,
     render_pools: Option<Arc<Mutex<VmRenderPools>>>,
+    /// PB slot owned by this VM when the chip ties PB slots to render grid pairs
+    /// (`GridAllocSpec::pb_slot_per_render_pair`); freed when the VM drops.
+    render_pb_slot: Option<u32>,
     mappings: KVec<VmMapping>,
     deferred_unmaps: KVec<DeferredUnmap>,
     pinned_bos: Arc<KVec<ARef<Bo>>>,
@@ -886,6 +971,89 @@ struct VmInner<'drm> {
     in_flight_works: u32,
     work_seq: u64,
     active_work_seqs: KVec<u64>,
+}
+
+/// Stack-resident batch of pending GPU UAT TLB invalidations accumulated across
+/// ops in a single `DRM_IOCTL_ASAHI_VM_BIND` call and flushed once on exit.
+pub(crate) struct VmTlbBatch {
+    ranges: [(u64, u64); 8],
+    len: usize,
+    flush_asid: bool,
+    observed_asid: Option<u16>,
+    retired_pins: KVec<Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>>,
+}
+
+impl VmTlbBatch {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            ranges: [(0, 0); 8],
+            len: 0,
+            flush_asid: false,
+            observed_asid: None,
+            retired_pins: KVec::new(),
+        }
+    }
+
+    #[inline]
+    fn defer_pin(
+        &mut self,
+        pin: Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
+    ) {
+        let _ = self.retired_pins.push(pin, GFP_KERNEL);
+    }
+
+    #[inline]
+    fn record(&mut self, asid: Option<u16>, va: u64, range: u64) {
+        if range == 0 {
+            return;
+        }
+        if let Some(a) = asid {
+            if self.observed_asid.is_some_and(|prev| prev != a) {
+                self.flush_asid = true;
+            }
+            self.observed_asid = Some(a);
+        }
+        if self.flush_asid {
+            return;
+        }
+        if self.len > 0 {
+            let (prev_va, prev_len) = self.ranges[self.len - 1];
+            if prev_va.saturating_add(prev_len) == va {
+                self.ranges[self.len - 1].1 = prev_len.saturating_add(range);
+                return;
+            }
+        }
+        if self.len < self.ranges.len() {
+            self.ranges[self.len] = (va, range);
+            self.len += 1;
+        } else {
+            self.flush_asid = true;
+        }
+    }
+
+    /// Issue one coalesced GPU TLB invalidation for all recorded VA ranges,
+    /// then drop any retired shmem SGTable pins so unbound BOs become evictable
+    /// only after GPU TLBs have been shot down.
+    #[inline]
+    pub(crate) fn flush(&mut self, vm: &Vm<'_>) {
+        if self.len != 0 || self.flush_asid {
+            let live_asid = vm.slots.lookup_vm_asid(vm.vm_id).or(self.observed_asid);
+            if let Some(a) = live_asid {
+                if self.flush_asid {
+                    crate::mem::tlbi_aside1os(a);
+                } else {
+                    for &(va, range) in &self.ranges[..self.len] {
+                        crate::mem::tlbi_va_range(a, va, range);
+                    }
+                }
+            }
+            self.len = 0;
+            self.flush_asid = false;
+            self.observed_asid = None;
+        }
+        self.retired_pins.clear();
+    }
 }
 
 impl VmInner<'_> {
@@ -905,6 +1073,16 @@ impl VmInner<'_> {
     /// ASID `TLBI`, and drops removed BO references. When GPU work is in
     /// flight, moves removed ranges to `deferred_unmaps` until work retires.
     fn detach_overlapping(&mut self, asid: Option<u16>, addr: u64, end: u64) -> Result {
+        self.detach_overlapping_batched(asid, addr, end, None)
+    }
+
+    fn detach_overlapping_batched(
+        &mut self,
+        asid: Option<u16>,
+        addr: u64,
+        end: u64,
+        mut batch: Option<&mut VmTlbBatch>,
+    ) -> Result {
         // Pre-reserve worst-case vector growth BEFORE mutating `self.mappings`
         // or page tables so OOM can never leave torn PTEs or dropped mappings.
         let start_idx = self.mappings.partition_point(|m| m.end() <= addr);
@@ -925,6 +1103,9 @@ impl VmInner<'_> {
 
         let mut idx = start_idx;
         let mut mutated = false;
+        let mut local_retired_pins: KVec<
+            Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
+        > = KVec::new();
 
         while idx < self.mappings.len() {
             let m_va = self.mappings[idx].va;
@@ -955,6 +1136,7 @@ impl VmInner<'_> {
                         va: m_va,
                         range: left_len,
                         bo: old.bo.clone(),
+                        sgt_pin: old.sgt_pin.clone(),
                         bo_offset: old.bo_offset,
                         iommu_prot: old.iommu_prot,
                         single_page: old.single_page,
@@ -978,6 +1160,7 @@ impl VmInner<'_> {
                         va: overlap_end,
                         range: right_len,
                         bo: old.bo.clone(),
+                        sgt_pin: old.sgt_pin.clone(),
                         bo_offset: right_bo_offset,
                         iommu_prot: old.iommu_prot,
                         single_page: old.single_page,
@@ -987,13 +1170,18 @@ impl VmInner<'_> {
 
             if self.in_flight_works == 0 {
                 let _ = self.pgtable.unmap_range(overlap_start, overlap_len)?;
-                // `old.bo` drops here when no prefix/suffix/other ref remains.
+                if let Some(ref mut b) = batch {
+                    b.defer_pin(old.sgt_pin);
+                } else {
+                    let _ = local_retired_pins.push(old.sgt_pin, GFP_KERNEL);
+                }
             } else {
                 self.deferred_unmaps.push(
                     DeferredUnmap {
                         va: overlap_start,
                         range: overlap_len,
                         retire_after_seq: self.work_seq,
+                        _sgt_pin: old.sgt_pin,
                         _bo: old.bo,
                     },
                     GFP_KERNEL,
@@ -1004,8 +1192,11 @@ impl VmInner<'_> {
         if mutated {
             if self.in_flight_works == 0 {
                 // Break-before-make: shoot down cached `nG = 1` GPU UAT TLB
-                // entries for this VM's resident ASID before reusing the VA.
-                if let Some(a) = asid {
+                // entries for this VM's resident ASID before reusing the VA or
+                // unpinning backing shmem pages.
+                if let Some(ref mut b) = batch {
+                    b.record(asid, addr, end - addr);
+                } else if let Some(a) = asid {
                     crate::mem::tlbi_va_range(a, addr, end - addr);
                 } else {
                     crate::mem::tlbi_vmalle1os();
@@ -1014,6 +1205,7 @@ impl VmInner<'_> {
             self.dmabuf_gen = 0;
             self.pinned_bos_dirty = true;
         }
+        drop(local_retired_pins);
         Ok(())
     }
 
@@ -1024,6 +1216,7 @@ impl VmInner<'_> {
         let min_active = self.active_work_seqs.iter().copied().min();
         let mut idx = 0usize;
         let mut unmapped_any = false;
+        let mut retired: KVec<DeferredUnmap> = KVec::new();
         while idx < self.deferred_unmaps.len() {
             let can_drain = match min_active {
                 None => true,
@@ -1036,6 +1229,7 @@ impl VmInner<'_> {
                         crate::mem::tlbi_va_range(a, item.va, item.range);
                     }
                     unmapped_any = true;
+                    let _ = retired.push(item, GFP_NOWAIT);
                 }
             } else {
                 idx += 1;
@@ -1044,6 +1238,7 @@ impl VmInner<'_> {
         if unmapped_any && asid.is_none() {
             crate::mem::tlbi_vmalle1os();
         }
+        drop(retired);
         Ok(())
     }
 
@@ -1193,6 +1388,7 @@ impl<'drm> Vm<'drm> {
                     upper_aliased_ranges: KVec::new(),
                     operand_pool: None,
                     render_pools: None,
+                    render_pb_slot: None,
                     mappings: KVec::new(),
                     deferred_unmaps: KVec::new(),
                     pinned_bos,
@@ -1365,6 +1561,7 @@ impl<'drm> Vm<'drm> {
         bo: ARef<Bo>,
         bo_offset: u64,
         flags: u32,
+        mut batch: Option<&mut VmTlbBatch>,
     ) -> Result {
         let end = self.validate_user_range(addr, range)?;
         let mask = uat::PAGE_OFFSET_MASK;
@@ -1396,8 +1593,10 @@ impl<'drm> Vm<'drm> {
             return Err(EINVAL);
         }
 
-        // Pin and obtain the DMA scatter-gather table outside the VM mutex.
-        let sgt = bo.sg_table(dev)?;
+        // Pin and obtain a reversible DMA scatter-gather table outside the VM mutex
+        // so pages automatically unpin when the final VM mapping drops.
+        let sgt_pin = Arc::new(bo.pin_sg_table(dev)?, GFP_KERNEL)?;
+        let sgt = sgt_pin.as_sg_table(dev)?;
         let asid = self.slots.lookup_vm_asid(self.vm_id);
 
         let wait_start = kernel::time::Instant::<kernel::time::Monotonic>::now();
@@ -1469,6 +1668,9 @@ impl<'drm> Vm<'drm> {
 
         if let Err(e) = map_res {
             let _ = inner.pgtable.unmap_range(addr, range);
+            if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
+                crate::mem::tlbi_va_range(a, addr, range);
+            }
             return Err(e);
         }
 
@@ -1476,7 +1678,10 @@ impl<'drm> Vm<'drm> {
         // after installing replacement/additive PTEs into a resident VM.
         // Re-check ASID ownership after mapping so a concurrent `pin_vm_asid()`
         // cannot miss the invalidation.
-        if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
+        let eff_asid = self.slots.lookup_vm_asid(self.vm_id).or(asid);
+        if let Some(ref mut b) = batch {
+            b.record(eff_asid, addr, range);
+        } else if let Some(a) = eff_asid {
             crate::mem::tlbi_va_range(a, addr, range);
         }
 
@@ -1488,12 +1693,16 @@ impl<'drm> Vm<'drm> {
                 va: addr,
                 range,
                 bo,
+                sgt_pin,
                 bo_offset,
                 iommu_prot,
                 single_page,
             },
         ) {
             let _ = inner.pgtable.unmap_range(addr, range);
+            if let Some(a) = eff_asid {
+                crate::mem::tlbi_va_range(a, addr, range);
+            }
             return Err(e);
         }
 
@@ -1503,7 +1712,12 @@ impl<'drm> Vm<'drm> {
     }
 
     /// Unbind any user mappings overlapping `[addr, addr + range)`.
-    pub(crate) fn unbind_range(&self, addr: u64, range: u64) -> Result {
+    pub(crate) fn unbind_range(
+        &self,
+        addr: u64,
+        range: u64,
+        batch: Option<&mut VmTlbBatch>,
+    ) -> Result {
         let end = self.validate_user_range(addr, range)?;
         let asid = self.slots.lookup_vm_asid(self.vm_id);
         let mut inner = self.inner.lock();
@@ -1518,7 +1732,7 @@ impl<'drm> Vm<'drm> {
         {
             return Err(EPERM);
         }
-        inner.detach_overlapping(asid, addr, end)
+        inner.detach_overlapping_batched(asid, addr, end, batch)
     }
 
     /// Tear down all user mappings in this VM (called on `VM_DESTROY`).
@@ -1897,6 +2111,126 @@ impl<'drm> Vm<'drm> {
     /// Allocate zeroed coherent RAM pages and map them into this VM's per-VM
     /// upper page table (`TTBAT[asid].ttb1`), optionally also mirroring at
     /// `va - TVB_CONTEXT_BASE` when `also_map_relative` is true.
+    /// Return this VM's pinned render PB slot, pairing 1:1 with `asid` below
+    /// `max_slots` (`slot = asid - (reserved_boot_asids + 1)`) so firmware's
+    /// `(asid, PBState[slot])` binding stays invariant across VM reuse on
+    /// `pb_slot_per_render_pair` chips (`G17G`).
+    pub(crate) fn render_pb_slot_or_alloc(
+        &self,
+        asid: u16,
+        reserved_boot_asids: u16,
+        max_slots: u32,
+    ) -> Result<u32> {
+        let mut inner = self.inner.lock();
+        if let Some(slot) = inner.render_pb_slot {
+            return Ok(slot);
+        }
+        let first_user_asid = u32::from(reserved_boot_asids).saturating_add(1);
+        let preferred = u32::from(asid).checked_sub(first_user_asid);
+        let mut pb = self.slots.pb_slots().lock();
+        let slot = if let Some(p) = preferred {
+            if p < max_slots && pb.alloc_exact(p).is_ok() {
+                p
+            } else {
+                pb.alloc_below(max_slots)?
+            }
+        } else {
+            pb.alloc_below(max_slots)?
+        };
+        inner.render_pb_slot = Some(slot);
+        Ok(slot)
+    }
+
+    /// Map a tiled upper-root region repeating `pattern` across `size` bytes
+    /// (zero physical page duplication — reuses `pattern.len() / PAGE_SIZE` pages).
+    pub(crate) fn alloc_and_map_upper_region_tiled(
+        &self,
+        va: u64,
+        size: usize,
+        pattern: &[u8],
+        writable: bool,
+        also_map_relative: bool,
+    ) -> Result {
+        if PAGE_SIZE != uat::PAGE_SIZE
+            || size == 0
+            || (va & uat::PAGE_OFFSET_MASK) != 0
+            || (size & (uat::PAGE_SIZE - 1)) != 0
+            || pattern.is_empty()
+            || (pattern.len() & (uat::PAGE_SIZE - 1)) != 0
+            || (size % pattern.len()) != 0
+        {
+            return Err(EINVAL);
+        }
+        let pat_pages = pattern.len() / uat::PAGE_SIZE;
+        let num_pages = size / uat::PAGE_SIZE;
+        let mut pages: KVVec<KernelPage> = KVVec::with_capacity(pat_pages, GFP_KERNEL)?;
+        let mut pat_phys: KVVec<u64> = KVVec::with_capacity(pat_pages, GFP_KERNEL)?;
+        for idx in 0..pat_pages {
+            let mut page = KernelPage::alloc_zeroed()?;
+            let off = idx * uat::PAGE_SIZE;
+            page.write_at(0, &pattern[off..off + uat::PAGE_SIZE])?;
+            let phys = page.phys();
+            if (phys & !uat::PTE_ADDR_MASK) != 0 {
+                return Err(ERANGE);
+            }
+            pages.push(page, GFP_KERNEL)?;
+            pat_phys.push(phys, GFP_KERNEL)?;
+        }
+        dsb_sy();
+
+        let iommu_prot = user_leaf_iommu_prot(true, writable).ok_or(EINVAL)?;
+        let asid = self.slots.lookup_vm_asid(self.vm_id);
+        let mut inner = self.inner.lock();
+        inner.upper_regions.reserve(1, GFP_KERNEL)?;
+        if also_map_relative {
+            inner.upper_aliased_ranges.reserve(1, GFP_KERNEL)?;
+        }
+        let Some(ref mut upper) = inner.upper_pgtable else {
+            return Err(EINVAL);
+        };
+        let page_u64 = uat::PAGE_SIZE as u64;
+        let mut cur_va = va;
+        for idx in 0..num_pages {
+            let phys = pat_phys[idx % pat_pages];
+            if let Err(e) = upper.map_range(cur_va, phys, page_u64, iommu_prot) {
+                if cur_va > va {
+                    let _ = upper.unmap_range(va, cur_va - va);
+                }
+                return Err(e);
+            }
+            cur_va += page_u64;
+        }
+        if also_map_relative {
+            if let Some(rel_va) = va.checked_sub(TVB_CONTEXT_BASE) {
+                let mut cur_rel = rel_va;
+                for idx in 0..num_pages {
+                    let phys = pat_phys[idx % pat_pages];
+                    if let Err(e) = upper.map_range(cur_rel, phys, page_u64, iommu_prot) {
+                        if cur_rel > rel_va {
+                            let _ = upper.unmap_range(rel_va, cur_rel - rel_va);
+                        }
+                        let _ = upper.unmap_range(va, size as u64);
+                        return Err(e);
+                    }
+                    cur_rel += page_u64;
+                }
+                let _ = inner.upper_aliased_ranges.push((rel_va, size as u64), GFP_KERNEL);
+            }
+        }
+        if let Some(a) = asid {
+            crate::mem::tlbi_va_range(a, va, size as u64);
+        }
+        let _ = inner.upper_regions.push(
+            KernelRegion {
+                va,
+                size: size as u64,
+                pages,
+            },
+            GFP_KERNEL,
+        );
+        Ok(())
+    }
+
     pub(crate) fn alloc_and_map_upper_region(
         &self,
         va: u64,
@@ -2101,8 +2435,16 @@ impl<'drm> Vm<'drm> {
 
     #[inline]
     fn is_valid_render_va(&self, va: u64, end: u64) -> bool {
+        let compact_start = if matches!(
+            self.uat_cfg.upper_root,
+            UpperRootPolicy::PerVmUpperTable { .. }
+        ) {
+            TVB_CONTEXT_BASE
+        } else {
+            COMPACT_RESERVED_START
+        };
         (va >= self.kernel_start && end <= self.kernel_end)
-            || (va >= COMPACT_RESERVED_START && end <= self.compact_reserved_end)
+            || (va >= compact_start && end <= self.compact_reserved_end)
             || (self.kernel_start >= TVB_CONTEXT_LIMIT
                 && va >= COMPACT_HIGH_OVERFLOW_BASE
                 && end <= TVB_CONTEXT_LIMIT)
@@ -2448,7 +2790,11 @@ impl<'drm> Vm<'drm> {
             .checked_mul(page_u64)
             .ok_or(EINVAL)?;
         let end = va.checked_add(total).ok_or(EINVAL)?;
-        let iommu_prot = user_leaf_iommu_prot(true, false).ok_or(EINVAL)?;
+        // Enforce strictly Read-Only, Non-Executable (`APPLE_UAT_PTE_AP_RO | UXN`)
+        // so user shaders can never write or execute aliased firmware work pages.
+        let iommu_prot = kernel::iommu::pgtable::prot::READ
+            | kernel::iommu::pgtable::prot::CACHE
+            | bindings::IOMMU_NOEXEC;
         let asid = self.slots.lookup_vm_asid(self.vm_id);
         let mut inner = self.inner.lock();
         if inner.mappings.iter().any(|m| va < m.end() && end > m.va)
@@ -2603,9 +2949,13 @@ impl<'drm> Vm<'drm> {
 #[pinned_drop]
 impl PinnedDrop for Vm<'_> {
     fn drop(self: Pin<&mut Self>) {
-        let (render_pools, operand_pool) = {
+        let (render_pools, operand_pool, render_pb_slot) = {
             let mut inner = self.inner.lock();
-            (inner.render_pools.take(), inner.operand_pool.take())
+            (
+                inner.render_pools.take(),
+                inner.operand_pool.take(),
+                inner.render_pb_slot.take(),
+            )
         };
 
         // Clear `TTBAT[asid]` + shoot down ASID TLB FIRST while holding
@@ -2621,6 +2971,9 @@ impl PinnedDrop for Vm<'_> {
             }
             if let Some(pools) = render_pools {
                 pools.lock().release(&self.slots, &mut fw);
+            }
+            if let Some(slot) = render_pb_slot {
+                let _ = self.slots.pb_slots().lock().free(slot);
             }
             if let Some(pool) = operand_pool {
                 if pool.owns_support_pages {

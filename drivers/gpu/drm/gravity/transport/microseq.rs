@@ -799,6 +799,7 @@ pub(crate) struct MicroseqRenderKickInput<'a, 'drm> {
     pub(crate) work_slot: MicroseqWorkSlot,
     pub(crate) work_slot_idx: usize,
     pub(crate) pinned_bos: Arc<KVec<ARef<Bo>>>,
+    pub(crate) mesh_payload_va: Option<u64>,
 }
 
 /// Stage one compute command onto the Microsequence inner ring; the caller
@@ -903,6 +904,25 @@ pub(crate) fn stage_and_kick_microseq_compute(
     fw.write_fw_u64(ts_start_va, 0)?;
     fw.write_fw_u64(ts_end_va, 0)?;
 
+    let split_ts = |ts: Option<BoundTimestamp>,
+                    direct: bool|
+     -> (u64, Option<BoundTimestamp>, Option<Arc<crate::boot::TimestampAlias>>) {
+        match ts {
+            Some(b) if direct => {
+                if let Some(va) = b.fw_va {
+                    (va, None, b.fw_alias)
+                } else {
+                    (0, Some(b), None)
+                }
+            }
+            other => (0, other, None),
+        }
+    };
+    let (user_ts_start_va, host_ts_start, alias_ts_start) =
+        split_ts(input.user_ts_start, prof.has_fw_user_timestamp_ops);
+    let (user_ts_end_va, host_ts_end, alias_ts_end) =
+        split_ts(input.user_ts_end, prof.has_fw_user_timestamp_ops);
+
     let params = MicroseqComputeParams {
         cmd: input.cmd,
         usc_exec_base: input.usc_exec_base,
@@ -924,8 +944,8 @@ pub(crate) fn stage_and_kick_microseq_compute(
         fw_stamp_va: storage.cl.fw_stamp_va,
         ts_start_va,
         ts_end_va,
-        user_ts_start_va: 0,
-        user_ts_end_va: 0,
+        user_ts_start_va,
+        user_ts_end_va,
         save_area_va: storage.cl_save_va,
         scratch_va: storage.cl_scratch_va,
         marker_va: storage.cl_marker_va,
@@ -993,15 +1013,29 @@ pub(crate) fn stage_and_kick_microseq_compute(
         ts_end_va,
         ts_secondary_start_va: 0,
         ts_secondary_end_va: 0,
-        user_ts_start: input.user_ts_start,
-        user_ts_end: input.user_ts_end,
+        ptr_driver_stamp: fw.cache_fw_u32(storage.cl.driver_stamp_va),
+        ptr_secondary_driver_stamp: crate::mem::CachedFwPtr::empty(),
+        ptr_notifier_active_links: if fw.chip().abi == crate::hw::ChipAbi::G16G && notifier_va != 0
+        {
+            fw.cache_fw_u32(notifier_va + core::mem::offset_of!(NotifierG16G, active_links) as u64)
+        } else {
+            crate::mem::CachedFwPtr::empty()
+        },
+        ptr_ts_start: fw.cache_fw_u64(ts_start_va),
+        ptr_ts_end: fw.cache_fw_u64(ts_end_va),
+        ptr_ts_secondary_start: crate::mem::CachedFwPtr::empty(),
+        ptr_ts_secondary_end: crate::mem::CachedFwPtr::empty(),
+        user_ts_start: host_ts_start,
+        user_ts_end: host_ts_end,
         user_ts_secondary_start: None,
         user_ts_secondary_end: None,
+        _ts_aliases: [alias_ts_start, alias_ts_end, None, None],
         _pinned_bos: input.pinned_bos,
         completed: false,
         quiescent: false,
         scratch_ring_va: 0,
         scratch_slot_idx: 0,
+        tvb_scene_idx: None,
         is_render: false,
         is_init_bm: false,
     };
@@ -1020,6 +1054,20 @@ pub(crate) fn stage_and_kick_microseq_render(
     let codec = prof.codec;
     let geom = RenderGeometry::from_cmd(input.cmd, false, 9).map_err(|_| EINVAL)?;
     let scratch = input.pools.scratch.acquire(input.vm, &geom)?;
+    let tracked_scene_idx = if input.pools.tvb.scenes_va != 0 {
+        match input.pools.tvb.acquire_scene_slot(80) {
+            Ok(idx) => Some(idx),
+            Err(e) => {
+                input
+                    .pools
+                    .scratch
+                    .release(scratch.ring_va, scratch.slot_idx);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     let orig_ta_write = storage.ta.write_idx;
     let orig_fr_write = storage.fr.write_idx;
 
@@ -1205,13 +1253,46 @@ pub(crate) fn stage_and_kick_microseq_render(
         fw.write_fw_u64(ts_fr_start_va, 0)?;
         fw.write_fw_u64(ts_fr_end_va, 0)?;
 
-        let scene_slot = u64::from(input.pools.tvb.next_tvb_ordinal() % 80);
+        let scene_slot = match tracked_scene_idx {
+            Some(idx) => {
+                let _ = input.pools.tvb.next_tvb_ordinal();
+                idx as u64
+            }
+            None => u64::from(input.pools.tvb.next_tvb_ordinal() % 80),
+        };
         let scene_va = if input.pools.tvb.scenes_va != 0 {
             input.pools.tvb.scenes_va + scene_slot * 0x80
         } else {
             input.pools.tvb.manager_va
         };
         let cycle = 0x24_0000 + scene_slot * 0x30;
+
+        let split_ts = |ts: Option<BoundTimestamp>,
+                        direct: bool|
+         -> (
+            u64,
+            Option<BoundTimestamp>,
+            Option<Arc<crate::boot::TimestampAlias>>,
+        ) {
+            match ts {
+                Some(b) if direct => {
+                    if let Some(va) = b.fw_va {
+                        (va, None, b.fw_alias)
+                    } else {
+                        (0, Some(b), None)
+                    }
+                }
+                other => (0, other, None),
+            }
+        };
+        let (user_ts_vtx_start_va, host_ts_vtx_start, alias_vtx_start) =
+            split_ts(input.user_ts_vtx_start, prof.has_fw_user_timestamp_ops);
+        let (user_ts_vtx_end_va, host_ts_vtx_end, alias_vtx_end) =
+            split_ts(input.user_ts_vtx_end, prof.has_fw_user_timestamp_ops);
+        let (user_ts_frag_start_va, host_ts_frag_start, alias_frag_start) =
+            split_ts(input.user_ts_frag_start, prof.has_fw_user_timestamp_ops);
+        let (user_ts_frag_end_va, host_ts_frag_end, alias_frag_end) =
+            split_ts(input.user_ts_frag_end, prof.has_fw_user_timestamp_ops);
 
         let params = MicroseqRenderParams {
             cmd: input.cmd,
@@ -1249,10 +1330,10 @@ pub(crate) fn stage_and_kick_microseq_render(
             ta_ts_end_va: ts_ta_end_va,
             fr_ts_start_va: ts_fr_start_va,
             fr_ts_end_va: ts_fr_end_va,
-            user_ts_vtx_start_va: 0,
-            user_ts_vtx_end_va: 0,
-            user_ts_frag_start_va: 0,
-            user_ts_frag_end_va: 0,
+            user_ts_vtx_start_va,
+            user_ts_vtx_end_va,
+            user_ts_frag_start_va,
+            user_ts_frag_end_va,
             pb_slot: input.pools.tvb.pb_slot,
             manager_va: input.pools.tvb.manager_va,
             scene_va,
@@ -1274,6 +1355,7 @@ pub(crate) fn stage_and_kick_microseq_render(
             frag_attachments: input.frag_attachments,
             core_mask: fw.core_mask(),
             tiling_control: prof.tiling_control,
+            mesh_payload_va: input.mesh_payload_va,
         };
 
         storage.work_stage[..MICROSEQ_MAX_TILING_WORK_BYTES].fill(0);
@@ -1376,15 +1458,35 @@ pub(crate) fn stage_and_kick_microseq_render(
             ts_end_va: ts_ta_end_va,
             ts_secondary_start_va: ts_fr_start_va,
             ts_secondary_end_va: ts_fr_end_va,
-            user_ts_start: input.user_ts_vtx_start,
-            user_ts_end: input.user_ts_vtx_end,
-            user_ts_secondary_start: input.user_ts_frag_start,
-            user_ts_secondary_end: input.user_ts_frag_end,
+            ptr_driver_stamp: fw.cache_fw_u32(storage.fr.driver_stamp_va),
+            ptr_secondary_driver_stamp: fw.cache_fw_u32(storage.ta.driver_stamp_va),
+            ptr_notifier_active_links: if is_g16g && eff_notifier_va != 0 {
+                fw.cache_fw_u32(
+                    eff_notifier_va + core::mem::offset_of!(NotifierG16G, active_links) as u64,
+                )
+            } else {
+                crate::mem::CachedFwPtr::empty()
+            },
+            ptr_ts_start: fw.cache_fw_u64(ts_ta_start_va),
+            ptr_ts_end: fw.cache_fw_u64(ts_ta_end_va),
+            ptr_ts_secondary_start: fw.cache_fw_u64(ts_fr_start_va),
+            ptr_ts_secondary_end: fw.cache_fw_u64(ts_fr_end_va),
+            user_ts_start: host_ts_vtx_start,
+            user_ts_end: host_ts_vtx_end,
+            user_ts_secondary_start: host_ts_frag_start,
+            user_ts_secondary_end: host_ts_frag_end,
+            _ts_aliases: [
+                alias_vtx_start,
+                alias_vtx_end,
+                alias_frag_start,
+                alias_frag_end,
+            ],
             _pinned_bos: input.pinned_bos,
             completed: false,
             quiescent: false,
             scratch_ring_va: scratch.ring_va,
             scratch_slot_idx: scratch.slot_idx,
+            tvb_scene_idx: tracked_scene_idx.map(|i| i as u8),
             is_render: true,
             is_init_bm: need_init_bm,
         };
@@ -1394,6 +1496,9 @@ pub(crate) fn stage_and_kick_microseq_render(
     if stage_res.is_err() {
         storage.ta.write_idx = orig_ta_write;
         storage.fr.write_idx = orig_fr_write;
+        if let Some(sidx) = tracked_scene_idx {
+            input.pools.tvb.release_scene_slot(sidx);
+        }
         input
             .pools
             .scratch
@@ -1416,10 +1521,13 @@ pub(crate) fn poll_microseq_flight(
         return Err(EIO);
     }
 
-    let cur = fw.read_fw_u32(flight.driver_stamp_va)?;
+    let cur = fw.read_cached_u32(flight.ptr_driver_stamp, flight.driver_stamp_va)?;
     let secondary_done = if flight.secondary_driver_stamp_va != 0 {
         stamp_reached(
-            fw.read_fw_u32(flight.secondary_driver_stamp_va)?,
+            fw.read_cached_u32(
+                flight.ptr_secondary_driver_stamp,
+                flight.secondary_driver_stamp_va,
+            )?,
             flight.secondary_target_stamp,
         )
     } else {
@@ -1427,15 +1535,23 @@ pub(crate) fn poll_microseq_flight(
     };
     if stamp_reached(cur, flight.target_stamp) && secondary_done {
         if !flight.completed {
-            for (dst, va) in [
-                (&flight.user_ts_start, flight.ts_start_va),
-                (&flight.user_ts_end, flight.ts_end_va),
-                (&flight.user_ts_secondary_start, flight.ts_secondary_start_va),
-                (&flight.user_ts_secondary_end, flight.ts_secondary_end_va),
+            for (dst, ptr, va) in [
+                (&flight.user_ts_start, flight.ptr_ts_start, flight.ts_start_va),
+                (&flight.user_ts_end, flight.ptr_ts_end, flight.ts_end_va),
+                (
+                    &flight.user_ts_secondary_start,
+                    flight.ptr_ts_secondary_start,
+                    flight.ts_secondary_start_va,
+                ),
+                (
+                    &flight.user_ts_secondary_end,
+                    flight.ptr_ts_secondary_end,
+                    flight.ts_secondary_end_va,
+                ),
             ] {
                 if let Some(ts) = dst {
                     if va != 0 {
-                        let raw = fw.read_fw_u64(va)?;
+                        let raw = fw.read_cached_u64(ptr, va)?;
                         ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(raw))?;
                     }
                 }
@@ -1443,7 +1559,11 @@ pub(crate) fn poll_microseq_flight(
             flight.completed = true;
         }
         let unlinked = if fw.chip().abi == crate::hw::ChipAbi::G16G && flight.notifier_va != 0 {
-            fw.fw_ref::<NotifierG16G>(flight.notifier_va)?.active_links.get() == 0
+            let active_links = match flight.ptr_notifier_active_links.read_u32_fast() {
+                Some(v) => v,
+                None => fw.fw_ref::<NotifierG16G>(flight.notifier_va)?.active_links.get(),
+            };
+            active_links == 0
         } else {
             true
         };

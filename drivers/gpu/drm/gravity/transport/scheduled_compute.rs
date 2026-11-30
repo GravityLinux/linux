@@ -308,8 +308,40 @@ impl QueueStorage {
     pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) -> bool {
         let page = uat::PAGE_SIZE;
         if !fw.close_queue_context(self.queue_va + QUEUE_CONTEXT_OFFSET) {
-            // Retain work slots, scratch arrays, and queue rings if firmware did
-            // not synchronously acknowledge CloseContext (prevents post-retire UAF).
+            // On chips without `CloseContext` (e.g. `G17G`), retain only the
+            // tiny queue/pointers/ring header and schedule deferred reclamation
+            // (1000 ms) of the multi-MiB work-slot pool and scratch array once
+            // all flights have quiesced.
+            if !fw.has_crashed()
+                && fw
+                    .chip()
+                    .scheduled_profile()
+                    .is_some_and(|p| p.close_context_opcode.is_none())
+            {
+                let mut fw_unmaps = KVec::new();
+                let mut ctx0_unmaps = KVec::new();
+                let mut free_vas = KVec::new();
+                for slot in self.slots.iter() {
+                    let _ = ctx0_unmaps.push((slot.desc_alias_va, page), GFP_KERNEL);
+                    for off in [
+                        SLOT_DESC_OFFSET,
+                        SLOT_PRELUDE_OFFSET,
+                        SLOT_SCHEDULER_OFFSET,
+                        SLOT_SHARED_OFFSET,
+                        SLOT_ZERO_PAGE_OFFSET,
+                    ] {
+                        let _ = fw_unmaps.push((slot.base_va + off, page), GFP_KERNEL);
+                    }
+                    let _ = free_vas.push((slot.base_va, COMPUTE_WORK_SLOT_SIZE), GFP_KERNEL);
+                }
+                let _ = ctx0_unmaps.push((self.scratch_low_va, WORK_SCRATCH_ARRAY_SIZE), GFP_KERNEL);
+                let _ = fw_unmaps.push((self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE), GFP_KERNEL);
+                let _ = free_vas.push(
+                    (self.scratch_high_va, WORK_SCRATCH_ARRAY_SIZE as u64),
+                    GFP_KERNEL,
+                );
+                fw.schedule_deferred_release(1_000, fw_unmaps, ctx0_unmaps, free_vas);
+            }
             return false;
         }
         let mut batch = crate::boot::FwUnmapBatch::new();
@@ -585,11 +617,15 @@ pub(crate) fn ensure_vm_operand_pool(
 
                 let mut pages_store = KVec::new();
                 let mut spans = KVec::new();
-                let dir_phys = SharedComputeBacking::alloc_span(
-                    &mut pages_store,
-                    dir_size,
-                    Some(&dir_bytes),
-                )?;
+                let dir_phys = if compute.repeat_directory {
+                    SharedComputeBacking::alloc_span_tiled(&mut pages_store, dir_size, &dir_bytes)?
+                } else {
+                    SharedComputeBacking::alloc_span(
+                        &mut pages_store,
+                        dir_size,
+                        Some(&dir_bytes),
+                    )?
+                };
                 let tbl_phys = SharedComputeBacking::alloc_span(
                     &mut pages_store,
                     table_size,
@@ -671,14 +707,15 @@ pub(crate) fn ensure_vm_operand_pool(
                 vm.map_existing_kernel_pages(*va, phys, *writable)?;
             }
             // Allocate private per-VM compute state & scratch backing pages at the invariant VAs.
-            vm.alloc_and_map_kernel_region(dev, backing.state_va, page, None)?;
+            let state_size = chip.boot_profile.operand_state_bytes as usize;
+            vm.alloc_and_map_kernel_region(dev, backing.state_va, state_size, None)?;
             let first_buf_va = backing.directory_va + (dir_size as u64) + 0x4_8000;
             for i in 0..(num_buffers as usize) {
                 let buf_va = first_buf_va + (i as u64) * buf_stride;
                 vm.alloc_and_map_kernel_region(dev, buf_va, buf_size, None)?;
             }
             for (va, phys) in backing.upper_aliases.iter() {
-                vm.map_existing_upper_pages(*va, phys, false)?;
+                vm.map_existing_upper_pages(*va, phys, true)?;
             }
             let pool = VmOperandPool {
                 directory_va: backing.directory_va,
@@ -935,6 +972,7 @@ pub(crate) fn stage_and_kick_compute(
                 u64::from(input.pool.operand_bank)
             },
             pipeline_mode: COMPUTE_PIPELINE_MODE_INITIAL,
+            neural_unit: (input.cmd.flags & crate::fw::compute::COMPUTE_FLAG_NEURAL) != 0,
         },
     )
     .map_err(|_| EINVAL)?;
@@ -963,7 +1001,14 @@ pub(crate) fn stage_and_kick_compute(
             sampler_array_va: input.cmd.sampler_heap,
             sampler_count: input.cmd.sampler_count,
             dispatch_addrs,
-            event_grid: u32::from(input.event_grid),
+            event_grid: if matches!(
+                prof.completion_mode,
+                ScheduledCompletionMode::DirectRingAndTimestampEcho
+            ) {
+                u32::from((input.event_grid.wrapping_sub(32)) & 0x3f)
+            } else {
+                u32::from(input.event_grid)
+            },
             queue_submission: if prof.compute_queue_sub_from_ordinal {
                 ordinal + 1
             } else {
@@ -1001,8 +1046,19 @@ pub(crate) fn stage_and_kick_compute(
     fw.write_fw_u64(ts_end_va, 0)?;
     fw.write_fw_bytes(zero_page_va, &[0u8; 0x40])?;
     if prof.compute_dispatch_uses_slot_va {
-        let aux_seq = fw.next_compute_aux_counter();
-        fw.write_fw_u32(input.pool.aux_va, aux_seq)?;
+        if matches!(
+            prof.completion_mode,
+            ScheduledCompletionMode::DirectRingAndTimestampEcho
+        ) {
+            let active = ordinal.wrapping_add(1);
+            fw.write_fw_u32(input.pool.aux_va, active)?;
+            let active64 = u64::from(active);
+            fw.write_fw_u64(input.pool.support_va, active64)?;
+            fw.write_fw_u64(input.pool.support_va + 0x40, active64 << 32)?;
+        } else {
+            let aux_seq = fw.next_compute_aux_counter();
+            fw.write_fw_u32(input.pool.aux_va, aux_seq)?;
+        }
         fw.write_fw_u64(dispatch_a_va, 0)?;
         fw.write_fw_u64(dispatch_b_va, 0)?;
     } else {
@@ -1014,21 +1070,29 @@ pub(crate) fn stage_and_kick_compute(
     let emit_wrapper =
         matches!(prof.framing, ScheduledFraming::WrappedWithEndMarker) || input.first_on_queue;
     if emit_wrapper {
-        let (wrap_ordinal, wrap_support_id, wrap_sched_id) = match prof.framing {
-            ScheduledFraming::DirectWithEventSignal => (0x29u16, 2u16, 2u16),
-            ScheduledFraming::WrappedWithEndMarker => (
-                (ordinal & 0xffff) as u16,
-                wrapped_namespace,
-                input.priority as u16,
-            ),
-        };
+        let (wrap_item_index, wrap_ordinal, wrap_support_id, wrap_sched_id) =
+            match (prof.framing, prof.completion_mode) {
+                (
+                    ScheduledFraming::DirectWithEventSignal,
+                    ScheduledCompletionMode::DirectRingAndTimestampEcho,
+                ) => (0u16, ((ordinal % 0xffff) + 1) as u16, 0u16, 2u16),
+                (ScheduledFraming::DirectWithEventSignal, _) => {
+                    ((ordinal & 0xff) as u16, 0x29u16, 2u16, 2u16)
+                }
+                (ScheduledFraming::WrappedWithEndMarker, _) => (
+                    (ordinal & 0xff) as u16,
+                    (ordinal & 0xffff) as u16,
+                    wrapped_namespace,
+                    input.priority as u16,
+                ),
+            };
         let wrapper = WorkWrapper::for_compute(&WorkWrapperParams {
             scratch_low_va: input.storage.scratch_low_va,
             scratch_high_va: input.storage.scratch_high_va,
             support_va: input.pool.support_va,
             queue_control_va: input.storage.queue_va + QUEUE_CONTEXT_OFFSET,
             event_grid: input.event_grid,
-            item_index: (ordinal & 0xff) as u16,
+            item_index: wrap_item_index,
             ordinal: wrap_ordinal,
             asid: input.asid,
             support_id: wrap_support_id,
@@ -1067,6 +1131,14 @@ pub(crate) fn stage_and_kick_compute(
         desc_low_va: input.slot.desc_alias_va,
         queue_va: input.storage.queue_va,
         event_grid: input.event_grid as u8,
+        receiver_slot: if matches!(
+            prof.completion_mode,
+            ScheduledCompletionMode::DirectRingAndTimestampEcho
+        ) {
+            ((input.event_grid.wrapping_sub(32)) & 0x3f) as u8
+        } else {
+            input.event_grid as u8
+        },
         operand_bank: match prof.framing {
             ScheduledFraming::DirectWithEventSignal => input.pool.operand_bank as u16,
             ScheduledFraming::WrappedWithEndMarker => wrapped_namespace,
@@ -1077,7 +1149,12 @@ pub(crate) fn stage_and_kick_compute(
     })
     .map_err(|_| EINVAL)?;
 
-    if input.wrap_reuse {
+    if input.wrap_reuse
+        && !matches!(
+            prof.completion_mode,
+            ScheduledCompletionMode::DirectRingAndTimestampEcho
+        )
+    {
         fw.fw_mut::<WorkRecord>(rec_va)?.merge_wrapped_from(
             &rec,
             matches!(prof.framing, ScheduledFraming::DirectWithEventSignal),
@@ -1152,11 +1229,21 @@ pub(crate) fn stage_and_kick_compute(
         slot_idx: input.slot_idx,
         channel_idx: input.channel_idx,
         pointers_va: input.storage.pointers_va,
+        queue_va: input.storage.queue_va,
+        desc_va,
         scheduler_va: sched_va,
         driver_stamp_va,
         target_stamp: stamp,
         ts_start_va,
         ts_end_va,
+        ptr_done: fw.cache_fw_u32(input.storage.pointers_va + POINTER_DONE_OFFSET),
+        ptr_read: fw.cache_fw_u32(input.storage.pointers_va + POINTER_READ_OFFSET),
+        ptr_queue_limit: fw.cache_fw_u32(input.storage.queue_va + 0x1c),
+        ptr_sched_phase: fw.cache_fw_u32(sched_va + 0x0c),
+        ptr_driver_stamp: fw.cache_fw_u32(driver_stamp_va),
+        ptr_ts_start: fw.cache_fw_u64(ts_start_va),
+        ptr_ts_end: fw.cache_fw_u64(ts_end_va),
+        ptr_desc_echo: fw.cache_fw_bytes(desc_va + 0xf2c, 16),
         inner_target_head: new_inner_write,
         outer_target_total: outer_total,
         completion_mode: prof.completion_mode,
@@ -1187,8 +1274,8 @@ pub(crate) fn poll_compute_flight_no_rx(
         return Err(EIO);
     }
 
-    let q_done = fw.read_fw_u32(flight.pointers_va + POINTER_DONE_OFFSET)?;
-    let q_read = fw.read_fw_u32(flight.pointers_va + POINTER_READ_OFFSET)?;
+    let q_done = fw.read_cached_u32(flight.ptr_done, flight.pointers_va + POINTER_DONE_OFFSET)?;
+    let q_read = fw.read_cached_u32(flight.ptr_read, flight.pointers_va + POINTER_READ_OFFSET)?;
     let (outer_read_total, outer_done_total) = fw.work_tx_totals(flight.channel_idx)?;
 
     let inner_done = ring_reached(
@@ -1204,17 +1291,48 @@ pub(crate) fn poll_compute_flight_no_rx(
     let outer_done = outer_done_total >= flight.outer_target_total;
     let outer_read = outer_read_total >= flight.outer_target_total;
 
-    flight.near_complete = matches!(flight.completion_mode, ScheduledCompletionMode::DirectRingAndStatus) && inner_done;
+    flight.near_complete = matches!(
+        flight.completion_mode,
+        ScheduledCompletionMode::DirectRingAndStatus
+            | ScheduledCompletionMode::DirectRingAndTimestampEcho
+    ) && inner_done;
 
     if !flight.completed {
         let done_now = match flight.completion_mode {
             ScheduledCompletionMode::DirectRingAndStatus => {
-                let phase = fw.read_fw_u32(flight.scheduler_va + 0x0c)?;
+                let phase = fw.read_cached_u32(flight.ptr_sched_phase, flight.scheduler_va + 0x0c)?;
                 inner_done && outer_read && outer_done && phase >= 1
             }
+            ScheduledCompletionMode::DirectRingAndTimestampEcho => {
+                let q_limit = fw.read_cached_u32(flight.ptr_queue_limit, flight.queue_va + 0x1c)?;
+                let limit_done = ring_reached(
+                    q_limit,
+                    flight.inner_target_head,
+                    layout::INNER_RING_CAPACITY,
+                );
+                let start = fw.read_cached_u64(flight.ptr_ts_start, flight.ts_start_va)?;
+                let end = fw.read_cached_u64(flight.ptr_ts_end, flight.ts_end_va)?;
+                let mut echo = [0u8; 16];
+                fw.read_cached_bytes(flight.ptr_desc_echo, flight.desc_va + 0xf2c, &mut echo)?;
+                let echo_start = u64::from_le_bytes([
+                    echo[0], echo[1], echo[2], echo[3], echo[4], echo[5], echo[6], echo[7],
+                ]);
+                let echo_end = u64::from_le_bytes([
+                    echo[8], echo[9], echo[10], echo[11], echo[12], echo[13], echo[14], echo[15],
+                ]);
+                inner_done
+                    && inner_read
+                    && limit_done
+                    && outer_read
+                    && outer_done
+                    && start != 0
+                    && start <= end
+                    && echo_start == start
+                    && echo_end == end
+            }
             ScheduledCompletionMode::DriverStampAndPhase => {
-                let drv = fw.read_fw_u32(flight.driver_stamp_va)?;
-                let phase = fw.read_fw_u32(flight.scheduler_va + 0x0c)?;
+                let drv = fw.read_cached_u32(flight.ptr_driver_stamp, flight.driver_stamp_va)?;
+                let phase = fw.read_cached_u32(flight.ptr_sched_phase, flight.scheduler_va + 0x0c)?;
                 stamp_reached(drv, flight.target_stamp) && phase >= 1
             }
         };
@@ -1222,11 +1340,11 @@ pub(crate) fn poll_compute_flight_no_rx(
         if done_now {
             flight.completed = true;
             if let Some(ref ts) = flight.user_ts_start {
-                let raw_ticks = fw.read_fw_u64(flight.ts_start_va)?;
+                let raw_ticks = fw.read_cached_u64(flight.ptr_ts_start, flight.ts_start_va)?;
                 ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(raw_ticks))?;
             }
             if let Some(ref ts) = flight.user_ts_end {
-                let raw_ticks = fw.read_fw_u64(flight.ts_end_va)?;
+                let raw_ticks = fw.read_cached_u64(flight.ptr_ts_end, flight.ts_end_va)?;
                 ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(raw_ticks))?;
             }
         }

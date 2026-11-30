@@ -118,6 +118,8 @@ const SLOT_TA_TS_START_OFFSET: u64 = 0x1_8100;
 const SLOT_TA_TS_END_OFFSET: u64 = 0x1_8108;
 const SLOT_FR_TS_START_OFFSET: u64 = 0x1_8110;
 const SLOT_FR_TS_END_OFFSET: u64 = 0x1_8118;
+const SLOT_TA_USER_TS_OFFSET: u64 = 0x1_8120;
+const SLOT_FR_USER_TS_OFFSET: u64 = 0x1_8130;
 const SLOT_EVENT_COUNTER_OFFSET: u64 = 0x1_8200;
 
 /// Offsets inside the persistent TA/FR control pages (`16 KiB` each).
@@ -317,8 +319,42 @@ impl RenderQueueStorage {
     pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) -> bool {
         let page = uat::PAGE_SIZE;
         if !fw.close_queue_context(self.context_va) {
-            // Retain work slots, scratch arrays, and TA/FR rings if firmware did
-            // not synchronously acknowledge CloseContext (prevents post-retire UAF).
+            // On chips without `CloseContext` (e.g. `G17G`), retain only the
+            // tiny queue/pointers/ring/context headers and schedule deferred
+            // reclamation (1000 ms) of the multi-MiB work slots & scratch arrays.
+            if !fw.has_crashed()
+                && fw
+                    .chip()
+                    .scheduled_profile()
+                    .is_some_and(|p| p.close_context_opcode.is_none())
+            {
+                let mut fw_unmaps = KVec::new();
+                let mut ctx0_unmaps = KVec::new();
+                let mut free_vas = KVec::new();
+                for slot in self.slots.iter() {
+                    let _ = ctx0_unmaps
+                        .push((slot.ta_desc_alias_va - SLOT_TA_DESC_OFFSET, page), GFP_KERNEL);
+                    let _ = ctx0_unmaps.push(
+                        (
+                            slot.fr_desc_alias_va - (SLOT_FR_DESC_OFFSET - SLOT_FR_PAGE_OFFSET),
+                            page,
+                        ),
+                        GFP_KERNEL,
+                    );
+                    let _ = fw_unmaps
+                        .push((slot.base_va, RENDER_WORK_SLOT_SIZE as usize), GFP_KERNEL);
+                    let _ = free_vas.push((slot.base_va, RENDER_WORK_SLOT_STRIDE), GFP_KERNEL);
+                }
+                for (high, low) in [
+                    (self.ta_scratch_high_va, self.ta_scratch_low_va),
+                    (self.fr_scratch_high_va, self.fr_scratch_low_va),
+                ] {
+                    let _ = ctx0_unmaps.push((low, WORK_SCRATCH_ARRAY_SIZE), GFP_KERNEL);
+                    let _ = fw_unmaps.push((high, WORK_SCRATCH_ARRAY_SIZE), GFP_KERNEL);
+                    let _ = free_vas.push((high, WORK_SCRATCH_ARRAY_SIZE as u64), GFP_KERNEL);
+                }
+                fw.schedule_deferred_release(1_000, fw_unmaps, ctx0_unmaps, free_vas);
+            }
             return false;
         }
         let mut batch = crate::boot::FwUnmapBatch::new();
@@ -403,6 +439,8 @@ pub(crate) struct RenderKickInput<'a, 'drm> {
     pub(crate) user_ts_frag_start: Option<BoundTimestamp>,
     pub(crate) user_ts_frag_end: Option<BoundTimestamp>,
     pub(crate) pinned_bos: kernel::sync::Arc<KVec<kernel::sync::aref::ARef<crate::gem::Bo>>>,
+    /// Object payload region for `DRM_ASAHI_RENDER_NATIVE_MESH` renders.
+    pub(crate) mesh_payload_va: Option<u64>,
 }
 
 /// Outcome of staging and kicking one 3D render command.
@@ -421,8 +459,14 @@ fn write_work_record_with_wrap(
     wrap_reuse: bool,
     is_fragment: bool,
     framing: ScheduledFraming,
+    completion_mode: ScheduledCompletionMode,
 ) -> Result {
-    if wrap_reuse {
+    if wrap_reuse
+        && !matches!(
+            completion_mode,
+            ScheduledCompletionMode::DirectRingAndTimestampEcho
+        )
+    {
         fw.fw_mut::<WorkRecord>(rec_va)?.merge_wrapped_from(
             rec,
             matches!(framing, ScheduledFraming::DirectWithEventSignal),
@@ -464,10 +508,45 @@ pub(crate) fn stage_and_kick_render(
     )
     .map_err(|_| EINVAL)?;
 
+    let tvb_spec = match chip.tvb {
+        TvbSpec::Compact(c) => c,
+        TvbSpec::BufferManager { .. } => return Err(EINVAL),
+    };
     let scratch = input.pools.acquire_scratch(input.vm, &geom)?;
     let mut input = input;
-    let res = stage_and_kick_render_with_scratch(fw, sgx_io, &mut input, geom, scratch);
+    let scene_idx = match input.pools.tvb.acquire_scene_slot(tvb_spec.scene_table_slots) {
+        Ok(idx) => idx,
+        Err(e) => {
+            input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
+            return Err(e);
+        }
+    };
+    let pool_a_idx = if tvb_spec.pool_a_entries > 0 {
+        match input.pools.tvb.acquire_pool_a_slot(tvb_spec.pool_a_entries) {
+            Ok(idx) => Some(idx),
+            Err(e) => {
+                input.pools.tvb.release_scene_slot(scene_idx);
+                input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let res = stage_and_kick_render_with_scratch(
+        fw,
+        sgx_io,
+        &mut input,
+        geom,
+        scratch,
+        scene_idx,
+        pool_a_idx,
+    );
     if res.is_err() {
+        if let Some(pidx) = pool_a_idx {
+            input.pools.tvb.release_pool_a_slot(pidx);
+        }
+        input.pools.tvb.release_scene_slot(scene_idx);
         input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
     }
     res
@@ -479,6 +558,8 @@ fn stage_and_kick_render_with_scratch(
     input: &mut RenderKickInput<'_, '_>,
     geom: RenderGeometry,
     scratch: crate::pool::scratch::ScratchBinding,
+    scene_idx: usize,
+    pool_a_idx: Option<usize>,
 ) -> Result<RenderKickResult> {
     let chip = fw.chip();
     let prof = chip.scheduled_profile().ok_or(EINVAL)?;
@@ -503,7 +584,6 @@ fn stage_and_kick_render_with_scratch(
     let global_ordinal = fw.next_render_ordinal();
     let is_first_opening = prof.render_uses_global_ordinal && global_ordinal == 0;
 
-    let scene_idx = (tvb_ordinal as usize) % tvb_spec.scene_table_slots;
     let scene_slot = if tvb_spec.scene_slot0_separate || tvb_spec.scene_table_slots < 80 {
         scene_idx + 1
     } else {
@@ -519,6 +599,10 @@ fn stage_and_kick_render_with_scratch(
         }
     } else {
         tvb_spec.cycle_base + ((scene_slot % 36) as u64) * tvb_spec.cycle_stride
+    };
+    let render_flist_select = match fw.chip().operand_pool {
+        crate::hw::OperandPoolSpec::SharedComputeAndUpperRender { .. } => 1u64,
+        _ => u64::from(input.pools.operand.operand_bank),
     };
     let record_index = (tvb_spec.gpu_scene_slots_va - TVB_CONTEXT_BASE)
         + 1
@@ -541,13 +625,19 @@ fn stage_and_kick_render_with_scratch(
     };
     let fr_ts_start_va = slot_base + SLOT_FR_TS_START_OFFSET;
     let fr_ts_end_va = slot_base + SLOT_FR_TS_END_OFFSET;
+    let (ta_user_ts, fr_user_ts) = if prof.render_fw_user_timestamps {
+        (
+            slot_base + SLOT_TA_USER_TS_OFFSET,
+            slot_base + SLOT_FR_USER_TS_OFFSET,
+        )
+    } else {
+        (0, 0)
+    };
     let event_counter_va = slot_base + SLOT_EVENT_COUNTER_OFFSET;
 
-    let uses_pool_a = tvb_spec.pool_a_entries > 0;
     let (event_control_va, ta_status_low_va, fr_status_low_va, ta_shared_tail_va, fr_shared_tail_va) =
-        if uses_pool_a {
-            let pool_a_idx = ((2 * tvb_ordinal) as usize) % tvb_spec.pool_a_entries;
-            let ec_va = input.pools.tvb.pool_a_va + ((pool_a_idx + 1) as u64) * 0x100;
+        if let Some(pidx) = pool_a_idx {
+            let ec_va = input.pools.tvb.pool_a_va + ((pidx + 1) as u64) * 0x100;
             let status_off = u64::from(tvb_ordinal & 0xff) * 0x40;
             (
                 ec_va,
@@ -596,6 +686,8 @@ fn stage_and_kick_render_with_scratch(
 
     let process_empty_tiles =
         (cmd.flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES) != 0;
+    let fragment_stores =
+        (cmd.flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_STORES) != 0;
     let dbias_is_int = if (cmd.flags
         & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT)
         != 0
@@ -647,9 +739,10 @@ fn stage_and_kick_render_with_scratch(
             ta_gate,
             ta_lifecycle,
             work_stamp,
-            completion_control: u64::from(input.pools.operand.operand_bank),
+            completion_control: render_flist_select,
             ta_status_va: ta_status_low_va,
             tiling_control,
+            mesh_payload_va: input.mesh_payload_va,
         },
     )
     .map_err(|_| EINVAL)?;
@@ -716,7 +809,7 @@ fn stage_and_kick_render_with_scratch(
         fr_gate,
         fr_lifecycle,
         work_stamp,
-        completion_control: u64::from(input.pools.operand.operand_bank),
+        completion_control: render_flist_select,
         fr_status_va: fr_status_low_va,
     };
     let fr_progs = (prof.codec.build_fragment_programs)(&fr_prog_params);
@@ -764,12 +857,15 @@ fn stage_and_kick_render_with_scratch(
             sampler_array_va: cmd.sampler_heap,
             sampler_count: u32::from(cmd.sampler_count),
             request_growth: true,
+            vertex_store_flag: input.mesh_payload_va.is_some(),
             driver_stamp_va: ta_driver_stamp_va,
             firmware_stamp_va: input.storage.ta_queue_va + QUEUE_FIRMWARE_STAMP_OFFSET,
             event_grid: u32::from(input.ta_grid),
             uuid: ta_uuid,
             ts_start_va: ta_ts_start_va,
             ts_end_va: ta_ts_end_va,
+            user_ts_start_va: ta_user_ts,
+            user_ts_end_va: if ta_user_ts != 0 { ta_user_ts + 8 } else { 0 },
             support_va,
             support_aux: ta_support_aux,
             shared_tail_va: ta_shared_tail_va,
@@ -796,6 +892,7 @@ fn stage_and_kick_render_with_scratch(
             descriptor_alias_va: input.slot.fr_desc_alias_va,
             sample_size_b: u32::from(cmd.sample_size_B),
             process_empty_tiles,
+            fragment_store_flag: fragment_stores,
             sampler_array_va: cmd.sampler_heap,
             sampler_count: u32::from(cmd.sampler_count),
             driver_stamp_va: fr_driver_stamp_va,
@@ -807,6 +904,8 @@ fn stage_and_kick_render_with_scratch(
             descriptor_ordinal: ordinal,
             ts_start_va: fr_ts_start_va,
             ts_end_va: fr_ts_end_va,
+            user_ts_start_va: fr_user_ts,
+            user_ts_end_va: if fr_user_ts != 0 { fr_user_ts + 8 } else { 0 },
             support_va,
             shared_tail_va: fr_shared_tail_va,
             is_first_opening,
@@ -822,9 +921,8 @@ fn stage_and_kick_render_with_scratch(
     fw.write_fw_u64(fr_ts_end_va, 0)?;
 
 
-    if uses_pool_a {
-        let pool_a_idx = ((2 * tvb_ordinal) as usize) % tvb_spec.pool_a_entries;
-        let pool_a_slot_va = input.pools.tvb.pool_a_slots_va + 4 + (pool_a_idx as u64) * 4;
+    if let Some(pidx) = pool_a_idx {
+        let pool_a_slot_va = input.pools.tvb.pool_a_slots_va + 4 + (pidx as u64) * 4;
         let pool_a_reused = fw.fw_ref::<EventControl>(event_control_va)?.pool_a_reused.get() != 0;
         let pool_a_cur = fw.read_fw_u32(pool_a_slot_va)?;
         let phase_base = if pool_a_reused { pool_a_cur } else { 0 };
@@ -1042,8 +1140,24 @@ fn stage_and_kick_render_with_scratch(
     )
     .map_err(|_| EINVAL)?;
 
-    write_work_record_with_wrap(fw, ta_rec_va, &ta_rec, input.wrap_reuse, false, prof.framing)?;
-    write_work_record_with_wrap(fw, fr_rec_va, &fr_rec, input.wrap_reuse, true, prof.framing)?;
+    write_work_record_with_wrap(
+        fw,
+        ta_rec_va,
+        &ta_rec,
+        input.wrap_reuse,
+        false,
+        prof.framing,
+        prof.completion_mode,
+    )?;
+    write_work_record_with_wrap(
+        fw,
+        fr_rec_va,
+        &fr_rec,
+        input.wrap_reuse,
+        true,
+        prof.framing,
+        prof.completion_mode,
+    )?;
 
     // 7. Push inner ring pointers for FR and TA.
     let cap = layout::INNER_RING_CAPACITY;
@@ -1115,6 +1229,9 @@ fn stage_and_kick_render_with_scratch(
         Stage::Tiling,
     );
 
+    if prof.drain_control_before_render {
+        fw.wait_control_drained()?;
+    }
     let fr_outer_total = fw.push_work_tx(input.fr_channel_idx, &fr_outer)?;
     let ta_outer_total = fw.push_work_tx(input.ta_channel_idx, &ta_outer)?;
     dsb_sy();
@@ -1134,6 +1251,7 @@ fn stage_and_kick_render_with_scratch(
         }
     }
 
+    let event_counter_va = event_control_va + 0x0c;
     let flight = RenderFlight {
         slot_idx: input.slot_idx,
         ta_channel_idx: input.ta_channel_idx,
@@ -1142,7 +1260,7 @@ fn stage_and_kick_render_with_scratch(
         fr_pointers_va: input.storage.fr_pointers_va,
         ta_driver_stamp_va,
         fr_driver_stamp_va,
-        event_counter_va: event_control_va + 0x0c,
+        event_counter_va,
         target_stamp: stamp,
         ta_status_fw_va: ta_shared_tail_va,
         fr_status_fw_va: fr_shared_tail_va,
@@ -1150,6 +1268,19 @@ fn stage_and_kick_render_with_scratch(
         ta_ts_end_va,
         fr_ts_start_va,
         fr_ts_end_va,
+        ptr_ta_done: fw.cache_fw_u32(input.storage.ta_pointers_va + POINTER_DONE_OFFSET),
+        ptr_ta_read: fw.cache_fw_u32(input.storage.ta_pointers_va + POINTER_READ_OFFSET),
+        ptr_fr_done: fw.cache_fw_u32(input.storage.fr_pointers_va + POINTER_DONE_OFFSET),
+        ptr_fr_read: fw.cache_fw_u32(input.storage.fr_pointers_va + POINTER_READ_OFFSET),
+        ptr_ta_driver_stamp: fw.cache_fw_u32(ta_driver_stamp_va),
+        ptr_fr_driver_stamp: fw.cache_fw_u32(fr_driver_stamp_va),
+        ptr_event_counter: fw.cache_fw_u32(event_counter_va),
+        ptr_ta_status: fw.cache_fw_bytes(ta_shared_tail_va, 0x40),
+        ptr_fr_status: fw.cache_fw_bytes(fr_shared_tail_va, 0x40),
+        ptr_ta_ts_start: fw.cache_fw_u64(ta_ts_start_va),
+        ptr_ta_ts_end: fw.cache_fw_u64(ta_ts_end_va),
+        ptr_fr_ts_start: fw.cache_fw_u64(fr_ts_start_va),
+        ptr_fr_ts_end: fw.cache_fw_u64(fr_ts_end_va),
         ta_inner_target_head: new_ta_inner_write,
         fr_inner_target_head: new_fr_inner_write,
         ta_outer_target_total: ta_outer_total,
@@ -1168,6 +1299,8 @@ fn stage_and_kick_render_with_scratch(
         oom_reported: false,
         scratch_ring_va: scratch.ring_va,
         scratch_slot_idx: scratch.slot_idx,
+        tvb_scene_idx: Some(scene_idx as u8),
+        tvb_pool_a_idx: pool_a_idx.map(|i| i as u8),
         event_grid_ta: input.ta_grid,
         event_grid_fr: input.fr_grid,
     };
@@ -1179,9 +1312,13 @@ fn stage_and_kick_render_with_scratch(
     })
 }
 
-fn status_record_nonzero(fw: &FirmwareSession, va: u64) -> Result<bool> {
+fn status_record_nonzero(
+    fw: &FirmwareSession,
+    ptr: crate::mem::CachedFwPtr,
+    va: u64,
+) -> Result<bool> {
     let mut raw = [0u8; 0x40];
-    fw.read_fw_bytes(va, &mut raw)?;
+    fw.read_cached_bytes(ptr, va, &mut raw)?;
     Ok(raw.iter().any(|&b| b != 0))
 }
 
@@ -1198,10 +1335,14 @@ pub(crate) fn poll_render_flight_no_rx(
         return Err(EIO);
     }
 
-    let ta_done = fw.read_fw_u32(flight.ta_pointers_va + POINTER_DONE_OFFSET)?;
-    let ta_read = fw.read_fw_u32(flight.ta_pointers_va + POINTER_READ_OFFSET)?;
-    let fr_done = fw.read_fw_u32(flight.fr_pointers_va + POINTER_DONE_OFFSET)?;
-    let fr_read = fw.read_fw_u32(flight.fr_pointers_va + POINTER_READ_OFFSET)?;
+    let ta_done =
+        fw.read_cached_u32(flight.ptr_ta_done, flight.ta_pointers_va + POINTER_DONE_OFFSET)?;
+    let ta_read =
+        fw.read_cached_u32(flight.ptr_ta_read, flight.ta_pointers_va + POINTER_READ_OFFSET)?;
+    let fr_done =
+        fw.read_cached_u32(flight.ptr_fr_done, flight.fr_pointers_va + POINTER_DONE_OFFSET)?;
+    let fr_read =
+        fw.read_cached_u32(flight.ptr_fr_read, flight.fr_pointers_va + POINTER_READ_OFFSET)?;
     let (ta_outer_read_total, ta_outer_done_total) = fw.work_tx_totals(flight.ta_channel_idx)?;
     let (fr_outer_read_total, fr_outer_done_total) = fw.work_tx_totals(flight.fr_channel_idx)?;
 
@@ -1230,13 +1371,20 @@ pub(crate) fn poll_render_flight_no_rx(
     let fr_outer_done = fr_outer_done_total >= flight.fr_outer_target_total;
     let fr_outer_read = fr_outer_read_total >= flight.fr_outer_target_total;
 
-    flight.near_complete = matches!(flight.completion_mode, ScheduledCompletionMode::DirectRingAndStatus) && fr_inner_done;
+    flight.near_complete = matches!(
+        flight.completion_mode,
+        ScheduledCompletionMode::DirectRingAndStatus
+            | ScheduledCompletionMode::DirectRingAndTimestampEcho
+    ) && fr_inner_done;
 
     if !flight.completed {
         let done_now = match flight.completion_mode {
-            ScheduledCompletionMode::DirectRingAndStatus => {
-                let ta_drv = fw.read_fw_u32(flight.ta_driver_stamp_va)?;
-                let fr_drv = fw.read_fw_u32(flight.fr_driver_stamp_va)?;
+            ScheduledCompletionMode::DirectRingAndStatus
+            | ScheduledCompletionMode::DirectRingAndTimestampEcho => {
+                let ta_drv =
+                    fw.read_cached_u32(flight.ptr_ta_driver_stamp, flight.ta_driver_stamp_va)?;
+                let fr_drv =
+                    fw.read_cached_u32(flight.ptr_fr_driver_stamp, flight.fr_driver_stamp_va)?;
                 ta_inner_done
                     && fr_inner_done
                     && ta_outer_done
@@ -1246,8 +1394,12 @@ pub(crate) fn poll_render_flight_no_rx(
                     && (flight.oom_reported
                         || (stamp_reached(ta_drv, flight.target_stamp)
                             && stamp_reached(fr_drv, flight.target_stamp)
-                            && status_record_nonzero(fw, flight.ta_status_fw_va)?
-                            && status_record_nonzero(fw, flight.fr_status_fw_va)?))
+                            && status_record_nonzero(fw, flight.ptr_ta_status, flight.ta_status_fw_va)?
+                            && status_record_nonzero(
+                                fw,
+                                flight.ptr_fr_status,
+                                flight.fr_status_fw_va,
+                            )?))
             }
             ScheduledCompletionMode::DriverStampAndPhase => {
                 if flight.oom_reported {
@@ -1258,9 +1410,12 @@ pub(crate) fn poll_render_flight_no_rx(
                         && fr_outer_done
                         && fr_outer_read
                 } else {
-                    let ta_drv = fw.read_fw_u32(flight.ta_driver_stamp_va)?;
-                    let fr_drv = fw.read_fw_u32(flight.fr_driver_stamp_va)?;
-                    let ev_cnt = fw.read_fw_u32(flight.event_counter_va)?;
+                    let ta_drv = fw
+                        .read_cached_u32(flight.ptr_ta_driver_stamp, flight.ta_driver_stamp_va)?;
+                    let fr_drv = fw
+                        .read_cached_u32(flight.ptr_fr_driver_stamp, flight.fr_driver_stamp_va)?;
+                    let ev_cnt =
+                        fw.read_cached_u32(flight.ptr_event_counter, flight.event_counter_va)?;
                     stamp_reached(ta_drv, flight.target_stamp)
                         && stamp_reached(fr_drv, flight.target_stamp)
                         && stamp_reached(ev_cnt, 2)
@@ -1270,14 +1425,14 @@ pub(crate) fn poll_render_flight_no_rx(
 
         if done_now {
             flight.completed = true;
-            let ta_start = fw.read_fw_u64(flight.ta_ts_start_va)?;
+            let ta_start = fw.read_cached_u64(flight.ptr_ta_ts_start, flight.ta_ts_start_va)?;
             let ta_end = if flight.ta_ts_end_va != 0 {
-                fw.read_fw_u64(flight.ta_ts_end_va)?
+                fw.read_cached_u64(flight.ptr_ta_ts_end, flight.ta_ts_end_va)?
             } else {
                 ta_start
             };
-            let fr_start = fw.read_fw_u64(flight.fr_ts_start_va)?;
-            let fr_end = fw.read_fw_u64(flight.fr_ts_end_va)?;
+            let fr_start = fw.read_cached_u64(flight.ptr_fr_ts_start, flight.fr_ts_start_va)?;
+            let fr_end = fw.read_cached_u64(flight.ptr_fr_ts_end, flight.fr_ts_end_va)?;
 
             if let Some(ref ts) = flight.user_ts_vtx_start {
                 ts.write_u64(ComputeFlight::resolve_user_timestamp_ns(ta_start))?;

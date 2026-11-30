@@ -206,41 +206,49 @@ pub(super) fn send_lifetime_tick(fw: &mut FirmwareSession, sequence: u32) -> Res
     if fw.has_crashed() {
         return Err(EIO);
     }
-    let ctrl = fw.control;
-    let need_wait = {
-        let mem = fw.mem.as_ref().ok_or(ENODEV)?;
-        let pt = fw.pt.as_ref().ok_or(ENODEV)?;
-        ctrl.cursors(mem, pt)?.available() <= 16
-    };
-    if need_wait {
-        let start = Instant::<Monotonic>::now();
-        loop {
-            if fw.has_crashed() {
-                return Err(EIO);
+    if fw
+        .chip()
+        .scheduled_profile()
+        .is_some_and(|p| p.drain_control_before_render)
+    {
+        fw.wait_control_drained()?;
+    } else {
+        let ctrl = fw.control;
+        let need_wait = {
+            let mem = fw.mem.as_ref().ok_or(ENODEV)?;
+            let pt = fw.pt.as_ref().ok_or(ENODEV)?;
+            ctrl.cursors(mem, pt)?.available() <= 16
+        };
+        if need_wait {
+            let start = Instant::<Monotonic>::now();
+            loop {
+                if fw.has_crashed() {
+                    return Err(EIO);
+                }
+                let avail = {
+                    let mem = fw.mem.as_ref().ok_or(ENODEV)?;
+                    let pt = fw.pt.as_ref().ok_or(ENODEV)?;
+                    ctrl.cursors(mem, pt)?.available()
+                };
+                if avail > 16 {
+                    break;
+                }
+                if start.elapsed().as_millis() >= 250 {
+                    pr_err!(
+                        "gravity: lifetime_tick(seq={}) backpressure timeout\n",
+                        sequence
+                    );
+                    return Err(ETIMEDOUT);
+                }
+                fsleep(Delta::from_micros(50));
             }
-            let avail = {
-                let mem = fw.mem.as_ref().ok_or(ENODEV)?;
-                let pt = fw.pt.as_ref().ok_or(ENODEV)?;
-                ctrl.cursors(mem, pt)?.available()
-            };
-            if avail > 16 {
-                break;
-            }
-            if start.elapsed().as_millis() >= 250 {
-                pr_err!(
-                    "gravity: lifetime_tick(seq={}) backpressure timeout\n",
-                    sequence
-                );
-                return Err(ETIMEDOUT);
-            }
-            fsleep(Delta::from_micros(50));
         }
     }
     let msg = LifetimeTickMsg::new(sequence);
     {
         let mem = fw.mem.as_mut().ok_or(ENODEV)?;
         let pt = fw.pt.as_ref().ok_or(ENODEV)?;
-        let _ = ctrl.publish(mem, pt, msg.as_bytes())?;
+        let _ = fw.control.publish(mem, pt, msg.as_bytes())?;
     }
     crate::mem::dmb_oshst();
     fw.send_rtkit(0, RtkitEndpoint::Doorbell as u8, encode_enable_processing())
@@ -574,7 +582,8 @@ const G17G_TARGET_RECORDS: u64 = G17G_BASE + 0xc08b_8000;
 /// Device-wide boot compute operand directory/table VAs & page count (`11 × 512`).
 const G17G_BOOT_DIRECTORY: u64 = 0x72_0000_0000;
 const G17G_BOOT_TABLE: u64 = 0x72_0040_8000;
-const G17G_COMPUTE_OPERAND_PAGES: u64 = 11 * 512;
+const G17G_COMPUTE_OPERAND_PAGES: u64 = 8 * 512;
+const G17G_RENDER_OPERAND_PAGES: u64 = 16 * 512;
 
 #[rustfmt::skip]
 const G17G_POST_CONTROL_GLOBALS: &[(u64, usize)] = &[
@@ -835,7 +844,18 @@ fn post_control_g17g(
         (G17G_BASE + 0x2_4358, 0x0008_0a01_0000_0000),
         (G17G_BASE + 0x2_4360, 0x3bd),
         (G17G_BASE + 0x2_45d0, 5),
-        (G17G_BASE + 0x15e_8000, 0x0030_0002_3800),
+        (G17G_BASE + 0x2_f128, 2u64 << 32),
+        (G17G_BASE + 0x1a_0080, 0x0000_0002_0000_0001),
+        (G17G_BASE + 0x15e_0000, 0xff),
+        (G17G_BASE + 0x15e_0008, 0x400),
+        (G17G_BASE + 0x15e_0010, 0x400),
+        (G17G_BASE + 0x15e_0400, 0x0000_0001_0000_0001),
+        (G17G_BASE + 0x15e_0408, 1),
+        (G17G_BASE + 0x15e_0600, 3),
+        (G17G_BASE + 0x15e_0e00, 3),
+        (G17G_BASE + 0x15e_0e20, 1),
+        (G17G_BASE + 0x15e_0e28, 1),
+        (G17G_BASE + 0x15e_8000, 0x8000_0030_0002_4000),
         (
             G17G_BASE + 0x15f_0000,
             (G17G_BOOT_DIRECTORY | (1u64 << 42)) >> 7,
@@ -849,8 +869,12 @@ fn post_control_g17g(
             G17G_BASE + 0x15f_0020,
             ((1u64 << 42) | (g17g::CTX0_ALIAS_BASE + 0x01aa_0000)) >> 7,
         ),
-        (G17G_BASE + 0x15f_0028, 0x24u64 << 40),
-        (G17G_BASE + 0x15f_0030, 0x0008_0000_0000_2400),
+        (G17G_BASE + 0x15f_0028, G17G_RENDER_OPERAND_PAGES << 32),
+        (
+            G17G_BASE + 0x15f_0030,
+            0x0008_0000_0000_0000 | G17G_RENDER_OPERAND_PAGES,
+        ),
+        (G17G_BASE + 0xc079_0078, 0x0000_002a_0000_1746),
         (G17G_BASE + 0xc00b_0000, 1),
         (G17G_BASE + 0xc00b_0008, 1 << 32),
         (G17G_BASE + 0xc00b_2100, 1),
@@ -998,11 +1022,13 @@ pub(super) fn boot_g17g(
     sgx_io.try_write_reg(p1.with_enable(true))?;
     dsb_sy();
 
+    // On G17G `0x015e_0000` is the scheduler/resource config page (not a 16-byte PB
+    // table) and `0x015e_8000` holds the upper-root PB window seeded in `post_control_g17g`.
     let mut session = FirmwareSession::make_empty_session(
         chip,
         true,
         G17G_HWDATA,
-        G17G_BASE + 0x015e_8000,
+        0,
         BootState::ScheduledG17 { render_ordinal: 0 },
     )?;
 

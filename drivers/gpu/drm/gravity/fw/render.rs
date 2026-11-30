@@ -963,6 +963,8 @@ pub(crate) struct TilingProgramParams {
     pub(crate) completion_control: u64,
     pub(crate) ta_status_va: u64,
     pub(crate) tiling_control: u64,
+    /// Object payload region for `DRM_ASAHI_RENDER_NATIVE_MESH` renders.
+    pub(crate) mesh_payload_va: Option<u64>,
 }
 
 /// Fixed-capacity Tiling (`TA`) register program (`87` regs on G16C; `73` on G17P; `73 + 9` on G17G).
@@ -1326,12 +1328,15 @@ pub(crate) struct TilingDescriptorParams {
     pub(crate) sampler_array_va: u64,
     pub(crate) sampler_count: u32,
     pub(crate) request_growth: bool,
+    pub(crate) vertex_store_flag: bool,
     pub(crate) driver_stamp_va: u64,
     pub(crate) firmware_stamp_va: u64,
     pub(crate) event_grid: u32,
     pub(crate) uuid: u32,
     pub(crate) ts_start_va: u64,
     pub(crate) ts_end_va: u64,
+    pub(crate) user_ts_start_va: u64,
+    pub(crate) user_ts_end_va: u64,
     pub(crate) support_va: u64,
     pub(crate) support_aux: u64,
     pub(crate) shared_tail_va: u64,
@@ -1393,7 +1398,7 @@ impl TilingDescriptor {
             .encode(p.ta_lifecycle >> 32, p.sampler_array_va, p.sampler_count);
 
         raw.tail.request_growth = [u8::from(p.request_growth)];
-        raw.tail.vertex_store_flag = [0];
+        raw.tail.vertex_store_flag = [u8::from(p.vertex_store_flag)];
         raw.tail.driver_stamp = p.driver_stamp_va.to_le_bytes();
         raw.tail.firmware_stamp = p.firmware_stamp_va.to_le_bytes();
         raw.tail.stamp = p.stamp.to_le_bytes();
@@ -1404,7 +1409,12 @@ impl TilingDescriptor {
         raw.tail.uuid = p.uuid.to_le_bytes();
         raw.tail.descriptor_ordinal = 0u32.to_le_bytes();
         raw.tail.queue_ordinal = p.item_milestone.to_le_bytes();
-        raw.tail.timestamps.encode(p.ts_start_va, p.ts_end_va, 0, 0);
+        raw.tail.timestamps.encode(
+            p.ts_start_va,
+            p.ts_end_va,
+            p.user_ts_start_va,
+            p.user_ts_end_va,
+        );
         raw.tail.support = p.support_va.to_le_bytes();
         raw.tail.support_aux = p.support_aux.to_le_bytes();
         raw.tail.shared_tail = p.shared_tail_va.to_le_bytes();
@@ -1563,6 +1573,7 @@ pub(crate) struct FragmentDescriptorParams {
     pub(crate) descriptor_alias_va: u64,
     pub(crate) sample_size_b: u32,
     pub(crate) process_empty_tiles: bool,
+    pub(crate) fragment_store_flag: bool,
     pub(crate) sampler_array_va: u64,
     pub(crate) sampler_count: u32,
     pub(crate) driver_stamp_va: u64,
@@ -1574,6 +1585,8 @@ pub(crate) struct FragmentDescriptorParams {
     pub(crate) descriptor_ordinal: u32,
     pub(crate) ts_start_va: u64,
     pub(crate) ts_end_va: u64,
+    pub(crate) user_ts_start_va: u64,
+    pub(crate) user_ts_end_va: u64,
     pub(crate) support_va: u64,
     pub(crate) shared_tail_va: u64,
     pub(crate) is_first_opening: bool,
@@ -1673,7 +1686,7 @@ impl FragmentDescriptor {
         };
         raw.attachments.sample_size = sample_size.to_le_bytes();
 
-        raw.tail.fragment_store_flag = [0];
+        raw.tail.fragment_store_flag = [u8::from(p.fragment_store_flag)];
         raw.tail
             .samplers
             .encode(fp.fr_lifecycle >> 32, p.sampler_array_va, p.sampler_count);
@@ -1686,7 +1699,12 @@ impl FragmentDescriptor {
         raw.tail.secondary_stamp = (p.stamp & 0xffff).to_le_bytes();
         raw.tail.uuid = p.uuid.to_le_bytes();
         raw.tail.descriptor_ordinal = p.descriptor_ordinal.to_le_bytes();
-        raw.tail.timestamps.encode(p.ts_start_va, p.ts_end_va, 0, 0);
+        raw.tail.timestamps.encode(
+            p.ts_start_va,
+            p.ts_end_va,
+            p.user_ts_start_va,
+            p.user_ts_end_va,
+        );
         raw.tail.support = p.support_va.to_le_bytes();
         raw.tail.support_enable = [1];
         raw.tail.shared_tail = p.shared_tail_va.to_le_bytes();
