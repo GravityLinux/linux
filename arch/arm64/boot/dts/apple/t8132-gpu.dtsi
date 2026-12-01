@@ -6,6 +6,10 @@
 		gpu = &gpu;
 	};
 
+	gpu_opp: opp-table-gpu {
+		compatible = "operating-points-v2";
+	};
+
 	reserved-memory {
 		uat_ttbs: uat-ttbs {
 			status = "disabled";
@@ -38,6 +42,7 @@
 				<&uat_handoff>, <&gpu_firmware>;
 		memory-region-names = "ttbs", "pagetables", "l2",
 				      "handoff", "firmware";
+		operating-points-v2 = <&gpu_opp>;
 		/* Enabled only after the loader has reserved the firmware state. */
 		status = "disabled";
 	};
