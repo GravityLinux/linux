@@ -18,6 +18,7 @@
 	chosen {
 		#address-cells = <2>;
 		#size-cells = <2>;
+		ranges;
 		framebuffer0: framebuffer@0 {
 			compatible = "apple,simple-framebuffer", "simple-framebuffer";
 			reg = <0 0 0 0>;
