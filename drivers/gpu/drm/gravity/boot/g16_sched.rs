@@ -498,7 +498,7 @@ pub(super) fn boot_g16_sched(
         let mem = s.mem.as_mut().ok_or(EINVAL)?;
         let pt = s.pt.as_mut().ok_or(EINVAL)?;
         pt.adopt_boot_tables(mem)?;
-        populate_g16_graph(dev, chip, dt, mem, pt)?
+        populate_g16_graph(dev, chip, dt, hw_id, mem, pt)?
     };
     for i in 0..ChannelIndex::WORK_TX_COUNT {
         session.work_tx[i] = OuterTxChannel::new(channels[i], layout::OUTER_TX_ENTRY_SIZE);
@@ -590,13 +590,24 @@ fn populate_g16_graph(
     dev: &Device<Bound>,
     chip: &ChipConfig,
     dt: &DeviceTreeConfig,
+    hw_id: &HardwareId,
     mem: &mut FirmwareMemory,
     pt: &FirmwarePageTables,
 ) -> Result<[ChannelDesc; ChannelIndex::COUNT]> {
     let base = layout::FW_VA_BASE;
 
-    let sw_irq = dt.power.firmware_sw_interrupt.ok_or(EINVAL)?;
-    let mcc_mask = dt.power.active_mcc_mask.ok_or(EINVAL)?;
+    let sw_irq = dt
+        .power
+        .firmware_sw_interrupt
+        .or(chip.boot_profile.firmware_sw_interrupt)
+        .ok_or(EINVAL)?;
+    let mcc_mask = dt
+        .power
+        .active_mcc_mask
+        .unwrap_or(chip.boot_profile.default_active_mcc_mask);
+    if mcc_mask == 0 {
+        return Err(EINVAL);
+    }
     let mut mmio_plan = KBox::<g16c::ResolvedMmioPlan>::new_uninit(GFP_KERNEL)?;
     // SAFETY: `ResolvedMmioPlan` consists solely of POD integer/byte-array fields.
     let mut mmio_plan = unsafe {
@@ -702,6 +713,7 @@ fn populate_g16_graph(
         &mut bundle,
         chip,
         dt,
+        hw_id,
         &mmio_plan.entries,
         g16c::HW_STATUS_ALIAS_VA,
         base + 0x0154_0000,
