@@ -22,7 +22,7 @@
 
 	aliases {
 		aop = &aop;
-		aop_second_host = &aop_second_host;
+		aop1 = &aop_second_host;
 		gpu = &gpu;
 	};
 
