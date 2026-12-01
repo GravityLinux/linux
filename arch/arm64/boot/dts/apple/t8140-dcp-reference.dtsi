@@ -6,16 +6,6 @@
 		disp0 = &display;
 		disp0_piodma = &disp0_piodma;
 	};
-
-	reserved-memory {
-		neo_scanout: scanout-pool {
-			compatible = "shared-dma-pool";
-			phandle = <&neo_scanout>;
-			no-map;
-			/* The loader selects the available display carveout. */
-			status = "disabled";
-		};
-	};
 };
 
 &soc {
@@ -132,7 +122,6 @@
 		compatible = "apple,display-subsystem";
 		iommus = <&disp0_dart 0>;
 		dma-noncoherent;
-		apple,scanout-memory-is-nomap;
 		phandle = <&display>;
 	};
 };
