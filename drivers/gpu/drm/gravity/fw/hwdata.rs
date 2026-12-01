@@ -27,7 +27,9 @@ use crate::{
         g16g,
         g17g,
         g17p,
+        ChipAbi,
         ChipConfig,
+        HardwareId,
         MmioAccess, //
     },
 };
@@ -1260,7 +1262,8 @@ struct OppLadder {
 }
 
 impl OppLadder {
-    fn from_dt(dt: &DeviceTreeConfig, clusters: usize) -> Result<Self, WireError> {
+    fn from_dt(dt: &DeviceTreeConfig, chip: &ChipConfig) -> Result<Self, WireError> {
+        let clusters = usize::from(chip.boot_profile.clusters);
         if dt.core_opps.len() != 11 || clusters == 0 || clusters > 4 {
             return Err(WireError::Invalid);
         }
@@ -1311,6 +1314,14 @@ impl OppLadder {
             out.core_mv[i] = out.cluster_core[i][0];
             out.mem_mv[i] = out.cluster_mem[i][0];
         }
+        // Qualified T604x (M4 Pro/Max) active ladder: group 5 uses row 6 on both branches.
+        if matches!(chip.abi, ChipAbi::G16S | ChipAbi::G16C)
+            && out.index_a[5] == 6
+            && out.index_b[5] == 5
+        {
+            out.freq_b[5] = out.freq_a[5];
+            out.index_b[5] = out.index_a[5];
+        }
         Ok(out)
     }
 }
@@ -1321,6 +1332,7 @@ pub(crate) fn encode_hwdata_g16(
     out: &mut [u8],
     chip: &ChipConfig,
     dt: &DeviceTreeConfig,
+    hw_id: &HardwareId,
     mmio_entries: &[(usize, MmioRegionEntry)],
     hardware_status_va: u64,
     computed_va: u64,
@@ -1331,7 +1343,7 @@ pub(crate) fn encode_hwdata_g16(
         return Err(WireError::Invalid);
     }
     let clusters = usize::from(chip.boot_profile.clusters);
-    let ladder = OppLadder::from_dt(dt, clusters)?;
+    let ladder = OppLadder::from_dt(dt, chip)?;
 
     out[..HWDATA_SIZE].fill(0);
     apply_byte_runs(out, COMMON_PREFIX)?;
@@ -1411,8 +1423,14 @@ pub(crate) fn encode_hwdata_g16(
         hw.mmio_table[slot] = entry;
     }
 
-    let rev = dt.power.chip_revision.unwrap_or(0x11);
-    let period_ms = dt.power.power_sample_period_ms.unwrap_or(16);
+    let rev = dt
+        .power
+        .chip_revision
+        .unwrap_or_else(|| u32::from(hw_id.raw_revision));
+    let period_ms = dt
+        .power
+        .power_sample_period_ms
+        .unwrap_or(chip.boot_profile.default_sample_period_ms);
     hw.timestamp_va = FwPtr::from_va(timestamp_va);
     hw.hardware_status = FwPtr::from_va(hardware_status_va);
     hw.rev_major = (rev >> 4).into();
@@ -1434,11 +1452,24 @@ pub(crate) fn encode_hwdata_g16(
     fill_clock_table(&mut hw.table_a, &ladder.freq_a, 16, voltage);
     fill_clock_table(&mut hw.table_b, &ladder.freq_b, 4, voltage);
 
+    const G16C_DEFAULT_REL_A: [u32; 11] = [0, 9, 18, 24, 29, 38, 48, 60, 68, 79, 100];
+    const G16C_DEFAULT_REL_B: [u32; 11] = [0, 0, 22, 36, 47, 57, 68, 78, 84, 91, 100];
+    let has_dt_rel = ladder.rel_a.iter().any(|&v| v != 0);
     for i in 0..11 {
         hw.freq_b_copy[i] = ladder.freq_b[i].into();
         hw.scale_102[i] = SCALE_1_02_BITS.into();
-        hw.rel_a[i] = ladder.rel_a[i].into();
-        hw.rel_b[i] = ladder.rel_b[i].into();
+        hw.rel_a[i] = (if has_dt_rel {
+            ladder.rel_a[i]
+        } else {
+            G16C_DEFAULT_REL_A[i]
+        })
+        .into();
+        hw.rel_b[i] = (if has_dt_rel {
+            ladder.rel_b[i]
+        } else {
+            G16C_DEFAULT_REL_B[i]
+        })
+        .into();
         hw.index_a[i] = ladder.index_a[i].into();
         hw.index_b[i] = ladder.index_b[i].into();
     }
@@ -1517,11 +1548,14 @@ pub(crate) fn encode_power_controller_g16(
     if out.len() < G16_POWER_SIZE {
         return Err(WireError::InvalidSize);
     }
-    let period_ms = dt.power.power_sample_period_ms.unwrap_or(16);
+    let period_ms = dt
+        .power
+        .power_sample_period_ms
+        .unwrap_or(chip.boot_profile.default_sample_period_ms);
     let period_clocks = dt
         .power
         .power_sample_period_aic_clks
-        .unwrap_or(period_ms.saturating_mul(24_000));
+        .unwrap_or(chip.boot_profile.default_sample_period_aic_clks);
     let max_power_mw = dt
         .power
         .max_power_mw
@@ -1799,7 +1833,7 @@ pub(crate) fn encode_bundle_g17p(
     if out.len() < g17p::init_layout::SHARED_CLUSTER_SIZE {
         return Err(WireError::InvalidSize);
     }
-    let ladder = OppLadder::from_dt(dt, 1)?;
+    let ladder = OppLadder::from_dt(dt, chip)?;
 
     out[..g17p::init_layout::SHARED_CLUSTER_SIZE].fill(0);
     apply_byte_runs(out, COMMON_PREFIX)?;
@@ -2022,6 +2056,19 @@ pub(crate) fn encode_extra0_g16g(
     Ok((limit, release, max_power))
 }
 
+/// Effective GPU power limit (mW) for Base M4 (`T8132` / `G16G`), using any DT
+/// override or deriving the desktop (11-OPP) vs laptop (10-OPP) board budget.
+pub(crate) fn g16g_effective_max_power_mw(chip: &ChipConfig, dt: &DeviceTreeConfig) -> u32 {
+    if let Some(mw) = dt.power.max_power_mw {
+        return mw;
+    }
+    match dt.core_opps.len() {
+        11 => 37_237,
+        10 => 26_250,
+        _ => chip.boot_profile.default_max_power_mw,
+    }
+}
+
 /// Encode the complete `0x20000`-byte Base M4 (`T8132` / `G16G`) firmware bundle:
 /// `HwData` (`0x3db4` B), `MainConfig` (`0x500` B at `+0x1da40`), all power/thermal
 /// controllers (`0x5380..0xb758`), and 4CC sensor keys.
@@ -2029,6 +2076,7 @@ pub(crate) fn encode_bundle_g16g(
     out: &mut [u8],
     chip: &ChipConfig,
     dt: &DeviceTreeConfig,
+    hw_id: &HardwareId,
     mmio_entries: &[(usize, MmioRegionEntry)],
     entropy: u32,
 ) -> Result<(), WireError> {
@@ -2040,16 +2088,21 @@ pub(crate) fn encode_bundle_g16g(
     let states = dt.core_opps.len().clamp(2, 16);
     let max_pstate = (states - 1) as u32;
     let mut max_freq_mhz = 1398u32;
-    let rev = dt.power.chip_revision.unwrap_or(0x10);
-    let period_clocks = dt
+    let rev = dt
         .power
-        .power_sample_period_aic_clks
-        .unwrap_or_else(|| dt.power.power_sample_period_ms.unwrap_or(16) * 24_000);
-    let period_ms = (period_clocks / 24_000).max(1);
-    let max_power = dt
+        .chip_revision
+        .unwrap_or_else(|| u32::from(hw_id.raw_revision));
+    let period_clocks = dt.power.power_sample_period_aic_clks.unwrap_or_else(|| {
+        dt.power.power_sample_period_ms.map_or(
+            chip.boot_profile.default_sample_period_aic_clks,
+            |ms| ms.saturating_mul(24_000),
+        )
+    });
+    let period_ms = dt
         .power
-        .max_power_mw
-        .unwrap_or(chip.boot_profile.default_max_power_mw);
+        .power_sample_period_ms
+        .unwrap_or_else(|| (period_clocks / 24_000).max(1));
+    let max_power = g16g_effective_max_power_mw(chip, dt);
 
     {
         let (head_bytes, tail_bytes) = out[..HWDATA_SIZE].split_at_mut(0x2544);
@@ -2064,6 +2117,15 @@ pub(crate) fn encode_bundle_g16g(
             hw.mmio_table[slot] = entry;
         }
 
+        const G16G_11_REL_A: [u32; 11] = [0, 8, 14, 21, 27, 36, 44, 54, 60, 79, 100];
+        const G16G_11_REL_B: [u32; 11] = [0, 0, 0, 0, 16, 33, 47, 61, 69, 86, 100];
+        const G16G_10_REL_A: [u32; 10] = [0, 12, 22, 31, 42, 55, 69, 82, 92, 100];
+        const G16G_10_REL_B: [u32; 10] = [0, 0, 24, 40, 52, 63, 73, 83, 88, 100];
+        let has_dt_rel = dt
+            .core_opps
+            .iter()
+            .any(|o| o.relative_power.is_some_and(|r| r[0] != 0 || r[1] != 0));
+
         if dt.core_opps.len() >= 2 && dt.core_opps.len() <= 16 {
             for (s, opp) in dt.core_opps.iter().enumerate() {
                 let fa = u32::try_from(opp.freq_hz / 1_000_000).map_err(|_| WireError::Overflow)?;
@@ -2072,7 +2134,15 @@ pub(crate) fn encode_bundle_g16g(
                         .map_err(|_| WireError::Overflow)?;
                 let cv = opp.core_microvolts.first().copied().unwrap_or(0) / 1000;
                 let mv = opp.sram_microvolts.first().copied().unwrap_or(cv * 1000) / 1000;
-                let rel = opp.relative_power.unwrap_or([0, 0]);
+                let rel = if has_dt_rel {
+                    opp.relative_power.unwrap_or([0, 0])
+                } else if states == 11 {
+                    [G16G_11_REL_A[s], G16G_11_REL_B[s]]
+                } else if states == 10 {
+                    [G16G_10_REL_A[s], G16G_10_REL_B[s]]
+                } else {
+                    [0, 0]
+                };
                 let idx = opp.perf_index.unwrap_or([s as u32, s as u32]);
                 hw.table_a.freqs_mhz[s] = fa.into();
                 hw.table_b.freqs_mhz[s] = fb.into();

@@ -5,8 +5,8 @@
 //!
 //! Consumes the clean, big-endian Device Tree properties provided by the platform
 //! bootloader (`memory-region` by name, `operating-points-v2`, optional
-//! `apple,cs-opp`, `apple,firmware-compat`, `apple,rtkit-private-vm-region`,
-//! and typed `apple,*` scalars) without raw ADT binary blobs.
+//! `apple,cs-opp`, `apple,firmware-compat`, and optional per-unit `apple,*`
+//! scalars) without raw ADT binary blobs.
 
 #![expect(dead_code)]
 
@@ -37,13 +37,6 @@ pub(crate) struct FirmwareCompat {
     pub(crate) major: u32,
     pub(crate) minor: u32,
     pub(crate) patch: u32,
-}
-
-/// Bootloader-provided firmware private virtual address aperture.
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct PrivateVmRegion {
-    pub(crate) base: u64,
-    pub(crate) size: u64,
 }
 
 /// Reserved memory carveouts resolved exclusively via `memory-region-names`.
@@ -106,7 +99,6 @@ pub(crate) struct PowerConfig {
 pub(crate) struct DeviceTreeConfig {
     pub(crate) firmware_compat: FirmwareCompat,
     pub(crate) firmware_build: Option<CString>,
-    pub(crate) private_vm: PrivateVmRegion,
     pub(crate) regions: ReservedRegions,
     pub(crate) core_opps: KVec<CoreOpp>,
     pub(crate) cs_opps: KVec<AuxOpp>,
@@ -153,34 +145,6 @@ impl DeviceTreeConfig {
             patch: compat_arr[2],
         };
 
-        let private_vm = if chip.needs_private_vm_prop {
-            let vm_arr: [u64; 2] = fwnode
-                .property_read(c"apple,rtkit-private-vm-region")
-                .required_by(dev)?;
-            if vm_arr[1] == 0 {
-                dev_err!(dev, "apple,rtkit-private-vm-region has zero size\n");
-                return Err(EINVAL);
-            }
-            PrivateVmRegion {
-                base: vm_arr[0],
-                size: vm_arr[1],
-            }
-        } else if let Some(vm_arr) = fwnode
-            .property_read::<[u64; 2]>(c"apple,rtkit-private-vm-region")
-            .optional()
-        {
-            PrivateVmRegion {
-                base: vm_arr[0],
-                size: vm_arr[1],
-            }
-        } else {
-            // M1/M2 high firmware VA aperture (`0xffff_ffa0_0000_0000`, 64 GiB).
-            PrivateVmRegion {
-                base: 0xffff_ffa0_0000_0000,
-                size: 0x0010_0000_0000,
-            }
-        };
-
         let regions = parse_reserved_regions(dev, fwnode, chip)?;
         let core_opps = parse_core_opps(dev, fwnode)?;
         let cs_opps = parse_cs_opps(dev, fwnode)?;
@@ -223,7 +187,7 @@ impl DeviceTreeConfig {
             Some(v) => v != 0,
             None => match read_le_u32(c"apple,sgx-no-gpc") {
                 Some(no_gpc) => no_gpc == 0,
-                None => chip.abi == crate::hw::ChipAbi::G16G,
+                None => chip.boot_profile.default_gpc_enabled,
             },
         };
         let power = PowerConfig {
@@ -276,7 +240,6 @@ impl DeviceTreeConfig {
         Ok(Self {
             firmware_compat,
             firmware_build,
-            private_vm,
             regions,
             core_opps,
             cs_opps,
