@@ -855,7 +855,7 @@ bool dcp_fw_compat_is_12_x(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
-	return dcp->fw_compat == DCP_FIRMWARE_V_12_3;
+	return !dcp_rs_supports_l10r(dcp->chip_profile);
 }
 
 unsigned long* dcp_get_iomfb_surfaces(struct platform_device *pdev)
@@ -1854,8 +1854,8 @@ static void _dcp_poweroff(struct apple_dcp *dcp)
 	case DCP_FIRMWARE_V_26_6_T8140:
 		iomfb_poweroff_v26_6_t8140(dcp);
 		break;
-	case DCP_FIRMWARE_V_27_2_T8142:
-		iomfb_poweroff_v27_2_t8142(dcp);
+	case DCP_FIRMWARE_V_27_3_T8142:
+		iomfb_poweroff_v27_3_t8142(dcp);
 		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
@@ -1945,8 +1945,8 @@ static void __maybe_unused dcp_sleep(struct apple_dcp *dcp)
 	case DCP_FIRMWARE_V_26_6_T8140:
 		iomfb_sleep_v26_6_t8140(dcp);
 		break;
-	case DCP_FIRMWARE_V_27_2_T8142:
-		iomfb_sleep_v27_2_t8142(dcp);
+	case DCP_FIRMWARE_V_27_3_T8142:
+		iomfb_sleep_v27_3_t8142(dcp);
 		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
@@ -2002,8 +2002,8 @@ void dcp_poweron(struct platform_device *pdev)
 	case DCP_FIRMWARE_V_26_6_T8140:
 		iomfb_poweron_v26_6_t8140(dcp);
 		break;
-	case DCP_FIRMWARE_V_27_2_T8142:
-		iomfb_poweron_v27_2_t8142(dcp);
+	case DCP_FIRMWARE_V_27_3_T8142:
+		iomfb_poweron_v27_3_t8142(dcp);
 		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
@@ -2307,73 +2307,41 @@ static int dcp_read_fw_version(struct device *dev, const char *name,
 	return len;
 }
 
-static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
+static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev,
+							    u32 *chip_profile_out)
 {
-	char compat_str[DCP_FW_VERSION_STR_LEN];
-	char fw_str[DCP_FW_VERSION_STR_LEN];
-	int ret;
+	char compat_str[DCP_FW_VERSION_STR_LEN] = {};
+	char fw_str[DCP_FW_VERSION_STR_LEN] = {};
+	const char *dt_compat = NULL;
+	u32 chip;
 
-	ret = dcp_read_fw_version(dev, "apple,firmware-version", fw_str);
+	dcp_read_fw_version(dev, "apple,firmware-version", fw_str);
+	dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
+	of_property_read_string_index(dev->of_node, "compatible", 0, &dt_compat);
 
-	/* The J81327.2 packet shape and method map are measured independently. */
-	if (of_device_is_compatible(dev->of_node, "apple,t8142-dcp")) {
-		if (ret >= 0 && !strcmp(fw_str, "27.2.0"))
-			return DCP_FIRMWARE_V_27_2_T8142;
-		dev_err(dev, "T8142 DCP requires qualified27.2.0 metadata (FW: %s)\n", fw_str);
-		return DCP_FIRMWARE_UNKNOWN;
-	}
+	chip = dcp_rs_select_chip(dt_compat, fw_str, compat_str);
+	if (chip_profile_out)
+		*chip_profile_out = chip;
 
-	/* Neo has a distinct four-surface IOMFB ABI on the same OS release. */
-	if (of_device_is_compatible(dev->of_node, "apple,t8140-dcp") ||
-	    of_device_is_compatible(dev->of_node, "apple,t8140-dcpext")) {
-		if (ret >= 0 && !strcmp(fw_str, "26.6.2"))
-			return DCP_FIRMWARE_V_26_6_T8140;
-		dev_err(dev, "Neo DCP requires firmware 26.6.2 (FW: %s)\n", fw_str);
-		return DCP_FIRMWARE_UNKNOWN;
-	}
-
-	/* M4-family protocols require this exact OS firmware release. */
-	if (of_device_is_compatible(dev->of_node, "apple,t8132-dcp") ||
-	    of_device_is_compatible(dev->of_node, "apple,t8132-dcpext") ||
-	    of_device_is_compatible(dev->of_node, "apple,t6041-dcp") ||
-	    of_device_is_compatible(dev->of_node, "apple,t6041-dcpext")) {
-		if (ret >= 0 && !strcmp(fw_str, "26.6.2"))
-			return DCP_FIRMWARE_V_26_6;
-
-		dev_err(dev, "DCP requires firmware 26.6.2 (FW: %s)\n", fw_str);
-		return DCP_FIRMWARE_UNKNOWN;
-	}
-
-	/* Older platforms select their protocol through the compatibility version. */
-
-	ret = dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
-	if (ret < 0) {
-		dev_err(dev, "Could not read 'apple,firmware-compat': %d\n", ret);
-		return DCP_FIRMWARE_UNKNOWN;
-	}
-
-	if (strncmp(compat_str, "12.3.0", sizeof(compat_str)) == 0)
+	switch (chip) {
+	case DCP_RS_CHIP_M1_V12_3:
 		return DCP_FIRMWARE_V_12_3;
-	/*
-	 * m1n1 reports firmware version 13.5 as compatible with 13.3. This is
-	 * only true for the iomfb endpoint. The interface for the dptx-port
-	 * endpoint changed between 13.3 and 13.5. The driver will only support
-	 * firmware 13.5. Check the actual firmware version for compat version
-	 * 13.3 until m1n1 reports 13.5 as "firmware-compat".
-	 */
-	else if ((strncmp(compat_str, "13.3.0", sizeof(compat_str)) == 0) &&
-		 (strncmp(fw_str, "13.5.0", sizeof(compat_str)) == 0))
+	case DCP_RS_CHIP_M1_V13_5:
 		return DCP_FIRMWARE_V_13_5;
-	else if (strncmp(compat_str, "13.5.0", sizeof(compat_str)) == 0)
-		return DCP_FIRMWARE_V_13_5;
-	else if (strncmp(compat_str, "14.7.0", sizeof(compat_str)) == 0 &&
-		(strncmp(fw_str, "14.7.0", sizeof(compat_str)) == 0))
+	case DCP_RS_CHIP_M1_V14_7:
 		return DCP_FIRMWARE_V_14_7;
-
-	dev_err(dev, "DCP firmware-compat %s (FW: %s) is not supported\n",
-		compat_str, fw_str);
-
-	return DCP_FIRMWARE_UNKNOWN;
+	case DCP_RS_CHIP_M4:
+	case DCP_RS_CHIP_M4_MAX:
+		return DCP_FIRMWARE_V_26_6;
+	case DCP_RS_CHIP_A18_PRO:
+		return DCP_FIRMWARE_V_26_6_T8140;
+	case DCP_RS_CHIP_M5:
+		return DCP_FIRMWARE_V_27_3_T8142;
+	default:
+		dev_err(dev, "DCP compat %s (FW: %s, compat: %s) is not supported\n",
+			dt_compat ?: "<none>", fw_str, compat_str);
+		return DCP_FIRMWARE_UNKNOWN;
+	}
 }
 
 static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
@@ -2742,8 +2710,9 @@ static int dcp_platform_probe(struct platform_device *pdev)
 	int surf, num_surfs;
 	u32 surf_en;
 	u32 mux_index;
+	u32 chip_profile = DCP_RS_CHIP_UNKNOWN;
 
-	fw_compat = dcp_check_firmware_version(dev);
+	fw_compat = dcp_check_firmware_version(dev, &chip_profile);
 	if (fw_compat == DCP_FIRMWARE_UNKNOWN)
 		return -ENODEV;
 
@@ -2760,6 +2729,7 @@ static int dcp_platform_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	dcp->fw_compat = fw_compat;
+	dcp->chip_profile = chip_profile;
 	dcp->dev = dev;
 	dcp->hw = *(struct apple_dcp_hw_data *)of_device_get_match_data(dev);
 

@@ -25,9 +25,10 @@
 #include "iomfb_v14_7.h"
 #include "iomfb_v26_6.h"
 #include "iomfb_v26_6_t8140.h"
-#include "iomfb_v27_2_t8142.h"
+#include "iomfb_v27_3_t8142.h"
 #include "epic/dpavservep.h"
 #include "version_utils.h"
+#include "dcp_rs_ffi.h"
 
 #define DCP_MAX_PLANES 4
 
@@ -162,6 +163,7 @@ struct apple_dcp {
 
 	/* firmware version and compatible firmware version */
 	enum dcp_firmware_version fw_compat;
+	u32 chip_profile;
 
 	/* Coprocessor control register */
 	void __iomem *coproc_reg;
@@ -217,7 +219,7 @@ struct apple_dcp {
 		struct dcp_swap_submit_req_v14_7_0 v14_7_0;
 		struct dcp_swap_submit_req_v26_6_0 v26_6_0;
 		struct dcp_swap_submit_req_v26_6_t8140 v26_6_t8140;
-		struct dcp_swap_submit_req_v27_2_t8142 v27_2_t8142;
+		struct dcp_swap_submit_req_v27_3_t8142 v27_3_t8142;
 	} swap;
 
 	/* swap id of the last completed swap */
@@ -387,9 +389,7 @@ static inline bool dcp_is_t8132(const struct apple_dcp *dcp)
 
 static inline bool dcp_fw_is_26_6(const struct apple_dcp *dcp)
 {
-	return dcp->fw_compat == DCP_FIRMWARE_V_26_6 ||
-	       dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140 ||
-	       dcp->fw_compat == DCP_FIRMWARE_V_27_2_T8142;
+	return dcp_rs_is_v26_6_plus(dcp->chip_profile);
 }
 
 static inline bool dcp_typec_managed(const struct apple_dcp *dcp)
