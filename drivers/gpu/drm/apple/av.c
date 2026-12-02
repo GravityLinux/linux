@@ -192,6 +192,15 @@ out:
 	return ret;
 }
 
+u32 dcp_audiosrv_link_model(struct device *dev)
+{
+	struct apple_dcp *dcp = dev ? dev_get_drvdata(dev) : NULL;
+
+	if (!dcp)
+		return DCP_RS_AUDIO_STATELESS;
+	return dcp_rs_audio_link_model(dcp->chip_profile);
+}
+
 int dcp_audiosrv_prepare(struct device *dev, struct dcp_sound_cookie *cookie)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);

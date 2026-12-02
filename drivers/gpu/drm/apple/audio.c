@@ -30,6 +30,7 @@
 #include "retirement.h"
 #include <linux/unaligned.h>
 #include "audio.h"
+#include "dcp_rs_ffi.h"
 #include "parser.h"
 
 #define DCPAUD_ELEMENTS_MAXSIZE		(256 * 1024)
@@ -346,8 +347,7 @@ static int __dcp_pcm_open(struct snd_pcm_substream *substream)
 	 * resamples CoreAudio clients into it.  We retain that link across ALSA
 	 * clients below, so accepting a different rate here would leave SIO and
 	 * the already-started DCP link running at different rates. */
-	if (of_device_is_compatible(dcpaud->dev->of_node,
-				    "apple,t8132-dpaudio")) {
+	if (dcp_audiosrv_link_model(dcpaud->dcp_dev) == DCP_RS_AUDIO_RETAINED_PRE_DMA) {
 		ret = snd_pcm_hw_constraint_single(substream->runtime,
 					       SNDRV_PCM_HW_PARAM_RATE, 48000);
 		/* A positive return means the interval was successfully narrowed. */
@@ -525,8 +525,7 @@ static int dcp_pcm_hw_free(struct snd_pcm_substream *substream)
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
 	int ret = 0;
 
-	if (of_device_is_compatible(dcpaud->dev->of_node,
-				    "apple,t8132-dpaudio") &&
+	if (dcp_audiosrv_link_model(dcpaud->dcp_dev) == DCP_RS_AUDIO_RETAINED_PRE_DMA &&
 	    dcpaud->link_started)
 		return 0;
 
@@ -548,8 +547,7 @@ static int dcp_pcm_prepare(struct snd_pcm_substream *substream)
 
 	/* T8132/26.6 submits SIO DMA before AVService prepare/start.  Defer
 	 * prepare to the START trigger so that ordering can be preserved. */
-	if (of_device_is_compatible(dcpaud->dev->of_node,
-				    "apple,t8132-dpaudio"))
+	if (dcp_audiosrv_link_model(dcpaud->dcp_dev) == DCP_RS_AUDIO_RETAINED_PRE_DMA)
 		return 0;
 
 	ret = dcp_audiosrv_prepare(dcpaud->dcp_dev,
@@ -561,8 +559,7 @@ static int dcp_pcm_prepare(struct snd_pcm_substream *substream)
 static int dcp_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
-	bool t8132 = of_device_is_compatible(dcpaud->dev->of_node,
-					     "apple,t8132-dpaudio");
+	bool t8132 = dcp_audiosrv_link_model(dcpaud->dcp_dev) == DCP_RS_AUDIO_RETAINED_PRE_DMA;
 	int ret;
 
 	switch (cmd) {

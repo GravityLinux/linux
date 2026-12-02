@@ -31,15 +31,16 @@ pub fn fixed_presentation_deadline(
 ) -> u64 {
     let period = intervals.minimum;
     let lead = intervals.step;
-    if period == 0 || last_ts == 0 || ready < last_ts || ready - last_ts > intervals.maximum {
+    if last_ts == 0 || period == 0 || last_ts > ready || ready - last_ts > intervals.maximum {
         return ready;
     }
 
-    let mut target = last_ts.saturating_add(period);
-    while target <= ready.saturating_add(lead) {
-        target = target.saturating_add(period);
-    }
-    target
+    let delta = ready.saturating_add(lead).saturating_sub(last_ts);
+    let count = delta.div_ceil(period).max(1);
+    let margin = (period / 1000).max(1);
+    last_ts
+        .saturating_add(count.saturating_mul(period))
+        .saturating_sub(margin)
 }
 
 /// Computes `IOMFBDisplayRefresh` `min_interval` for `set_display_refresh_properties`.

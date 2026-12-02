@@ -268,29 +268,35 @@ static void dcpep_handle_cb(struct apple_dcp *dcp, enum dcp_context_id context,
 {
 	struct device *dev = dcp->dev;
 	struct dcp_packet_header *hdr = data;
+	struct dcp_rs_validated_pkt vpkt;
 	void *in, *out;
-	int tag = dcp_parse_tag(hdr->tag);
+	int tag, vret;
 	struct dcp_channel *ch = dcp_get_channel(dcp, context);
 	u8 depth;
 
+	vret = dcp_rs_iomfb_validate_rx(dcp->shmem, context, offset, length, &vpkt);
+	if (vret) {
+		dev_warn_ratelimited(dev, "rejecting malformed IOMFB callback ctx=%u off=%u len=%u: %d\n",
+				     context, offset, length, vret);
+		return;
+	}
+
+	tag = vpkt.cb_tag;
 	if (tag < 0 || tag >= IOMFB_MAX_CB || !dcp->cb_handlers || !dcp->cb_handlers[tag]) {
 		dev_warn(dev, "received unknown callback %c%c%c%c\n",
 			 hdr->tag[3], hdr->tag[2], hdr->tag[1], hdr->tag[0]);
 		return;
 	}
 
-	in = data + sizeof(*hdr);
-	out = in + hdr->in_len;
+	in = (u8 *)dcp->shmem + vpkt.in_offset;
+	out = (u8 *)dcp->shmem + vpkt.out_offset;
 
-	// TODO: verify that in_len and out_len match our prototypes
-	// for now just clear the out data to have at least consistent results
-	if (hdr->out_len &&
-	    !(dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140 && tag == 575))
-		memset(out, 0, hdr->out_len);
+	if (vpkt.out_len && !dcp_rs_iomfb_preserves_out(dcp->chip_profile, tag))
+		memset(out, 0, vpkt.out_len);
 
 	depth = dcp_push_depth(&ch->depth);
 	ch->output[depth] = out;
-	ch->end[depth] = offset + ALIGN(length, DCP_PACKET_ALIGNMENT);
+	ch->end[depth] = vpkt.next_region_offset;
 
 	if (dcp->cb_handlers[tag](dcp, tag, out, in)) {
 		dcp_ack(dcp, context);
@@ -308,7 +314,6 @@ static void dcpep_handle_cb(struct apple_dcp *dcp, enum dcp_context_id context,
 static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context,
 			     void *data, u32 length)
 {
-	struct dcp_packet_header *header = data;
 	struct dcp_channel *ch = dcp_get_channel(dcp, context);
 	void *cookie, *reply;
 	dcp_callback_t cb;
@@ -326,7 +331,7 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context,
 	 * data points into the callback RX region for callback contexts.
 	 * Consume the exact output pointer saved when submitting this call.
 	 */
-	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140) {
+	if (dcp_rs_iomfb_ack_uses_saved_output(dcp->chip_profile)) {
 		reply = ch->output[ch->depth];
 		if (!reply) {
 			dev_err(dcp->dev,
@@ -334,9 +339,16 @@ static void dcpep_handle_ack(struct apple_dcp *dcp, enum dcp_context_id context,
 				context);
 			return;
 		}
-
 	} else {
-		reply = data + sizeof(*header) + header->in_len;
+		struct dcp_rs_validated_pkt vpkt;
+		u16 ack_off = (u8 *)data - ((u8 *)dcp->shmem + dcp_channel_offset(context));
+
+		if (dcp_rs_iomfb_validate_rx(dcp->shmem, context, ack_off, length, &vpkt)) {
+			dev_err(dcp->dev, "rejecting malformed IOMFB ACK on context %u\n",
+				context);
+			return;
+		}
+		reply = (u8 *)dcp->shmem + vpkt.out_offset;
 	}
 
 	cb = ch->callbacks[ch->depth];

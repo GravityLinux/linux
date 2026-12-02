@@ -66,17 +66,10 @@ struct dcp_dict_passthrough_resp_v26_6 {
 static bool trampoline_passthrough_dict_v26_6(struct apple_dcp *dcp, int tag,
 					       void *out, void *in)
 {
-	const struct dcp_dict_passthrough_req_v26_6 *req = in;
-	struct dcp_dict_passthrough_resp_v26_6 *resp = out;
-
 	trace_iomfb_callback(dcp, tag, "dcpep_cb_passthrough_dict");
-
-	if (!req->value_null)
-		memcpy(resp->value, req->value, sizeof(resp->value));
-
-	resp->ret = false;
-	memset(resp->padding, 0, sizeof(resp->padding));
-
+	dcp_rs_handle_passthrough_dict_v26(
+		in, sizeof(struct dcp_dict_passthrough_req_v26_6),
+		out, sizeof(struct dcp_dict_passthrough_resp_v26_6));
 	return true;
 }
 
@@ -87,48 +80,8 @@ static bool trampoline_passthrough_dict_v26_6(struct apple_dcp *dcp, int tag,
 static bool dcp_parse_refresh_intervals(const u8 *data, size_t length,
 					struct dcp_refresh_intervals *result)
 {
-	struct dcp_refresh_intervals intervals = {};
-	size_t pos = 5;
-	u32 count, i;
-
-	if (length < pos || data[0] != 'd')
-		return false;
-	count = get_unaligned_le32(data + 1);
-	if (count > length / 14)
-		return false;
-
-	for (i = 0; i < count; i++) {
-		const u8 *key;
-		u32 key_length;
-		u64 value;
-
-		if (length - pos < 5 || data[pos++] != 's')
-			return false;
-		key_length = get_unaligned_le32(data + pos);
-		pos += 4;
-		if (key_length >= length - pos || data[pos + key_length])
-			return false;
-		key = data + pos;
-		pos += key_length + 1;
-		if (length - pos < 9 || data[pos++] != 'n')
-			return false;
-		value = get_unaligned_le64(data + pos);
-		pos += 8;
-
-#define READ_INTERVAL(name, field) \
-		if (key_length == sizeof(name) - 1 && \
-		    !memcmp(key, name, sizeof(name) - 1)) intervals.field = value
-		READ_INTERVAL("displayMinRefreshIntervalMachTime", minimum);
-		READ_INTERVAL("displayMaxRefreshIntervalMachTime", maximum);
-		READ_INTERVAL("displayRefreshStepMachTime", step);
-#undef READ_INTERVAL
-	}
-
-	if (!intervals.minimum || intervals.maximum < intervals.minimum ||
-	    !intervals.step)
-		return false;
-	*result = intervals;
-	return true;
+	return dcp_rs_parse_refresh_intervals(data, length, &result->minimum,
+					      &result->maximum, &result->step);
 }
 
 static u8 dcpep_cb_set_property_dict_v26_6(struct apple_dcp *dcp,

@@ -94,17 +94,10 @@ struct dcp_dict_passthrough_resp_v26_6 {
 static bool trampoline_passthrough_dict_v26_6(struct apple_dcp *dcp, int tag,
 					       void *out, void *in)
 {
-	const struct dcp_dict_passthrough_req_v26_6 *req = in;
-	struct dcp_dict_passthrough_resp_v26_6 *resp = out;
-
 	trace_iomfb_callback(dcp, tag, "dcpep_cb_passthrough_dict");
-
-	if (!req->value_null)
-		memcpy(resp->value, req->value, sizeof(resp->value));
-
-	resp->ret = false;
-	memset(resp->padding, 0, sizeof(resp->padding));
-
+	dcp_rs_handle_passthrough_dict_v26(
+		in, sizeof(struct dcp_dict_passthrough_req_v26_6),
+		out, sizeof(struct dcp_dict_passthrough_resp_v26_6));
 	return true;
 }
 
@@ -175,7 +168,7 @@ static bool trampoline_scanout_clock_t8140(struct apple_dcp *dcp, int tag,
 					   void *out, void *in)
 {
 	u8 enable = *(u8 *)in;
-	int ret = enable <= 1 ? 0 : -EINVAL;
+	int ret = dcp_rs_neo_scanout_clock(enable);
 
 	trace_iomfb_callback(dcp, tag, "power_up_scanout_dart_clock");
 	put_unaligned_le32(ret, out);
@@ -209,17 +202,16 @@ static bool trampoline_provider_property_t8140(struct apple_dcp *dcp, int tag,
 	int size = 0;
 
 	trace_iomfb_callback(dcp, tag, "get_provider_property_from_dt");
-	if (memcmp(req->object, "VORP", 4) ||
-	    !memchr(req->key, 0, sizeof(req->key)) ||
-	    req->capacity > sizeof(resp->value) || req->value_null ||
-	    req->length_null)
+	u32 cap = 0;
+
+	if (!dcp_rs_validate_neo_provider_prop(req, sizeof(*req), &cap))
 		return true;
 	provider = of_get_child_by_name(dcp->dev->of_node,
 					"apple,provider-properties");
 	if (!provider)
 		return true;
 	value = of_get_property(provider, req->key, &size);
-	if (value && size > 0 && size <= req->capacity) {
+	if (value && size > 0 && size <= cap) {
 		memcpy(resp->value, value, size);
 		resp->length = size;
 	}
