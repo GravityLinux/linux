@@ -102,7 +102,24 @@
 		};
 	};
 };
-&aop_audio {
-	apple,speaker-codecs = <&amp_left_woofer1>, <&amp_right_woofer1>,
-		<&amp_left_woofer2>, <&amp_right_woofer2>, <&amp_left_tweeter>, <&amp_right_tweeter>;
+/ {
+	sound {
+		compatible = "apple,j616-macaudio", "apple,macaudio";
+		model = "MacBook Pro J616";
+		speaker-enable-gpios = <&pinctrl_ap 54 GPIO_ACTIVE_HIGH>;
+		apple,shared-aop-enable-gpio;
+
+		dai-link@0 {
+			link-name = "Speakers";
+
+			cpu {
+				sound-dai = <&aop_audio>;
+			};
+			codec {
+				sound-dai = <&amp_left_woofer1>, <&amp_right_woofer1>,
+					    <&amp_left_woofer2>, <&amp_right_woofer2>,
+					    <&amp_left_tweeter>, <&amp_right_tweeter>;
+			};
+		};
+	};
 };
