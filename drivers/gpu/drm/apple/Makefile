@@ -2,7 +2,7 @@
 
 CFLAGS_trace.o = -I$(src)
 
-appledrm-y := apple_drv.o
+appledrm-y := apple_drv.o dcp_rs.o
 appledrm-y += afk.o dcp.o dcp_backlight.o dptxep.o iomfb.o parser.o systemep.o
 appledrm-$(CONFIG_DRM_APPLE_AUDIO) += audio.o
 appledrm-$(CONFIG_DRM_APPLE_AUDIO) += av.o
