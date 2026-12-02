@@ -150,9 +150,7 @@ int dptxport_request_display(struct apple_epic_service *service)
 
 int dptxport_release_display(struct apple_epic_service *service)
 {
-	/* Neo's native disconnect uses group 8, command 7, with 16 zero bytes. */
-	u16 group = service->ep->dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140 ?
-		    8 : 0;
+	u16 group = dcp_rs_dptx_release_group(service->ep->dcp->chip_profile);
 
 	return afk_service_call(service, group, 7, NULL, 0, 16, NULL, 0, 16);
 }
@@ -591,20 +589,17 @@ static int dptxport_call_neo_drive(struct apple_epic_service *service, u32 idx,
 				 void *reply, size_t reply_size)
 {
 	struct dptx_port *dptx = service->cookie;
-	const __le32 *request = data;
 	__le32 *response = reply;
 	union phy_configure_opts opts = { }, limits = { };
 	u32 lanes, setting[4][3];
 	size_t size;
 	int ret;
 
-	if ((idx != 3 && idx != 4) || data_size < 32 || reply_size < 32)
-		return -EINVAL;
-	lanes = le32_to_cpu(request[idx == 3 ? 4 : 0]);
-	if (!lanes || lanes == 3 || lanes > ARRAY_SIZE(setting))
-		return -EINVAL;
+	ret = dcp_rs_parse_neo_drive(idx, data, data_size, &lanes, &setting[0][0]);
+	if (ret)
+		return ret;
 	size = 32 + lanes * 12;
-	if (data_size != size || reply_size < size || !dptx->atcphy)
+	if (reply_size < size || !dptx->atcphy)
 		return -EINVAL;
 	if (idx == 4) {
 		if (!dptx->neo_drive_valid || lanes != dptx->phy_ops.dp.lanes)
@@ -625,11 +620,6 @@ static int dptxport_call_neo_drive(struct apple_epic_service *service, u32 idx,
 	opts.dp.lanes = lanes;
 	opts.dp.set_voltages = 1;
 	for (u32 i = 0; i < lanes; i++) {
-		for (u32 j = 0; j < 3; j++)
-			setting[i][j] = le32_to_cpu(request[8 + i * 3 + j]);
-		if (setting[i][0] || setting[i][1] > 3 || setting[i][2] > 3 ||
-		    setting[i][1] + setting[i][2] > 3)
-			return -EINVAL;
 		opts.dp.voltage[i] = setting[i][1];
 		opts.dp.pre[i] = setting[i][2];
 	}

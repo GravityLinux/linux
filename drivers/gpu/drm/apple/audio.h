@@ -7,6 +7,7 @@ struct device;
 struct platform_device;
 struct dcp_sound_cookie;
 
+u32 dcp_audiosrv_link_model(struct device *dev);
 int dcp_audiosrv_prepare(struct device *dev, struct dcp_sound_cookie *cookie);
 int dcp_audiosrv_startlink(struct device *dev, struct dcp_sound_cookie *cookie);
 int dcp_audiosrv_stoplink(struct device *dev);

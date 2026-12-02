@@ -217,7 +217,7 @@ static void afk_init_rxtx(struct apple_dcp_afkep *ep, u64 message,
 	u16 base = FIELD_GET(INITRB_OFFSET, message) << BLOCK_SHIFT;
 	u16 size = FIELD_GET(INITRB_SIZE, message) << BLOCK_SHIFT;
 	u16 tag = FIELD_GET(INITRB_TAG, message);
-	u32 bufsz, end;
+	u32 bufsz;
 	size_t block_size;
 
 	if (tag != ep->bfr_tag) {
@@ -232,35 +232,19 @@ static void afk_init_rxtx(struct apple_dcp_afkep *ep, u64 message,
 		return;
 	}
 
-	if (base >= ep->bfr_size) {
+	if (base + sizeof(*bfr->hdr) > ep->bfr_size) {
 		dev_err(ep->dcp->dev,
-			"AFK[ep:%02x]: requested base 0x%x >= max size 0x%lx\n",
+			"AFK[ep:%02x]: requested base 0x%x out of range 0x%lx\n",
 			ep->endpoint, base, ep->bfr_size);
-		return;
-	}
-
-	end = base + size;
-	if (end > ep->bfr_size) {
-		dev_err(ep->dcp->dev,
-			"AFK[ep:%02x]: requested end 0x%x > max size 0x%lx\n",
-			ep->endpoint, end, ep->bfr_size);
 		return;
 	}
 
 	bfr->hdr = ep->bfr + base;
 	bufsz = le32_to_cpu(bfr->hdr->bufsz);
-	if (bufsz > size || (size - bufsz) % 3) {
+	if (dcp_rs_afk_validate_ring(ep->bfr_size, base, size, bufsz, &block_size)) {
 		dev_err(ep->dcp->dev,
-			"AFK[ep:%02x]: invalid ring buffer layout: size 0x%x, data 0x%x\n",
-			ep->endpoint, size, bufsz);
-		return;
-	}
-
-	block_size = (size - bufsz) / 3;
-	if (block_size < sizeof(*bfr->hdr) || block_size % (1 << BLOCK_SHIFT)) {
-		dev_err(ep->dcp->dev,
-			"AFK[ep:%02x]: invalid ring buffer block size 0x%lx\n",
-			ep->endpoint, block_size);
+			"AFK[ep:%02x]: invalid ring buffer layout: base 0x%x size 0x%x data 0x%x\n",
+			ep->endpoint, base, size, bufsz);
 		return;
 	}
 
@@ -1107,8 +1091,8 @@ static bool afk_recv_handle_compact(struct apple_dcp_afkep *ep, u32 channel,
 	/* Eight-byte empty control messages also occur in native AV traces. */
 	if (!offset && total == 8 && data_size == header_size + 8)
 		return true;
-	ret = afk_fragment_accept(s, intf_id, hdr->seq, total,
-				 data_size - header_size);
+	ret = dcp_rs_afk_fragment_accept(s, intf_id, hdr->seq, total,
+					 data_size - header_size);
 	if (ret < 0) {
 		if (!ep->compact && !offset)
 			return false;
