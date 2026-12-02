@@ -41,6 +41,8 @@ pub trait AOP: Send + Sync {
     ) -> Result<()>;
     /// Remove the listener for the specified service
     fn remove_fakehid_listener(&self, svc: &EPICService) -> bool;
+    /// Returns false if the AOP firmware has crashed.
+    fn is_healthy(&self) -> bool;
     /// Internal method to detach the device.
     fn remove(&self);
 }
