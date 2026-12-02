@@ -20,12 +20,6 @@
 
 #include "dptxep.h"
 #include "iomfb.h"
-#include "iomfb_v12_3.h"
-#include "iomfb_v13_3.h"
-#include "iomfb_v14_7.h"
-#include "iomfb_v26_6.h"
-#include "iomfb_v26_6_t8140.h"
-#include "iomfb_v27_3_t8142.h"
 #include "epic/dpavservep.h"
 #include "version_utils.h"
 #include "dcp_rs_ffi.h"
@@ -83,23 +77,6 @@ struct dcp_mem_descriptor {
 	dma_addr_t dva;
 	struct sg_table map;
 	u64 reg;
-};
-
-/* Limit on call stack depth (arbitrary). Some nesting is required */
-#define DCP_MAX_CALL_DEPTH 8
-
-typedef void (*dcp_callback_t)(struct apple_dcp *, void *, void *);
-
-struct dcp_channel {
-	dcp_callback_t callbacks[DCP_MAX_CALL_DEPTH];
-	void *cookies[DCP_MAX_CALL_DEPTH];
-	void *output[DCP_MAX_CALL_DEPTH];
-	u16 end[DCP_MAX_CALL_DEPTH];
-
-	/* Current depth of the call stack. Less than DCP_MAX_CALL_DEPTH */
-	u8 depth;
-	/* Already warned about busy channel */
-	bool warned_busy;
 };
 
 struct dcp_fb_reference {
@@ -203,24 +180,12 @@ struct apple_dcp {
 	/* Indexed table of memory descriptors */
 	struct dcp_mem_descriptor memdesc[DCP_MAX_MAPPINGS];
 
-	struct dcp_channel ch_cmd, ch_oobcmd;
-	struct dcp_channel ch_cb, ch_oobcb, ch_async, ch_oobasync;
-
-	/* iomfb EP callback handlers */
-	const iomfb_cb_handler *cb_handlers;
+	/* Opaque Rust IOMFB engine instance (`crate::iomfb_engine::IomfbEngine`) */
+	void *iomfb_rs;
+	bool warned_cmd_busy;
 
 	/* Active chunked transfer. There can only be one at a time. */
 	struct dcp_chunks chunks;
-
-	/* Queued swap. Owned by the DCP to avoid per-swap memory allocation */
-	union {
-		struct dcp_swap_submit_req_v12_3 v12_3;
-		struct dcp_swap_submit_req_v13_3 v13_3;
-		struct dcp_swap_submit_req_v14_7_0 v14_7_0;
-		struct dcp_swap_submit_req_v26_6_0 v26_6_0;
-		struct dcp_swap_submit_req_v26_6_t8140 v26_6_t8140;
-		struct dcp_swap_submit_req_v27_3_t8142 v27_3_t8142;
-	} swap;
 
 	/* swap id of the last completed swap */
 	u32 last_swap_id;
