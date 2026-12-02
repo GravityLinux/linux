@@ -30,27 +30,7 @@ struct dcp_av_audio_cmds {
 	u32 get_product_attrs;
 };
 
-static const struct dcp_av_audio_cmds dcp_av_audio_cmds_v12_3 = {
-	.open = 6,
-	.close = 7,
-	.prepare = 8,
-	.start_link = 9,
-	.stop_link = 12,
-	.unprepare = 13,
-	.get_elements = 18,
-	.get_product_attrs = 20,
-};
 
-static const struct dcp_av_audio_cmds dcp_av_audio_cmds_v13_5 = {
-	.open = 4,
-	.close = 5,
-	.prepare = 6,
-	.start_link = 7,
-	.stop_link = 10,
-	.unprepare = 11,
-	.get_elements = 16,
-	.get_product_attrs = 18,
-};
 
 struct audiosrv_data {
 	struct platform_device *audio_dev;
@@ -678,19 +658,21 @@ int avep_init(struct apple_dcp *dcp)
 	init_rwsem(&audiosrv_data->srv_rwsem);
 	mutex_init(&audiosrv_data->plug_lock);
 
-	switch (dcp->fw_compat) {
-	case DCP_FIRMWARE_V_12_3:
-		audiosrv_data->cmds = dcp_av_audio_cmds_v12_3;
-		break;
-	case DCP_FIRMWARE_V_14_7:
-		return -ENODEV;
-	case DCP_FIRMWARE_V_13_5:
-	case DCP_FIRMWARE_V_26_6:
-		audiosrv_data->cmds = dcp_av_audio_cmds_v13_5;
-		break;
-	default:
-		dev_err(dcp->dev, "Audio not supported for firmware\n");
-		return -ENODEV;
+	{
+		struct dcp_rs_audio_cmds rs_cmds;
+
+		if (!dcp_rs_audio_cmds(dcp->chip_profile, &rs_cmds)) {
+			dev_err(dcp->dev, "Audio not supported for firmware\n");
+			return -ENODEV;
+		}
+		audiosrv_data->cmds.open = rs_cmds.open;
+		audiosrv_data->cmds.close = rs_cmds.close;
+		audiosrv_data->cmds.prepare = rs_cmds.prepare;
+		audiosrv_data->cmds.unprepare = rs_cmds.unprepare;
+		audiosrv_data->cmds.start_link = rs_cmds.start_link;
+		audiosrv_data->cmds.stop_link = rs_cmds.stop_link;
+		audiosrv_data->cmds.get_elements = rs_cmds.get_elements;
+		audiosrv_data->cmds.get_product_attrs = rs_cmds.get_product_attrs;
 	}
 
 	dcp->audiosrv = audiosrv_data;

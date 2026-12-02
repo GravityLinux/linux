@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright The Asahi Linux Contributors
- * J813/T8142 27.2 AP IOMFB protocol integration. Reuse the existing Gravity/
+ * J813/T8142 27.3 AP IOMFB protocol integration. Reuse the existing Gravity/
  * Asahi implementation; offsets and wire tags come from bounded runtime
  * control observations, without inspecting Apple executable contents.
  * Internal-panel bring-up; external links and suspend are not qualified.
@@ -11,7 +11,7 @@
 #include "iomfb_v14_7.h"
 #include "iomfb_v26_6.h"
 #include "iomfb_v26_6_t8140.h"
-#include "iomfb_v27_2_t8142.h"
+#include "iomfb_v27_3_t8142.h"
 #include "version_utils.h"
 
 /* Scalar contracts and initialization order are recorded in dcp-macos-04.
@@ -41,8 +41,8 @@ static const struct dcp_method_entry dcp_methods[dcpep_num_methods] = {
 	IOMFB_METHOD("A534", dcpep_set_power_state),
 };
 
-#define DCP_FW v27_2_t8142
-#define DCP_FW_VER DCP_FW_VERSION(27, 2, 0)
+#define DCP_FW v27_3_t8142
+#define DCP_FW_VER DCP_FW_VERSION(27, 3, 0)
 #define DCP_FW_T8142 1
 #include "iomfb_template.c"
 
@@ -143,7 +143,7 @@ static void start_after_first_client(struct apple_dcp *dcp, void *out,
 void DCP_FW_NAME(iomfb_start)(struct apple_dcp *dcp)
 {
 	dcp->cb_handlers = cb_handlers;
-	/* Native27.2 opens the client before A400. Its open reply is deferred
+	/* Native27.3 opens the client before A400. Its open reply is deferred
 	 * until D120 and the nested boot/property callbacks have completed. */
 	dcp_first_client_open(dcp, false, start_after_first_client, NULL);
 }
