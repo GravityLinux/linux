@@ -103,17 +103,7 @@ static dcp_bool_arg_t dcp_bool_arg(bool value)
 /* Native 26.6 brightness and display-off swaps use binary64 nits, not iDAC. */
 static u64 dcp_nits_binary64(u32 nits)
 {
-	u64 bits = 0;
-
-	if (nits) {
-		unsigned int exponent = fls(nits) - 1;
-
-		/* All u32 integers are exactly representable; no kernel FP use. */
-		bits = (u64)(exponent + 1023) << 52;
-		bits |= ((u64)nits << (52 - exponent)) & GENMASK_ULL(51, 0);
-	}
-
-	return bits;
+	return dcp_rs_nits_to_binary64(nits);
 }
 
 static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits,
@@ -161,8 +151,8 @@ static dcp_bool_arg_t dcp_bool_arg(bool value)
 #if DCP_FW_VER >= DCP_FW_VERSION(26, 6, 0)
 static u64 dcp_iomfb_client(struct apple_dcp *dcp)
 {
-	/* Native passes its IOUserClient pointer as an opaque client identity. */
-	return (u64)(unsigned long)dcp;
+	/* Pass a deterministic opaque non-pointer token instead of a kernel VA. */
+	return dcp_rs_client_token(dcp->index);
 }
 #endif
 
@@ -757,16 +747,17 @@ static u8 dcpep_cb_release_mem_desc(struct apple_dcp *dcp, u32 *mem_desc_id)
 /* Validate that the specified region is a display register */
 static bool is_disp_register(struct apple_dcp *dcp, u64 start, u64 end)
 {
-	int i;
+	struct dcp_rs_phys_range regs[MAX_DISP_REGISTERS];
+	u64 aligned = 0;
+	unsigned int i;
 
-	for (i = 0; i < dcp->nr_disp_registers; ++i) {
-		struct resource *r = dcp->disp_registers[i];
-
-		if ((start >= r->start) && (end <= r->end))
-			return true;
+	if (end < start)
+		return false;
+	for (i = 0; i < dcp->nr_disp_registers && i < MAX_DISP_REGISTERS; ++i) {
+		regs[i].start = dcp->disp_registers[i]->start;
+		regs[i].end = dcp->disp_registers[i]->end;
 	}
-
-	return false;
+	return dcp_rs_validate_phys_range(regs, i, start, end - start + 1, &aligned) == 0;
 }
 
 /*
@@ -2574,23 +2565,11 @@ neo_prepare_failed:
 #if DCP_FW_VER >= DCP_FW_VERSION(26, 6, 0)
 static u64 dcp_fixed_presentation_deadline(struct apple_dcp *dcp, u64 ready)
 {
-	u64 last = READ_ONCE(dcp->last_fw_present_ticks);
-	u64 period = dcp->refresh_intervals.minimum;
-	u64 lead = dcp->refresh_intervals.step;
-	u64 count;
-
-	/* Establish a fresh phase on the first frame or after an idle gap.
-	 * DCP may have changed its internal repetition cadence while idle.
-	 */
-	if (!last || !period || last > ready ||
-	    ready - last > dcp->refresh_intervals.maximum)
-		return ready;
-
-	count = max_t(u64, 1, DIV_ROUND_UP_ULL(ready + lead - last, period));
-	/* Leave 1/1000 of a frame before the boundary to tolerate rounding
-	 * between the firmware's scheduling clock and its nominal interval.
-	 */
-	return last + count * period - max_t(u64, 1, period / 1000);
+	return dcp_rs_fixed_presentation_deadline(dcp->refresh_intervals.minimum,
+						  dcp->refresh_intervals.maximum,
+						  dcp->refresh_intervals.step,
+						  READ_ONCE(dcp->last_fw_present_ticks),
+						  ready);
 }
 #endif
 

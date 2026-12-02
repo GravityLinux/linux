@@ -100,35 +100,32 @@ static int neo_protected_message(void __iomem *registers, u8 endpoint, u64 word)
 			if (!display_transport.rx || !display_transport.tx)
 				return -ENOMEM;
 		}
-		if ((display_transport.rx_dva & ~NEO_PROTECTED_WIRE_OFFSET) !=
-			    display_transport.vm_base ||
-		    (display_transport.tx_dva & ~NEO_PROTECTED_WIRE_OFFSET) !=
-			    display_transport.vm_base)
-			return -ERANGE;
-		dev_info(
-			dev,
-			"private protected display queues RX=%pad TX=%pad size=%u\n",
-			&display_transport.rx_dva, &display_transport.tx_dva,
-			NEO_PROTECTED_QUEUE_BYTES);
-		memset(display_transport.rx, 0, NEO_PROTECTED_QUEUE_BYTES);
-		memset(display_transport.tx, 0, NEO_PROTECTED_QUEUE_BYTES);
-		ret = neo_protected_send(registers, endpoint, 0x1200ULL << 48);
-		/*
-		 * Published pointers are in 16-byte units. The prior byte-offset
-		 * encoding caused a firmware range check at precisely wire << 4.
-		 */
-		if (!ret)
-			ret = neo_protected_send(
-				registers, endpoint,
-				(0x5041ULL << 48) |
-					(display_transport.rx_dva >>
-					 NEO_PROTECTED_ADDRESS_SHIFT));
-		if (!ret)
-			ret = neo_protected_send(
-				registers, endpoint,
-				(0x5001ULL << 48) |
-					(display_transport.tx_dva >>
-					 NEO_PROTECTED_ADDRESS_SHIFT));
+		{
+			u64 rx_word = 0, tx_word = 0;
+
+			ret = dcp_rs_second_host_encode_queue(
+				true, display_transport.rx_dva,
+				display_transport.vm_base, &rx_word);
+			if (ret)
+				return ret;
+			ret = dcp_rs_second_host_encode_queue(
+				false, display_transport.tx_dva,
+				display_transport.vm_base, &tx_word);
+			if (ret)
+				return ret;
+			dev_info(
+				dev,
+				"private protected display queues RX=%pad TX=%pad size=%u\n",
+				&display_transport.rx_dva, &display_transport.tx_dva,
+				NEO_PROTECTED_QUEUE_BYTES);
+			memset(display_transport.rx, 0, NEO_PROTECTED_QUEUE_BYTES);
+			memset(display_transport.tx, 0, NEO_PROTECTED_QUEUE_BYTES);
+			ret = neo_protected_send(registers, endpoint, 0x1200ULL << 48);
+			if (!ret)
+				ret = neo_protected_send(registers, endpoint, rx_word);
+			if (!ret)
+				ret = neo_protected_send(registers, endpoint, tx_word);
+		}
 		if (!ret)
 			complete(&display_transport.queues_ready);
 		return ret;
