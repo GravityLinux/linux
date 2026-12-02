@@ -638,7 +638,7 @@ pub fn resolve_rx_ack<'a>(
     length: u32,
 ) -> Result<(CallFrame, &'a [u8])> {
     let frame = channels[ctx.idx()].pop()?;
-    if quirks.ack_uses_saved_output_ptr {
+    if quirks.ack_uses_saved_output_ptr || length == 0 {
         let start = frame.output_shmem_offset;
         let end = start.checked_add(frame.expected_out_len).ok_or(EPROTO)?;
         if end > shmem.len() {
