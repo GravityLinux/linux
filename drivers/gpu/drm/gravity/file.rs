@@ -104,6 +104,15 @@ pub(crate) struct GravityFile {
 }
 
 impl GravityFile {
+    #[inline]
+    pub(crate) fn file_id(&self) -> u64 {
+        self.file_id
+    }
+
+    #[inline]
+    pub(crate) fn drm_dev(&self) -> &GravityDrmDevice {
+        &self.drm_dev
+    }
 
     /// Resolve a `DRM_IOCTL_ASAHI_GEM_BIND_OBJECT` timestamp handle + offset
     /// into a validated [`BoundTimestamp`].
