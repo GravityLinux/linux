@@ -10,3 +10,9 @@ pub mod aop;
 
 #[cfg(CONFIG_RUST_APPLE_MAILBOX = "y")]
 pub mod mailbox;
+
+#[cfg(CONFIG_RUST_APPLE_AFK = "y")]
+pub mod afk;
+
+#[cfg(CONFIG_RUST_APPLE_SECOND_HOST = "y")]
+pub mod second_host;
