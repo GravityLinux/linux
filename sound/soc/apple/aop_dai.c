@@ -128,6 +128,7 @@ struct aop_dai_priv {
 	/* Speaker transport: either DMAengine (chan != NULL) or raw LEAP TX0 */
 	struct mutex lock;
 	spinlock_t dma_lock;
+	bool use_dmaengine;
 	struct dma_chan *dma;
 	struct device *dma_dev;
 	dma_cookie_t cookie;
@@ -564,17 +565,39 @@ static int aop_spkr_pcm_open(struct snd_soc_component *comp,
 
 	if (d->flags & APPLE_AOP_DAI_F_PROP701) {
 		ret = apple_aop_audio_configure_prop701(d->context);
-		if (ret) {
-			aop_spkr_power_locked(d, APPLE_AOP_PWR_IDLE, 0);
-			d->powered = false;
-			mutex_unlock(&d->lock);
-			return ret;
+		if (ret)
+			goto err_power_off;
+	}
+
+	if (d->use_dmaengine) {
+		struct dma_chan *chan = dma_request_chan(d->dev, "speaker-tx");
+
+		if (IS_ERR(chan)) {
+			ret = PTR_ERR(chan);
+			goto err_power_off;
+		}
+		d->dma = chan;
+		d->dma_dev = dmaengine_get_dma_device(chan);
+		if (substream->dma_buffer.dev.type == SNDRV_DMA_TYPE_UNKNOWN) {
+			ret = snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_DEV,
+							 d->dma_dev, 64 * 1024, 131040);
+			if (ret < 0)
+				goto err_release_dma;
 		}
 	}
 
 	WRITE_ONCE(d->stream, substream);
 	mutex_unlock(&d->lock);
 	return 0;
+
+err_release_dma:
+	dma_release_channel(d->dma);
+	d->dma = NULL;
+err_power_off:
+	aop_spkr_power_locked(d, APPLE_AOP_PWR_IDLE, 0);
+	d->powered = false;
+	mutex_unlock(&d->lock);
+	return ret;
 }
 
 static int aop_spkr_pcm_hw_params(struct snd_soc_component *comp,
@@ -660,12 +683,14 @@ static int aop_spkr_pcm_prepare(struct snd_soc_component *comp,
 					d->dma_queued = true;
 			}
 		}
-	} else {
+	} else if (d->tx_regs) {
 		aop_leap_tx_setup(d);
 		writel(0, d->tx_regs + LEAP_TX_CH + 0x20);
 		spin_lock_irqsave(&d->dma_lock, flags);
 		d->rptr = (readl(d->tx_regs + LEAP_TX_CH + 0x70) >> 4) & 3;
 		spin_unlock_irqrestore(&d->dma_lock, flags);
+	} else {
+		ret = -ENODEV;
 	}
 
 	if (!ret && rt->dma_area && rt->dma_bytes)
@@ -733,7 +758,7 @@ static int aop_spkr_pcm_trigger(struct snd_soc_component *comp,
 			d->running = true;
 			dma_async_issue_pending(d->dma);
 			spin_unlock_irqrestore(&d->dma_lock, flags);
-		} else {
+		} else if (d->tx_regs) {
 			/* Raw LEAP TX0 (T8140 Neo) */
 			spin_lock_irqsave(&d->dma_lock, flags);
 			aop_leap_tx_queue(d);
@@ -780,6 +805,9 @@ static int aop_spkr_pcm_trigger(struct snd_soc_component *comp,
 			if (!(d->flags & APPLE_AOP_DAI_F_START_BEFORE_PWRD))
 				writel(1, d->tx_regs);
 			spin_unlock_irqrestore(&d->dma_lock, flags);
+		} else {
+			ret = -ENODEV;
+			break;
 		}
 
 		hrtimer_start(&d->poll_timer, ms_to_ktime(2), HRTIMER_MODE_REL);
@@ -832,6 +860,15 @@ static int aop_spkr_pcm_close(struct snd_soc_component *comp,
 		dmaengine_terminate_sync(d->dma);
 
 	mutex_lock(&d->lock);
+	if (d->use_dmaengine && d->dma) {
+		struct dma_chan *chan;
+
+		spin_lock_irqsave(&d->dma_lock, flags);
+		chan = d->dma;
+		d->dma = NULL;
+		spin_unlock_irqrestore(&d->dma_lock, flags);
+		dma_release_channel(chan);
+	}
 	if (d->powered) {
 		if (d->spkr_pwrd) {
 			aop_spkr_set_prop700(d, true);
@@ -935,7 +972,7 @@ static int aop_spkr_pcm_new(struct snd_soc_component *comp,
 	struct snd_pcm_substream *s =
 		rtd->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
 
-	if (!s)
+	if (!s || d->use_dmaengine)
 		return 0;
 	return snd_pcm_set_managed_buffer(s, SNDRV_DMA_TYPE_DEV, d->dma_dev,
 					  64 * 1024, 131040);
@@ -1643,16 +1680,15 @@ int apple_aop_dai_register(struct device *parent, const void *context, u32 flags
 			return ret;
 	}
 
-	/* Speaker transport: DMAengine ("speaker-tx") or raw LEAP TX0 MMIO ("tx") */
+	/*
+	 * Speaker transport: DMAengine ("speaker-tx") or raw LEAP TX0 MMIO ("tx").
+	 * On AOP-owned ADMAC banks (T6041/T8142), speaker-tx registers are gated
+	 * until AOP powers the speaker interface to PW0, so acquire the DMAengine
+	 * channel lazily in aop_spkr_pcm_open() instead of during probe.
+	 */
 	d->dma_dev = d->dev;
 	if (of_property_match_string(np, "dma-names", "speaker-tx") >= 0) {
-		d->dma = dma_request_chan(d->dev, "speaker-tx");
-		if (IS_ERR(d->dma)) {
-			ret = PTR_ERR(d->dma);
-			d->dma = NULL;
-			return ret;
-		}
-		d->dma_dev = dmaengine_get_dma_device(d->dma);
+		d->use_dmaengine = true;
 	} else {
 		tx_idx = of_property_match_string(np, "reg-names", "tx");
 		if (tx_idx >= 0) {
@@ -1667,7 +1703,7 @@ int apple_aop_dai_register(struct device *parent, const void *context, u32 flags
 		}
 	}
 
-	if (d->dma || d->tx_regs) {
+	if (d->use_dmaengine || d->tx_regs) {
 		platform_set_drvdata(child, d);
 		ret = devm_snd_soc_register_component(d->dev, &aop_spkr_component,
 						      &aop_spkr_dai_driver, 1);

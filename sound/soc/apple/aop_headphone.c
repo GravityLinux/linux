@@ -13,6 +13,11 @@
 
 
 #if IS_REACHABLE(CONFIG_SND_SOC_CS42L84)
+struct aop_headphone_pdata {
+	struct device *audio_dev;
+	const void *context;
+};
+
 struct aop_headphone {
 	struct snd_soc_card card;
 	struct snd_soc_dai_link link;
@@ -20,6 +25,7 @@ struct aop_headphone {
 	struct snd_soc_jack jack;
 	struct snd_soc_jack_pin jack_pin;
 	struct snd_dmaengine_dai_dma_data dma;
+	struct device *audio_dev;
 	struct snd_soc_dai *codec_dai;
 	const void *context;
 	bool powered, clock_running;
@@ -122,7 +128,7 @@ static int headphone_open(struct snd_soc_component *component,
 	ret = apple_aop_headphone_configure(hp->context);
 	if (ret)
 		goto poweroff;
-	chan = dma_request_chan(component->dev, "headphone-tx");
+	chan = dma_request_chan(hp->audio_dev, "headphone-tx");
 	if (IS_ERR(chan)) {
 		ret = PTR_ERR(chan);
 		goto poweroff;
@@ -297,9 +303,12 @@ static int headphone_child_probe(struct platform_device *pdev)
 	hp = devm_kzalloc(dev, sizeof(*hp), GFP_KERNEL);
 	if (!hp)
 		return -ENOMEM;
-	hp->context = *(const void **)dev_get_platdata(dev);
+	const struct aop_headphone_pdata *pdata = dev_get_platdata(dev);
+
+	hp->audio_dev = pdata->audio_dev;
+	hp->context = pdata->context;
 	platform_set_drvdata(pdev, hp);
-	codec = of_parse_phandle(dev_of_node(dev), "apple,headphone-codec", 0);
+	codec = of_parse_phandle(dev_of_node(hp->audio_dev), "apple,headphone-codec", 0);
 	if (!codec)
 		return -EINVAL;
 	ret = devm_add_action_or_reset(dev, headphone_put_node, codec);
@@ -367,11 +376,19 @@ static void headphone_context_put(void *context)
 
 int apple_aop_headphone_new(struct device *parent, const void *context)
 {
+	struct aop_headphone_pdata pdata = {
+		.audio_dev = parent,
+		.context = context,
+	};
+	/*
+	 * Attach under parent->parent (not parent) and omit fwnode/of_node:
+	 * soc_component_to_node() falls back to dev->parent->of_node, which
+	 * would otherwise collide with apple-aop-dai on <&aop_audio>.
+	 */
 	struct platform_device_info info = {
-		.parent = parent, .name = "aop-headphones",
-		.id = PLATFORM_DEVID_AUTO, .fwnode = dev_fwnode(parent),
-		.of_node_reused = true, .data = &context,
-		.size_data = sizeof(context),
+		.parent = parent->parent, .name = "aop-headphones",
+		.id = PLATFORM_DEVID_AUTO, .data = &pdata,
+		.size_data = sizeof(pdata),
 	};
 	struct platform_device *child;
 	int ret;
