@@ -16,6 +16,7 @@ struct apple_speaker_safety;
 /* AOP audio fourccs (big-endian packed, matching from_fourcc() in aop_audio.rs) */
 #define APPLE_AOP_DEV_HPAI		0x68706169U /* "hpai" */
 #define APPLE_AOP_DEV_SPKR		0x73706b72U /* "spkr" */
+#define APPLE_AOP_DEV_COUT		0x636f7574U /* "cout" */
 
 #define APPLE_AOP_PWR_PW0		0x70773020U /* "pw0 " */
 #define APPLE_AOP_PWR_PWRD		0x70777264U /* "pwrd" */
@@ -32,11 +33,13 @@ struct apple_speaker_safety;
 void apple_aop_audio_context_put(const void *context);
 int apple_aop_audio_power(const void *context, u32 dev_id, u32 state, u32 active);
 int apple_aop_audio_configure_prop701(const void *context);
+int apple_aop_headphone_configure(const void *context);
 int apple_aop_audio_set_mute_prop700(const void *context, bool muted);
 bool apple_aop_audio_is_healthy(const void *context);
 
 /* Called by aop_audio.rs during probe */
 int apple_aop_dai_register(struct device *dev, const void *context, u32 flags);
+int apple_aop_headphone_new(struct device *dev, const void *context);
 
 /* Called by macaudio.c when binding an AOP-backed speaker CPU DAI */
 #if IS_REACHABLE(CONFIG_SND_SOC_APPLE_AOP_AUDIO)
