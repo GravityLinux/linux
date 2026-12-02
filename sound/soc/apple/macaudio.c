@@ -25,6 +25,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/io.h>
+#include <linux/capability.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
@@ -2344,7 +2345,7 @@ static int macaudio_slk_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
 	s32 val = (s32)uvalue->value.integer.value[0];
 
-	if (!ma->speaker_lock_owner)
+	if (!ma->speaker_lock_owner || !capable(CAP_SYS_RAWIO))
 		return -EPERM;
 
 	/* Strict 50 ms hard-IRQ watchdog mode (beatdropd, zero UAPI changes) */
@@ -2415,6 +2416,9 @@ static int macaudio_slk_lock(struct snd_kcontrol *kcontrol, struct snd_ctl_file 
 {
 	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
+
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
 
 	mutex_lock(&ma->volume_lock_mutex);
 	ma->speaker_lock_owner = owner;
