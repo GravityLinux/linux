@@ -17,12 +17,31 @@
 	compatible = "apple,j773g", "apple,t8132", "apple,arm-platform";
 	model = "Apple Mac mini (M4, 2024)";
 
-	/* Protected mono internal speaker. */
-	speaker-audio {
-		compatible = "apple,j773g-speaker";
-		apple,mca = <&mca>;
-		apple,codec = <&speaker_amp>;
-		apple,headphone-codec = <&jack_codec>;
+	sound {
+		compatible = "apple,j773g-macaudio", "apple,macaudio";
+		model = "Mac mini J773g";
+
+		dai-link@0 {
+			link-name = "Speaker";
+
+			cpu {
+				sound-dai = <&mca 0>;
+			};
+			codec {
+				sound-dai = <&speaker_amp>;
+			};
+		};
+
+		dai-link@1 {
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&mca 2>;
+			};
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
 	};
 
 	aliases {
@@ -290,6 +309,8 @@
 };
 
 &mca {
+	dmas = <&admac 0>, <&admac 1>, <&admac 4>;
+	dma-names = "tx0a", "rx0b", "tx2a";
 	status = "okay";
 };
 
