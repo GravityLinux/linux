@@ -226,4 +226,5 @@ extern "C" {
     pub fn dcp_host_trace_swap_submit(dcp: *mut c_void, swap_id: u32);
     pub fn dcp_host_trace_swap_intent(dcp: *mut c_void, swap_id: u32, w: u32, h: u32);
     pub fn dcp_host_trace_abort_swap(dcp: *mut c_void, swap_id: u32);
+    pub fn dcp_host_log_rpc_err(dcp: *mut c_void, kind: u32, ctx: u32, tag: i32, a: u32, b: u32);
 }

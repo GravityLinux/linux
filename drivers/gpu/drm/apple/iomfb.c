@@ -60,7 +60,7 @@ static inline u64 dcpep_set_shmem(u64 dart_va)
 {
 	return FIELD_PREP(IOMFB_MESSAGE_TYPE, IOMFB_MESSAGE_TYPE_SET_SHMEM) |
 		FIELD_PREP(IOMFB_SHMEM_FLAG, IOMFB_SHMEM_FLAG_VALUE) |
-		FIELD_PREP(IOMFB_SHMEM_DVA, dart_va >> 16);
+		FIELD_PREP(IOMFB_SHMEM_DVA, dart_va);
 }
 
 /* ---- Refcounted completion cookies for async Rust continuations ---- */
@@ -888,6 +888,38 @@ void dcp_host_trace_abort_swap(void *dcp_ptr, u32 swap_id)
 	struct apple_dcp *dcp = dcp_ptr;
 
 	trace_iomfb_abort_swap_ap_gated(dcp, swap_id);
+}
+
+void dcp_host_log_rpc_err(void *dcp_ptr, u32 kind, u32 ctx, s32 tag, u32 a, u32 b)
+{
+	struct apple_dcp *dcp = dcp_ptr;
+
+	switch (kind) {
+	case 1:
+		dev_warn_ratelimited(dcp->dev, "IOMFB RX validate failed ctx=%u off=%u len=%u\n",
+				     ctx, a, b);
+		break;
+	case 2:
+		dev_warn(dcp->dev, "IOMFB unknown callback D%03d ctx=%u in=%u out=%u\n",
+			 tag, ctx, a, b);
+		break;
+	case 3:
+		dev_warn(dcp->dev, "IOMFB callback D%03d failed ctx=%u in=%u out=%u\n",
+			 tag, ctx, a, b);
+		break;
+	case 4:
+		dev_warn_ratelimited(dcp->dev, "IOMFB ACK validate failed ctx=%u off=%u len=%u\n",
+				     ctx, a, b);
+		break;
+	case 5:
+		dev_warn_ratelimited(dcp->dev, "IOMFB bad wire tag 0x%08x ctx=%u in=%u out=%u\n",
+				     (u32)tag, ctx, a, b);
+		break;
+	default:
+		dev_warn_ratelimited(dcp->dev, "IOMFB RPC err kind=%u ctx=%u tag=%d a=%u b=%u\n",
+				     kind, ctx, tag, a, b);
+		break;
+	}
 }
 
 /* ---- DRM hotplug, mode enumeration, and CRTC entry points ---- */

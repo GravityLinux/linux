@@ -59,7 +59,7 @@ pub(crate) mod wire {
         pub(crate) unk_38: Le64,
         pub(crate) flags1: Le64,
         pub(crate) flags2: Le64,
-        pub(crate) unk_v14_7: [u8; 0x48],
+        pub(crate) unk_v14_7: [u8; 0x88],
         pub(crate) swap_id: Le32,
         pub(crate) surf_ids: [Le32; SWAP_SURFACES],
         pub(crate) src_rect: [RectWire; SWAP_SURFACES],
@@ -74,7 +74,7 @@ pub(crate) mod wire {
         pub(crate) active_regions: [RectWire; SWAP_SURFACES],
         pub(crate) unk_190: [u8; 0x138],
         pub(crate) unk_2c8: Le32,
-        pub(crate) unk_2cc: [u8; 0x40],
+        pub(crate) unk_2cc: [u8; 0x60],
         pub(crate) bl_update: Le32,
         pub(crate) bl_flags: [u8; 6],
         pub(crate) bl_nits: Le64,
@@ -91,22 +91,22 @@ pub(crate) mod wire {
         pub(crate) reserved_m5_prefix: [u8; 8],
         pub(crate) unk_26_6: [u8; 0x16],
         pub(crate) presents_surface: u8,
-        pub(crate) reserved_m5_middle: [u8; 0x192],
+        pub(crate) reserved_m5_middle: [u8; 0x282],
         pub(crate) has_completion: u8,
         pub(crate) reserved_m5_tail: [u8; 0x1e],
     }
 
-    const _: () = assert!(size_of::<SwapRecord>() == 0x6e0);
-    const _: () = assert!(offset_of!(SwapRecord, swap_id) == 0x98);
-    const _: () = assert!(offset_of!(SwapRecord, src_rect) == 0xac);
-    const _: () = assert!(offset_of!(SwapRecord, dst_rect) == 0x10c);
-    const _: () = assert!(offset_of!(SwapRecord, bl_update) == 0x354);
-    const _: () = assert!(offset_of!(SwapRecord, bl_nits) == 0x35e);
-    const _: () = assert!(offset_of!(SwapRecord, bl_limit_nits) == 0x376);
-    const _: () = assert!(offset_of!(SwapRecord, bl_scale) == 0x37e);
-    const _: () = assert!(offset_of!(SwapRecord, bl_scale_inverse) == 0x3e6);
-    const _: () = assert!(offset_of!(SwapRecord, presents_surface) == 0x52e);
-    const _: () = assert!(offset_of!(SwapRecord, has_completion) == 0x6c1);
+    const _: () = assert!(size_of::<SwapRecord>() == 0x830);
+    const _: () = assert!(offset_of!(SwapRecord, swap_id) == 0xd8);
+    const _: () = assert!(offset_of!(SwapRecord, src_rect) == 0xec);
+    const _: () = assert!(offset_of!(SwapRecord, dst_rect) == 0x14c);
+    const _: () = assert!(offset_of!(SwapRecord, bl_update) == 0x3b4);
+    const _: () = assert!(offset_of!(SwapRecord, bl_nits) == 0x3be);
+    const _: () = assert!(offset_of!(SwapRecord, bl_limit_nits) == 0x3d6);
+    const _: () = assert!(offset_of!(SwapRecord, bl_scale) == 0x3de);
+    const _: () = assert!(offset_of!(SwapRecord, bl_scale_inverse) == 0x446);
+    const _: () = assert!(offset_of!(SwapRecord, presents_surface) == 0x58e);
+    const _: () = assert!(offset_of!(SwapRecord, has_completion) == 0x811);
 
     /// M5 `dcp_swap_submit_req` (`0x1d30` bytes).
     #[derive(Copy, Clone)]
@@ -132,9 +132,9 @@ pub(crate) mod wire {
         pub(crate) unk_u32_out_null: u8,
     }
 
-    const _: () = assert!(size_of::<SwapSubmitReq>() == 0x1d30);
-    const _: () = assert!(offset_of!(SwapSubmitReq, surf) == 0x6e0);
-    const _: () = assert!(offset_of!(SwapSubmitReq, surf_iova) == 0xf90);
+    const _: () = assert!(size_of::<SwapSubmitReq>() == 0x1e80);
+    const _: () = assert!(offset_of!(SwapSubmitReq, surf) == 0x830);
+    const _: () = assert!(offset_of!(SwapSubmitReq, surf_iova) == 0x10e0);
     unsafe impl WireWrite for SwapSubmitReq {}
 
     impl SwapRecord {
@@ -189,7 +189,7 @@ pub(crate) mod methods {
     iomfb_method!(pub(crate) struct StartSignal, tag = b"A400", name = "IOMFB::start_signal", req = (), resp = ());
     iomfb_method!(pub(crate) struct FirstClientOpen, tag = b"A451", name = "IOMFB::first_client_open", req = (), resp = Le32 [4]);
     iomfb_method!(pub(crate) struct SwapStart, tag = b"A456", name = "IOMFB::swap_start", req = SwapStartReqV26 [0x10], resp = SwapStartRespV26 [0x8]);
-    iomfb_method!(pub(crate) struct SwapSubmit, tag = b"A457", name = "IOMFB::swap_submit", req = wire::SwapSubmitReq [0x1d30], resp = SwapSubmitRespV26 [0xc]);
+    iomfb_method!(pub(crate) struct SwapSubmit, tag = b"A457", name = "IOMFB::swap_submit", req = wire::SwapSubmitReq [0x1e80], resp = SwapSubmitRespV26 [0xc]);
     iomfb_method!(pub(crate) struct SetDisplayDevice, tag = b"A461", name = "IOMFB::set_display_device", req = Le32 [4], resp = Le32 [4]);
     iomfb_method!(pub(crate) struct IsMainDisplay, tag = b"A462", name = "IOMFB::is_main_display", req = (), resp = Le32 [4]);
     iomfb_method!(pub(crate) struct PrepareWake, tag = b"A464", name = "IOMFB::prepare_wake", req = [u8; 8] [8], resp = Le64 [8]);
@@ -198,10 +198,10 @@ pub(crate) mod methods {
     iomfb_method!(pub(crate) struct SetParameter, tag = b"A500", name = "IOMFB::set_parameter_dcp", req = SetParameterReq [0x28], resp = Le32 [4]);
     iomfb_method!(pub(crate) struct CreateDefaultFb, tag = b"A504", name = "IOMFB::create_default_fb", req = (), resp = ());
     iomfb_method!(pub(crate) struct EnableVideoPowerSavings, tag = b"A508", name = "IOMFB::enable_disable_video_power_savings", req = wire::BoolArgM5 [4], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SetDisplayRefreshProperties, tag = b"A525", name = "IOMFB::set_display_refresh_properties", req = [u8; 0x34] [0x34], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct FlushSupportsPower, tag = b"A528", name = "IOMFB::flush_supports_power", req = wire::BoolArgM5 [4], resp = Le32 [4]);
-    iomfb_method!(pub(crate) struct SetPowerState, tag = b"A534", name = "IOMFB::set_power_state", req = SetPowerStateReqV26 [0x10], resp = SetPowerStateResp [8]);
-    iomfb_method!(pub(crate) struct FinishWake, tag = b"A535", name = "IOMFB::finish_wake", req = (), resp = Le32 [4]);
+    iomfb_method!(pub(crate) struct SetDisplayRefreshProperties, tag = b"A526", name = "IOMFB::set_display_refresh_properties", req = [u8; 0x34] [0x34], resp = Le32 [4]);
+    iomfb_method!(pub(crate) struct FlushSupportsPower, tag = b"A529", name = "IOMFB::flush_supports_power", req = wire::BoolArgM5 [4], resp = Le32 [4]);
+    iomfb_method!(pub(crate) struct SetPowerState, tag = b"A535", name = "IOMFB::set_power_state", req = SetPowerStateReqV26 [0x10], resp = SetPowerStateResp [8]);
+    iomfb_method!(pub(crate) struct FinishWake, tag = b"A536", name = "IOMFB::finish_wake", req = (), resp = Le32 [4]);
 }
 
 /// Builds an M5 27.3 zero-padded `set_power_state` request.

@@ -24,26 +24,26 @@ pub struct AudioCmdTable {
     pub get_product_attrs: u32,
 }
 
-/// Command table for M1 12.3 firmware.
+/// Command table for M1 12.3 firmware (matches `av.c` `dcp_av_audio_cmds_v12_3`).
 pub const AUDIO_CMDS_V12_3: AudioCmdTable = AudioCmdTable {
-    open: 4,
-    close: 5,
-    prepare: 10,
-    unprepare: 11,
-    start_link: 12,
-    stop_link: 13,
-    get_elements: 15,
-    get_product_attrs: 16,
+    open: 6,
+    close: 7,
+    prepare: 8,
+    start_link: 9,
+    stop_link: 12,
+    unprepare: 13,
+    get_elements: 18,
+    get_product_attrs: 20,
 };
 
-/// Command table for 13.5+ and 26.6 M4 firmware.
+/// Command table for 13.5+ and 26.6 M4 firmware (matches `av.c` `dcp_av_audio_cmds_v13_5`).
 pub const AUDIO_CMDS_V13_5: AudioCmdTable = AudioCmdTable {
     open: 4,
     close: 5,
-    prepare: 11,
-    unprepare: 12,
-    start_link: 13,
-    stop_link: 14,
+    prepare: 6,
+    start_link: 7,
+    stop_link: 10,
+    unprepare: 11,
     get_elements: 16,
-    get_product_attrs: 17,
+    get_product_attrs: 18,
 };
