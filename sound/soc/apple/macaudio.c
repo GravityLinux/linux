@@ -1061,12 +1061,44 @@ static int macaudio_parse_of_aop(struct macaudio_snd_data *ma)
 			goto err_free;
 		}
 
-		ret = macaudio_parse_of_component(cpu, 0, link->cpus);
-		if (ret) {
-			dev_err_probe(dev, ret, "parsing AOP CPU DAI for '%s'\n", link_name);
-			goto err_free;
+		if (speakers) {
+			struct snd_soc_dai_link_component query = {};
+			struct snd_soc_dai *cpu_dai;
+			struct of_phandle_args args;
+
+			ret = of_parse_phandle_with_args(cpu, "sound-dai",
+							 "#sound-dai-cells", 0, &args);
+			if (ret) {
+				dev_err_probe(dev, ret, "parsing AOP CPU DAI for '%s'\n",
+					      link_name);
+				goto err_free;
+			}
+			query.of_node = args.np;
+			query.dai_name = "aop-speaker-tx";
+			cpu_dai = snd_soc_find_dai_with_mutex(&query);
+			of_node_put(args.np);
+			if (!cpu_dai) {
+				ret = dev_err_probe(dev, -EPROBE_DEFER,
+						    "waiting for aop-speaker-tx DAI\n");
+				goto err_free;
+			}
+			link->cpus[0].name = devm_kstrdup(dev, cpu_dai->component->name,
+							  GFP_KERNEL);
+			if (!link->cpus[0].name) {
+				ret = -ENOMEM;
+				goto err_free;
+			}
+			link->cpus[0].dai_name = "aop-speaker-tx";
+			link->platforms[0].name = link->cpus[0].name;
+		} else {
+			ret = macaudio_parse_of_component(cpu, 0, link->cpus);
+			if (ret) {
+				dev_err_probe(dev, ret, "parsing AOP CPU DAI for '%s'\n",
+					      link_name);
+				goto err_free;
+			}
+			link->platforms[0].of_node = link->cpus[0].of_node;
 		}
-		link->platforms[0].of_node = link->cpus[0].of_node;
 
 		if (codec) {
 			num_codecs = of_count_phandle_with_args(codec, "sound-dai",
@@ -2093,15 +2125,12 @@ static int macaudio_late_probe(struct snd_soc_card *card)
 		mutex_unlock(&ma->volume_lock_mutex);
 	}
 
-	if (ma->cfg->lease_only) {
-		WRITE_ONCE(ma->safety_mode, SAFETY_LEASE);
-		macaudio_lock_speaker_kctls(ma, true);
-		/* Mute hardware and drop shared SDZ line now that codec probe finished. */
-		ret = macaudio_lease_set_mute(ma, true);
-		if (ret < 0)
-			return ret;
-	}
-
+	/*
+	 * Note: lease_only lock + initial mute + shared SDZ cutoff happen at the
+	 * end of macaudio_fixup_controls() (which ASoC runs AFTER late_probe and
+	 * BEFORE snd_card_register), so fixup_controls can still program live
+	 * codec registers (HPF, OCE, amp gain) while SDZ is held high during probe.
+	 */
 	return 0;
 }
 
@@ -2187,38 +2216,48 @@ static int macaudio_fixup_controls(struct snd_soc_card *card)
 			 "Apple%s", p + 1);
 	}
 
-	if (!ma->has_speakers || ma->cfg->amp == AMP_NONE)
-		return 0;
-
-	/*
-	 * This needs some care to avoid matches against cs42l84's
-	 * "Jack HPF Corner Frequency".
-	 */
-	switch(ma->cfg->speakers) {
-	case SPKR_NONE:
-		WARN_ON(please_blow_up_my_speakers < 2);
-		return please_blow_up_my_speakers >= 2 ? 0 : -EINVAL;
-	case SPKR_1W:
-		/* only 1W stereo system (J313) is uses cs42l83 */
-		if (ma->cfg->stereo) {
-			CHECK(macaudio_set_speaker, "* ", false, 0);
-		} else {
-			CHECK(macaudio_set_speaker, "", false, 0);
+	if (ma->has_speakers && ma->cfg->amp != AMP_NONE) {
+		/*
+		 * This needs some care to avoid matches against cs42l84's
+		 * "Jack HPF Corner Frequency".
+		 */
+		switch (ma->cfg->speakers) {
+		case SPKR_NONE:
+			WARN_ON(please_blow_up_my_speakers < 2);
+			return please_blow_up_my_speakers >= 2 ? 0 : -EINVAL;
+		case SPKR_1W:
+			/* only 1W stereo system (J313) is uses cs42l83 */
+			if (ma->cfg->stereo) {
+				CHECK(macaudio_set_speaker, "* ", false, 0);
+			} else {
+				CHECK(macaudio_set_speaker, "", false, 0);
+			}
+			break;
+		case SPKR_2W:
+			CHECK(macaudio_set_speaker, "* Front ", false, 0);
+			CHECK(macaudio_set_speaker, "* Rear ", false, 0);
+			break;
+		case SPKR_1W1T:
+			CHECK(macaudio_set_speaker, "* Tweeter ", true, 0);
+			CHECK(macaudio_set_speaker, "* Woofer ", false, 0);
+			break;
+		case SPKR_2W1T:
+			CHECK(macaudio_set_speaker, "* Tweeter ", true, 0);
+			CHECK(macaudio_set_speaker, "* Woofer 1 ", false, 0);
+			CHECK(macaudio_set_speaker, "* Woofer 2 ", false, 0);
+			break;
 		}
-		break;
-	case SPKR_2W:
-		CHECK(macaudio_set_speaker, "* Front ", false, 0);
-		CHECK(macaudio_set_speaker, "* Rear ", false, 0);
-		break;
-	case SPKR_1W1T:
-		CHECK(macaudio_set_speaker, "* Tweeter ", true, 0);
-		CHECK(macaudio_set_speaker, "* Woofer ", false, 0);
-		break;
-	case SPKR_2W1T:
-		CHECK(macaudio_set_speaker, "* Tweeter ", true, 0);
-		CHECK(macaudio_set_speaker, "* Woofer 1 ", false, 0);
-		CHECK(macaudio_set_speaker, "* Woofer 2 ", false, 0);
-		break;
+	}
+
+	if (ma->cfg->lease_only) {
+		int ret;
+
+		WRITE_ONCE(ma->safety_mode, SAFETY_LEASE);
+		macaudio_lock_speaker_kctls(ma, true);
+		/* Mute hardware and drop shared SDZ line before snd_card_register(). */
+		ret = macaudio_lease_set_mute(ma, true);
+		if (ret < 0)
+			return ret;
 	}
 
 	return 0;
