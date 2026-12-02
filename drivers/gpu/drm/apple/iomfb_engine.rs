@@ -36,7 +36,11 @@ const IOMFBPARAM_ADAPTIVE_SYNC: u32 = 14;
 const DRM_MODE_CONNECTOR_EDP: u32 = 14;
 const DCP_COLORSPACE_BG_SRGB: u8 = 0;
 const DCP_COLORSPACE_NATIVE: u8 = 12;
-const MAX_SWAP_BUF: usize = 7568; // >= sizeof(SwapSubmitReqV14) == 7564
+const MAX_SWAP_BUF: usize = 8192; // >= sizeof(m5::wire::SwapSubmitReq) == 0x1e80 (7808)
+const _: () = assert!(size_of::<m5::wire::SwapSubmitReq>() <= MAX_SWAP_BUF);
+const _: () = assert!(size_of::<m4::wire::SwapSubmitReq>() <= MAX_SWAP_BUF);
+const _: () = assert!(size_of::<a18_pro::wire::SwapSubmitReq>() <= MAX_SWAP_BUF);
+const _: () = assert!(size_of::<m1_wire::SwapSubmitReqV14>() <= MAX_SWAP_BUF);
 
 /// Typed Rust continuation stored per in-flight RPC call frame (replaces raw C
 /// `dcp_callback_t` function pointers and `void *cookie` casts).
@@ -426,6 +430,7 @@ impl IomfbEngine {
     /// Pushes `abort_swaps_dcp` using the chip's wire encoding.
     fn push_abort_swaps(&mut self, cont: Continuation) {
         let Some(m) = self.methods.abort_swaps else {
+            self.run_continuation(cont, &[]);
             return;
         };
         let idx = self.host_state().index;
@@ -572,13 +577,36 @@ impl IomfbEngine {
             let shmem = unsafe { slice::from_raw_parts(self.shmem, SHMEM_SIZE) };
             match crate::iomfb_rpc::validate_rx_packet(shmem, ctx, offset, length) {
                 Ok(p) => p,
-                Err(_) => return,
+                Err(_) => {
+                    unsafe { dcp_host_log_rpc_err(self.host, 1, ctx as u32, -1, offset as u32, length) };
+                    return;
+                }
             }
         };
         let Some(tag) = pkt.cb_tag else {
+            unsafe {
+                dcp_host_log_rpc_err(
+                    self.host,
+                    5,
+                    ctx as u32,
+                    u32::from_le_bytes(pkt.wire_tag) as i32,
+                    pkt.in_len as u32,
+                    pkt.out_len as u32,
+                );
+            }
             return;
         };
         let Some(entry) = crate::iomfb_rpc::lookup_callback(self.callbacks, tag) else {
+            unsafe {
+                dcp_host_log_rpc_err(
+                    self.host,
+                    2,
+                    ctx as u32,
+                    tag as i32,
+                    pkt.in_len as u32,
+                    pkt.out_len as u32,
+                );
+            }
             return;
         };
 
@@ -630,6 +658,16 @@ impl IomfbEngine {
             }
             Ok(CallbackAction::DeferAck) => {}
             Err(_) => {
+                unsafe {
+                    dcp_host_log_rpc_err(
+                        self.host,
+                        3,
+                        ctx as u32,
+                        tag as i32,
+                        pkt.in_len as u32,
+                        pkt.out_len as u32,
+                    );
+                }
                 let _ = self.channels[ctx.idx()].pop();
             }
         }
@@ -655,7 +693,10 @@ impl IomfbEngine {
                     reply_buf[..n].copy_from_slice(&slice[..n]);
                     n
                 }
-                Err(_) => return,
+                Err(_) => {
+                    unsafe { dcp_host_log_rpc_err(self.host, 4, ctx as u32, -1, offset as u32, length) };
+                    return;
+                }
             }
         };
         let out = &reply_buf[..reply_len];
@@ -2219,13 +2260,18 @@ impl IomfbEngine {
             let mut mat = SetMatrixReq {
                 location: Le32::new(9),
                 matrix: [Le64::new(0); 9],
-                matrix_null: if snap.has_ctm { 0 } else { 1 },
+                matrix_null: 0,
                 padding: [0; 3],
             };
             if snap.has_ctm {
                 for i in 0..9 {
                     mat.matrix[i] = Le64::new(snap.ctm_matrix[i]);
                 }
+            } else {
+                let ident = Le64::new(1u64 << 32);
+                mat.matrix[0] = ident;
+                mat.matrix[4] = ident;
+                mat.matrix[8] = ident;
             }
             self.push_typed(
                 false,

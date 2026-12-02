@@ -82,6 +82,25 @@ unsafe fn cstr_bytes<'a>(ptr: *const c_char, max_len: usize) -> Option<&'a [u8]>
     Some(&raw[..len])
 }
 
+/// Returns `true` if `compat` names a modern SoC with explicit firmware pinning
+/// (M4/M4 Max `26.6.2`, A18 Pro `26.6.2`, M5 `27.3.0`).
+#[no_mangle]
+pub unsafe extern "C" fn dcp_rs_is_soc_compat(compat: *const c_char) -> bool {
+    let Some(compat) = (unsafe { cstr_bytes(compat, 64) }) else {
+        return false;
+    };
+    matches!(
+        compat,
+        b"apple,t8142-dcp"
+            | b"apple,t8140-dcp"
+            | b"apple,t8140-dcpext"
+            | b"apple,t8132-dcp"
+            | b"apple,t8132-dcpext"
+            | b"apple,t6041-dcp"
+            | b"apple,t6041-dcpext"
+    )
+}
+
 /// Maps DT compatible + firmware version strings to [`ChipProfile`] (0 = unknown).
 /// M5 (`apple,t8142-dcp`) requires `"27.3.0"` (27.2 is dropped).
 #[no_mangle]
@@ -100,7 +119,8 @@ pub unsafe extern "C" fn dcp_rs_select_chip(
 
     match compat {
         b"apple,t8142-dcp" => {
-            if fw_ver == b"27.3.0" {
+            // m1n1 encodes macOS 27.3 beta (V27_3B1) as `{27, 2, 98, 1}` ("27.2.98.1").
+            if fw_ver == b"27.3.0" || fw_ver.starts_with(b"27.2.98.") {
                 ChipProfile::M5 as u32
             } else {
                 0
@@ -171,12 +191,12 @@ pub extern "C" fn dcp_rs_audio_link_model(chip: u32) -> u32 {
 /// Populates the AV audio command table for `chip`; returns `false` if unsupported.
 #[no_mangle]
 pub unsafe extern "C" fn dcp_rs_audio_cmds(chip: u32, out: *mut DcpRsAudioCmds) -> bool {
-    if out.is_null() {
-        return false;
-    }
     let Some(cmds) = ChipProfile::from_raw(chip).and_then(ChipProfile::audio_cmds) else {
         return false;
     };
+    if out.is_null() {
+        return true;
+    }
     // SAFETY: Caller passed a valid non-null output struct pointer.
     unsafe {
         *out = DcpRsAudioCmds {

@@ -140,6 +140,7 @@ struct dcp_rs_modeset_snap {
 struct afk_fragment_state;
 
 /* Rust core policy, validator, and transport entry points */
+bool dcp_rs_is_soc_compat(const char *compat);
 u32 dcp_rs_select_chip(const char *compat, const char *fw_ver,
 		       const char *fw_compat);
 u32 dcp_rs_backlight_model(u32 chip);
@@ -254,5 +255,6 @@ void dcp_host_trace_cb(void *dcp, int tag, const char *name);
 void dcp_host_trace_swap_submit(void *dcp, u32 swap_id);
 void dcp_host_trace_swap_intent(void *dcp, u32 swap_id, u32 w, u32 h);
 void dcp_host_trace_abort_swap(void *dcp, u32 swap_id);
+void dcp_host_log_rpc_err(void *dcp, u32 kind, u32 ctx, s32 tag, u32 a, u32 b);
 
 #endif /* __APPLE_DCP_RS_FFI_H__ */

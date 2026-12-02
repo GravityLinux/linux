@@ -1783,7 +1783,7 @@ int dcp_start(struct platform_device *pdev)
 		 * make the later avep_init() call a permanent no-op.
 		 */
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
-		if (hdmi_audio)
+		if (hdmi_audio && dcp_rs_audio_cmds(dcp->chip_profile, NULL))
 			ret = avep_init(dcp);
 		else
 #endif
@@ -1963,7 +1963,8 @@ int dcp_start(struct platform_device *pdev)
 	}
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
-	if (hdmi_audio && !dcp->avep && !dcp->avauxep) {
+	if (hdmi_audio && !dcp->avep && !dcp->avauxep &&
+	    dcp_rs_audio_cmds(dcp->chip_profile, NULL)) {
 		ret = avep_init(dcp);
 		if (ret)
 			dev_warn(dcp->dev, "Failed to start AV endpoint: %d", ret);
@@ -2387,14 +2388,28 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev,
 {
 	char compat_str[DCP_FW_VERSION_STR_LEN] = {};
 	char fw_str[DCP_FW_VERSION_STR_LEN] = {};
+	struct property *prop;
 	const char *dt_compat = NULL;
-	u32 chip;
+	const char *selected_compat = NULL;
+	bool matched_soc = false;
+	u32 chip = DCP_RS_CHIP_UNKNOWN;
 
 	dcp_read_fw_version(dev, "apple,firmware-version", fw_str);
 	dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
-	of_property_read_string_index(dev->of_node, "compatible", 0, &dt_compat);
 
-	chip = dcp_rs_select_chip(dt_compat, fw_str, compat_str);
+	of_property_for_each_string(dev->of_node, "compatible", prop, dt_compat) {
+		if (!selected_compat)
+			selected_compat = dt_compat;
+		if (dcp_rs_is_soc_compat(dt_compat)) {
+			selected_compat = dt_compat;
+			matched_soc = true;
+			chip = dcp_rs_select_chip(dt_compat, fw_str, compat_str);
+			break;
+		}
+	}
+	if (!matched_soc)
+		chip = dcp_rs_select_chip(selected_compat ?: "", fw_str, compat_str);
+	dt_compat = selected_compat;
 	if (chip_profile_out)
 		*chip_profile_out = chip;
 
