@@ -142,11 +142,14 @@ struct aop_dai_priv {
 	struct hrtimer poll_timer;
 	struct delayed_work notify_work;
 	bool powered;
+	bool spkr_pwrd;
 	bool running;
+	bool active;
 	bool notify_pending;
 	bool fault_pending;
 	u32 descriptor;
 	u32 rptr;
+	u32 active_bytes;
 	u32 period_bytes;
 	u32 buf_bytes;
 	u32 desc_bytes[4];
@@ -389,30 +392,39 @@ static bool aop_leap_poll_locked(struct aop_dai_priv *d,
 	rptr = (ring >> 4) & 3;
 	residue = readl(d->tx_regs + LEAP_TX_CH + 0x64);
 
-	if ((ring & LEAP_RING_ERR) || !apple_aop_audio_is_healthy(d->context)) {
-		fatal = true;
-	} else {
-		delta = (rptr - d->rptr) & 3;
-		while (delta--) {
-			slot = d->rptr;
-			d->completed += d->desc_bytes[slot];
-			d->desc_bytes[slot] = 0;
-			d->rptr = (d->rptr + 1) & 3;
-		}
-		queued = d->desc_bytes[d->rptr];
-		if (queued && residue <= queued)
-			d->hwbytes = max(d->hwbytes, d->completed + (queued - residue));
-		else
-			d->hwbytes = max(d->hwbytes, d->completed);
-		if (d->hwbytes != old)
-			d->progress_ns = now;
-		if (now - d->progress_ns > AOP_DMA_STALL_NS)
-			fatal = true;
-		else
-			aop_leap_tx_queue(d);
-
-		starved = (ring & LEAP_RING_EMPTY) && d->hwbytes >= d->submitted;
+	delta = (rptr - d->rptr) & 3;
+	slot = d->rptr;
+	d->rptr = rptr;
+	while (delta--) {
+		if (d->active)
+			d->completed += d->active_bytes;
+		d->active_bytes = d->desc_bytes[slot];
+		d->desc_bytes[slot] = 0;
+		slot = (slot + 1) & 3;
+		d->active = true;
 	}
+	if ((ring & LEAP_RING_EMPTY) && !residue) {
+		d->completed = d->submitted;
+		d->active = false;
+		d->active_bytes = 0;
+	}
+	d->hwbytes = d->completed;
+	if (d->active)
+		d->hwbytes += d->active_bytes - min(residue, d->active_bytes);
+	if (d->hwbytes != old)
+		d->progress_ns = now;
+	starved = (ring & LEAP_RING_EMPTY) && !residue;
+	queued = d->submitted;
+	if (!(ring & LEAP_RING_ERR) && apple_aop_audio_is_healthy(d->context))
+		aop_leap_tx_queue(d);
+	if (starved && d->submitted != queued) {
+		starved = false;
+		d->progress_ns = now;
+	}
+	fatal = !apple_aop_audio_is_healthy(d->context) ||
+		(ring & LEAP_RING_ERR) ||
+		d->hwbytes > d->submitted ||
+		(!starved && now - d->progress_ns > AOP_DMA_STALL_NS);
 
 	if (fatal || starved) {
 		aop_spkr_dma_stop_atomic(d);
@@ -614,6 +626,8 @@ static int aop_spkr_pcm_prepare(struct snd_soc_component *comp,
 	d->hwbytes = 0;
 	d->notified = 0;
 	d->rptr = 0;
+	d->active = false;
+	d->active_bytes = 0;
 	d->descriptor = 0;
 	d->last_appl = 0;
 	memset(d->desc_bytes, 0, sizeof(d->desc_bytes));
@@ -648,6 +662,10 @@ static int aop_spkr_pcm_prepare(struct snd_soc_component *comp,
 		}
 	} else {
 		aop_leap_tx_setup(d);
+		writel(0, d->tx_regs + LEAP_TX_CH + 0x20);
+		spin_lock_irqsave(&d->dma_lock, flags);
+		d->rptr = (readl(d->tx_regs + LEAP_TX_CH + 0x70) >> 4) & 3;
+		spin_unlock_irqrestore(&d->dma_lock, flags);
 	}
 
 	if (!ret && rt->dma_area && rt->dma_bytes)
@@ -691,9 +709,11 @@ static int aop_spkr_pcm_trigger(struct snd_soc_component *comp,
 			ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PWRD, pwrd_arg);
 			if (ret)
 				break;
+			d->spkr_pwrd = true;
 			ret = aop_spkr_set_prop700(d, false);
 			if (ret) {
 				aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 1);
+				d->spkr_pwrd = false;
 				break;
 			}
 
@@ -703,6 +723,7 @@ static int aop_spkr_pcm_trigger(struct snd_soc_component *comp,
 				spin_unlock_irqrestore(&d->dma_lock, flags);
 				aop_spkr_set_prop700(d, true);
 				aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 1);
+				d->spkr_pwrd = false;
 				ret = -EPIPE;
 				break;
 			}
@@ -716,9 +737,13 @@ static int aop_spkr_pcm_trigger(struct snd_soc_component *comp,
 			/* Raw LEAP TX0 (T8140 Neo) */
 			spin_lock_irqsave(&d->dma_lock, flags);
 			aop_leap_tx_queue(d);
-			if (d->flags & APPLE_AOP_DAI_F_START_BEFORE_PWRD)
+			if (!d->submitted)
+				ret = -EPIPE;
+			else if (d->flags & APPLE_AOP_DAI_F_START_BEFORE_PWRD)
 				writel(1, d->tx_regs);
 			spin_unlock_irqrestore(&d->dma_lock, flags);
+			if (ret)
+				break;
 
 			ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PWRD, 2);
 			if (ret) {
@@ -727,12 +752,14 @@ static int aop_spkr_pcm_trigger(struct snd_soc_component *comp,
 				spin_unlock_irqrestore(&d->dma_lock, flags);
 				break;
 			}
+			d->spkr_pwrd = true;
 			ret = aop_spkr_set_prop700(d, false);
 			if (ret) {
 				spin_lock_irqsave(&d->dma_lock, flags);
 				aop_spkr_dma_stop_atomic(d);
 				spin_unlock_irqrestore(&d->dma_lock, flags);
 				aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 2);
+				d->spkr_pwrd = false;
 				break;
 			}
 
@@ -743,9 +770,11 @@ static int aop_spkr_pcm_trigger(struct snd_soc_component *comp,
 				spin_unlock_irqrestore(&d->dma_lock, flags);
 				aop_spkr_set_prop700(d, true);
 				aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 2);
+				d->spkr_pwrd = false;
 				ret = -EPIPE;
 				break;
 			}
+			writel(0, d->tx_regs + LEAP_TX_CH + 0x20);
 			d->progress_ns = ktime_get_ns();
 			d->running = true;
 			if (!(d->flags & APPLE_AOP_DAI_F_START_BEFORE_PWRD))
@@ -804,8 +833,11 @@ static int aop_spkr_pcm_close(struct snd_soc_component *comp,
 
 	mutex_lock(&d->lock);
 	if (d->powered) {
-		aop_spkr_set_prop700(d, true);
-		ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 1);
+		if (d->spkr_pwrd) {
+			aop_spkr_set_prop700(d, true);
+			ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 1);
+			d->spkr_pwrd = false;
+		}
 		off_ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_IDLE, 0);
 		if (!ret)
 			ret = off_ret;
@@ -1008,8 +1040,15 @@ int apple_aop_dai_set_muted(struct snd_soc_dai *cpu_dai, bool muted)
 	stream = d->stream;
 	spin_unlock_irqrestore(&d->dma_lock, flags);
 	hrtimer_cancel(&d->poll_timer);
-	if (d->powered)
+	if (d->powered && d->spkr_pwrd) {
+		int pwr_ret;
+
 		ret = aop_spkr_set_prop700(d, true);
+		pwr_ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 1);
+		if (!ret)
+			ret = pwr_ret;
+		d->spkr_pwrd = false;
+	}
 	mutex_unlock(&d->lock);
 
 	if (stream)
@@ -1279,7 +1318,14 @@ static const struct snd_pcm_ops aop_raw_mic_ops = {
 
 static void aop_dai_of_pdev_destroy(void *data)
 {
-	of_platform_device_destroy(data, NULL);
+	struct platform_device *pdev = data;
+
+	of_platform_device_destroy(&pdev->dev, NULL);
+}
+
+static void aop_dai_of_pdev_put(void *data)
+{
+	put_device(&((struct platform_device *)data)->dev);
 }
 
 static struct device *aop_dai_get_dma_dev(struct device *parent,
@@ -1294,14 +1340,22 @@ static struct device *aop_dai_get_dma_dev(struct device *parent,
 	if (!child_np)
 		return parent;
 
-	pdev = of_platform_device_create(child_np, NULL, parent);
-	of_node_put(child_np);
-	if (!pdev)
-		return ERR_PTR(-ENODEV);
+	pdev = of_find_device_by_node(child_np);
+	if (pdev) {
+		of_node_put(child_np);
+		ret = devm_add_action_or_reset(parent, aop_dai_of_pdev_put, pdev);
+		if (ret)
+			return ERR_PTR(ret);
+	} else {
+		pdev = of_platform_device_create(child_np, NULL, parent);
+		of_node_put(child_np);
+		if (!pdev)
+			return ERR_PTR(-ENODEV);
 
-	ret = devm_add_action_or_reset(parent, aop_dai_of_pdev_destroy, pdev);
-	if (ret)
-		return ERR_PTR(ret);
+		ret = devm_add_action_or_reset(parent, aop_dai_of_pdev_destroy, pdev);
+		if (ret)
+			return ERR_PTR(ret);
+	}
 
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(42));
 	if (ret)

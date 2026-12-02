@@ -835,7 +835,10 @@ unsafe extern "C" fn apple_aop_audio_set_mute_prop700(
         Ok(0) => 0,
         Ok(AOP_RET_UNSUPPORTED) => EOPNOTSUPP.to_errno(),
         Ok(AOP_RET_NOT_FOUND) => ENOENT.to_errno(),
-        Ok(_) => EIO.to_errno(),
+        Ok(rc) => {
+            dev_warn!(data.dev, "spkr prop700(muted={}) returned 0x{:08x}\n", muted, rc);
+            EIO.to_errno()
+        }
         Err(e) => e.to_errno(),
     }
 }
