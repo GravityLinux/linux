@@ -58,6 +58,16 @@ config RUST_APPLE_RTKIT
 	depends on RUST
 	select APPLE_RTKIT
 
+config RUST_APPLE_AFK
+	bool
+	depends on RUST
+	select RUST_APPLE_RTKIT
+
+config RUST_APPLE_SECOND_HOST
+	bool
+	depends on RUST
+	select RUST_APPLE_MAILBOX
+
 endmenu
 
 endif
