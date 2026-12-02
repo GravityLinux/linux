@@ -234,6 +234,8 @@ struct macaudio_snd_data {
 	struct delayed_work lock_timeout_work;
 	struct work_struct lock_update_work;
 
+	const char *speaker_slot_names[8];
+	char speaker_chmap[256];
 };
 
 static int please_blow_up_my_speakers;
@@ -1820,12 +1822,14 @@ static int macaudio_be_assign_tdm(struct snd_soc_pcm_runtime *rtd)
 	nslots = __fls(mask) + 1;
 
 	if (rtd->dai_link->num_codecs == 1) {
+		struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+
 		/* A TDM jack codec receives the playback slots */
 		if (props->is_headphones && ma->mca && ma->mca->codec_rx_tdm)
-			return snd_soc_dai_set_tdm_slot(snd_soc_rtd_to_codec(rtd, 0), 0,
+			return snd_soc_dai_set_tdm_slot(codec_dai, 0,
 							mask, nslots, MACAUDIO_SLOTWIDTH);
 
-		ret = snd_soc_dai_set_tdm_slot(snd_soc_rtd_to_codec(rtd, 0), mask,
+		ret = snd_soc_dai_set_tdm_slot(codec_dai, mask,
 					       0, nslots, MACAUDIO_SLOTWIDTH);
 
 		/*
@@ -1834,6 +1838,14 @@ static int macaudio_be_assign_tdm(struct snd_soc_pcm_runtime *rtd)
 		 */
 		if (ret == -ENOTSUPP && props->is_headphones)
 			return 0;
+
+		if (!ret && props->is_speakers) {
+			int slot = __ffs(mask);
+
+			if (slot < ARRAY_SIZE(ma->speaker_slot_names))
+				ma->speaker_slot_names[slot] =
+					codec_dai->component->name_prefix ?: "Speaker";
+		}
 
 		return ret;
 	}
@@ -1846,6 +1858,10 @@ static int macaudio_be_assign_tdm(struct snd_soc_pcm_runtime *rtd)
 					       MACAUDIO_SLOTWIDTH);
 		if (ret)
 			return ret;
+
+		if (props->is_speakers && slot < ARRAY_SIZE(ma->speaker_slot_names))
+			ma->speaker_slot_names[slot] =
+				dai->component->name_prefix ?: "Speaker";
 
 		if (props->codecs[i].idle_mode) {
 			ret = snd_soc_dai_set_tdm_idle(dai, props->codecs[i].idle_mask,
@@ -2108,6 +2124,29 @@ static int macaudio_late_probe(struct snd_soc_card *card)
 
 			if (ret)
 				return ret;
+		}
+	}
+
+	if (ma->has_speakers) {
+		if (ma->cfg->amp == AMP_NONE) {
+			strscpy(ma->speaker_chmap,
+				ma->cfg->stereo ? "Left Woofer,Right Woofer" : "Woofer",
+				sizeof(ma->speaker_chmap));
+		} else {
+			int max_slot = -1;
+			size_t pos = 0;
+
+			for (i = 0; i < ARRAY_SIZE(ma->speaker_slot_names); i++)
+				if (ma->speaker_slot_names[i])
+					max_slot = i;
+			ma->speaker_chmap[0] = '\0';
+			for (i = 0; i <= max_slot; i++) {
+				const char *lbl = ma->speaker_slot_names[i] ?: "Unused";
+
+				pos += scnprintf(ma->speaker_chmap + pos,
+						 sizeof(ma->speaker_chmap) - pos,
+						 "%s%s", i ? "," : "", lbl);
+			}
 		}
 	}
 
@@ -2496,14 +2535,47 @@ static int macaudio_fault_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem
  * leaving sample rate, since that can be useful for safety bring-up before
  * the kernel-side caps are ready.
  */
+static int macaudio_chmap_info(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_info *uinfo)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
+
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_BYTES;
+	uinfo->count = sizeof(ma->speaker_chmap);
+	return 0;
+}
+
+static int macaudio_chmap_get(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *uvalue)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
+
+	memcpy(uvalue->value.bytes.data, ma->speaker_chmap,
+	       sizeof(ma->speaker_chmap));
+	return 0;
+}
+
+/*
+ * Speaker limit controls go last. We only drop the unlock + fault controls,
+ * leaving channel map and sample rate, since those can be useful for safety
+ * bring-up before the kernel-side caps are ready.
+ */
 #define MACAUDIO_NUM_SPEAKER_LIMIT_CONTROLS 2
 /*
- * If there are no speakers configured at all, we can drop all three speaker
+ * If there are no speakers configured at all, we can drop all four speaker
  * status/safety controls.
  */
-#define MACAUDIO_NUM_SPEAKER_CONTROLS 3
+#define MACAUDIO_NUM_SPEAKER_CONTROLS 4
 
 static const struct snd_kcontrol_new macaudio_aop_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = SNDRV_CTL_ELEM_ACCESS_READ,
+		.name = "Speaker Channel Map",
+		.info = macaudio_chmap_info, .get = macaudio_chmap_get,
+	},
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 		.access = SNDRV_CTL_ELEM_ACCESS_READ |
@@ -2527,6 +2599,12 @@ static const struct snd_kcontrol_new macaudio_controls[] = {
 	SOC_DAPM_PIN_SWITCH("Speaker"),
 	SOC_DAPM_PIN_SWITCH("Headphone"),
 	SOC_DAPM_PIN_SWITCH("Headset Mic"),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = SNDRV_CTL_ELEM_ACCESS_READ,
+		.name = "Speaker Channel Map",
+		.info = macaudio_chmap_info, .get = macaudio_chmap_get,
+	},
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 		.access = SNDRV_CTL_ELEM_ACCESS_READ |
