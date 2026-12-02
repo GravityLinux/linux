@@ -19,7 +19,10 @@
 
 pub mod common;
 pub mod iface;
+pub mod iomfb_engine;
+pub mod iomfb_host;
 pub mod iomfb_rpc;
+pub mod iomfb_tables;
 pub mod wire;
 pub mod hw;
 pub mod ffi;

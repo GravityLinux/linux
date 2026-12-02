@@ -5,7 +5,7 @@
 
 #include "plane.h"
 
-#include "iomfb_internal.h"
+#include "dcp-internal.h"
 
 #include "iomfb_plane.h"
 #include <drm/drm_atomic.h>

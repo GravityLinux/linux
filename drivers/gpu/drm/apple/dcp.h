@@ -70,6 +70,13 @@ int dcp_dptx_release_oob(struct platform_device *pdev, u32 port);
 
 int iomfb_start_rtkit(struct apple_dcp *dcp);
 void iomfb_shutdown(struct apple_dcp *dcp);
+void iomfb_destroy(struct apple_dcp *dcp);
+void iomfb_poweron(struct apple_dcp *dcp);
+void iomfb_poweroff(struct apple_dcp *dcp);
+void iomfb_sleep(struct apple_dcp *dcp);
+int iomfb_retained_display_off(struct apple_dcp *dcp, bool prepare_display);
+int iomfb_panel_prepare_idle(struct apple_dcp *dcp);
+bool iomfb_channels_idle(struct apple_dcp *dcp);
 /* rtkit message handler for IOMFB messages */
 void iomfb_recv_msg(struct apple_dcp *dcp, u64 message);
 

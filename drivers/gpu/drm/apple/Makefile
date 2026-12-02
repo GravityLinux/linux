@@ -9,12 +9,6 @@ appledrm-$(CONFIG_DRM_APPLE_AUDIO) += av.o
 appledrm-y += connector.o typec.o
 appledrm-y += retirement.o
 appledrm-y += ibootep.o
-appledrm-y += iomfb_v12_3.o
-appledrm-y += iomfb_v13_3.o
-appledrm-y += iomfb_v14_7.o
-appledrm-y += iomfb_v26_6.o
-appledrm-y += iomfb_v26_6_t8140.o
-appledrm-y += iomfb_v27_3_t8142.o
 appledrm-y += epic/dpavservep.o
 appledrm-y += plane.o
 
