@@ -22,9 +22,15 @@
 
 /* #define DEBUG */
 
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/io.h>
 #include <linux/module.h>
+#include <linux/of_address.h>
 #include <linux/of_device.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <sound/core.h>
 #include <sound/jack.h>
 #include <sound/pcm.h>
@@ -32,6 +38,35 @@
 #include <sound/soc.h>
 #include <sound/soc-jack.h>
 #include <uapi/linux/input-event-codes.h>
+
+#include "../codecs/tas2764.h"
+#include "../codecs/tas2770.h"
+#include "mca.h"
+#include "speaker_safety.h"
+#if IS_REACHABLE(CONFIG_SND_SOC_APPLE_AOP_AUDIO)
+#include "aop_dai.h"
+#else
+static inline void apple_aop_dai_bind_safety(struct snd_soc_dai *cpu_dai,
+					     struct apple_speaker_safety *safety)
+{
+}
+
+static inline void apple_aop_dai_mute_atomic(struct snd_soc_dai *cpu_dai)
+{
+}
+
+static inline int apple_aop_dai_set_muted(struct snd_soc_dai *cpu_dai, bool muted)
+{
+	return 0;
+}
+#endif
+
+/* Analog Devices SSM3515 direct mute registers (sound/soc/codecs/ssm3515.c) */
+#define SSM3515_REG_DAC		0x02
+#define SSM3515_REG_DAC_MUTE	BIT(6)
+#define SSM3515_REG_DAC_VOL	0x03
+#define SSM3515_REG_DAC_VOL_0DB	0x40
+#define SSM3515_REG_DAC_VOL_MUTE 0xff
 
 #define DRIVER_NAME "snd-soc-macaudio"
 
@@ -55,8 +90,9 @@
  */
 #define MACAUDIO_MAX_BCLK_FREQ	24576000
 
-#define SPEAKER_MAGIC_VALUE (s32)0xdec1be15
-/* milliseconds */
+#define SPEAKER_MAGIC_VALUE	(s32)0xdec1be15
+#define SPEAKER_MAGIC_STRICT	(s32)0xdec1be16
+/* milliseconds (legacy speakersafetyd mode) */
 #define SPEAKER_LOCK_TIMEOUT 250
 
 enum macaudio_amp_type {
@@ -74,6 +110,11 @@ enum macaudio_spkr_config {
 	SPKR_2W1T,	/* 2 woofers + 1 tweeter / ch */
 };
 
+enum macaudio_safety_mode {
+	SAFETY_LEGACY = 0,
+	SAFETY_LEASE,
+};
+
 struct macaudio_platform_cfg {
 	bool enable_speakers;
 	enum macaudio_amp_type amp;
@@ -81,6 +122,7 @@ struct macaudio_platform_cfg {
 	bool stereo;
 	int amp_gain;
 	int safe_vol;
+	bool lease_only;
 };
 
 static const char *volume_control_names[] = {
@@ -136,14 +178,32 @@ struct macaudio_snd_data {
 
 	const struct macaudio_platform_cfg *cfg;
 	const struct macaudio_mca_layout *mca;
+	bool is_aop;
 	bool has_speakers;
+	bool has_headphones;
 	bool has_sense;
 	bool has_safety;
 	unsigned int max_channels;
 
+	/* Internal hard-IRQ speaker safety watchdog (zero UAPI changes) */
+	struct apple_speaker_safety *lease;
+	struct snd_kcontrol *speaker_fault_kctl;
+	enum macaudio_safety_mode safety_mode;
+	bool lease_muted;
+	bool kctls_locked;
+	struct snd_soc_dai *aop_cpu_dai;
+
+	/* Optional shared atomic SDZ/enable cutoff GPIO (AOP boards) */
+	struct gpio_desc *enable_gpio;
+	void __iomem *sdz_pin;
+	bool sdz_cut;
+	bool tas_regcache_dirty;
+
 	struct macaudio_link_props {
 		/* frontend props */
 		unsigned int bclk_ratio;
+		pid_t fe_owner_tgid;
+		bool fe_constrained;
 		unsigned int tdm_slots, tdm_slot_width;	/* 0: from bclk_ratio */
 		bool is_sense;
 
@@ -418,11 +478,372 @@ static void macaudio_vlimit_update_work(struct work_struct *wrk)
         struct macaudio_snd_data *ma = container_of(wrk,
 						    struct macaudio_snd_data, lock_update_work);
 
+	if (READ_ONCE(ma->safety_mode) == SAFETY_LEASE)
+		return;
+
 	if (ma->bes_active)
 		macaudio_vlimit_enable_timeout(ma);
 	else
 		macaudio_vlimit_disable_timeout(ma);
 }
+
+static void macaudio_sdz_cut_atomic(struct macaudio_snd_data *ma)
+{
+	if (ma->sdz_pin) {
+		/*
+		 * Force the physical pin low even if AOP mutated the cached
+		 * pinctrl output register (e.g. T6041 J616).
+		 */
+		writel((readl(ma->sdz_pin) & ~0x6f) | 2, ma->sdz_pin);
+		readl(ma->sdz_pin);
+		WRITE_ONCE(ma->sdz_cut, true);
+		WRITE_ONCE(ma->tas_regcache_dirty, true);
+	} else if (ma->enable_gpio) {
+		gpiod_set_value(ma->enable_gpio, 0);
+		WRITE_ONCE(ma->sdz_cut, true);
+		WRITE_ONCE(ma->tas_regcache_dirty, true);
+	}
+}
+
+static void macaudio_sdz_enable(struct macaudio_snd_data *ma)
+{
+	if (ma->sdz_pin) {
+		writel((readl(ma->sdz_pin) & ~0x6f) | 3, ma->sdz_pin);
+		readl(ma->sdz_pin);
+		WRITE_ONCE(ma->sdz_cut, false);
+	} else if (ma->enable_gpio) {
+		gpiod_set_value(ma->enable_gpio, 1);
+		WRITE_ONCE(ma->sdz_cut, false);
+	}
+}
+
+static bool macaudio_kctl_is_speaker_protected(struct macaudio_snd_data *ma,
+					       struct snd_kcontrol *kctl)
+{
+	const char *name = kctl->id.name;
+
+	if (!strcmp(name, "Speaker Switch") ||
+	    !strcmp(name, "Speaker Playback Switch") ||
+	    !strcmp(name, "Speaker Playback Mux"))
+		return true;
+
+	if (ma->cfg->amp != AMP_NONE && volume_control_names[ma->cfg->amp] &&
+	    snd_soc_control_matches(kctl, volume_control_names[ma->cfg->amp]))
+		return true;
+
+	if (snd_soc_control_matches(kctl, "* Amp Gain Volume") ||
+	    snd_soc_control_matches(kctl, "Amp Gain Volume") ||
+	    snd_soc_control_matches(kctl, "* DAC Analog Gain Select") ||
+	    snd_soc_control_matches(kctl, "DAC Analog Gain Select") ||
+	    snd_soc_control_matches(kctl, "* ISENSE Switch") ||
+	    snd_soc_control_matches(kctl, "ISENSE Switch") ||
+	    snd_soc_control_matches(kctl, "* VSENSE Switch") ||
+	    snd_soc_control_matches(kctl, "VSENSE Switch") ||
+	    snd_soc_control_matches(kctl, "* HPF Switch") ||
+	    snd_soc_control_matches(kctl, "HPF Switch"))
+		return true;
+
+	return false;
+}
+
+static void macaudio_lock_speaker_kctls(struct macaudio_snd_data *ma, bool lock)
+{
+	struct snd_card *snd_card = ma->card.snd_card;
+	struct snd_kcontrol *kctl;
+	unsigned int i;
+
+	if (!snd_card || ma->kctls_locked == lock)
+		return;
+
+	list_for_each_entry(kctl, &snd_card->controls, list) {
+		if (!macaudio_kctl_is_speaker_protected(ma, kctl))
+			continue;
+		for (i = 0; i < kctl->count; i++) {
+			if (lock)
+				kctl->vd[i].access &= ~SNDRV_CTL_ELEM_ACCESS_WRITE;
+			else
+				kctl->vd[i].access |= SNDRV_CTL_ELEM_ACCESS_WRITE;
+		}
+		snd_ctl_notify(snd_card, SNDRV_CTL_EVENT_MASK_INFO, &kctl->id);
+	}
+	ma->kctls_locked = lock;
+}
+
+static void macaudio_reset_all_tas2764(struct macaudio_snd_data *ma,
+				       bool cache_mute_dvc)
+{
+#if IS_REACHABLE(CONFIG_SND_SOC_TAS2764)
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_soc_dai *dai;
+	int i;
+
+	if (ma->cfg->amp != AMP_SN012776)
+		return;
+
+	for_each_card_rtds(&ma->card, rtd) {
+		if (!ma->link_props[rtd->dai_link->id].is_speakers)
+			continue;
+		for_each_rtd_codec_dais(rtd, i, dai) {
+			tas2764_external_reset(dai->component);
+			if (cache_mute_dvc)
+				snd_soc_component_write(dai->component,
+							TAS2764_DVC,
+							TAS2764_DVC_MAX);
+		}
+	}
+#endif
+}
+
+static int macaudio_codec_set_mute(struct macaudio_snd_data *ma,
+				   struct snd_soc_component *comp,
+				   bool muted)
+{
+	unsigned int pwr;
+	int ret;
+
+	switch (ma->cfg->amp) {
+	case AMP_NONE:
+		return 0;
+
+	case AMP_SN012776:
+		if (muted) {
+			ret = snd_soc_component_write(comp, TAS2764_DVC,
+						      TAS2764_DVC_MAX);
+			if (ret < 0)
+				return ret;
+			pwr = snd_soc_component_read(comp, TAS2764_PWR_CTRL);
+			if ((pwr & TAS2764_PWR_CTRL_MASK) == TAS2764_PWR_CTRL_ACTIVE)
+				ret = snd_soc_component_update_bits(
+					comp, TAS2764_PWR_CTRL,
+					TAS2764_PWR_CTRL_MASK,
+					TAS2764_PWR_CTRL_MUTE);
+			return ret < 0 ? ret : 0;
+		}
+		ret = snd_soc_component_write(comp, TAS2764_DVC, 0);
+		if (ret < 0)
+			return ret;
+		pwr = snd_soc_component_read(comp, TAS2764_PWR_CTRL);
+		if ((pwr & TAS2764_PWR_CTRL_MASK) == TAS2764_PWR_CTRL_MUTE)
+			ret = snd_soc_component_update_bits(
+				comp, TAS2764_PWR_CTRL,
+				TAS2764_PWR_CTRL_MASK,
+				TAS2764_PWR_CTRL_ACTIVE);
+		return ret < 0 ? ret : 0;
+
+	case AMP_TAS5770:
+		if (muted) {
+			ret = snd_soc_component_write(comp, TAS2770_PLAY_CFG_REG2,
+						      TAS2770_PLAY_CFG_REG2_VMAX);
+			if (ret < 0)
+				return ret;
+			pwr = snd_soc_component_read(comp, TAS2770_PWR_CTRL);
+			if ((pwr & TAS2770_PWR_CTRL_MASK) == TAS2770_PWR_CTRL_ACTIVE)
+				ret = snd_soc_component_update_bits(
+					comp, TAS2770_PWR_CTRL,
+					TAS2770_PWR_CTRL_MASK,
+					TAS2770_PWR_CTRL_MUTE);
+			return ret < 0 ? ret : 0;
+		}
+		ret = snd_soc_component_write(comp, TAS2770_PLAY_CFG_REG2, 0);
+		if (ret < 0)
+			return ret;
+		pwr = snd_soc_component_read(comp, TAS2770_PWR_CTRL);
+		if ((pwr & TAS2770_PWR_CTRL_MASK) == TAS2770_PWR_CTRL_MUTE)
+			ret = snd_soc_component_update_bits(
+				comp, TAS2770_PWR_CTRL,
+				TAS2770_PWR_CTRL_MASK,
+				TAS2770_PWR_CTRL_ACTIVE);
+		return ret < 0 ? ret : 0;
+
+	case AMP_SSM3515:
+		if (muted) {
+			ret = snd_soc_component_write(comp, SSM3515_REG_DAC_VOL,
+						      SSM3515_REG_DAC_VOL_MUTE);
+			if (ret < 0)
+				return ret;
+			ret = snd_soc_component_update_bits(comp, SSM3515_REG_DAC,
+							    SSM3515_REG_DAC_MUTE,
+							    SSM3515_REG_DAC_MUTE);
+			return ret < 0 ? ret : 0;
+		}
+		ret = snd_soc_component_write(comp, SSM3515_REG_DAC_VOL,
+					      SSM3515_REG_DAC_VOL_0DB);
+		if (ret < 0)
+			return ret;
+		ret = snd_soc_component_update_bits(comp, SSM3515_REG_DAC,
+						    SSM3515_REG_DAC_MUTE, 0);
+		return ret < 0 ? ret : 0;
+	}
+	return 0;
+}
+
+static void macaudio_safety_notify(void *priv)
+{
+	struct macaudio_snd_data *ma = priv;
+
+	if (!ma->card.snd_card)
+		return;
+	if (ma->speaker_lock_kctl)
+		snd_ctl_notify(ma->card.snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
+			       &ma->speaker_lock_kctl->id);
+	if (ma->speaker_fault_kctl)
+		snd_ctl_notify(ma->card.snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
+			       &ma->speaker_fault_kctl->id);
+}
+
+/*
+ * Safely XRUN-stop all non-sense frontend playback PCMs that can feed speakers.
+ * Iterates immutable card RTDs and lets snd_pcm_stop_xrun() lock the substream
+ * and verify runtime/running safely (avoids unlocked dpcm->fe_clients walk and
+ * NULL runtime dereference).
+ */
+static void macaudio_stop_speaker_fes(struct macaudio_snd_data *ma)
+{
+	struct snd_soc_pcm_runtime *rtd;
+
+	if (!ma->card.instantiated)
+		return;
+
+	for_each_card_rtds(&ma->card, rtd) {
+		struct macaudio_link_props *props = &ma->link_props[rtd->dai_link->id];
+		struct snd_pcm_substream *fe_sub;
+
+		if (rtd->dai_link->no_pcm || props->is_sense || !rtd->pcm)
+			continue;
+		fe_sub = rtd->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
+		if (fe_sub)
+			snd_pcm_stop_xrun(fe_sub);
+	}
+}
+
+static void macaudio_lease_mute_atomic(void *priv)
+{
+	struct macaudio_snd_data *ma = priv;
+	struct snd_soc_dai *aop_dai = READ_ONCE(ma->aop_cpu_dai);
+
+	WRITE_ONCE(ma->lease_muted, true);
+	macaudio_sdz_cut_atomic(ma);
+	if (aop_dai) {
+		apple_aop_dai_mute_atomic(aop_dai);
+	} else if (!ma->is_aop && ma->card.instantiated) {
+		struct snd_soc_pcm_runtime *rtd;
+
+		for_each_card_rtds(&ma->card, rtd) {
+			struct macaudio_link_props *props = &ma->link_props[rtd->dai_link->id];
+
+			if (rtd->dai_link->no_pcm || props->is_sense)
+				continue;
+			apple_mca_mute_atomic(snd_soc_rtd_to_cpu(rtd, 0),
+					      SNDRV_PCM_STREAM_PLAYBACK);
+		}
+	}
+}
+
+static int macaudio_lease_set_mute(void *priv, bool muted)
+{
+	struct macaudio_snd_data *ma = priv;
+	struct snd_soc_dai *aop_dai = READ_ONCE(ma->aop_cpu_dai);
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_soc_dai *dai;
+	int i, ret = 0, err = 0;
+
+	if (muted) {
+		WRITE_ONCE(ma->lease_muted, true);
+
+		if (aop_dai) {
+			err = apple_aop_dai_set_muted(aop_dai, true);
+			if (err && !ret)
+				ret = err;
+		} else if (!ma->is_aop) {
+			macaudio_stop_speaker_fes(ma);
+		}
+
+		/*
+		 * If the board owns a shared SDZ cutoff line, ALWAYS ensure
+		 * TAS2764 regcache is reset to cache-only DVC=MAX even if
+		 * mute_atomic() already asserted SDZ low (H2), and skip live
+		 * I2C accesses while SDZ is cut.
+		 */
+		if (ma->sdz_pin || ma->enable_gpio) {
+			if (!READ_ONCE(ma->sdz_cut) || READ_ONCE(ma->tas_regcache_dirty)) {
+				macaudio_reset_all_tas2764(ma, true);
+				WRITE_ONCE(ma->tas_regcache_dirty, false);
+			}
+			if (!READ_ONCE(ma->sdz_cut)) {
+				macaudio_sdz_cut_atomic(ma);
+				WRITE_ONCE(ma->tas_regcache_dirty, false);
+			}
+			return ret;
+		}
+
+		for_each_card_rtds(&ma->card, rtd) {
+			if (!ma->link_props[rtd->dai_link->id].is_speakers)
+				continue;
+			for_each_rtd_codec_dais(rtd, i, dai) {
+				err = macaudio_codec_set_mute(ma, dai->component, true);
+				if (err && !ret)
+					ret = err;
+			}
+		}
+		return ret;
+	}
+
+	/*
+	 * Unmute path: if SDZ was cut, restore TAS2764 chips safely (reset ->
+	 * cache DVC=MAX -> SDZ high -> 1-2 ms settle -> external_restore)
+	 * BEFORE lifting mute so chips can never wake at 0 dB with stale regs.
+	 */
+	if ((ma->sdz_pin || ma->enable_gpio) && READ_ONCE(ma->sdz_cut)) {
+		macaudio_reset_all_tas2764(ma, true);
+		WRITE_ONCE(ma->tas_regcache_dirty, false);
+		macaudio_sdz_enable(ma);
+		usleep_range(1000, 2000);
+
+		if (ma->cfg->amp == AMP_SN012776) {
+#if IS_REACHABLE(CONFIG_SND_SOC_TAS2764)
+			for_each_card_rtds(&ma->card, rtd) {
+				if (!ma->link_props[rtd->dai_link->id].is_speakers)
+					continue;
+				for_each_rtd_codec_dais(rtd, i, dai) {
+					ret = tas2764_external_restore(dai->component);
+					if (ret < 0) {
+						macaudio_reset_all_tas2764(ma, true);
+						macaudio_sdz_cut_atomic(ma);
+						WRITE_ONCE(ma->tas_regcache_dirty, false);
+						apple_speaker_safety_fault(ma->lease,
+									   APPLE_SPKR_FAULT_AMP_HW);
+						return ret;
+					}
+				}
+			}
+#endif
+		}
+	}
+
+	for_each_card_rtds(&ma->card, rtd) {
+		if (!ma->link_props[rtd->dai_link->id].is_speakers)
+			continue;
+		for_each_rtd_codec_dais(rtd, i, dai) {
+			ret = macaudio_codec_set_mute(ma, dai->component, false);
+			if (ret < 0) {
+				apple_speaker_safety_fault(ma->lease,
+							   APPLE_SPKR_FAULT_AMP_HW);
+				return ret;
+			}
+		}
+	}
+
+	WRITE_ONCE(ma->lease_muted, false);
+	if (aop_dai)
+		apple_aop_dai_set_muted(aop_dai, false);
+	return 0;
+}
+
+static const struct apple_speaker_safety_ops macaudio_lease_ops = {
+	.mute_atomic	= macaudio_lease_mute_atomic,
+	.set_mute	= macaudio_lease_set_mute,
+	.notify		= macaudio_safety_notify,
+};
 
 static int macaudio_copy_link(struct device *dev, struct snd_soc_dai_link *target,
 			       struct snd_soc_dai_link *source)
@@ -558,6 +979,169 @@ static void macaudio_apply_fe_layout(struct macaudio_snd_data *ma)
 	}
 }
 
+static int macaudio_wait_for_dma(struct device *dev, struct device_node *mca)
+{
+	struct device_node *np = of_parse_phandle(mca, "dmas", 0);
+	struct platform_device *dma;
+	bool bound;
+
+	if (!np)
+		return 0;
+	dma = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!dma)
+		return dev_err_probe(dev, -EPROBE_DEFER, "waiting for audio DMA controller\n");
+	bound = device_is_bound(&dma->dev);
+	put_device(&dma->dev);
+	return bound ? 0 : dev_err_probe(dev, -EPROBE_DEFER, "waiting for audio DMA controller\n");
+}
+
+static bool macaudio_node_is_aop_audio(struct device_node *np)
+{
+	return of_device_is_compatible(np, "apple,t6041-aop-audio") ||
+	       of_device_is_compatible(np, "apple,t8140-aop-audio") ||
+	       of_device_is_compatible(np, "apple,t8142-aop-audio");
+}
+
+static int macaudio_parse_of_aop(struct macaudio_snd_data *ma)
+{
+	struct snd_soc_card *card = &ma->card;
+	struct device *dev = card->dev;
+	struct device_node *np = NULL, *cpu = NULL, *codec = NULL;
+	struct snd_soc_dai_link *link;
+	struct macaudio_link_props *link_props;
+	int num_links = 0, ret, i;
+
+	for_each_available_child_of_node(dev->of_node, np)
+		num_links++;
+	if (!num_links)
+		return -EINVAL;
+
+	card->dai_link = devm_kcalloc(dev, num_links, sizeof(*link), GFP_KERNEL);
+	ma->link_props = devm_kcalloc(dev, num_links, sizeof(*link_props), GFP_KERNEL);
+	if (!card->dai_link || !ma->link_props)
+		return -ENOMEM;
+
+	link = card->dai_link;
+	link_props = ma->link_props;
+	num_links = 0;
+
+	for_each_available_child_of_node(dev->of_node, np) {
+		const char *link_name;
+		bool speakers;
+		int num_codecs = 0;
+
+		ret = of_property_read_string(np, "link-name", &link_name);
+		if (ret) {
+			dev_err_probe(dev, ret, "missing link name\n");
+			goto err_free;
+		}
+		speakers = !strcmp(link_name, "Speaker") ||
+			   !strcmp(link_name, "Speakers");
+
+		cpu = of_get_child_by_name(np, "cpu");
+		codec = of_get_child_by_name(np, "codec");
+		if (!cpu) {
+			ret = dev_err_probe(dev, -EINVAL, "missing CPU node for '%s'\n", link_name);
+			goto err_free;
+		}
+
+		link->id = num_links;
+		link->name = link_name;
+		link->stream_name = link_name;
+		link->nonatomic = 1;
+		link->ignore_pmdown_time = 1;
+		link->playback_only = speakers ? 1 : 0;
+		link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_IF |
+				SND_SOC_DAIFMT_CBC_CFC;
+
+		link->num_cpus = 1;
+		link->cpus = devm_kzalloc(dev, sizeof(*link->cpus), GFP_KERNEL);
+		link->num_platforms = 1;
+		link->platforms = devm_kzalloc(dev, sizeof(*link->platforms), GFP_KERNEL);
+		if (!link->cpus || !link->platforms) {
+			ret = -ENOMEM;
+			goto err_free;
+		}
+
+		ret = macaudio_parse_of_component(cpu, 0, link->cpus);
+		if (ret) {
+			dev_err_probe(dev, ret, "parsing AOP CPU DAI for '%s'\n", link_name);
+			goto err_free;
+		}
+		link->platforms[0].of_node = link->cpus[0].of_node;
+
+		if (codec) {
+			num_codecs = of_count_phandle_with_args(codec, "sound-dai",
+								 "#sound-dai-cells");
+			if (num_codecs <= 0) {
+				ret = dev_err_probe(dev, -EINVAL,
+						    "missing codec sound-dai at %pOF\n", codec);
+				goto err_free;
+			}
+			link->num_codecs = num_codecs;
+			link->codecs = devm_kcalloc(dev, num_codecs,
+						    sizeof(*link->codecs), GFP_KERNEL);
+			if (!link->codecs) {
+				ret = -ENOMEM;
+				goto err_free;
+			}
+			for (i = 0; i < num_codecs; i++) {
+				ret = macaudio_parse_of_component(codec, i, &link->codecs[i]);
+				if (ret) {
+					dev_err_probe(dev, ret,
+						      "parsing codec DAI %d for '%s'\n",
+						      i, link_name);
+					goto err_free;
+				}
+			}
+			link_props->codecs = devm_kcalloc(dev, num_codecs,
+							  sizeof(*link_props->codecs),
+							  GFP_KERNEL);
+			if (!link_props->codecs) {
+				ret = -ENOMEM;
+				goto err_free;
+			}
+		} else {
+			/* AOP-internal amp (e.g. T8140 MacBook Neo): dummy ASoC codec. */
+			link->num_codecs = 1;
+			link->codecs = devm_kzalloc(dev, sizeof(*link->codecs), GFP_KERNEL);
+			if (!link->codecs) {
+				ret = -ENOMEM;
+				goto err_free;
+			}
+			link->codecs[0].name = "snd-soc-dummy";
+			link->codecs[0].dai_name = "snd-soc-dummy-dai";
+		}
+
+		link_props->is_speakers = speakers;
+		link_props->is_headphones = !speakers;
+		if (speakers) {
+			ma->has_speakers = true;
+			if (num_codecs > 0)
+				link_props->tdm_mask = GENMASK(num_codecs - 1, 0);
+		} else {
+			ma->has_headphones = true;
+		}
+
+		of_node_put(codec);
+		of_node_put(cpu);
+		codec = cpu = NULL;
+		link++;
+		link_props++;
+		num_links++;
+	}
+
+	card->num_links = num_links;
+	return 0;
+
+err_free:
+	of_node_put(codec);
+	of_node_put(cpu);
+	of_node_put(np);
+	return ret;
+}
+
 static int macaudio_parse_of(struct macaudio_snd_data *ma)
 {
 	struct device_node *codec = NULL;
@@ -580,6 +1164,9 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 	 * make believe data u-boot provides in its SMBIOS emulation.
 	 */
 	card->long_name = card->name;
+
+	if (ma->is_aop)
+		return macaudio_parse_of_aop(ma);
 
 	/* Populate links, start with the fixed number of FE links */
 	num_links = ARRAY_SIZE(macaudio_fe_links);
@@ -743,6 +1330,8 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 
 			link_props->is_speakers = speakers;
 			link_props->is_headphones = !speakers;
+			if (!speakers)
+				ma->has_headphones = true;
 
 			link_props->codecs = devm_kcalloc(dev, ncodecs_per_cpu,
 							  sizeof(struct ma_codec_idle), GFP_KERNEL);
@@ -757,12 +1346,17 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 					dev_dbg(card->dev, "Codec %d has no idle props\n", i);
 			}
 
-			if (num_bes == 2)
+			if (num_bes == 2) {
 				/* This sound peripheral is split between left and right BE */
 				link_props->tdm_mask = be_index ? right_mask : left_mask;
-			else
+			} else if (speakers && ma->mca && num_codecs == 1) {
+				/* Mono T8132 speaker (e.g. Mac mini J773g): single slot 0 */
+				link_props->tdm_mask = 1;
+				ma->link_props[1].tdm_slots = 1;
+			} else {
 				/* One BE covers all of the peripheral */
 				link_props->tdm_mask = left_mask | right_mask;
+			}
 
 			/* Steal platform OF reference for use in FE links later */
 			platform = link->cpus->of_node;
@@ -775,6 +1369,12 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 		cpu = codec = NULL;
 
 		num_links += num_bes;
+	}
+
+	if (platform) {
+		ret = macaudio_wait_for_dma(dev, platform);
+		if (ret)
+			goto err_free;
 	}
 
 	for (i = 0; i < ARRAY_SIZE(macaudio_fe_links); i++)
@@ -850,6 +1450,50 @@ static unsigned int macaudio_sense_rate(struct macaudio_snd_data *ma,
 	return ma->mca->rate;
 }
 
+static bool macaudio_fe_routes_to_speakers(struct snd_soc_pcm_runtime *rtd)
+{
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dpcm *dpcm;
+
+	for_each_dpcm_be(rtd, SNDRV_PCM_STREAM_PLAYBACK, dpcm) {
+		if (ma->link_props[dpcm->be->dai_link->id].is_speakers)
+			return true;
+	}
+	return false;
+}
+
+static int macaudio_be_startup(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
+	struct macaudio_link_props *props = &ma->link_props[rtd->dai_link->id];
+	struct snd_soc_dpcm *dpcm;
+	int ret;
+
+	if (!props->is_speakers || substream->stream != SNDRV_PCM_STREAM_PLAYBACK ||
+	    READ_ONCE(ma->safety_mode) != SAFETY_LEASE)
+		return 0;
+
+	if (!apple_speaker_safety_check_owner(ma->lease))
+		return -EPERM;
+
+	for_each_dpcm_fe(rtd, SNDRV_PCM_STREAM_PLAYBACK, dpcm) {
+		struct snd_pcm_substream *fe_sub =
+			dpcm->fe->pcm ?
+			dpcm->fe->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream :
+			NULL;
+
+		if (!fe_sub || !fe_sub->runtime)
+			continue;
+		ret = apple_speaker_safety_constrain_pcm(ma->lease, fe_sub->runtime);
+		if (ret < 0)
+			return ret;
+		apple_mca_set_stream_constrained(snd_soc_rtd_to_cpu(dpcm->fe, 0),
+						 SNDRV_PCM_STREAM_PLAYBACK, true);
+	}
+	return 0;
+}
+
 static int macaudio_dpcm_hw_params(struct snd_pcm_substream *substream,
 				   struct snd_pcm_hw_params *params)
 {
@@ -875,13 +1519,18 @@ static int macaudio_dpcm_hw_params(struct snd_pcm_substream *substream,
 
 			return 0;
 		} else {
+			if (READ_ONCE(ma->safety_mode) == SAFETY_LEASE &&
+			    !apple_speaker_safety_check_owner(ma->lease))
+				return -EPERM;
 			/*
 			 * Set the sense PCM rate control to inform userspace of the
 			 * new sample rate.
 			 */
 			ma->speaker_sample_rate = params_rate(params);
-			snd_ctl_notify(ma->card.snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
-				       &ma->speaker_sample_rate_kctl->id);
+			if (ma->speaker_sample_rate_kctl)
+				snd_ctl_notify(ma->card.snd_card,
+					       SNDRV_CTL_EVENT_MASK_VALUE,
+					       &ma->speaker_sample_rate_kctl->id);
 		}
 	}
 
@@ -924,6 +1573,24 @@ static int macaudio_fe_startup(struct snd_pcm_substream *substream)
 		 */
 		substream->wait_time = MAX_SCHEDULE_TIMEOUT;
 		return 0;
+	}
+
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		WRITE_ONCE(props->fe_owner_tgid, task_tgid_nr(current));
+		WRITE_ONCE(props->fe_constrained, false);
+	}
+
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	    READ_ONCE(ma->safety_mode) == SAFETY_LEASE &&
+	    macaudio_fe_routes_to_speakers(rtd)) {
+		if (!apple_speaker_safety_check_owner(ma->lease))
+			return -EPERM;
+		ret = apple_speaker_safety_constrain_pcm(ma->lease, substream->runtime);
+		if (ret < 0)
+			return ret;
+		apple_mca_set_stream_constrained(snd_soc_rtd_to_cpu(rtd, 0),
+						 SNDRV_PCM_STREAM_PLAYBACK, true);
+		WRITE_ONCE(props->fe_constrained, true);
 	}
 
 	if (ma->mca) {
@@ -976,10 +1643,21 @@ static int macaudio_fe_hw_params(struct snd_pcm_substream *substream,
 static void macaudio_dpcm_shutdown(struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_soc_dai *dai;
 	int bclk_ratio = macaudio_get_runtime_bclk_ratio(substream);
 	int i;
+
+	if (!rtd->dai_link->no_pcm && !ma->is_aop) {
+		struct macaudio_link_props *props = &ma->link_props[rtd->dai_link->id];
+
+		apple_mca_set_stream_constrained(cpu_dai, substream->stream, false);
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+			WRITE_ONCE(props->fe_constrained, false);
+			WRITE_ONCE(props->fe_owner_tgid, 0);
+		}
+	}
 
 	if (bclk_ratio) {
 		for_each_rtd_codec_dais(rtd, i, dai)
@@ -1008,8 +1686,10 @@ static int macaudio_be_hw_free(struct snd_pcm_substream *substream)
 
 		/* Notify userspace that the speakers are closed */
 		ma->speaker_sample_rate = 0;
-		snd_ctl_notify(ma->card.snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
-			       &ma->speaker_sample_rate_kctl->id);
+		if (ma->speaker_sample_rate_kctl)
+			snd_ctl_notify(ma->card.snd_card,
+				       SNDRV_CTL_EVENT_MASK_VALUE,
+				       &ma->speaker_sample_rate_kctl->id);
 	}
 
 	return 0;
@@ -1022,6 +1702,43 @@ static int macaudio_be_trigger(struct snd_pcm_substream *substream, int cmd)
 	struct macaudio_link_props *props = &ma->link_props[rtd->dai_link->id];
 
 	if (props->is_speakers && substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		if (READ_ONCE(ma->safety_mode) == SAFETY_LEASE) {
+			struct snd_soc_dpcm *dpcm;
+
+			switch (cmd) {
+			case SNDRV_PCM_TRIGGER_START:
+			case SNDRV_PCM_TRIGGER_RESUME:
+			case SNDRV_PCM_TRIGGER_PAUSE_RELEASE: {
+				pid_t owner = apple_speaker_safety_owner(ma->lease);
+
+				if (READ_ONCE(ma->lease_muted) ||
+				    !apple_speaker_safety_is_active(ma->lease))
+					return -EPIPE;
+				for_each_dpcm_fe(rtd, SNDRV_PCM_STREAM_PLAYBACK, dpcm) {
+					struct macaudio_link_props *fe_props =
+						&ma->link_props[dpcm->fe->dai_link->id];
+					struct snd_pcm_substream *fe_sub =
+						dpcm->fe->pcm ?
+						dpcm->fe->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream :
+						NULL;
+
+					if (!READ_ONCE(fe_props->fe_constrained) ||
+					    !owner || READ_ONCE(fe_props->fe_owner_tgid) != owner)
+						return -EPERM;
+					if (fe_sub && fe_sub->runtime)
+						apple_speaker_safety_enforce_sw_params(fe_sub->runtime);
+				}
+				return 0;
+			}
+			case SNDRV_PCM_TRIGGER_SUSPEND:
+			case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+			case SNDRV_PCM_TRIGGER_STOP:
+				return 0;
+			default:
+				return -EINVAL;
+			}
+		}
+
 		switch (cmd) {
 		case SNDRV_PCM_TRIGGER_START:
 		case SNDRV_PCM_TRIGGER_RESUME:
@@ -1050,6 +1767,7 @@ static const struct snd_soc_ops macaudio_fe_ops = {
 };
 
 static const struct snd_soc_ops macaudio_be_ops = {
+	.startup	= macaudio_be_startup,
 	.hw_free	= macaudio_be_hw_free,
 	.shutdown	= macaudio_dpcm_shutdown,
 	.hw_params	= macaudio_dpcm_hw_params,
@@ -1186,12 +1904,53 @@ static struct snd_soc_jack_pin macaudio_jack_pins[] = {
 	},
 };
 
+static int macaudio_aop_link_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_card *card = rtd->card;
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
+	struct macaudio_link_props *props = &ma->link_props[rtd->dai_link->id];
+	struct snd_soc_dai *dai;
+	int i, ret;
+
+	if (props->is_speakers)
+		WRITE_ONCE(ma->aop_cpu_dai, snd_soc_rtd_to_cpu(rtd, 0));
+
+	ret = macaudio_be_assign_tdm(rtd);
+	if (ret < 0)
+		return ret;
+
+	if (props->is_speakers && ma->cfg->amp == AMP_SN012776) {
+		for_each_rtd_codec_dais(rtd, i, dai) {
+			ret = snd_soc_component_update_bits(
+				dai->component, TAS2764_TDM_CFG0,
+				TAS2764_TDM_CFG0_CLASSD_SYNC,
+				TAS2764_TDM_CFG0_CLASSD_SYNC);
+			if (ret < 0)
+				return ret;
+		}
+	}
+
+	return 0;
+}
+
+static void macaudio_aop_link_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
+	struct macaudio_link_props *props = &ma->link_props[rtd->dai_link->id];
+
+	if (props->is_speakers)
+		WRITE_ONCE(ma->aop_cpu_dai, NULL);
+}
+
 static int macaudio_probe(struct snd_soc_card *card)
 {
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
 	int ret;
 
 	dev_dbg(card->dev, "%s!\n", __func__);
+
+	if (!ma->has_headphones)
+		return 0;
 
 	ret = snd_soc_card_jack_new_pins(card, "Headphone Jack",
 			SND_JACK_HEADSET | SND_JACK_HEADPHONE,
@@ -1292,6 +2051,17 @@ static int macaudio_late_probe(struct snd_soc_card *card)
 	for_each_card_rtds(card, rtd) {
 		struct macaudio_link_props *props = &ma->link_props[rtd->dai_link->id];
 
+		if (ma->is_aop) {
+			if (props->is_speakers && ma->cfg->amp != AMP_NONE) {
+				for_each_rtd_codec_dais(rtd, i, dai) {
+					ret = macaudio_add_pin_routes(card, dai->component, true);
+					if (ret)
+						return ret;
+				}
+			}
+			continue;
+		}
+
 		if (!rtd->dai_link->no_pcm)
 			continue;
 
@@ -1311,16 +2081,28 @@ static int macaudio_late_probe(struct snd_soc_card *card)
 		}
 	}
 
-	if (ma->has_speakers)
+	if (ma->has_speakers && !ma->is_aop)
 		ma->speaker_sample_rate_kctl = snd_soc_card_get_kcontrol(card,
 									 "Speaker Sample Rate");
-	if (ma->has_safety) {
+	if (ma->has_safety || ma->cfg->lease_only) {
 		ma->speaker_lock_kctl = snd_soc_card_get_kcontrol(card,
 								  "Speaker Volume Unlock");
-
+		ma->speaker_fault_kctl = snd_soc_card_get_kcontrol(card,
+								   "Speaker Protection Fault");
+	}
+	if (ma->has_safety && !ma->cfg->lease_only) {
 		mutex_lock(&ma->volume_lock_mutex);
 		macaudio_vlimit_unlock(ma, false);
 		mutex_unlock(&ma->volume_lock_mutex);
+	}
+
+	if (ma->cfg->lease_only) {
+		WRITE_ONCE(ma->safety_mode, SAFETY_LEASE);
+		macaudio_lock_speaker_kctls(ma, true);
+		/* Mute hardware and drop shared SDZ line now that codec probe finished. */
+		ret = macaudio_lease_set_mute(ma, true);
+		if (ret < 0)
+			return ret;
 	}
 
 	return 0;
@@ -1352,7 +2134,7 @@ static int macaudio_set_speaker(struct snd_soc_card *card, const char *prefix, b
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
 	char buf[256];
 
-	if (!ma->has_speakers)
+	if (!ma->has_speakers || ma->cfg->amp == AMP_NONE)
 		return 0;
 
 	switch (ma->cfg->amp) {
@@ -1365,7 +2147,7 @@ static int macaudio_set_speaker(struct snd_soc_card *card, const char *prefix, b
 		CHECK_CONCAT(snd_soc_limit_volume, "Amp Gain Volume", ma->cfg->amp_gain);
 		break;
 	case AMP_SN012776:
-		if (ma->cfg->stereo) {
+		if (ma->cfg->stereo || ma->mca) {
 			CHECK_CONCAT(snd_soc_set_enum_kctl, "ASI1 Sel", "Left");
 			CHECK_CONCAT(snd_soc_deactivate_kctl, "ASI1 Sel", 0);
 		}
@@ -1408,7 +2190,7 @@ static int macaudio_fixup_controls(struct snd_soc_card *card)
 			 "Apple%s", p + 1);
 	}
 
-	if (!ma->has_speakers)
+	if (!ma->has_speakers || ma->cfg->amp == AMP_NONE)
 		return 0;
 
 	/*
@@ -1465,6 +2247,10 @@ SOC_ENUM_SINGLE_VIRT_DECL(macaudio_hp_mux_enum, macaudio_hp_mux_texts);
 static const struct snd_kcontrol_new macaudio_hp_mux =
 	SOC_DAPM_ENUM("Headphones Playback Mux", macaudio_hp_mux_enum);
 
+static const struct snd_soc_dapm_widget macaudio_aop_widgets[] = {
+	SND_SOC_DAPM_SPK("Speaker", NULL),
+};
+
 static const struct snd_soc_dapm_widget macaudio_snd_widgets[] = {
 	SND_SOC_DAPM_SPK("Speaker", NULL),
 	SND_SOC_DAPM_SPK("Speaker (Static)", NULL),
@@ -1520,11 +2306,35 @@ static int macaudio_slk_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 {
 	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
+	s32 val = (s32)uvalue->value.integer.value[0];
 
 	if (!ma->speaker_lock_owner)
 		return -EPERM;
 
-	if (uvalue->value.integer.value[0] != SPEAKER_MAGIC_VALUE)
+	/* Strict 50 ms hard-IRQ watchdog mode (beatdropd, zero UAPI changes) */
+	if (val == SPEAKER_MAGIC_STRICT) {
+		if (!READ_ONCE(ma->lease))
+			return -EAGAIN;
+		if (READ_ONCE(ma->safety_mode) != SAFETY_LEASE) {
+			mutex_lock(&ma->volume_lock_mutex);
+			cancel_delayed_work(&ma->lock_timeout_work);
+			WRITE_ONCE(ma->safety_mode, SAFETY_LEASE);
+			macaudio_lock_speaker_kctls(ma, true);
+			mutex_unlock(&ma->volume_lock_mutex);
+			if (!ma->is_aop)
+				macaudio_stop_speaker_fes(ma);
+		}
+		return apple_speaker_safety_ping(ma->lease);
+	}
+
+	/* Explicit synchronous mute while holding strict safety lock */
+	if (val == 0 && READ_ONCE(ma->safety_mode) == SAFETY_LEASE)
+		return apple_speaker_safety_mute_sync(ma->lease, 0, false);
+
+	/* Legacy 250 ms speakersafetyd mode (MCA boards only) */
+	if (val != SPEAKER_MAGIC_VALUE ||
+	    ma->cfg->lease_only ||
+	    READ_ONCE(ma->safety_mode) == SAFETY_LEASE)
 		return -EINVAL;
 
 	/* Serves as a notification that the lock was lost at some point */
@@ -1557,7 +2367,10 @@ static int macaudio_slk_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
 
-	uvalue->value.integer.value[0] = ma->speaker_volume_unlocked ? 1 : 0;
+	if (READ_ONCE(ma->safety_mode) == SAFETY_LEASE)
+		uvalue->value.integer.value[0] = apple_speaker_safety_is_active(ma->lease) ? 1 : 0;
+	else
+		uvalue->value.integer.value[0] = ma->speaker_volume_unlocked ? 1 : 0;
 
 	return 0;
 }
@@ -1569,16 +2382,17 @@ static int macaudio_slk_lock(struct snd_kcontrol *kcontrol, struct snd_ctl_file 
 
 	mutex_lock(&ma->volume_lock_mutex);
 	ma->speaker_lock_owner = owner;
-	macaudio_vlimit_update(ma);
-
-	/*
-	 * Reset the unintended lock flag when the control is first locked.
-	 * At this point the state is locked and cannot be unlocked until
-	 * userspace writes to this control, so this cannot spuriously become
-	 * true again until that point.
-	 */
-	ma->speaker_volume_was_locked = false;
-
+	apple_speaker_safety_set_owner(ma->lease, task_tgid_nr(current));
+	if (!ma->cfg->lease_only) {
+		macaudio_vlimit_update(ma);
+		/*
+		 * Reset the unintended lock flag when the control is first locked.
+		 * At this point the state is locked and cannot be unlocked until
+		 * userspace writes to this control, so this cannot spuriously become
+		 * true again until that point.
+		 */
+		ma->speaker_volume_was_locked = false;
+	}
 	mutex_unlock(&ma->volume_lock_mutex);
 
 	return 0;
@@ -1588,23 +2402,86 @@ static void macaudio_slk_unlock(struct snd_kcontrol *kcontrol)
 {
 	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
+	bool was_strict = (READ_ONCE(ma->safety_mode) == SAFETY_LEASE);
 
+	if (was_strict) {
+		bool fatal;
+
+		apple_speaker_safety_mute_sync(ma->lease,
+					       APPLE_SPKR_FAULT_RELEASED, true);
+		fatal = !!(apple_speaker_safety_faults(ma->lease) &
+			   APPLE_SPKR_FAULT_FATAL_MASK);
+		mutex_lock(&ma->volume_lock_mutex);
+		ma->speaker_lock_owner = NULL;
+		if (!ma->cfg->lease_only && !fatal) {
+			if (ma->has_safety) {
+				ma->speaker_volume_unlocked = false;
+				macaudio_vlimit_unlock(ma, false);
+			}
+			WRITE_ONCE(ma->safety_mode, SAFETY_LEGACY);
+			macaudio_lock_speaker_kctls(ma, false);
+		}
+		mutex_unlock(&ma->volume_lock_mutex);
+		return;
+	}
+
+	mutex_lock(&ma->volume_lock_mutex);
+	apple_speaker_safety_set_owner(ma->lease, 0);
 	ma->speaker_lock_owner = NULL;
 	ma->speaker_lock_timeout = 0;
 	macaudio_vlimit_update(ma);
+	mutex_unlock(&ma->volume_lock_mutex);
+}
+
+static int macaudio_fault_info(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = INT_MAX;
+	return 0;
+}
+
+static int macaudio_fault_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *uvalue)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
+
+	uvalue->value.integer.value[0] = apple_speaker_safety_faults(ma->lease);
+	return 0;
 }
 
 /*
- * Speaker limit controls go last. We only drop the unlock control,
- * leaving sample rate, since that can be useful for safety
- * bring-up before the kernel-side caps are ready.
+ * Speaker limit controls go last. We only drop the unlock + fault controls,
+ * leaving sample rate, since that can be useful for safety bring-up before
+ * the kernel-side caps are ready.
  */
-#define MACAUDIO_NUM_SPEAKER_LIMIT_CONTROLS 1
+#define MACAUDIO_NUM_SPEAKER_LIMIT_CONTROLS 2
 /*
- * If there are no speakers configured at all, we can drop both
- * controls.
+ * If there are no speakers configured at all, we can drop all three speaker
+ * status/safety controls.
  */
-#define MACAUDIO_NUM_SPEAKER_CONTROLS 2
+#define MACAUDIO_NUM_SPEAKER_CONTROLS 3
+
+static const struct snd_kcontrol_new macaudio_aop_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = SNDRV_CTL_ELEM_ACCESS_READ |
+			SNDRV_CTL_ELEM_ACCESS_WRITE |
+			SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.name = "Speaker Volume Unlock",
+		.info = macaudio_slk_info,
+		.put = macaudio_slk_put, .get = macaudio_slk_get,
+		.lock = macaudio_slk_lock, .unlock = macaudio_slk_unlock,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = SNDRV_CTL_ELEM_ACCESS_READ |
+			SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.name = "Speaker Protection Fault",
+		.info = macaudio_fault_info, .get = macaudio_fault_get,
+	},
+};
 
 static const struct snd_kcontrol_new macaudio_controls[] = {
 	SOC_DAPM_PIN_SWITCH("Speaker"),
@@ -1626,6 +2503,13 @@ static const struct snd_kcontrol_new macaudio_controls[] = {
 		.info = macaudio_slk_info,
 		.put = macaudio_slk_put, .get = macaudio_slk_get,
 		.lock = macaudio_slk_lock, .unlock = macaudio_slk_unlock,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = SNDRV_CTL_ELEM_ACCESS_READ |
+			SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.name = "Speaker Protection Fault",
+		.info = macaudio_fault_info, .get = macaudio_fault_get,
 	},
 };
 
@@ -1720,6 +2604,45 @@ static const struct macaudio_platform_cfg macaudio_j713_cfg = {
 	.safe_vol = -20,
 };
 
+static const struct macaudio_platform_cfg macaudio_j773g_cfg = {
+	.enable_speakers = true,
+	.amp = AMP_SN012776,
+	.speakers = SPKR_1W,
+	.stereo = false,
+	.amp_gain = 0,
+	.safe_vol = -20,
+};
+
+static const struct macaudio_platform_cfg macaudio_j616_cfg = {
+	.enable_speakers = true,
+	.amp = AMP_SN012776,
+	.speakers = SPKR_2W1T,
+	.stereo = true,
+	.amp_gain = 8,
+	.safe_vol = -20,
+	.lease_only = true,
+};
+
+static const struct macaudio_platform_cfg macaudio_j700_cfg = {
+	.enable_speakers = true,
+	.amp = AMP_NONE,
+	.speakers = SPKR_1W,
+	.stereo = true,
+	.amp_gain = 0,
+	.safe_vol = 0,
+	.lease_only = true,
+};
+
+static const struct macaudio_platform_cfg macaudio_t8142_cfg = {
+	.enable_speakers = true,
+	.amp = AMP_SN012776,
+	.speakers = SPKR_1W1T,
+	.stereo = true,
+	.amp_gain = 15,
+	.safe_vol = -20,
+	.lease_only = true,
+};
+
 struct macaudio_platform_cfg macaudio_j415_cfg = {
 	true,	AMP_SN012776,	SPKR_2W1T,	true,	15,	-20,
 };
@@ -1736,10 +2659,13 @@ struct macaudio_platform_cfg macaudio_fallback_cfg = {
 	false,	AMP_NONE,	SPKR_NONE,	false,	0,	0,
 };
 
-static const struct macaudio_mca_layout *macaudio_find_mca_layout(struct device *dev)
+static const struct macaudio_mca_layout *macaudio_find_mca_layout(struct device *dev,
+								  bool *is_aop)
 {
 	struct of_phandle_args args;
 	bool t8132 = false;
+
+	*is_aop = false;
 
 	for_each_available_child_of_node_scoped(dev->of_node, np) {
 		struct device_node *cpu = of_get_child_by_name(np, "cpu");
@@ -1748,7 +2674,10 @@ static const struct macaudio_mca_layout *macaudio_find_mca_layout(struct device 
 			continue;
 		if (!of_parse_phandle_with_args(cpu, "sound-dai", "#sound-dai-cells",
 						0, &args)) {
-			t8132 = of_device_is_compatible(args.np, "apple,t8132-mca");
+			if (macaudio_node_is_aop_audio(args.np))
+				*is_aop = true;
+			else
+				t8132 = of_device_is_compatible(args.np, "apple,t8132-mca");
 			of_node_put(args.np);
 		}
 		of_node_put(cpu);
@@ -1756,6 +2685,67 @@ static const struct macaudio_mca_layout *macaudio_find_mca_layout(struct device 
 	}
 
 	return t8132 ? &macaudio_t8132_layout : NULL;
+}
+
+static int macaudio_setup_enable_gpio(struct macaudio_snd_data *ma,
+				      struct device *dev)
+{
+	struct device_node *np = dev->of_node;
+	const char *prop = NULL;
+	struct of_phandle_args gpio;
+	struct resource res;
+	int ret;
+
+	ma->enable_gpio = devm_gpiod_get_optional(dev, "speaker-enable",
+						  GPIOD_OUT_LOW);
+	if (IS_ERR(ma->enable_gpio))
+		return PTR_ERR(ma->enable_gpio);
+	if (ma->enable_gpio) {
+		prop = "speaker-enable-gpios";
+	} else {
+		ma->enable_gpio = devm_gpiod_get_optional(dev, "enable",
+							  GPIOD_OUT_LOW);
+		if (IS_ERR(ma->enable_gpio))
+			return PTR_ERR(ma->enable_gpio);
+		if (ma->enable_gpio)
+			prop = "enable-gpios";
+	}
+
+	if (!ma->enable_gpio)
+		return 0;
+
+	if (gpiod_cansleep(ma->enable_gpio)) {
+		dev_err(dev, "speaker enable GPIO must not sleep\n");
+		return -EINVAL;
+	}
+
+	ma->sdz_cut = true;
+
+	/*
+	 * When AOP firmware also touches the shared SDZ line (e.g. T6041 J616),
+	 * map the 4-byte apple,t8103-pinctrl pin register directly so atomic
+	 * cutoffs force the physical pin low regardless of cached GPIO state.
+	 */
+	if (of_property_present(np, "apple,shared-aop-enable-gpio") &&
+	    !of_parse_phandle_with_args(np, prop, "#gpio-cells", 0, &gpio)) {
+		if (of_device_is_compatible(gpio.np, "apple,t8103-pinctrl") &&
+		    gpio.args_count == 2 && !gpio.args[1]) {
+			ret = of_address_to_resource(gpio.np, 0, &res);
+			if (!ret && (u64)gpio.args[0] * 4 + 4 <= resource_size(&res)) {
+				ma->sdz_pin = devm_ioremap(dev,
+							   res.start + gpio.args[0] * 4,
+							   4);
+				if (!ma->sdz_pin) {
+					of_node_put(gpio.np);
+					return -ENOMEM;
+				}
+			}
+		}
+		of_node_put(gpio.np);
+	}
+
+	macaudio_sdz_cut_atomic(ma);
+	return 0;
 }
 
 /*
@@ -1815,6 +2805,14 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	/* j615    AID21   sn012776    15      2x 2W+1T Compat: apple,j415-macaudio */
 	/* j713    AID37   sn012776    9       2× 1W+1T (T8132 layout) */
 	{ .compatible = "apple,j713-macaudio", .data = &macaudio_j713_cfg },
+	/* j773g   AID36   sn012776    0       1× 1W    (T8132 layout) */
+	{ .compatible = "apple,j773g-macaudio", .data = &macaudio_j773g_cfg },
+	/* j616    AID35   sn012776    8       2× 2W+1T (T6041 AOP speakers) */
+	{ .compatible = "apple,j616-macaudio", .data = &macaudio_j616_cfg },
+	/* j700    AID44   AOP-int     0       2× 1W    (T8140 Neo AOP speakers) */
+	{ .compatible = "apple,j700-macaudio", .data = &macaudio_j700_cfg },
+	/* t8142   M5      sn012776    15      2× 1W+1T (T8142 AOP speakers) */
+	{ .compatible = "apple,t8142-macaudio", .data = &macaudio_t8142_cfg },
 	/* Fallback, jack only */
 	{ .compatible = "apple,macaudio"},
 	{ }
@@ -1842,16 +2840,11 @@ static int macaudio_snd_platform_probe(struct platform_device *pdev)
 	snd_soc_card_set_drvdata(card, data);
 	dev_set_drvdata(&pdev->dev, data);
 	mutex_init(&data->volume_lock_mutex);
+	data->lease_muted = true;
 
 	card->owner = THIS_MODULE;
 	card->driver_name = "macaudio";
 	card->dev = dev;
-	card->dapm_widgets = macaudio_snd_widgets;
-	card->num_dapm_widgets = ARRAY_SIZE(macaudio_snd_widgets);
-	card->dapm_routes = macaudio_dapm_routes;
-	card->num_dapm_routes = ARRAY_SIZE(macaudio_dapm_routes);
-	card->controls = macaudio_controls;
-	card->num_controls = ARRAY_SIZE(macaudio_controls);
 	card->probe = macaudio_probe;
 	card->late_probe = macaudio_late_probe;
 	card->component_chaining = true;
@@ -1864,26 +2857,47 @@ static int macaudio_snd_platform_probe(struct platform_device *pdev)
 
 	card->fixup_controls = macaudio_fixup_controls;
 
-	data->mca = macaudio_find_mca_layout(dev);
-	if (data->mca) {
-		card->dapm_routes = data->mca->routes;
-		card->num_dapm_routes = data->mca->num_routes;
+	data->mca = macaudio_find_mca_layout(dev, &data->is_aop);
+	if (data->is_aop) {
+		card->dapm_widgets = macaudio_aop_widgets;
+		card->num_dapm_widgets = ARRAY_SIZE(macaudio_aop_widgets);
+		card->dapm_routes = NULL;
+		card->num_dapm_routes = 0;
+		card->controls = macaudio_aop_controls;
+		card->num_controls = ARRAY_SIZE(macaudio_aop_controls);
+	} else {
+		card->dapm_widgets = macaudio_snd_widgets;
+		card->num_dapm_widgets = ARRAY_SIZE(macaudio_snd_widgets);
+		card->dapm_routes = data->mca ? data->mca->routes : macaudio_dapm_routes;
+		card->num_dapm_routes = data->mca ? data->mca->num_routes :
+						    ARRAY_SIZE(macaudio_dapm_routes);
+		card->controls = macaudio_controls;
+		card->num_controls = ARRAY_SIZE(macaudio_controls);
 	}
+
+	ret = macaudio_setup_enable_gpio(data, dev);
+	if (ret)
+		return ret;
 
 	ret = macaudio_parse_of(data);
 	if (ret)
 		return ret;
 
-	/* Remove useless controls */
-	if (!data->has_speakers) /* No speakers, remove both */
-		card->num_controls -= MACAUDIO_NUM_SPEAKER_CONTROLS;
-	else if (!data->cfg->safe_vol) /* No safety, remove unlock */
-		card->num_controls -= MACAUDIO_NUM_SPEAKER_LIMIT_CONTROLS;
-	else /* Speakers with safety, mark us as such */
-		data->has_safety = true;
+	if (!data->is_aop) {
+		/* Remove useless controls */
+		if (!data->has_speakers) /* No speakers, remove both */
+			card->num_controls -= MACAUDIO_NUM_SPEAKER_CONTROLS;
+		else if (!data->cfg->safe_vol) /* No safety, remove unlock */
+			card->num_controls -= MACAUDIO_NUM_SPEAKER_LIMIT_CONTROLS;
+		else /* Speakers with safety, mark us as such */
+			data->has_safety = true;
+	}
 
 	for_each_card_prelinks(card, i, link) {
-		if (link->no_pcm) {
+		if (data->is_aop) {
+			link->init = macaudio_aop_link_init;
+			link->exit = macaudio_aop_link_exit;
+		} else if (link->no_pcm) {
 			link->ops = &macaudio_be_ops;
 			link->init = macaudio_be_init;
 			link->exit = macaudio_be_exit;
@@ -1896,23 +2910,111 @@ static int macaudio_snd_platform_probe(struct platform_device *pdev)
 	INIT_WORK(&data->lock_update_work, macaudio_vlimit_update_work);
 	INIT_DELAYED_WORK(&data->lock_timeout_work, macaudio_vlimit_timeout_work);
 
-	return devm_snd_soc_register_card(dev, card);
+	/*
+	 * On boards with a shared SDZ line and I2C speaker amps (J616/T8142),
+	 * bring SDZ high briefly while ASoC probes/configures the codecs.
+	 * macaudio_late_probe() immediately mutes and cuts SDZ back low.
+	 */
+	if ((data->sdz_pin || data->enable_gpio) && data->cfg->amp != AMP_NONE) {
+		macaudio_sdz_enable(data);
+		usleep_range(1000, 2000);
+	}
+
+	ret = devm_snd_soc_register_card(dev, card);
+	if (ret) {
+		macaudio_sdz_cut_atomic(data);
+		return ret;
+	}
+
+	/*
+	 * Register speaker safety AFTER devm_snd_soc_register_card() so LIFO
+	 * devm teardown stops the watchdog and mutes hardware BEFORE the ASoC
+	 * card and DAI links are torn down (M4).
+	 */
+	if (data->has_speakers && (data->has_safety || data->cfg->lease_only)) {
+		WRITE_ONCE(data->lease, devm_apple_speaker_safety_register(dev,
+								 &macaudio_lease_ops,
+								 data));
+		if (IS_ERR(data->lease)) {
+			ret = PTR_ERR(data->lease);
+			data->lease = NULL;
+			macaudio_sdz_cut_atomic(data);
+			return ret;
+		}
+		if (READ_ONCE(data->aop_cpu_dai))
+			apple_aop_dai_bind_safety(READ_ONCE(data->aop_cpu_dai),
+						  data->lease);
+	}
+	return 0;
 }
 
 static void macaudio_snd_platform_remove(struct platform_device *pdev)
 {
 	struct macaudio_snd_data *ma = dev_get_drvdata(&pdev->dev);
 
+	apple_speaker_safety_suspend(ma->lease);
+	macaudio_sdz_cut_atomic(ma);
 	cancel_delayed_work_sync(&ma->lock_timeout_work);
 }
+
+static void macaudio_snd_platform_shutdown(struct platform_device *pdev)
+{
+	struct macaudio_snd_data *ma = dev_get_drvdata(&pdev->dev);
+
+	apple_speaker_safety_suspend(ma->lease);
+	macaudio_sdz_cut_atomic(ma);
+}
+
+static int macaudio_pm_suspend(struct device *dev)
+{
+	struct macaudio_snd_data *ma = dev_get_drvdata(dev);
+
+	apple_speaker_safety_suspend(ma->lease);
+	return snd_soc_suspend(dev);
+}
+
+static int macaudio_pm_resume(struct device *dev)
+{
+	struct macaudio_snd_data *ma = dev_get_drvdata(dev);
+	bool had_sdz_cut = (ma->sdz_pin || ma->enable_gpio) && READ_ONCE(ma->sdz_cut);
+	int ret;
+
+	/*
+	 * On shared-SDZ boards (J616/T8142), briefly raise SDZ with DVC=MAX
+	 * cached so codec resume regcache_sync() succeeds over I2C, then
+	 * immediately re-mute and drop SDZ until userspace re-arms (H3).
+	 */
+	if (had_sdz_cut && ma->cfg->amp != AMP_NONE) {
+		macaudio_reset_all_tas2764(ma, true);
+		WRITE_ONCE(ma->tas_regcache_dirty, false);
+		macaudio_sdz_enable(ma);
+		usleep_range(1000, 2000);
+	}
+
+	ret = snd_soc_resume(dev);
+
+	if (had_sdz_cut || READ_ONCE(ma->safety_mode) == SAFETY_LEASE)
+		macaudio_lease_set_mute(ma, true);
+	return ret;
+}
+
+static const struct dev_pm_ops macaudio_pm_ops = {
+	.suspend	= macaudio_pm_suspend,
+	.resume		= macaudio_pm_resume,
+	.freeze		= macaudio_pm_suspend,
+	.thaw		= macaudio_pm_resume,
+	.poweroff	= macaudio_pm_suspend,
+	.restore	= macaudio_pm_resume,
+};
 
 static struct platform_driver macaudio_snd_driver = {
 	.probe = macaudio_snd_platform_probe,
 	.remove = macaudio_snd_platform_remove,
+	.shutdown = macaudio_snd_platform_shutdown,
 	.driver = {
 		.name = DRIVER_NAME,
 		.of_match_table = macaudio_snd_device_id,
-		.pm = &snd_soc_pm_ops,
+		.pm = &macaudio_pm_ops,
 	},
 };
 module_platform_driver(macaudio_snd_driver);
