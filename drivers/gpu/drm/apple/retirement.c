@@ -20,7 +20,6 @@
 
 #include "afk.h"
 #include "av.h"
-#include "iomfb_v26_6.h"
 #include "dcp.h"
 #include "retirement.h"
 #include "trace.h"
@@ -289,9 +288,7 @@ static bool idle_eligible(struct apple_dcp *dcp)
 		!dcp->valid_mode && !dcp->during_modeset &&
 		(idle->primary ||
 		 (dcp->connector && !READ_ONCE(dcp->connector->connected))) &&
-		!dcp->ch_cmd.depth && !dcp->ch_oobcmd.depth &&
-		!dcp->ch_cb.depth && !dcp->ch_oobcb.depth &&
-		!dcp->ch_async.depth && !dcp->ch_oobasync.depth;
+		iomfb_channels_idle(dcp);
 }
 
 static unsigned int idle_endpoints(struct apple_dcp *dcp,
@@ -541,7 +538,7 @@ static int idle_retire_locked(struct apple_dcp *dcp)
 	 * a retired engine).
 	 */
 	idle_stage(idle, idle->primary ? "display-state-off/A500" : "engine-power/A500");
-	ret = iomfb_retained_display_off_v26_6_0(dcp,
+	ret = iomfb_retained_display_off(dcp,
 		(idle->primary || dcp_has_fixed_output(dcp)) && idle->ever_used);
 	if (ret)
 		return idle_failure(idle, ret);

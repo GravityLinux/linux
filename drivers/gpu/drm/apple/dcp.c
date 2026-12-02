@@ -1551,7 +1551,7 @@ static int neo_diag_idle_one(struct apple_dcp *dcp)
 	if (dcp->diag_idle_done)
 		return -EALREADY;
 	dcp->diag_idle_done = true;
-	ret = iomfb_panel_prepare_idle_v26_6_t8140(dcp);
+	ret = iomfb_panel_prepare_idle(dcp);
 	if (ret)
 		return ret;
 	for (int ep = IOMFB_ENDPOINT - 1; ep >= SYSTEM_ENDPOINT; ep--) {
@@ -1976,29 +1976,7 @@ int dcp_start(struct platform_device *pdev)
 
 static void _dcp_poweroff(struct apple_dcp *dcp)
 {
-	switch (dcp->fw_compat) {
-	case DCP_FIRMWARE_V_12_3:
-		iomfb_poweroff_v12_3(dcp);
-		break;
-	case DCP_FIRMWARE_V_13_5:
-		iomfb_poweroff_v13_3(dcp);
-		break;
-	case DCP_FIRMWARE_V_14_7:
-		iomfb_poweroff_v14_7_0(dcp);
-		break;
-	case DCP_FIRMWARE_V_26_6:
-		iomfb_poweroff_v26_6_0(dcp);
-		break;
-	case DCP_FIRMWARE_V_26_6_T8140:
-		iomfb_poweroff_v26_6_t8140(dcp);
-		break;
-	case DCP_FIRMWARE_V_27_3_T8142:
-		iomfb_poweroff_v27_3_t8142(dcp);
-		break;
-	default:
-		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
-		break;
-	}
+	iomfb_poweroff(dcp);
 }
 
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
@@ -2068,29 +2046,7 @@ int dcp_wait_ready(struct platform_device *pdev, u64 timeout)
 
 static void __maybe_unused dcp_sleep(struct apple_dcp *dcp)
 {
-	switch (dcp->fw_compat) {
-	case DCP_FIRMWARE_V_12_3:
-		iomfb_sleep_v12_3(dcp);
-		break;
-	case DCP_FIRMWARE_V_13_5:
-		iomfb_sleep_v13_3(dcp);
-		break;
-	case DCP_FIRMWARE_V_14_7:
-		iomfb_sleep_v14_7_0(dcp);
-		break;
-	case DCP_FIRMWARE_V_26_6:
-		iomfb_sleep_v26_6_0(dcp);
-		break;
-	case DCP_FIRMWARE_V_26_6_T8140:
-		iomfb_sleep_v26_6_t8140(dcp);
-		break;
-	case DCP_FIRMWARE_V_27_3_T8142:
-		iomfb_sleep_v27_3_t8142(dcp);
-		break;
-	default:
-		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
-		break;
-	}
+	iomfb_sleep(dcp);
 }
 
 void dcp_poweron(struct platform_device *pdev)
@@ -2125,29 +2081,7 @@ void dcp_poweron(struct platform_device *pdev)
 			dcp_dptx_connect(dcp, 0);
 	}
 
-	switch (dcp->fw_compat) {
-	case DCP_FIRMWARE_V_12_3:
-		iomfb_poweron_v12_3(dcp);
-		break;
-	case DCP_FIRMWARE_V_13_5:
-		iomfb_poweron_v13_3(dcp);
-		break;
-	case DCP_FIRMWARE_V_14_7:
-		iomfb_poweron_v14_7_0(dcp);
-		break;
-	case DCP_FIRMWARE_V_26_6:
-		iomfb_poweron_v26_6_0(dcp);
-		break;
-	case DCP_FIRMWARE_V_26_6_T8140:
-		iomfb_poweron_v26_6_t8140(dcp);
-		break;
-	case DCP_FIRMWARE_V_27_3_T8142:
-		iomfb_poweron_v27_3_t8142(dcp);
-		break;
-	default:
-		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
-		break;
-	}
+	iomfb_poweron(dcp);
 
 	if (dcp->avep)
 		av_service_connect(dcp);
@@ -2769,6 +2703,7 @@ static void dcp_comp_unbind(struct device *dev, struct device *main, void *data)
 	devm_clk_put(dev, dcp->clk);
 	dcp->clk = NULL;
 	dcp_retirement_fini(dcp);
+	iomfb_destroy(dcp);
 }
 
 static const struct component_ops dcp_comp_ops = {

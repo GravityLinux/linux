@@ -246,7 +246,7 @@ pub struct CallbackEntry<H> {
     /// Human-readable C++ callback name (e.g. `"IOMFB_AP::map_physical"`).
     pub name: &'static str,
     /// Handler receiving `(host, tag, in_bytes, out_bytes)`.
-    pub invoke: fn(&H, u16, &[u8], &mut [u8]) -> Result<CallbackAction>,
+    pub invoke: fn(&mut H, u16, &[u8], &mut [u8]) -> Result<CallbackAction>,
 }
 
 impl<H> Copy for CallbackEntry<H> {}
@@ -282,7 +282,7 @@ macro_rules! typed_cb {
 pub const fn raw_cb<H>(
     tag: u16,
     name: &'static str,
-    invoke: fn(&H, u16, &[u8], &mut [u8]) -> Result<CallbackAction>,
+    invoke: fn(&mut H, u16, &[u8], &mut [u8]) -> Result<CallbackAction>,
 ) -> CallbackEntry<H> {
     CallbackEntry { tag, name, invoke }
 }
@@ -581,7 +581,7 @@ pub fn lookup_callback<H>(
 /// Dispatches one incoming firmware callback against `table` with full bounds
 /// validation and optional output-buffer zeroing.
 pub fn dispatch_rx_callback<H>(
-    host: &H,
+    host: &mut H,
     table: &'static [CallbackEntry<H>],
     quirks: RpcQuirks,
     shmem: &mut [u8],
