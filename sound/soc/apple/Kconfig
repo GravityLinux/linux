@@ -21,6 +21,7 @@ config SND_SOC_APPLE_MACAUDIO
 	tristate "Sound support for Apple Silicon Macs"
 	depends on ARCH_APPLE || COMPILE_TEST
 	select SND_SOC_APPLE_MCA
+	select SND_SOC_APPLE_SPEAKER_SAFETY
 	select SND_SIMPLE_CARD_UTILS
 	select APPLE_ADMAC if DMADEVICES
 	select COMMON_CLK_APPLE_NCO if COMMON_CLK
