@@ -22,3 +22,4 @@ pub mod iface;
 pub mod iomfb_rpc;
 pub mod wire;
 pub mod hw;
+pub mod ffi;

@@ -38,7 +38,7 @@
 #include "version_utils.h"
 
 #ifdef DCP_FW_T8142
-typedef struct dcp_allocate_buffer_resp_v27_2 dcp_allocate_buffer_resp_t;
+typedef struct dcp_allocate_buffer_resp_v27_3 dcp_allocate_buffer_resp_t;
 #else
 typedef struct dcp_allocate_buffer_resp dcp_allocate_buffer_resp_t;
 #endif
@@ -63,7 +63,7 @@ static dcp_power_state_req_t dcp_power_state_req(u64 state,
 {
 	dcp_power_state_req_t req = {
 		.state = state,
-#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 3, 0)
 		.padding = { },
 #else
 		.padding = { 0xaa, 0xaa, 0xaa },
@@ -92,7 +92,7 @@ static dcp_bool_arg_t dcp_bool_arg(bool value)
 {
 	return (dcp_bool_arg_t){
 		.value = value,
-#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 3, 0)
 		.padding = { },
 #else
 		.padding = { 0xaa, 0xaa, 0xaa },
@@ -172,7 +172,7 @@ dcp_swap_start_request(struct apple_dcp *dcp)
 #if DCP_FW_VER >= DCP_FW_VERSION(26, 6, 0)
 	return (struct DCP_FW_NAME(dcp_swap_start_req)){
 		.client = dcp_iomfb_client(dcp),
-#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 3, 0)
 		.padding = { },
 #else
 		.padding = { 0xaa, 0xaa, 0xaa },
@@ -252,7 +252,7 @@ DCP_THUNK_OUT(dcp_create_default_fb, dcpep_create_default_fb, u32);
 DCP_THUNK_OUT(dcp_start_signal, dcpep_start_signal, u32);
 DCP_THUNK_VOID(dcp_setup_video_limits, dcpep_setup_video_limits);
 DCP_THUNK_VOID(dcp_set_create_dfb, dcpep_set_create_dfb);
-#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 3, 0)
 DCP_THUNK_OUT(dcp_first_client_open, dcpep_first_client_open, u32);
 #else
 DCP_THUNK_VOID(dcp_first_client_open, dcpep_first_client_open);

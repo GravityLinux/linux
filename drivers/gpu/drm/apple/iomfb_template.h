@@ -101,10 +101,10 @@ struct DCP_FW_NAME(dcp_swap) {
 	u32 unk_flags;
 	u32 unk_flags2;
 #endif
-#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
-	/* Native27.2 preserves the earlier rectangle/brightness offsets but
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 3, 0)
+	/* Native27.3 preserves the earlier rectangle/brightness offsets but
 	 * adds eight bytes before this tail. Their role remains unknown. */
-	u8 reserved_27_2_prefix[8];
+	u8 reserved_27_3_prefix[8];
 #endif
 #if DCP_FW_VER >= DCP_FW_VERSION(26, 6, 0)
 	/* Added after the 14.7 swap record.  Native 26.6 sets both bytes for
@@ -112,12 +112,12 @@ struct DCP_FW_NAME(dcp_swap) {
 	 * traces. */
 	u8 unk_26_6[0x16];
 	u8 presents_surface;
-#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 3, 0)
 	/* The two marker positions follow native frame captures; their names
 	 * inherit the older interface and still require controlled probing. */
-	u8 reserved_27_2_middle[0x192];
+	u8 reserved_27_3_middle[0x192];
 	u8 has_completion;
-	u8 reserved_27_2_tail[0x1e];
+	u8 reserved_27_3_tail[0x1e];
 #else
 	u8 unk_26_6_17[0x51];
 	u8 has_completion;
