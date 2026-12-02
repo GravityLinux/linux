@@ -9,6 +9,14 @@ config SND_SOC_APPLE_MCA
 	  This option enables an ASoC platform driver for MCA peripherals found
 	  on Apple Silicon SoCs.
 
+config SND_SOC_APPLE_SPEAKER_SAFETY
+	tristate "Apple Silicon internal speaker safety watchdog helper"
+	depends on ARCH_APPLE || COMPILE_TEST
+	help
+	  Internal helper implementing the fail-closed 50 ms hard-IRQ speaker
+	  watchdog, panic/reboot mute notifier, short-ring PCM bounds, and
+	  PID-owned ALSA unlock lease shared across Apple MCA and AOP audio.
+
 config SND_SOC_APPLE_MACAUDIO
 	tristate "Sound support for Apple Silicon Macs"
 	depends on ARCH_APPLE || COMPILE_TEST
