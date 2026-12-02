@@ -115,6 +115,8 @@ enum macaudio_safety_mode {
 	SAFETY_LEASE,
 };
 
+struct macaudio_mca_layout;
+
 struct macaudio_platform_cfg {
 	bool enable_speakers;
 	enum macaudio_amp_type amp;
@@ -123,6 +125,8 @@ struct macaudio_platform_cfg {
 	int amp_gain;
 	int safe_vol;
 	bool lease_only;
+	bool is_aop;
+	const struct macaudio_mca_layout *mca_layout;
 };
 
 static const char *volume_control_names[] = {
@@ -994,13 +998,6 @@ static int macaudio_wait_for_dma(struct device *dev, struct device_node *mca)
 	bound = device_is_bound(&dma->dev);
 	put_device(&dma->dev);
 	return bound ? 0 : dev_err_probe(dev, -EPROBE_DEFER, "waiting for audio DMA controller\n");
-}
-
-static bool macaudio_node_is_aop_audio(struct device_node *np)
-{
-	return of_device_is_compatible(np, "apple,t6041-aop-audio") ||
-	       of_device_is_compatible(np, "apple,t8140-aop-audio") ||
-	       of_device_is_compatible(np, "apple,t8142-aop-audio");
 }
 
 static int macaudio_parse_of_aop(struct macaudio_snd_data *ma)
@@ -2602,6 +2599,7 @@ static const struct macaudio_platform_cfg macaudio_j713_cfg = {
 	.stereo = true,
 	.amp_gain = 9,
 	.safe_vol = -20,
+	.mca_layout = &macaudio_t8132_layout,
 };
 
 static const struct macaudio_platform_cfg macaudio_j773g_cfg = {
@@ -2611,6 +2609,7 @@ static const struct macaudio_platform_cfg macaudio_j773g_cfg = {
 	.stereo = false,
 	.amp_gain = 0,
 	.safe_vol = -20,
+	.mca_layout = &macaudio_t8132_layout,
 };
 
 static const struct macaudio_platform_cfg macaudio_j616_cfg = {
@@ -2621,6 +2620,7 @@ static const struct macaudio_platform_cfg macaudio_j616_cfg = {
 	.amp_gain = 8,
 	.safe_vol = -20,
 	.lease_only = true,
+	.is_aop = true,
 };
 
 static const struct macaudio_platform_cfg macaudio_j700_cfg = {
@@ -2631,6 +2631,7 @@ static const struct macaudio_platform_cfg macaudio_j700_cfg = {
 	.amp_gain = 0,
 	.safe_vol = 0,
 	.lease_only = true,
+	.is_aop = true,
 };
 
 static const struct macaudio_platform_cfg macaudio_t8142_cfg = {
@@ -2641,6 +2642,7 @@ static const struct macaudio_platform_cfg macaudio_t8142_cfg = {
 	.amp_gain = 15,
 	.safe_vol = -20,
 	.lease_only = true,
+	.is_aop = true,
 };
 
 struct macaudio_platform_cfg macaudio_j415_cfg = {
@@ -2658,34 +2660,6 @@ struct macaudio_platform_cfg macaudio_j493_cfg = {
 struct macaudio_platform_cfg macaudio_fallback_cfg = {
 	false,	AMP_NONE,	SPKR_NONE,	false,	0,	0,
 };
-
-static const struct macaudio_mca_layout *macaudio_find_mca_layout(struct device *dev,
-								  bool *is_aop)
-{
-	struct of_phandle_args args;
-	bool t8132 = false;
-
-	*is_aop = false;
-
-	for_each_available_child_of_node_scoped(dev->of_node, np) {
-		struct device_node *cpu = of_get_child_by_name(np, "cpu");
-
-		if (!cpu)
-			continue;
-		if (!of_parse_phandle_with_args(cpu, "sound-dai", "#sound-dai-cells",
-						0, &args)) {
-			if (macaudio_node_is_aop_audio(args.np))
-				*is_aop = true;
-			else
-				t8132 = of_device_is_compatible(args.np, "apple,t8132-mca");
-			of_node_put(args.np);
-		}
-		of_node_put(cpu);
-		break;
-	}
-
-	return t8132 ? &macaudio_t8132_layout : NULL;
-}
 
 static int macaudio_setup_enable_gpio(struct macaudio_snd_data *ma,
 				      struct device *dev)
@@ -2857,7 +2831,8 @@ static int macaudio_snd_platform_probe(struct platform_device *pdev)
 
 	card->fixup_controls = macaudio_fixup_controls;
 
-	data->mca = macaudio_find_mca_layout(dev, &data->is_aop);
+	data->mca = data->cfg->mca_layout;
+	data->is_aop = data->cfg->is_aop;
 	if (data->is_aop) {
 		card->dapm_widgets = macaudio_aop_widgets;
 		card->num_dapm_widgets = ARRAY_SIZE(macaudio_aop_widgets);
