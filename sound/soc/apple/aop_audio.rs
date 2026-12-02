@@ -521,6 +521,8 @@ struct SndSocAopHwConfig {
     lpai_optional: bool,
     /// Hardware quirk flags forwarded to aop_dai.c.
     dai_flags: u32,
+    /// Optional 109-byte AOP cout serializer configuration for headphones.
+    headphone_config: Option<&'static [u8; 109]>,
 }
 
 struct SndSocAopData {
@@ -716,11 +718,11 @@ impl SndSocAopData {
         self.adata
             .epic_call(&self.service, EPIC_SUBTYPE_WRAPPED_CALL, msg_bytes)
     }
-    fn speaker_property_raw(&self, modifier: u32, payload: &[u8]) -> Result<u32> {
+    fn audio_property_raw(&self, dev: u32, modifier: u32, payload: &[u8]) -> Result<u32> {
         if payload.len() > 109 {
             return Err(EINVAL);
         }
-        let mut header = AudioSetDeviceProp::new(from_fourcc(b"spkr"), modifier, [0u8; 0]);
+        let mut header = AudioSetDeviceProp::new(dev, modifier, [0u8; 0]);
         header.len = 48 + payload.len() as u32;
         header.len2 = payload.len() as u32;
         let mut wire = [0u8; 161];
@@ -755,6 +757,10 @@ unsafe extern "C" {
         dev: *mut core::ffi::c_void,
         context: *const core::ffi::c_void,
         flags: u32,
+    ) -> i32;
+    fn apple_aop_headphone_new(
+        dev: *mut core::ffi::c_void,
+        context: *const core::ffi::c_void,
     ) -> i32;
 }
 
@@ -808,7 +814,7 @@ unsafe extern "C" fn apple_aop_audio_configure_prop701(context: *const core::ffi
     ];
     // SAFETY: context remains owned by the C DAI driver throughout this call.
     let data = unsafe { Arc::<SndSocAopData>::borrow(context.cast_mut()) };
-    match data.speaker_property_raw(701, &TEMPLATE) {
+    match data.audio_property_raw(from_fourcc(b"spkr"), 701, &TEMPLATE) {
         Ok(0) => 0,
         Ok(AOP_RET_UNSUPPORTED) => EOPNOTSUPP.to_errno(),
         Ok(AOP_RET_NOT_FOUND) => ENOENT.to_errno(),
@@ -825,7 +831,23 @@ unsafe extern "C" fn apple_aop_audio_set_mute_prop700(
     // SAFETY: context remains owned by the C DAI driver throughout this call.
     let data = unsafe { Arc::<SndSocAopData>::borrow(context.cast_mut()) };
     let val = (muted as u32).to_le_bytes();
-    match data.speaker_property_raw(700, &val) {
+    match data.audio_property_raw(from_fourcc(b"spkr"), 700, &val) {
+        Ok(0) => 0,
+        Ok(AOP_RET_UNSUPPORTED) => EOPNOTSUPP.to_errno(),
+        Ok(AOP_RET_NOT_FOUND) => ENOENT.to_errno(),
+        Ok(_) => EIO.to_errno(),
+        Err(e) => e.to_errno(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn apple_aop_headphone_configure(context: *const core::ffi::c_void) -> i32 {
+    // SAFETY: context remains owned by the C child card throughout this call.
+    let data = unsafe { Arc::<SndSocAopData>::borrow(context.cast_mut()) };
+    let Some(template) = data.hwdata.headphone_config else {
+        return ENODEV.to_errno();
+    };
+    match data.audio_property_raw(from_fourcc(b"cout"), 701, template) {
         Ok(0) => 0,
         Ok(AOP_RET_UNSUPPORTED) => EOPNOTSUPP.to_errno(),
         Ok(AOP_RET_NOT_FOUND) => ENOENT.to_errno(),
@@ -1076,6 +1098,19 @@ impl SndSocAopDriver {
             }
         }
 
+        if data.fwnode.property_present(c_str!("apple,headphone-codec")) {
+            if data.hwdata.headphone_config.is_none() {
+                return Err(ENODEV);
+            }
+            data.audio_attach_device(from_fourcc(b"cout"))?;
+            let context = data.clone().into_foreign();
+            // SAFETY: C consumes this Arc on every return path.
+            let ret = unsafe { apple_aop_headphone_new(data.dev.as_raw().cast(), context) };
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
+            }
+        }
+
         let ret = unsafe { bindings::snd_card_register(this.0) };
         if ret < 0 {
             dev_err!(data.dev, "Unable to register sound card");
@@ -1105,6 +1140,7 @@ const HW_CFG_T8013: SndSocAopHwConfig = SndSocAopHwConfig {
     skip_pdm_decim: false,
     lpai_optional: false,
     dai_flags: 0,
+    headphone_config: None,
 };
 
 const HW_CFG_T6030: SndSocAopHwConfig = SndSocAopHwConfig {
@@ -1114,11 +1150,27 @@ const HW_CFG_T6030: SndSocAopHwConfig = SndSocAopHwConfig {
     skip_pdm_decim: false,
     lpai_optional: false,
     dai_flags: 0,
+    headphone_config: None,
 };
+
+// Native J616c cout property 701: 109-byte 3.072-MHz clock/serializer graph.
+const HEADPHONE_CFG_T6041: [u8; 109] = [
+    0x20, 0x53, 0x6f, 0x63, 0x32, 0x6b, 0x63, 0x6d, 0x6f, 0x63, 0x6e, 0x61,
+    0x00, 0xe0, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x67, 0x6b, 0x63,
+    0x32, 0x6b, 0x63, 0x6d, 0x01, 0x04, 0x00, 0x00, 0x00, 0x32, 0x6e, 0x79,
+    0x73, 0x32, 0x67, 0x6b, 0x63, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x3f,
+    0x00, 0x00, 0x00, 0x32, 0x30, 0x73, 0x6d, 0x00, 0x01, 0x01, 0x00, 0x00,
+    0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x18, 0x04,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6c, 0x6c, 0x75, 0x6e,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+];
 
 const HW_CFG_T6041: SndSocAopHwConfig = SndSocAopHwConfig {
     lpai_channel_map: Some([7, 7, 7]),
     dai_flags: DAI_F_PROP701,
+    headphone_config: Some(&HEADPHONE_CFG_T6041),
     ..HW_CFG_T6030
 };
 
@@ -1137,6 +1189,7 @@ const HW_CFG_T8140: SndSocAopHwConfig = SndSocAopHwConfig {
         | DAI_F_FLOAT_DMA
         | DAI_F_START_BEFORE_PWRD
         | DAI_F_RAW_MIC_RX,
+    headphone_config: None,
 };
 
 const HW_CFG_T8142: SndSocAopHwConfig = SndSocAopHwConfig {
@@ -1146,6 +1199,7 @@ const HW_CFG_T8142: SndSocAopHwConfig = SndSocAopHwConfig {
     skip_pdm_decim: true,
     lpai_optional: true,
     dai_flags: DAI_F_PROP700_MUTE | DAI_F_RAW_MIC_RX,
+    headphone_config: None,
 };
 
 kernel::of_device_table!(
