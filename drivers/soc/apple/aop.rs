@@ -51,6 +51,10 @@ use kernel::{
     },
     sync::{
         aref::ARef,
+        atomic::{
+            Atomic,
+            Relaxed, //
+        },
         Arc,
         ArcBorrow,
         CondVar,
@@ -68,11 +72,13 @@ use kernel::{
 
 const AOP_MAX_CALLS: usize = 8;
 const AOP_MMIO_SIZE: usize = 0x1e0000;
-const ASC_MMIO_SIZE: usize = 0x4000;
+const ASC_MMIO_SIZE: usize = 0x1000;
 const BOOTARGS_OFFSET: usize = 0x22c;
 const BOOTARGS_SIZE: usize = 0x230;
 const AFK_ENDPOINT_START: u8 = 0x20;
-const AFK_ENDPOINT_COUNT: u8 = 0xf;
+const AFK_ENDPOINT_COUNT: u8 = 16;
+/* Software allocation ceiling; T8142 advertises an 0x88000-byte AFK buffer. */
+const AFK_MAX_BUF_SIZE: usize = 0x100000;
 const AFK_OPC_GET_BUF: u64 = 0x89;
 const AFK_OPC_INIT: u64 = 0x80;
 const AFK_OPC_INIT_RX: u64 = 0x8b;
@@ -219,18 +225,18 @@ impl AFKEndpoint {
         }
     }
 
-    fn start(&self, rtkit: Pin<&mut rtkit::RtKit<AopData>>) -> Result<()> {
+    fn start(&self, rtkit: Pin<&mut AopRtKit>) -> Result<()> {
         rtkit.send_message(self.index, AFK_MSG_INIT)
     }
 
-    fn stop(&self, rtkit: Pin<&mut rtkit::RtKit<AopData>>) -> Result<()> {
+    fn stop(&self, rtkit: Pin<&mut AopRtKit>) -> Result<()> {
         rtkit.send_message(self.index, AFK_MSG_SHUTDOWN)
     }
 
     fn recv_message(
         &mut self,
         client: ArcBorrow<'_, AopData>,
-        rtkit: Pin<&mut rtkit::RtKit<AopData>>,
+        rtkit: Pin<&mut AopRtKit>,
         msg: u64,
     ) -> Result<()> {
         let opc = msg >> 48;
@@ -340,10 +346,19 @@ impl AFKEndpoint {
     fn recv_get_buf(
         &mut self,
         dev: ARef<device::Device>,
-        rtkit: Pin<&mut rtkit::RtKit<AopData>>,
+        rtkit: Pin<&mut AopRtKit>,
         msg: u64,
     ) -> Result<()> {
         let size = ((msg & 0xFFFF0000) >> 16) as usize * AFK_RB_BLOCK_STEP;
+        if size == 0 || size > AFK_MAX_BUF_SIZE {
+            dev_err!(
+                dev,
+                "Invalid GetBuf size {:#x} on endpoint {}",
+                size,
+                self.index
+            );
+            return Err(EINVAL);
+        }
         if self.iomem.is_some() {
             dev_err!(
                 dev,
@@ -469,7 +484,7 @@ impl AFKEndpoint {
                 }
                 let retcode = u32::from_ne_bytes(data[..4].try_into().unwrap());
                 let tag = ehdr.tag as usize;
-                if tag == 0 || tag - 1 > self.calls.len() || self.calls[tag - 1].is_none() {
+                if tag == 0 || tag > self.calls.len() || self.calls[tag - 1].is_none() {
                     dev_err!(
                         client.dev,
                         "Got a retcode with invalid tag {:?} on endpoint {}",
@@ -514,7 +529,7 @@ impl AFKEndpoint {
     fn send_rb(
         &mut self,
         client: &AopData,
-        rtkit: Pin<&mut rtkit::RtKit<AopData>>,
+        rtkit: Pin<&mut AopRtKit>,
         channel: u32,
         ty: u32,
         header: &[u8],
@@ -568,7 +583,7 @@ impl AFKEndpoint {
     fn epic_notify(
         &mut self,
         client: &AopData,
-        rtkit: Pin<&mut rtkit::RtKit<AopData>>,
+        rtkit: Pin<&mut AopRtKit>,
         channel: u32,
         subtype: u16,
         data: &[u8],
@@ -618,6 +633,69 @@ impl AFKEndpoint {
         self.calls[tag - 1] = Some(call.clone());
         Ok(call)
     }
+    fn fail_inflight(&mut self) {
+        for i in 0..self.calls.len() {
+            if let Some(future) = self.calls[i].take() {
+                let extra_data = self.call_returns[i].take();
+                future.complete(CallResult {
+                    retcode: u32::MAX,
+                    extra_data,
+                });
+            }
+        }
+    }
+}
+
+struct AopOslogNoSizeOps;
+
+enum AopRtKit {
+    Standard(rtkit::RtKit<AopData>),
+    OslogNoSize(rtkit::RtKit<AopOslogNoSizeOps>),
+}
+
+impl AopRtKit {
+    fn wake(self: Pin<&mut Self>) -> Result<()> {
+        // SAFETY: Structural pin projection; inner RtKit is never moved out.
+        match unsafe { self.get_unchecked_mut() } {
+            Self::Standard(r) => unsafe { Pin::new_unchecked(r) }.wake(),
+            Self::OslogNoSize(r) => unsafe { Pin::new_unchecked(r) }.wake(),
+        }
+    }
+    fn boot(self: Pin<&mut Self>) -> Result<()> {
+        // SAFETY: Structural pin projection; inner RtKit is never moved out.
+        match unsafe { self.get_unchecked_mut() } {
+            Self::Standard(r) => unsafe { Pin::new_unchecked(r) }.boot(),
+            Self::OslogNoSize(r) => unsafe { Pin::new_unchecked(r) }.boot(),
+        }
+    }
+    fn has_endpoint(self: Pin<&mut Self>, ep: u8) -> bool {
+        // SAFETY: Structural pin projection; inner RtKit is never moved out.
+        match unsafe { self.get_unchecked_mut() } {
+            Self::Standard(r) => unsafe { Pin::new_unchecked(r) }.has_endpoint(ep),
+            Self::OslogNoSize(r) => unsafe { Pin::new_unchecked(r) }.has_endpoint(ep),
+        }
+    }
+    fn start_endpoint(self: Pin<&mut Self>, ep: u8) -> Result<()> {
+        // SAFETY: Structural pin projection; inner RtKit is never moved out.
+        match unsafe { self.get_unchecked_mut() } {
+            Self::Standard(r) => unsafe { Pin::new_unchecked(r) }.start_endpoint(ep),
+            Self::OslogNoSize(r) => unsafe { Pin::new_unchecked(r) }.start_endpoint(ep),
+        }
+    }
+    fn send_message(self: Pin<&mut Self>, ep: u8, msg: u64) -> Result<()> {
+        // SAFETY: Structural pin projection; inner RtKit is never moved out.
+        match unsafe { self.get_unchecked_mut() } {
+            Self::Standard(r) => unsafe { Pin::new_unchecked(r) }.send_message(ep, msg),
+            Self::OslogNoSize(r) => unsafe { Pin::new_unchecked(r) }.send_message(ep, msg),
+        }
+    }
+}
+
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    fn apple_aop_link_pmp(dev: *mut bindings::device) -> i32;
+    fn apple_aop_second_host_get(dev: *mut bindings::device) -> *mut core::ffi::c_void;
+    fn apple_aop_second_host_wait(sh: *mut core::ffi::c_void) -> i32;
 }
 
 struct ListenerEntry {
@@ -630,8 +708,9 @@ unsafe impl Send for ListenerEntry {}
 #[pin_data]
 struct AopData {
     dev: ARef<device::Device>,
+    crashed: Atomic<bool>,
     #[pin]
-    rtkit: Mutex<Option<rtkit::RtKit<AopData>>>,
+    rtkit: Mutex<Option<AopRtKit>>,
     #[pin]
     endpoints: [Mutex<AFKEndpoint>; AFK_ENDPOINT_COUNT as usize],
     #[pin]
@@ -723,6 +802,7 @@ impl AopData {
             pin_init!(
                 AopData {
                     dev: dev.as_ref().into(),
+                    crashed: Atomic::new(false),
                     rtkit <- new_mutex!(None),
                     endpoints <- pin_init::pin_init_array_from_fn(|i| {
                         new_mutex!(AFKEndpoint::new(AFK_ENDPOINT_START + i as u8))
@@ -735,11 +815,26 @@ impl AopData {
             GFP_KERNEL,
         )
     }
-    fn start(&self) -> Result<()> {
+    fn start(
+        &self,
+        cfg: &AopHwConfig,
+        second_host: *mut core::ffi::c_void,
+    ) -> Result<()> {
         {
             let mut guard = self.rtkit.lock();
             let mut rtk = guard.as_mut().as_pin_mut().unwrap();
-            rtk.as_mut().wake()?;
+            if cfg.fw_initiated_afk {
+                rtk.as_mut().boot()?;
+            } else {
+                rtk.as_mut().wake()?;
+            }
+        }
+        if !second_host.is_null() {
+            // SAFETY: second_host was returned by apple_aop_second_host_get().
+            let ret = unsafe { apple_aop_second_host_wait(second_host) };
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
+            }
         }
         for ep in 0..AFK_ENDPOINT_COUNT {
             let rtk_ep_num = AFK_ENDPOINT_START + ep;
@@ -749,8 +844,10 @@ impl AopData {
                 continue;
             }
             rtk.as_mut().start_endpoint(rtk_ep_num)?;
-            let ep_guard = self.endpoints[ep as usize].lock();
-            ep_guard.start(rtk.as_mut())?;
+            if !cfg.fw_initiated_afk {
+                let ep_guard = self.endpoints[ep as usize].lock();
+                ep_guard.start(rtk.as_mut())?;
+            }
         }
         Ok(())
     }
@@ -794,6 +891,9 @@ impl AopData {
 
     fn stop(&self) -> Result<()> {
         for ep in 0..AFK_ENDPOINT_COUNT {
+            if self.crashed.load(Relaxed) {
+                break;
+            }
             {
                 let rtk_ep_num = AFK_ENDPOINT_START + ep;
                 let mut guard = self.rtkit.lock();
@@ -842,14 +942,26 @@ impl AopData {
 
 impl AOP for AopData {
     fn epic_call(&self, svc: &EPICService, subtype: u16, msg_bytes: &[u8]) -> Result<u32> {
+        if self.crashed.load(Relaxed) {
+            return Err(EIO);
+        }
+        if svc.endpoint < AFK_ENDPOINT_START
+            || svc.endpoint >= AFK_ENDPOINT_START + AFK_ENDPOINT_COUNT
+        {
+            return Err(EINVAL);
+        }
         let ep_idx = svc.endpoint - AFK_ENDPOINT_START;
         let call = {
             let mut rtk_guard = self.rtkit.lock();
-            let mut rtk = rtk_guard.as_mut().as_pin_mut().unwrap();
+            let mut rtk = rtk_guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
             let mut ep_guard = self.endpoints[ep_idx as usize].lock();
             ep_guard.epic_notify(self, rtk.as_mut(), svc.channel, subtype, msg_bytes, None)?
         };
-        Ok(call.wait().retcode)
+        let res = call.wait();
+        if self.crashed.load(Relaxed) {
+            return Err(EIO);
+        }
+        Ok(res.retcode)
     }
     fn epic_call_ret(
         &self,
@@ -858,10 +970,18 @@ impl AOP for AopData {
         msg_bytes: &[u8],
         ret_len: usize,
     ) -> Result<(u32, KVec<u8>)> {
+        if self.crashed.load(Relaxed) {
+            return Err(EIO);
+        }
+        if svc.endpoint < AFK_ENDPOINT_START
+            || svc.endpoint >= AFK_ENDPOINT_START + AFK_ENDPOINT_COUNT
+        {
+            return Err(EINVAL);
+        }
         let ep_idx = svc.endpoint - AFK_ENDPOINT_START;
         let call = {
             let mut rtk_guard = self.rtkit.lock();
-            let mut rtk = rtk_guard.as_mut().as_pin_mut().unwrap();
+            let mut rtk = rtk_guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
             let mut ep_guard = self.endpoints[ep_idx as usize].lock();
             let mut ret_buf = KVec::new();
             ret_buf.resize(ret_len, 0, GFP_KERNEL)?;
@@ -875,6 +995,9 @@ impl AOP for AopData {
             )?
         };
         let res = call.wait();
+        if self.crashed.load(Relaxed) {
+            return Err(EIO);
+        }
         Ok((res.retcode, res.extra_data.unwrap()))
     }
     fn add_fakehid_listener(
@@ -895,9 +1018,14 @@ impl AOP for AopData {
         }
         false
     }
+    fn is_healthy(&self) -> bool {
+        !self.crashed.load(Relaxed)
+    }
     fn remove(&self) {
-        if let Err(e) = self.stop() {
-            dev_err!(self.dev, "Failed to stop AOP {:?}", e);
+        if !self.crashed.load(Relaxed) {
+            if let Err(e) = self.stop() {
+                dev_err!(self.dev, "Failed to stop AOP {:?}", e);
+            }
         }
         self.rtkit.lock().as_mut().set(None);
         let guard = self.subdevices.lock();
@@ -919,14 +1047,16 @@ impl rtkit::Buffer for NoBuffer {
     }
 }
 
-#[vtable]
-impl rtkit::Operations for AopData {
-    type Data = Arc<AopData>;
-    type Buffer = NoBuffer;
-
-    fn recv_message(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, ep: u8, msg: u64) {
+impl AopData {
+    fn handle_rtkit_message(data: ArcBorrow<'_, AopData>, ep: u8, msg: u64) {
+        if ep < AFK_ENDPOINT_START || ep >= AFK_ENDPOINT_START + AFK_ENDPOINT_COUNT {
+            dev_warn!(data.dev, "Ignoring message on out-of-range ep {:#x}", ep);
+            return;
+        }
         let mut guard = data.rtkit.lock();
-        let mut rtk = guard.as_mut().as_pin_mut().unwrap();
+        let Some(mut rtk) = guard.as_mut().as_pin_mut() else {
+            return;
+        };
         let mut ep_guard = data.endpoints[(ep - AFK_ENDPOINT_START) as usize].lock();
         let ret = ep_guard.recv_message(data, rtk.as_mut(), msg);
         if let Err(e) = ret {
@@ -934,8 +1064,42 @@ impl rtkit::Operations for AopData {
         }
     }
 
-    fn crashed(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, _crashlog: Option<&[u8]>) {
+    fn handle_rtkit_crash(data: ArcBorrow<'_, AopData>) {
         dev_err!(data.dev, "AOP firmware crashed");
+        data.crashed.store(true, Relaxed);
+        for ep in 0..AFK_ENDPOINT_COUNT as usize {
+            data.endpoints[ep].lock().fail_inflight();
+        }
+        data.shutdown_complete();
+    }
+}
+
+#[vtable]
+impl rtkit::Operations for AopData {
+    type Data = Arc<AopData>;
+    type Buffer = NoBuffer;
+
+    fn recv_message(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, ep: u8, msg: u64) {
+        AopData::handle_rtkit_message(data, ep, msg);
+    }
+
+    fn crashed(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, _crashlog: Option<&[u8]>) {
+        AopData::handle_rtkit_crash(data);
+    }
+}
+
+#[vtable]
+impl rtkit::Operations for AopOslogNoSizeOps {
+    const QUIRKS: rtkit::Quirks = rtkit::Quirks::OSLOG_NO_SIZE;
+    type Data = Arc<AopData>;
+    type Buffer = NoBuffer;
+
+    fn recv_message(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, ep: u8, msg: u64) {
+        AopData::handle_rtkit_message(data, ep, msg);
+    }
+
+    fn crashed(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, _crashlog: Option<&[u8]>) {
+        AopData::handle_rtkit_crash(data);
     }
 }
 
@@ -946,28 +1110,52 @@ struct AopHwConfig {
     ec0p: u64,
     alig: u64,
     aopt: u64,
+    has_bootargs: bool,
+    fw_initiated_afk: bool,
+    oslog_no_size: bool,
 }
 
 const HW_CFG_T8103: AopHwConfig = AopHwConfig {
     ec0p: 0x020000,
     aopt: 1,
     alig: 128,
+    has_bootargs: true,
+    fw_initiated_afk: false,
+    oslog_no_size: false,
 };
 const HW_CFG_T8112: AopHwConfig = AopHwConfig {
     ec0p: 0x020000,
     aopt: 0,
     alig: 128,
+    has_bootargs: true,
+    fw_initiated_afk: false,
+    oslog_no_size: false,
 };
 const HW_CFG_T6000: AopHwConfig = AopHwConfig {
     ec0p: 0x020000,
     aopt: 0,
     alig: 64,
+    has_bootargs: true,
+    fw_initiated_afk: false,
+    oslog_no_size: false,
 };
 const HW_CFG_T6020: AopHwConfig = AopHwConfig {
     ec0p: 0x0100_00000000,
     aopt: 0,
     alig: 64,
+    has_bootargs: true,
+    fw_initiated_afk: false,
+    oslog_no_size: false,
 };
+const HW_CFG_T8140: AopHwConfig = AopHwConfig {
+    ec0p: 0,
+    aopt: 0,
+    alig: 64,
+    has_bootargs: false,
+    fw_initiated_afk: true,
+    oslog_no_size: true,
+};
+const HW_CFG_T8142: AopHwConfig = HW_CFG_T8140;
 
 kernel::of_device_table!(
     OF_TABLE,
@@ -977,6 +1165,8 @@ kernel::of_device_table!(
         (of::DeviceId::new(c_str!("apple,t8112-aop")), &HW_CFG_T8112),
         (of::DeviceId::new(c_str!("apple,t6000-aop")), &HW_CFG_T6000),
         (of::DeviceId::new(c_str!("apple,t6020-aop")), &HW_CFG_T6020),
+        (of::DeviceId::new(c_str!("apple,t8140-aop")), &HW_CFG_T8140),
+        (of::DeviceId::new(c_str!("apple,t8142-aop")), &HW_CFG_T8142),
     ]
 );
 
@@ -991,27 +1181,60 @@ impl platform::Driver for AopDriver {
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let cfg = info.ok_or(ENODEV)?;
+        // SAFETY: pdev is a valid platform device during probe.
+        let pmp_ret = unsafe { apple_aop_link_pmp(pdev.as_ref().as_raw()) };
+        if pmp_ret < 0 {
+            return Err(Error::from_errno(pmp_ret));
+        }
+        // SAFETY: returns NULL if property is absent, ERR_PTR on defer/error.
+        let sh_raw = unsafe { apple_aop_second_host_get(pdev.as_ref().as_raw()) };
+        let second_host = if sh_raw.is_null() {
+            ptr::null_mut()
+        } else {
+            from_err_ptr(sh_raw)?
+        };
+
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<42>())? };
-        let aop_req = pdev.io_request_by_index(0).ok_or(EINVAL)?;
-        let aop_mmio = aop_req.iomap_sized::<AOP_MMIO_SIZE>()?;
-        let asc_req = pdev.io_request_by_index(1).ok_or(EINVAL)?;
+        let data = AopData::new(pdev)?;
+        let asc_idx = if cfg.has_bootargs {
+            let aop_req = pdev.io_request_by_index(0).ok_or(EINVAL)?;
+            let aop_mmio = aop_req.iomap_sized::<AOP_MMIO_SIZE>()?;
+            let aop_mmio = aop_mmio.as_view();
+            data.patch_bootargs(
+                &aop_mmio,
+                &[
+                    (from_fourcc(b"EC0p"), cfg.ec0p),
+                    (from_fourcc(b"nCal"), 0x0),
+                    (from_fourcc(b"alig"), cfg.alig),
+                    (from_fourcc(b"AOPt"), cfg.aopt),
+                ],
+            )?;
+            1
+        } else {
+            0
+        };
+        let asc_req = pdev.io_request_by_index(asc_idx).ok_or(EINVAL)?;
         let asc_mmio = asc_req.iomap_sized::<ASC_MMIO_SIZE>()?;
         let asc_mmio = asc_mmio.as_view().relaxed();
-        let data = AopData::new(pdev)?;
-        let aop_mmio = aop_mmio.as_view();
-        data.patch_bootargs(
-            &aop_mmio,
-            &[
-                (from_fourcc(b"EC0p"), cfg.ec0p),
-                (from_fourcc(b"nCal"), 0x0),
-                (from_fourcc(b"alig"), cfg.alig),
-                (from_fourcc(b"AOPt"), cfg.aopt),
-            ],
-        )?;
-        let rtkit = rtkit::RtKit::<AopData>::new(pdev.as_ref(), None, 0, data.clone())?;
+
+        let rtkit = if cfg.oslog_no_size {
+            AopRtKit::OslogNoSize(rtkit::RtKit::<AopOslogNoSizeOps>::new(
+                pdev.as_ref(),
+                None,
+                0,
+                data.clone(),
+            )?)
+        } else {
+            AopRtKit::Standard(rtkit::RtKit::<AopData>::new(
+                pdev.as_ref(),
+                None,
+                0,
+                data.clone(),
+            )?)
+        };
         data.rtkit.lock().as_mut().set(Some(rtkit));
         asc_mmio.update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<1>());
-        data.start()?;
+        data.start(cfg, second_host)?;
         let data = data as Arc<dyn AOP>;
         Ok(Self(data))
     }
