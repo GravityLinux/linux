@@ -659,21 +659,31 @@ impl MicroseqQueueStorage {
 
     /// Unmap and reclaim all firmware DMA pages, `ctx0` aliases, and `fw_arena`
     /// VAs owned by this microsequence queue.
-    pub(crate) fn release_fw(&self, slots: &MmuSlots, vm: &Vm<'_>, fw: &mut FirmwareSession) -> bool {
+    pub(crate) fn release_fw(
+        &self,
+        slots: &MmuSlots,
+        vm: &Vm<'_>,
+        fw: &mut FirmwareSession,
+        sgx_io: Option<&crate::driver::SgxIoMem<'_>>,
+    ) -> bool {
         if fw.has_crashed()
             && (self.cl.counter != 0 || self.ta.counter != 0 || self.fr.counter != 0)
         {
             return false;
         }
+        if !fw.close_queue_context_with_sgx(self.shared_context_va, sgx_io) {
+            return false;
+        }
         let page = uat::PAGE_SIZE;
         let priv_span = 3 * page;
         let work_span = 4 * page;
+        let mut batch = crate::boot::FwUnmapBatch::new();
         for slot in self.work_slots.iter() {
             if slot.work_alias_va != slot.work_va {
                 vm.unmap_fw_alias_pages(slot.work_alias_va, priv_span as u64);
-                fw.unmap_ctx0_alias(slot.work_alias_va, priv_span);
+                fw.unmap_ctx0_alias_deferred(slot.work_alias_va, priv_span);
             }
-            fw.unmap_and_free_fw(slot.work_va, work_span);
+            fw.unmap_fw_deferred(slot.work_va, work_span, &mut batch);
             let _ = slots.free_fw_va(slot.work_va, work_span as u64);
         }
         for va in [
@@ -682,7 +692,7 @@ impl MicroseqQueueStorage {
             self.shared_jobs_va,
             self.shared_context_va,
         ] {
-            fw.unmap_and_free_fw(va, page);
+            fw.unmap_fw_deferred(va, page, &mut batch);
             let _ = slots.free_fw_va(va, page as u64);
         }
         for lane in [&self.cl, &self.ta, &self.fr] {
@@ -695,10 +705,11 @@ impl MicroseqQueueStorage {
                 ),
                 (lane.fw_stamp_va, page),
             ] {
-                fw.unmap_and_free_fw(va, sz);
+                fw.unmap_fw_deferred(va, sz, &mut batch);
                 let _ = slots.free_fw_va(va, sz as u64);
             }
         }
+        fw.finish_fw_unmap_batch(&mut batch);
         true
     }
 

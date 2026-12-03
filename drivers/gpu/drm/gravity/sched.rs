@@ -1001,6 +1001,11 @@ impl<'drm> GravityExecShared<'drm> {
     }
 
     #[inline]
+    pub(crate) fn sgx(&self) -> &Arc<SgxIoMem<'drm>> {
+        &self.sgx
+    }
+
+    #[inline]
     fn allow_err_log(&self) -> bool {
         let now = crate::mem::gpu_timestamp_ns();
         let prev = self.last_err_log_ns.load(Ordering::Relaxed);

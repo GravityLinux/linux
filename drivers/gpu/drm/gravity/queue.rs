@@ -32,6 +32,7 @@ use kernel::{
 
 use crate::{
     boot::FirmwareSession,
+    driver::SgxIoMem,
     fw::proto::{
         ChannelIndex,
         QueuePriority,
@@ -306,6 +307,7 @@ pub(crate) struct Queue<'drm> {
     id: u32,
     vm: Arc<Vm<'drm>>,
     slots: Arc<MmuSlots>,
+    sgx: Arc<SgxIoMem<'drm>>,
     priority: QueuePriority,
     channel_idx: usize,
     usc_exec_base: u64,
@@ -364,6 +366,7 @@ impl<'drm> Queue<'drm> {
         let priority = uapi_priority_to_fw(uapi_priority)?;
         let driver_name = CString::try_from_fmt(fmt!("gravity"))?;
         let timeline_name = CString::try_from_fmt(fmt!("agx-q{}", id))?;
+        let sgx = exec.sgx().clone();
         let pending = PendingJobTable::new()?;
         let jq = KBox::pin_init(
             JobQueue::new(
@@ -453,6 +456,7 @@ impl<'drm> Queue<'drm> {
                 id,
                 vm,
                 slots,
+                sgx,
                 priority,
                 channel_idx,
                 usc_exec_base,
@@ -667,7 +671,7 @@ impl PinnedDrop for Queue<'_> {
                     (false, closed, s.ordinal, r_rel, prof)
                 }
                 QueueBackend::Microsequence(ms) => {
-                    let closed = ms.release_fw(&self.slots, &self.vm, &mut fw);
+                    let closed = ms.release_fw(&self.slots, &self.vm, &mut fw, Some(&*self.sgx));
                     (true, closed, 0, None, None)
                 }
             }

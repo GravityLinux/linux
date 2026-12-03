@@ -1586,12 +1586,51 @@ impl FirmwareSession {
     }
 
     /// Retire a firmware queue context (`CloseContext`, `0x14`) on scheduled-family
-    /// chips if firmware has attached it (`context_va[0..2] != [0xff, 0xff]`).
+    /// chips or base M4 (`G16G`) if firmware has attached it (`context_va[0..2] != [0xff, 0xff]`).
     ///
     /// Returns `true` if the context was never attached or was cleanly closed so
     /// the caller may unmap the page containing `context_va`; returns `false` if
     /// firmware is gone/crashed or rejected the close.
     pub(crate) fn close_queue_context(&mut self, context_va: u64) -> bool {
+        self.close_queue_context_with_sgx(context_va, None)
+    }
+
+    pub(crate) fn close_queue_context_with_sgx(
+        &mut self,
+        context_va: u64,
+        sgx_io: Option<&SgxIoMem<'_>>,
+    ) -> bool {
+        if self.chip.abi == ChipAbi::G16G {
+            if self.mem.is_none() || sgx_io.is_none() {
+                return false;
+            }
+            let mut ctx = [0u8; 0x40];
+            if self.read_fw_bytes(context_va, &mut ctx).is_err() {
+                return false;
+            }
+            if ctx[0] == u8::MAX || ctx[1] == u8::MAX {
+                return true;
+            }
+            if self.has_crashed() {
+                return false;
+            }
+            let fields = [ctx[0x26], ctx[0], ctx[1], ctx[4]];
+            let Ok(msg) = CloseContextMsg::new_raw(context_va, fields) else {
+                return false;
+            };
+            return match self.send_control_sync_with_sgx(sgx_io, msg.as_bytes(), false) {
+                Ok(()) => true,
+                Err(e) => {
+                    pr_warn!(
+                        "gravity: G16G CloseContext(0x{:x}, {:?}) failed ({:?}); retaining queue context page\n",
+                        context_va,
+                        fields,
+                        e
+                    );
+                    false
+                }
+            };
+        }
         let Some(prof) = self.chip.scheduled_profile() else {
             return true;
         };
