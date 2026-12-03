@@ -64,6 +64,7 @@ pub(crate) enum DepToken {
         value: u32,
         event_slot: u32,
         stage: Stage,
+        has_fw_user_ts: bool,
     },
 }
 

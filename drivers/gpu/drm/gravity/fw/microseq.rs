@@ -73,6 +73,7 @@ pub(crate) struct MicroseqBarrierParams {
     pub(crate) stamp_self: u32,
     pub(crate) uuid: u32,
     pub(crate) external: bool,
+    pub(crate) wait_fw_ts: bool,
     pub(crate) internal_barrier_type: u32,
 }
 

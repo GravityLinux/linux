@@ -1532,8 +1532,12 @@ fn encode_barrier_g16g(p: &MicroseqBarrierParams, out: &mut [u8]) -> Result<usiz
     b.wait_event_slot = p.wait_event_slot.into();
     b.stamp_self = p.stamp_self.into();
     b.uuid = p.uuid.into();
-    // Leave `external` (`dependency_kind`) at 0 on G16G; host timestamps are
-    // already serialized in the scheduler before kicking follow-up work.
+    // Leave `external` (`dependency_kind`) at 0 on G16G for normal work,
+    // but set `external = 1` when waiting on firmware-written user timestamps
+    // so follow-up GPU reads (e.g. `vkCmdCopyQueryPoolResults`) observe them.
+    if p.wait_fw_ts {
+        b.external = 1u32.into();
+    }
     Ok(BarrierG16G::WIRE_SIZE)
 }
 
