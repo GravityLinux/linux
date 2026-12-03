@@ -88,6 +88,7 @@ pub(crate) struct MicroseqLane {
     pub(crate) counter: u64,
     pub(crate) stamp_value: u32,
     pub(crate) ordinal: u32,
+    pub(crate) last_had_fw_user_ts: bool,
 }
 
 impl MicroseqLane {
@@ -163,6 +164,7 @@ impl MicroseqLane {
             counter: 0,
             stamp_value: 0,
             ordinal: 0,
+            last_had_fw_user_ts: false,
         })
     }
 
@@ -837,21 +839,29 @@ pub(crate) fn stage_and_kick_microseq_compute(
 
     // 1. Stage external WaitBarrier items for any cross-lane upstream Stamp
     //    dependencies (same-lane CL->CL dependencies execute in strict inner-ring
-    //    FIFO order and are elided).
-    let mut cl_items = [0u64; 3];
+    //    FIFO order and are elided unless the preceding CL wrote firmware user
+    //    timestamps that the follow-up compute shader may read).
+    let mut cl_items = [0u64; 4];
     let mut cl_n = 0usize;
     let mut bar_off = 0u64;
     let mut bbuf = [0u8; MICROSEQ_MAX_BARRIER_BYTES];
+    let mut waited_self_ts = false;
     for dep in input.deps {
         if let DepToken::Stamp {
             fw_stamp_va,
             value,
             event_slot,
+            has_fw_user_ts,
             ..
         } = *dep
         {
             if fw_stamp_va == storage.cl.fw_stamp_va {
-                continue;
+                if !has_fw_user_ts {
+                    continue;
+                }
+                if value == storage.cl.stamp_value {
+                    waited_self_ts = true;
+                }
             }
             let blen = (codec.encode_barrier)(
                 &MicroseqBarrierParams {
@@ -861,6 +871,7 @@ pub(crate) fn stage_and_kick_microseq_compute(
                     stamp_self: next_stamp,
                     uuid,
                     external: true,
+                    wait_fw_ts: has_fw_user_ts,
                     internal_barrier_type: 0,
                 },
                 &mut bbuf,
@@ -872,6 +883,26 @@ pub(crate) fn stage_and_kick_microseq_compute(
             cl_n += 1;
             bar_off += 0x40;
         }
+    }
+    if storage.cl.last_had_fw_user_ts && storage.cl.stamp_value != 0 && !waited_self_ts {
+        let blen = (codec.encode_barrier)(
+            &MicroseqBarrierParams {
+                wait_stamp_va: storage.cl.fw_stamp_va,
+                wait_value: storage.cl.stamp_value,
+                wait_event_slot: storage.cl.event_slot,
+                stamp_self: next_stamp,
+                uuid,
+                external: true,
+                wait_fw_ts: true,
+                internal_barrier_type: 0,
+            },
+            &mut bbuf,
+        )
+        .map_err(|_| EINVAL)?;
+        let bva = barrier_base_va + bar_off;
+        fw.write_fw_bytes(bva, &bbuf[..blen])?;
+        cl_items[cl_n] = bva;
+        cl_n += 1;
     }
 
     // 2. Write optional CDM cache-drain trampoline into VM kernel carveout.
@@ -990,10 +1021,12 @@ pub(crate) fn stage_and_kick_microseq_compute(
         storage.cl.write_idx = orig_cl_write;
         return Err(e);
     }
+    let has_fw_user_ts = user_ts_start_va != 0 || user_ts_end_va != 0;
     let is_first = storage.cl.stamp_value == 0;
     storage.cl.stamp_value = next_stamp;
     storage.cl.counter = next_counter;
     storage.cl.ordinal = ordinal;
+    storage.cl.last_had_fw_user_ts = has_fw_user_ts;
     storage.pending_cl = Some((
         input.channel_idx,
         storage.pending_cl.map_or(is_first, |(_, f)| f || is_first),
@@ -1004,6 +1037,7 @@ pub(crate) fn stage_and_kick_microseq_compute(
         value: next_stamp,
         event_slot: storage.cl.event_slot,
         stage: Stage::Compute,
+        has_fw_user_ts,
     };
     let flight = MicroseqFlight {
         work_slot_idx: input.work_slot_idx,
@@ -1137,17 +1171,18 @@ pub(crate) fn stage_and_kick_microseq_render(
 
         // 2. Stage external WaitBarrier items on TA and FR for cross-lane upstream
         //    Stamp deps (same-lane TA->TA and FR->FR execute in strict inner-ring
-        //    FIFO order and are elided, matching macOS Metal).
+        //    FIFO order and are elided unless waiting on firmware user timestamps).
         let mut bbuf = [0u8; MICROSEQ_MAX_BARRIER_BYTES];
         for dep in input.ta_deps {
             if let DepToken::Stamp {
                 fw_stamp_va,
                 value,
                 event_slot,
+                has_fw_user_ts,
                 ..
             } = *dep
             {
-                if fw_stamp_va == storage.ta.fw_stamp_va {
+                if fw_stamp_va == storage.ta.fw_stamp_va && !has_fw_user_ts {
                     continue;
                 }
                 let blen = (codec.encode_barrier)(
@@ -1158,6 +1193,7 @@ pub(crate) fn stage_and_kick_microseq_render(
                         stamp_self: next_ta_stamp,
                         uuid: ta_uuid,
                         external: true,
+                        wait_fw_ts: has_fw_user_ts,
                         internal_barrier_type: 0,
                     },
                     &mut bbuf,
@@ -1175,10 +1211,11 @@ pub(crate) fn stage_and_kick_microseq_render(
                 fw_stamp_va,
                 value,
                 event_slot,
+                has_fw_user_ts,
                 ..
             } = *dep
             {
-                if fw_stamp_va == storage.fr.fw_stamp_va {
+                if fw_stamp_va == storage.fr.fw_stamp_va && !has_fw_user_ts {
                     continue;
                 }
                 let blen = (codec.encode_barrier)(
@@ -1189,6 +1226,7 @@ pub(crate) fn stage_and_kick_microseq_render(
                         stamp_self: next_fr_stamp,
                         uuid: fr_uuid,
                         external: true,
+                        wait_fw_ts: has_fw_user_ts,
                         internal_barrier_type: 0,
                     },
                     &mut bbuf,
@@ -1211,6 +1249,7 @@ pub(crate) fn stage_and_kick_microseq_render(
                 stamp_self: next_fr_stamp,
                 uuid: fr_uuid,
                 external: false,
+                wait_fw_ts: false,
                 internal_barrier_type: 0,
             },
             &mut bbuf,
@@ -1444,11 +1483,16 @@ pub(crate) fn stage_and_kick_microseq_render(
             storage.pending_ta.map_or(ta_first, |(_, f)| f || ta_first),
         ));
 
+        let has_fw_user_ts = user_ts_vtx_start_va != 0
+            || user_ts_vtx_end_va != 0
+            || user_ts_frag_start_va != 0
+            || user_ts_frag_end_va != 0;
         let token = DepToken::Stamp {
             fw_stamp_va: storage.fr.fw_stamp_va,
             value: next_fr_stamp,
             event_slot: storage.fr.event_slot,
             stage: Stage::Fragment,
+            has_fw_user_ts,
         };
         let flight = MicroseqFlight {
             work_slot_idx: input.work_slot_idx,

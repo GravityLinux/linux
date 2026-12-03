@@ -478,6 +478,7 @@ pub(super) fn boot_g16g(
                 stamp_self: 1,
                 uuid: 1,
                 external: false,
+                wait_fw_ts: false,
                 internal_barrier_type: 0,
             },
             &mut bbuf,
