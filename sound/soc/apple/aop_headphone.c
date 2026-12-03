@@ -331,8 +331,18 @@ static int headphone_child_probe(struct platform_device *pdev)
 			   SND_SOC_DAIFMT_CBC_CFC,
 		.init = headphone_link_init, .exit = headphone_link_exit,
 	};
+	const char *chassis = NULL;
+	const char *card_name = "J616 Headphones";
+
+	if (!of_property_read_string(dev_of_node(hp->audio_dev),
+				     "apple,chassis-name", &chassis) &&
+	    chassis && chassis[0]) {
+		card_name = devm_kasprintf(dev, GFP_KERNEL, "%s Headphones", chassis);
+		if (!card_name)
+			return -ENOMEM;
+	}
 	hp->card = (struct snd_soc_card) {
-		.name = "J616 Headphones", .driver_name = "AOPHeadphones",
+		.name = card_name, .driver_name = "AOPHeadphones",
 		.owner = THIS_MODULE, .dev = dev,
 		.dai_link = &hp->link, .num_links = 1,
 		.dapm_widgets = headphone_widgets,
