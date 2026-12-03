@@ -66,8 +66,8 @@
 			};
 
 			codec {
-				sound-dai = <&amp_left_woofer>, <&amp_left_tweeter>,
-					    <&amp_right_woofer>, <&amp_right_tweeter>;
+				sound-dai = <&amp_left_woofer>, <&amp_right_woofer>,
+					    <&amp_left_tweeter>, <&amp_right_tweeter>;
 			};
 		};
 	};
