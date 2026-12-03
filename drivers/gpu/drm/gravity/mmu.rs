@@ -856,7 +856,7 @@ struct KernelRegion {
 const COMPACT_RESERVED_START: u64 = TVB_CONTEXT_BASE + 0x06_0000;
 /// Base of the dynamic compact render VA sub-arena (`+16 MiB` above `0x10_0000_0000`,
 /// safely above fixed metadata & initial TVB blocks, below Mesa's `context_heap`).
-const COMPACT_DYNAMIC_BASE: u64 = TVB_CONTEXT_BASE + 0x0100_0000;
+pub(crate) const COMPACT_DYNAMIC_BASE: u64 = TVB_CONTEXT_BASE + 0x0100_0000;
 /// Fallback compact render VA sub-arena size when `kernel_start < TVB_CONTEXT_LIMIT` (`48 MiB`).
 const COMPACT_DYNAMIC_SIZE_LOW_KERNEL: u64 = 0x0300_0000;
 /// Top-of-compact-aperture overflow window (`0x10_c000_0000..0x11_0000_0000`, `1 GiB`)
