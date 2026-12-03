@@ -532,6 +532,14 @@ fn parse_core_opps(dev: &Device, fwnode: &FwNode) -> Result<KVec<CoreOpp>> {
     }
 
     if opps.is_empty() {
+        match parse_core_opps_from_m4_ladders(dev, fwnode) {
+            Ok(fallback) => return Ok(fallback),
+            Err(e) if e == ENOENT => {}
+            Err(e) => return Err(e),
+        }
+        if let Ok(fallback) = parse_core_opps_from_sgx_perf_states(dev, fwnode) {
+            return Ok(fallback);
+        }
         dev_err!(dev, "operating-points-v2 table contains no OPP entries\n");
         return Err(EINVAL);
     }
