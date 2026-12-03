@@ -2681,6 +2681,23 @@ static const struct macaudio_mca_layout macaudio_t8132_layout = {
 	.num_routes = ARRAY_SIZE(macaudio_t8132_dapm_routes),
 };
 
+static const struct macaudio_mca_layout macaudio_t8132_6amp_layout = {
+	.fe = {
+		{ .cpu = "mca-pcm-2", .slots = 2, .slot_width = 32 },
+		{ .cpu = "mca-pcm-0", .slots = 6, .slot_width = 32, .speakers = true },
+		/* 12 x 16 bits: V and I of six amps */
+		{ .cpu = "mca-pcm-0", .slots = 12, .slot_width = 16, .speakers = true },
+	},
+	.bclk_ratio = 250,
+	.rate = 48000,
+	.formats = SNDRV_PCM_FMTBIT_S24_LE,
+	/* the amps launch sense data on the falling edge (macOS TDM_CFG4) */
+	.speaker_inv = SND_SOC_DAIFMT_NB_IF,
+	.codec_rx_tdm = true,
+	.routes = macaudio_t8132_dapm_routes,
+	.num_routes = ARRAY_SIZE(macaudio_t8132_dapm_routes),
+};
+
 /*	enable	amp		speakers	stereo	gain	safe_vol */
 struct macaudio_platform_cfg macaudio_j180_cfg = {
 	false,	AMP_SN012776,	SPKR_1W1T,	false,	10,	-20,
@@ -2721,6 +2738,17 @@ static const struct macaudio_platform_cfg macaudio_j713_cfg = {
 	.amp_gain = 9,
 	.safe_vol = -20,
 	.mca_layout = &macaudio_t8132_layout,
+};
+
+static const struct macaudio_platform_cfg macaudio_j604_cfg = {
+	.enable_speakers = true,
+	.amp = AMP_SN012776,
+	.speakers = SPKR_2W1T,
+	.stereo = true,
+	.amp_gain = 8,
+	.safe_vol = -20,
+	.lease_only = true,
+	.mca_layout = &macaudio_t8132_6amp_layout,
 };
 
 static const struct macaudio_platform_cfg macaudio_j773g_cfg = {
@@ -2898,11 +2926,15 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	/* j575    AID33   sn012776    15      1x 1W    Compat: apple,j375-macaudio */
 	/* j613    AID20   sn012776    15      2x 1W+1T Compat: apple,j413-macaudio */
 	/* j615    AID21   sn012776    15      2x 2W+1T Compat: apple,j415-macaudio */
+	/* j604    AID30   sn012776    8       2× 2W+1T (T8132 6-amp layout) */
+	{ .compatible = "apple,j604-macaudio", .data = &macaudio_j604_cfg },
 	/* j713    AID37   sn012776    9       2× 1W+1T (T8132 layout) */
 	{ .compatible = "apple,j713-macaudio", .data = &macaudio_j713_cfg },
 	/* j773g   AID36   sn012776    0       1× 1W    (T8132 layout) */
 	{ .compatible = "apple,j773g-macaudio", .data = &macaudio_j773g_cfg },
-	/* j616    AID35   sn012776    8       2× 2W+1T (T6041 AOP speakers) */
+	/* j614    AID34   sn012776    8       2× 2W+1T (T6040/T6041 AOP speakers) */
+	{ .compatible = "apple,j614-macaudio", .data = &macaudio_j616_cfg },
+	/* j616    AID35   sn012776    8       2× 2W+1T (T6040/T6041 AOP speakers) */
 	{ .compatible = "apple,j616-macaudio", .data = &macaudio_j616_cfg },
 	/* j700    AID44   AOP-int     0       2× 1W    (T8140 Neo AOP speakers) */
 	{ .compatible = "apple,j700-macaudio", .data = &macaudio_j700_cfg },
