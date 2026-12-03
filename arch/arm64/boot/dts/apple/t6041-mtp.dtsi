@@ -70,7 +70,7 @@
 				hid-country-code = <0>;
 				apple,keyboard-layout-id = <0>;
 			};
-			multi-touch {
+			mtp_multitouch: multi-touch {
 				firmware-name = "apple/tpmtfw-j616c.bin";
 				/* ADT function-afe-reset: SMC gp19, active-low AFE reset. */
 				reset-gpios = <&smc_gpio_low 0x19 GPIO_ACTIVE_LOW>;

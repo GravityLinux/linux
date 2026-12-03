@@ -103,7 +103,7 @@
 	};
 };
 / {
-	sound {
+	sound: sound {
 		compatible = "apple,j616-macaudio", "apple,macaudio";
 		model = "MacBook Pro J616";
 		speaker-enable-gpios = <&pinctrl_ap 54 GPIO_ACTIVE_HIGH>;
