@@ -294,7 +294,7 @@ static void aop_dma_period_cb(void *cookie)
 	spin_unlock_irqrestore(&d->dma_lock, flags);
 
 	if (notify)
-		mod_delayed_work(system_percpu_wq, &d->notify_work, 0);
+		mod_delayed_work(system_highpri_wq, &d->notify_work, 0);
 }
 
 static void aop_spkr_notify_work(struct work_struct *work)
@@ -308,7 +308,7 @@ static void aop_spkr_notify_work(struct work_struct *work)
 	if (!stream)
 		return;
 	if (!mutex_trylock(&stream->self_group.mutex)) {
-		mod_delayed_work(system_percpu_wq, &d->notify_work, msecs_to_jiffies(1));
+		mod_delayed_work(system_highpri_wq, &d->notify_work, msecs_to_jiffies(1));
 		return;
 	}
 
@@ -467,7 +467,7 @@ static enum hrtimer_restart aop_spkr_poll_timer(struct hrtimer *timer)
 		aop_spkr_dma_stop_atomic(d);
 		d->fault_pending = true;
 		spin_unlock_irqrestore(&d->dma_lock, flags);
-		mod_delayed_work(system_percpu_wq, &d->notify_work, 0);
+		mod_delayed_work(system_highpri_wq, &d->notify_work, 0);
 		return HRTIMER_NORESTART;
 	}
 
@@ -493,7 +493,7 @@ static enum hrtimer_restart aop_spkr_poll_timer(struct hrtimer *timer)
 		apple_speaker_safety_fault(safety, APPLE_SPKR_FAULT_DMA_STALL);
 	}
 	if (stop || notify)
-		mod_delayed_work(system_percpu_wq, &d->notify_work, 0);
+		mod_delayed_work(system_highpri_wq, &d->notify_work, 0);
 
 	if (keep_running) {
 		hrtimer_forward_now(timer, ms_to_ktime(2));
