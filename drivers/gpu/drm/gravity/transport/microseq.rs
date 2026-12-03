@@ -114,10 +114,13 @@ impl MicroseqLane {
         let ring_va = slots.alloc_fw_va(ring_bytes as u64, page as u64)?;
         let stamp_va = slots.alloc_fw_va(page as u64, page as u64)?;
 
-        // Map `ring_va` with `PTE_FW_SHARED_RW` (firmware-uncached) so ASC never
-        // observes stale L1/L2 lines as host appends inner-ring pointers.
+        // Map all lane pages (`queue_va`, `pointers_va`, `ring_va`, `stamp_va`)
+        // with `PTE_FW_SHARED_RW` (firmware-uncached): `release_fw()` returns
+        // these VAs to `slots.free_fw_va()` without a `devctrl` ASC cache flush,
+        // so ASC-cached `queue_va` lines would go stale on VA reuse (or write
+        // back dirty lines after physical page reclaim).
         for (va, sz, flags) in [
-            (queue_va, page, uat::PTE_FW_PRIVATE_RW),
+            (queue_va, page, uat::PTE_FW_SHARED_RW),
             (pointers_va, page, uat::PTE_FW_SHARED_RW),
             (ring_va, ring_bytes, uat::PTE_FW_SHARED_RW),
             (stamp_va, page, uat::PTE_FW_SHARED_RW),
@@ -195,10 +198,11 @@ impl MicroseqWorkSlot {
         let priv_span = 3 * page;
         let work_span = 4 * page;
         let work_va = slots.alloc_fw_va(work_span as u64, page as u64)?;
-        // Pages 0..3 hold ASC-read Work/Microseq descriptors (cached for ASC via
-        // `PTE_FW_PRIVATE_RW`); page 3 holds host-shared notifier/threshold/
-        // timestamp/barrier items (`PTE_FW_SHARED_RW`).
-        if let Err(e) = fw.alloc_and_map_fw(dev, work_va, priv_span, uat::PTE_FW_PRIVATE_RW) {
+        // Map pages 0..3 as firmware-uncached (`PTE_FW_SHARED_RW`) as well:
+        // slots are hot-reused in place without a `devctrl` ASC cache flush, so
+        // ASC-cached Work/Microseq/inline `user_ts_ptr` pages would serve stale
+        // L1/L2 lines across reuses. Page 3 holds notifier/threshold/barrier.
+        if let Err(e) = fw.alloc_and_map_fw(dev, work_va, priv_span, uat::PTE_FW_SHARED_RW) {
             let _ = slots.free_fw_va(work_va, work_span as u64);
             return Err(e);
         }
