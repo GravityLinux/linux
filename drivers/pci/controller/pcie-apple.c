@@ -231,7 +231,6 @@ static const struct hw_info t8142_hw = {
 	.port_rid2sid		= PORT_T602X_RID2SID,
 	.port_msimap		= PORT_T602X_MSIMAP,
 	.max_rid2sid		= 512,
-	.preserve_link		= true,
 	.reset_port		= apple_pcie_t8142_reset_port,
 };
 
@@ -291,6 +290,8 @@ static int apple_pcie_t8142_reset_port(struct apple_pcie_port *port,
 	/* Firmware personality changes must remove the old endpoint first.
 	 * No live consumer may retain DMA or a requester mapping during reset.
 	 */
+	if (!port->reset)
+		return -EINVAL;
 	if (!bitmap_empty(port->sid_map, port->sid_map_sz))
 		return -EBUSY;
 
@@ -801,10 +802,17 @@ static int apple_pcie_setup_link(struct apple_pcie *pcie,
 	 * deasserting it without prior clock setup.
 	 * Observed on M1 Max/Ultra Mac Studios under m1n1's hypervisor.
 	 */
-	reset = devm_fwnode_gpiod_get(pcie->dev, of_fwnode_handle(np), "reset",
-				      GPIOD_OUT_HIGH, "PERST#");
-	if (IS_ERR(reset))
-		return PTR_ERR(reset);
+	if (port->reset) {
+		reset = port->reset;
+		ret = gpiod_direction_output(reset, 1);
+		if (ret)
+			return ret;
+	} else {
+		reset = devm_fwnode_gpiod_get(pcie->dev, of_fwnode_handle(np), "reset",
+					      GPIOD_OUT_HIGH, "PERST#");
+		if (IS_ERR(reset))
+			return PTR_ERR(reset);
+	}
 	// HACK: use additional "reset-gpios" until pci-pwrctrl gains PERST# support.
 	for (u32 idx = 0; idx < MAX_AUX_PERST; idx++) {
 		aux_reset[idx] = devm_fwnode_gpiod_get_index(pcie->dev,
@@ -977,7 +985,7 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 	port->idx = idx >> 11;
 	port->pcie = pcie;
 	port->np = np;
-	if (pcie->hw->preserve_link) {
+	if (pcie->hw->preserve_link || pcie->hw->reset_port) {
 		port->reset = devm_fwnode_gpiod_get(pcie->dev, of_fwnode_handle(np),
 						  "reset", GPIOD_ASIS, "PERST#");
 		if (IS_ERR(port->reset))
@@ -1001,7 +1009,7 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 		if (res)
 			port->phy = devm_ioremap_resource(&platform->dev, res);
 		else {
-			if (pcie->hw->preserve_link)
+			if (pcie->hw->preserve_link || pcie->hw->reset_port)
 				return dev_err_probe(pcie->dev, -EINVAL,
 						     "missing %s resource\n", name);
 			port->phy = pcie->base + CORE_PHY_DEFAULT_BASE(port->idx);
@@ -1544,6 +1552,7 @@ static void apple_pcie_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id apple_pcie_of_match[] = {
+	{ .compatible = "apple,t8142-pcie",	.data = &t8142_hw },
 	{ .compatible = "apple,t8132-pcie-tunnel", .data = &t8132_tunnel_hw },
 	{ .compatible = "apple,t6020-pcie",	.data = &t602x_hw },
 	{ .compatible = "apple,pcie",		.data = &t8103_hw },
