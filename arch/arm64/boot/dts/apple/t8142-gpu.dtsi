@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T8142 "M5" (G17G) dual-ASC GPU resources.
+ * Firmware memory regions and perf-state tables are supplied by the loader.
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+/ {
+	aliases {
+		gpu = &gpu;
+	};
+
+	gpu_opp: opp-table-gpu {
+		compatible = "operating-points-v2";
+	};
+
+	gpu_cs_opp: opp-table-gpu-cs {
+		compatible = "operating-points-v2";
+	};
+
+	reserved-memory {
+		uat_ttbs: uat-ttbs {
+			no-map;
+			status = "disabled";
+		};
+
+		uat_pagetables: uat-pagetables {
+			no-map;
+			status = "disabled";
+		};
+
+		uat_l2: uat-l2 {
+			no-map;
+			status = "disabled";
+		};
+
+		uat_handoff: uat-handoff {
+			no-map;
+			status = "disabled";
+		};
+
+		gpu_firmware: gpu-firmware {
+			no-map;
+			status = "disabled";
+		};
+
+		gpu_firmware_secondary: gpu-firmware-secondary {
+			no-map;
+			status = "disabled";
+		};
+	};
+};
+
+&soc {
+	gpu: gpu@580000000 {
+		compatible = "apple,agx-t8142", "apple,agx-g17g";
+		reg = <0x5 0x80000000 0x0 0x4000000>,
+		      <0x5 0x82600000 0x0 0x4000>,
+		      <0x5 0x82e00000 0x0 0x4000>,
+		      <0x5 0x80d00000 0x0 0x180000>;
+		reg-names = "sgx", "asc", "asc-secondary", "sgx-aux";
+		mboxes = <&agx_mbox>, <&agx1_mbox>;
+		mbox-names = "primary", "secondary";
+		power-domains = <&ps_gfx>;
+		memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_l2>,
+				<&uat_handoff>, <&gpu_firmware>,
+				<&gpu_firmware_secondary>;
+		memory-region-names = "ttbs", "pagetables", "l2",
+				      "handoff", "firmware",
+				      "firmware-secondary";
+		operating-points-v2 = <&gpu_opp>;
+		apple,cs-opp = <&gpu_cs_opp>;
+		/* Enabled after the loader reserves GPU firmware memory. */
+		status = "disabled";
+	};
+
+	agx_mbox: mailbox@582608000 {
+		compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x5 0x82608000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1123 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1124 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1125 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1126 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_gfx>;
+	};
+
+	agx1_mbox: mailbox@582e08000 {
+		compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x5 0x82e08000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1127 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1128 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1129 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1130 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_gfx>;
+	};
+};
