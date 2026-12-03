@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T8142 "M5" SoC: Image Signal Processor (ISP) and its three DARTs.
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+&soc {
+	isp: isp@4a0000000 {
+		compatible = "apple,t8142-isp";
+		reg = <0x4 0xa0000000 0x0 0x2000000>,
+		      <0x4 0xa2920000 0x0 0x100>,
+		      <0x4 0xa2921000 0x0 0x100>,
+		      <0x4 0xa2920410 0x0 0x100>,
+		      <0x4 0xa28a4000 0x0 0x1000>,
+		      <0x4 0xe3b10000 0x0 0x10>;
+		reg-names = "coproc", "mbox", "gpio", "mbox2",
+			    "boot-control", "watchdog";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 425 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&isp_dart0 0>, <&isp_dart1 0>, <&isp_dart2 0>;
+		power-domains = <&pmp_report_isp>, <&ps_isp_cpu>,
+				<&ps_isp_cpu_core0>, <&ps_isp_fe>,
+				<&ps_isp_dprx>, <&ps_isp_sts0>,
+				<&ps_isp_be>, <&ps_isp_clr>;
+		apple,dart-vm-size = <0x0 0xf0000000>;
+		status = "disabled";
+	};
+
+	isp_dart0: iommu@4a28c0000 {
+		compatible = "apple,t8142-dart", "apple,t8110-dart";
+		reg = <0x4 0xa28c0000 0x0 0xc000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 443 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&pmp_report_isp>;
+		apple,sid-remap = <1 0>, <2 0>, <3 0>, <6 0>, <7 0>, <10 0>, <11 0>;
+		apple,bypass-sids = <15>;
+		apple,dma-range = <0x100 0x0 0x1 0x0>;
+		status = "disabled";
+	};
+
+	isp_dart1: iommu@4a28e0000 {
+		compatible = "apple,t8142-dart", "apple,t8110-dart";
+		reg = <0x4 0xa28e0000 0x0 0xc000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 443 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&pmp_report_isp>;
+		apple,sid-remap = <1 0>, <2 0>, <3 0>, <6 0>, <7 0>, <10 0>, <11 0>;
+		apple,bypass-sids = <15>;
+		apple,dma-range = <0x100 0x0 0x1 0x0>;
+		status = "disabled";
+	};
+
+	isp_dart2: iommu@4a2900000 {
+		compatible = "apple,t8142-dart", "apple,t8110-dart";
+		reg = <0x4 0xa2900000 0x0 0xc000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 443 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&pmp_report_isp>;
+		apple,sid-remap = <1 0>, <2 0>, <3 0>, <6 0>, <7 0>, <10 0>, <11 0>;
+		apple,bypass-sids = <15>;
+		apple,dma-range = <0x100 0x0 0x1 0x0>;
+		status = "disabled";
+	};
+};
+
+&pmgr {
+	ps_isp_cpu: power-controller@4000 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x4000 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_cpu";
+		power-domains = <&ps_isp_sys>;
+		apple,no-auto-enable;
+	};
+
+	ps_isp_cpu_core0: power-controller@4008 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x4008 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_cpu_core0";
+		power-domains = <&ps_isp_cpu>;
+		apple,no-auto-enable;
+	};
+
+	ps_isp_fe: power-controller@4018 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x4018 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_fe";
+		power-domains = <&ps_isp_sys>;
+		apple,no-auto-enable;
+	};
+
+	ps_isp_dprx: power-controller@4020 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x4020 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_dprx";
+		power-domains = <&ps_isp_fe>;
+		apple,no-auto-enable;
+	};
+
+	ps_isp_sts0: power-controller@4030 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x4030 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_sts0";
+		power-domains = <&ps_isp_fe>;
+		apple,no-auto-enable;
+	};
+
+	ps_isp_be: power-controller@4048 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x4048 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_be";
+		power-domains = <&ps_isp_fe>;
+		apple,no-auto-enable;
+	};
+
+	ps_isp_clr: power-controller@4050 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x4050 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_clr";
+		power-domains = <&ps_isp_be>;
+		apple,no-auto-enable;
+	};
+};
+
+#include "isp-common.dtsi"
