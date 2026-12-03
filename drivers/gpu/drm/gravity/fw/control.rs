@@ -292,6 +292,23 @@ impl CloseContextMsg {
         })
     }
 
+    pub(crate) fn new_raw(context_va: u64, fields: [u8; 4]) -> Result<Self, WireError> {
+        if context_va < MIN_FW_CONTROL_VA
+            || (context_va & 0x0f) != 0
+            || fields[1] == u8::MAX
+            || fields[2] == u8::MAX
+        {
+            return Err(WireError::Invalid);
+        }
+        Ok(Self {
+            opcode: (ControlOpcode::CloseContext as u32).to_le_bytes(),
+            reserved_04: [0; 4],
+            indices_flags: fields,
+            context_va: context_va.to_le_bytes(),
+            reserved_14: [0; 0x2c],
+        })
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8; layout::CONTROL_ENTRY_SIZE] {
         // SAFETY: All fields are initialized byte arrays (`align == 1`).
         unsafe { &*core::ptr::from_ref(self).cast() }
