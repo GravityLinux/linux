@@ -1096,9 +1096,17 @@ impl TvbPool {
         }
 
         let old_blocks = self.blocks;
+        // Cap strictly below `self.max_blocks` and within the allocated
+        // `block_list` / `page_list` capacities: compact firmware wraps its
+        // `block_list` cursor at `max_blocks` (`i == max_blocks -> 0`) before
+        // checking `i != new_total`, so growing to `new_total == max_blocks`
+        // loops infinitely past `page_list_va`.
+        let list_cap = ((c.block_list_size / 8) as u32)
+            .min((c.page_list_size / (4 * c.pages_per_block as usize)) as u32);
+        let growth_cap = self.max_blocks.saturating_sub(1).min(list_cap);
         let target_blocks = match c.growth_mode {
-            TvbGrowthMode::FixedStep(step) => old_blocks.saturating_add(step).min(self.max_blocks),
-            TvbGrowthMode::Geometric3x => old_blocks.saturating_mul(3).min(self.max_blocks),
+            TvbGrowthMode::FixedStep(step) => old_blocks.saturating_add(step).min(growth_cap),
+            TvbGrowthMode::Geometric3x => old_blocks.saturating_mul(3).min(growth_cap),
         };
         let additional = target_blocks.saturating_sub(old_blocks);
 
@@ -1147,9 +1155,10 @@ impl TvbPool {
                 )?;
                 dsb_sy();
                 let new_total = old_blocks + granted;
-                let ctrl: &mut TvbBlockControl = fw.fw_mut(self.block_control_va)?;
-                ctrl.blocks = new_total.into();
-                ctrl.blocks_mirror = new_total.into();
+                fw.write_fw_u64(
+                    self.block_control_va,
+                    u64::from(new_total) | (u64::from(new_total) << 32),
+                )?;
                 dsb_sy();
                 self.blocks = new_total;
                 for &raw_id in new_raw_ids.iter() {
@@ -1157,7 +1166,6 @@ impl TvbPool {
                 }
             }
         }
-
         let success = granted > 0;
         let mut reply_req = *req;
         if c.reply_clears_context_word {
