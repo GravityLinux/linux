@@ -251,7 +251,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "dispext0_sys";
-		apple,min-state = <4>;
 	};
 
 	ps_ane_sys: power-controller@290 {

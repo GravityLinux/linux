@@ -68,6 +68,7 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1165 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_dispext0_fe>;
 	};
 
 	dcpext0_dart: iommu@3a2340000 {
@@ -76,6 +77,7 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1165 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_dispext0_fe>;
 	};
 
 	dcpext0_mbox: mailbox@3a2e08000 {
@@ -89,6 +91,7 @@
 		interrupt-names = "send-empty", "send-not-empty",
 				  "recv-empty", "recv-not-empty";
 		#mbox-cells = <0>;
+		power-domains = <&ps_dispext0_fe>;
 	};
 
 	dcpext0: dcp@3a2e00000 {
@@ -118,6 +121,9 @@
 		hdmi-hpd-gpios = <&pinctrl_aop 36 GPIO_ACTIVE_HIGH>;
 		hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
 		dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+		power-domains = <&ps_dispext0_fe>, <&ps_dispext0_cpu>;
+		power-domain-names = "fe", "cpu";
+		apple,retirement-report = <&pmp_report_dispext0>;
 		clocks = <&clkref>;
 		phandle = <&dcpext0>;
 		/* m1n1 supplies firmware reservations/version before enabling it. */
@@ -147,7 +153,32 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "fab2_soc";
+		apple,always-on;
 		power-domains = <&ps_afi>;
+	};
+	ps_dispext0_sys: power-controller@340 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x340 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dispext0_sys";
+		power-domains = <&ps_fab2_soc>;
+	};
+	ps_dispext0_fe: power-controller@348 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x348 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dispext0_fe";
+		power-domains = <&ps_dispext0_sys>;
+	};
+	ps_dispext0_cpu: power-controller@350 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x350 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dispext0_cpu";
+		power-domains = <&ps_dispext0_fe>;
 	};
 	ps_atc3_common: power-controller@408 {
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -160,6 +191,13 @@
 };
 
 &pmp_report {
+	pmp_report_dispext0: report@11 {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <17>;
+		label = "pmp-dispext0";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext0_sys>;
+	};
 	pmp_report_atc3: report@21 {
 		compatible = "apple,t6000-pmp-v2-report-entry";
 		reg = <33>;

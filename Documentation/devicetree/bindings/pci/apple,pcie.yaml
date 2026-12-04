@@ -21,8 +21,9 @@ description: |
   separate from the port registers. In that case, there is one PHY
   register range per port register range.
 
-  On T8132, the internal controller also has an AXI control aperture,
-  named "axi", which permits automatic idle of the PCIe island.
+  On T8132 and later internal controllers, the controller also has an AXI
+  control aperture, named "axi", which permits automatic idle of the PCIe
+  island.
 
   All root ports share a single ECAM space, but separate GPIOs are
   used to take the PCI devices on those ports out of reset.  Therefore
@@ -45,12 +46,13 @@ properties:
               - apple,t6000-pcie
           - const: apple,pcie
       - items:
-          - const: apple,t8122-pcie
+          - enum:
+              - apple,t6041-pcie
+              - apple,t8122-pcie
+              - apple,t8132-pcie
+              - apple,t8140-pcie
           - const: apple,t6020-pcie
       - const: apple,t6020-pcie
-      - items:
-          - const: apple,t8132-pcie
-          - const: apple,t6020-pcie
 
   reg:
     minItems: 3
@@ -85,6 +87,20 @@ properties:
           - const: phy1
           - const: phy2
           - const: phy3
+      - items:
+          - const: config
+          - const: rc
+          - const: port0
+          - const: phy0
+          - const: axi
+      - items:
+          - const: config
+          - const: rc
+          - const: port0
+          - const: port1
+          - const: phy0
+          - const: phy1
+          - const: axi
       - minItems: 9
         maxItems: 9
         items:

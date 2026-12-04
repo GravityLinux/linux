@@ -49,15 +49,33 @@
 		status = "disabled";
 	};
 
+	cpm_cluster0: power-management@210e40000 {
+		reg = <0x2 0x10e40000 0 0x9000>;
+	};
+
+	cpm_cluster1: power-management@211e40000 {
+		reg = <0x2 0x11e40000 0 0x9000>;
+	};
+
 	pmp_report: pmp-report@3003c0000 {
 		compatible = "apple,t8140-pmp-v2-report";
 		reg = <0x3 0x003c0000 0 0x30000>;
+		apple,pmgr-events = <&pmgr_dcp 0xac000>;
+		apple,pmgr-perf-vote = <&pmgr_dcp 0x4000>;
+		apple,cpm-clusters = <&cpm_cluster0>, <&cpm_cluster1>;
 		/* Per-record flags distinguish notifications from acknowledged reports. */
 		apple,pmp = <&pmp>;
 		power-domains = <&ps_pms_sram>;
 		#address-cells = <1>;
 		#size-cells = <0>;
 
+		pmp_report_gfx: report@9 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <9>;
+			label = "pmp-gfx";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_gfx>;
+		};
 
 		pmp_report_ane: report@a {
 			compatible = "apple,t6000-pmp-v2-report-entry";
@@ -104,7 +122,7 @@
 			reg = <13>;
 			label = "pmp-dispext";
 			#power-domain-cells = <0>;
-			power-domains = <&ps_dispext0_cpu>;
+			power-domains = <&ps_dispext0_sys>;
 		};
 	};
 };
@@ -123,10 +141,16 @@
 		<&ps_isp_cvd>, <&ps_isp_cvm>;
 };
 
+&gpu {
+	power-domains = <&pmp_report_gfx>;
+};
+
 &dcp {
 	power-domains = <&pmp_report_disp>;
 };
 
 &dcpext0 {
-	power-domains = <&pmp_report_dispext>;
+	power-domains = <&ps_dispext0_fe>, <&ps_dispext0_cpu>;
+	power-domain-names = "fe", "cpu";
+	apple,retirement-report = <&pmp_report_dispext>;
 };

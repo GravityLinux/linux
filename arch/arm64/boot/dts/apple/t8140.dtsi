@@ -22,7 +22,7 @@
 
 	aliases {
 		aop = &aop;
-		aop_second_host = &aop_second_host;
+		aop1 = &aop_second_host;
 		gpu = &gpu;
 	};
 
@@ -73,6 +73,7 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>;
 			next-level-cache = <&l2_cache_0>;
+			capacity-dmips-mhz = <741>;
 		};
 
 		cpu_e1: cpu@1 {
@@ -82,6 +83,7 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>;
 			next-level-cache = <&l2_cache_0>;
+			capacity-dmips-mhz = <741>;
 		};
 
 
@@ -92,6 +94,7 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>;
 			next-level-cache = <&l2_cache_0>;
+			capacity-dmips-mhz = <741>;
 		};
 
 		cpu_e3: cpu@3 {
@@ -101,6 +104,7 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>;
 			next-level-cache = <&l2_cache_0>;
+			capacity-dmips-mhz = <741>;
 		};
 
 		cpu_p0: cpu@10100 {
@@ -110,6 +114,7 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>;
 			next-level-cache = <&l2_cache_1>;
+			capacity-dmips-mhz = <1024>;
 		};
 
 		cpu_p1: cpu@10101 {
@@ -119,6 +124,7 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>;
 			next-level-cache = <&l2_cache_1>;
+			capacity-dmips-mhz = <1024>;
 		};
 
 		l2_cache_0: l2-cache-0 {
@@ -273,8 +279,9 @@
 
 		mtp: mtp@314600000 {
 			compatible = "apple,t8140-mtp", "apple,t8140-rtk-helper-asc4", "apple,mtp", "apple,rtk-helper-asc4";
+			/* SRAM tail above iBoot's __TEXT and __DATA firmware segments. */
 			reg = <0x3 0x14600000 0x0 0x4000>,
-			      <0x3 0x14c00000 0x0 0x100000>;
+			      <0x3 0x14ccc000 0x0 0x34000>;
 			reg-names = "asc", "sram";
 			mboxes = <&mtp_mbox>;
 			iommus = <&mtp_dart 0>;
@@ -457,25 +464,6 @@
 			interrupt-names = "send-empty", "recv-not-empty";
 		};
 
-		aop_mic_capture: microphone@313200000 {
-			compatible = "apple,t8140-neo-mic-capture";
-			reg = <0x3 0x13200000 0x0 0x34000>, <0x3 0x53200000 0x0 0x34000>;
-			iommus = <&aop_dart 11 0x100 0x40000000 0x0 0xffff0000>;
-			apple,aop = <&aop>;
-			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 451 IRQ_TYPE_LEVEL_HIGH>;
-		};
-
-		aop_speaker: speaker@313300000 {
-			compatible = "apple,t8140-neo-speaker";
-			reg = <0x3 0x13300000 0x0 0x34000>;
-			iommus = <&aop_dart 10 0x100 0x40000000 0x0 0xffff0000>;
-			apple,aop = <&aop>;
-			enable-gpios = <&pinctrl_ap 105 0>;
-			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 452 IRQ_TYPE_LEVEL_HIGH>;
-		};
-
 		aop_second_host: aop-second-host {
 			compatible = "apple,t8140-aop-second-host";
 			iommus = <&aop_dart 1 0x200 0x0 0x1 0x0>;
@@ -484,12 +472,38 @@
 		};
 
 		aop: aop@310600000 {
-			compatible = "apple,t8140-aop-audio";
+			compatible = "apple,t8140-aop";
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
 			reg = <0x3 0x10600000 0x0 0x1000>;
 			iommus = <&aop_dart 0 0x100 0x40000000 0x20 0x0>;
 			mboxes = <&aop_mbox>;
 			mbox-names = "mbox";
 			apple,second-host = <&aop_second_host>;
+
+			aop_audio: audio {
+				compatible = "apple,t8140-aop-audio";
+				#sound-dai-cells = <0>;
+				reg = <0x3 0x13200000 0 0x34000>,
+				      <0x3 0x53200000 0 0x34000>,
+				      <0x3 0x13300000 0 0x34000>;
+				reg-names = "rx", "rx-proxy", "tx";
+				interrupt-parent = <&aic>;
+				interrupts = <AIC_IRQ 451 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 452 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "rx", "tx";
+				apple,mic-channels = <2>;
+				apple,speaker-channels = <2>;
+
+				speaker-dma {
+					iommus = <&aop_dart 10 0x100 0x40000000 0x0 0xffff0000>;
+				};
+
+				mic-dma {
+					iommus = <&aop_dart 11 0x100 0x40000000 0x0 0xffff0000>;
+				};
+			};
 		};
 
 		pinctrl_aop: pinctrl@310824000 {
@@ -600,8 +614,9 @@
 			       <0x3 0x92028000 0x0 0x4000>,	/* port2 */
 			       <0x3 0x97020000 0x0 0x4000>,	/* phy0 */
 			       <0x3 0x97024000 0x0 0x4000>,	/* phy1 */
-			       <0x3 0x97028000 0x0 0x4000>;	/* phy2 */
-			reg-names = "config", "rc", "port0", "port1", "port2", "phy0", "phy1", "phy2";
+			       <0x3 0x97028000 0x0 0x4000>,	/* phy2 */
+			       <0x3 0x96000000 0x0 0x1000>;	/* axi */
+			reg-names = "config", "rc", "port0", "port1", "port2", "phy0", "phy1", "phy2", "axi";
 
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1205 IRQ_TYPE_LEVEL_HIGH>,
@@ -848,8 +863,10 @@
 		nvme: nvme@3cdcc0000 {
 			compatible = "apple,t8140-nvme-ans2", "apple,t8132-nvme-ans2";
 			reg = <0x3 0xcdcc0000 0x0 0x60000>,
-			      <0x3 0x89600000 0x0 0x4000>;
-			reg-names = "nvme", "ans";
+			      <0x3 0x89600000 0x0 0x4000>,
+			      /* ANS ADT reg[4]: automatic idle control aperture. */
+			      <0x3 0x8b000000 0x0 0x4000>;
+			reg-names = "nvme", "ans", "idle";
 
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1039 IRQ_TYPE_LEVEL_HIGH>;

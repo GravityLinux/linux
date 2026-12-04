@@ -18,6 +18,7 @@
 	chosen {
 		#address-cells = <2>;
 		#size-cells = <2>;
+		ranges;
 		framebuffer0: framebuffer@0 {
 			compatible = "apple,simple-framebuffer", "simple-framebuffer";
 			reg = <0 0 0 0>;
@@ -55,6 +56,7 @@
 		#mbox-cells = <0>;
 	};
 	pmgr_dcp: power-management@504800000 {
+		compatible = "syscon";
 		reg = <5 0x04800000 0 0xbc000>;
 		#apple,bw-scratch-cells = <3>;
 	};
