@@ -239,6 +239,17 @@ impl<'a, T: JobQueueOps + Send + Sync> Job<'a, T> {
     /// typically unnecessary (and advised against) to call this function with
     /// a driver lock held.
     pub fn submit(self) -> ARef<Fence> {
+        self.submit_with(|_| {})
+    }
+
+    /// Submit the job, invoking `on_armed` once the completion [`Fence`] has
+    /// been allocated and assigned its timeline sequence number, before the job
+    /// becomes runnable or invokes [`JobQueueOps::run_job`].
+    ///
+    /// `on_armed` runs without the internal queue spinlock held so callers can
+    /// attach the armed fence to locked `dma_resv` objects and release their
+    /// `drm_exec` locks before `run_job()` acquires driver locks.
+    pub fn submit_with<F: FnOnce(&Fence)>(self, on_armed: F) -> ARef<Fence> {
         let jq = self.inner.jq;
         let _srcu_guard = jq.srcu.read_lock();
         jq.with_inner(|inner_lock| {
@@ -253,13 +264,18 @@ impl<'a, T: JobQueueOps + Send + Sync> Job<'a, T> {
             let mut job = unsafe { core::mem::transmute::<Job<'_, T>, Job<'_, T>>(self) };
 
             // The lock orders setting of the sequence number, so no driver lock is needed.
+            let (ret_fence, seqno) = {
+                let _inner = inner_lock.lock();
+                let fence = job.fence_allocation.new_fence();
+                let ret_fence = ARef::from(fence.as_fence());
+                let seqno = fence.as_fence().seqno();
+                *job.inner.as_mut().project().fence = Some(fence);
+                (ret_fence, seqno)
+            };
+
+            on_armed(&ret_fence);
+
             let mut inner = inner_lock.lock();
-            let fence = job.fence_allocation.new_fence();
-            let ret_fence = ARef::from(fence.as_fence());
-            let seqno = fence.as_fence().seqno();
-
-            *job.inner.as_mut().project().fence = Some(fence);
-
             // Job is submitted now. Signaling dependencies are now allowed to
             // kick the worker.
             let prev_deps = job.inner.nr_of_deps.fetch_sub(1, Full);
