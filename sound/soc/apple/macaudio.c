@@ -2732,7 +2732,7 @@ static const struct macaudio_platform_cfg macaudio_j713_cfg = {
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W1T,
 	.stereo = true,
-	.amp_gain = 9,
+	.amp_gain = 15,
 	.safe_vol = -20,
 	.lease_only = true,
 	.mca_layout = &macaudio_t8132_layout,
@@ -2927,7 +2927,7 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	/* j615    AID21   sn012776    15      2x 2W+1T Compat: apple,j415-macaudio */
 	/* j604    AID30   sn012776    8       2× 2W+1T (T8132 6-amp layout) */
 	{ .compatible = "apple,j604-macaudio", .data = &macaudio_j604_cfg },
-	/* j713    AID37   sn012776    9       2× 1W+1T (T8132 layout) */
+	/* j713    AID37   sn012776    15      2× 1W+1T (T8132 layout) */
 	{ .compatible = "apple,j713-macaudio", .data = &macaudio_j713_cfg },
 	/* j773g   AID36   sn012776    0       1× 1W    (T8132 layout) */
 	{ .compatible = "apple,j773g-macaudio", .data = &macaudio_j773g_cfg },
