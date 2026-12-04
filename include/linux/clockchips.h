@@ -216,9 +216,15 @@ extern int tick_receive_broadcast(void);
 # if defined(CONFIG_GENERIC_CLOCKEVENTS_BROADCAST) && defined(CONFIG_TICK_ONESHOT)
 extern void tick_setup_hrtimer_broadcast(void);
 extern int tick_check_broadcast_expired(void);
+#  ifdef CONFIG_SMP
+extern void tick_broadcast_hrtimer_set_default_cpu(int cpu);
+#  else
+static inline void tick_broadcast_hrtimer_set_default_cpu(int cpu) { }
+#  endif
 # else
 static __always_inline int tick_check_broadcast_expired(void) { return 0; }
 static inline void tick_setup_hrtimer_broadcast(void) { }
+static inline void tick_broadcast_hrtimer_set_default_cpu(int cpu) { }
 # endif
 
 #else /* !CONFIG_GENERIC_CLOCKEVENTS: */
@@ -227,6 +233,7 @@ static inline void clockevents_suspend(void) { }
 static inline void clockevents_resume(void) { }
 static __always_inline int tick_check_broadcast_expired(void) { return 0; }
 static inline void tick_setup_hrtimer_broadcast(void) { }
+static inline void tick_broadcast_hrtimer_set_default_cpu(int cpu) { }
 
 #endif /* !CONFIG_GENERIC_CLOCKEVENTS */
 
