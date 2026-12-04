@@ -239,7 +239,7 @@ struct macaudio_snd_data {
 };
 
 static int please_blow_up_my_speakers;
-module_param(please_blow_up_my_speakers, int, 0644);
+module_param(please_blow_up_my_speakers, int, 0444);
 MODULE_PARM_DESC(please_blow_up_my_speakers, "Allow unsafe or untested operating configurations");
 
 SND_SOC_DAILINK_DEFS(primary,
@@ -1599,6 +1599,9 @@ static int macaudio_fe_startup(struct snd_pcm_substream *substream)
 	}
 
 	if (props->is_sense) {
+		if (READ_ONCE(ma->safety_mode) == SAFETY_LEASE &&
+		    !apple_speaker_safety_check_owner(ma->lease))
+			return -EPERM;
 		/*
 		 * Sense stream will not return data while playback is inactive,
 		 * so do not time out.
@@ -2484,22 +2487,16 @@ static void macaudio_slk_unlock(struct snd_kcontrol *kcontrol)
 	bool was_strict = (READ_ONCE(ma->safety_mode) == SAFETY_LEASE);
 
 	if (was_strict) {
-		bool fatal;
-
 		apple_speaker_safety_mute_sync(ma->lease,
 					       APPLE_SPKR_FAULT_RELEASED, true);
-		fatal = !!(apple_speaker_safety_faults(ma->lease) &
-			   APPLE_SPKR_FAULT_FATAL_MASK);
 		mutex_lock(&ma->volume_lock_mutex);
 		ma->speaker_lock_owner = NULL;
-		if (!ma->cfg->lease_only && !fatal) {
-			if (ma->has_safety) {
-				ma->speaker_volume_unlocked = false;
-				macaudio_vlimit_unlock(ma, false);
-			}
-			WRITE_ONCE(ma->safety_mode, SAFETY_LEGACY);
-			macaudio_lock_speaker_kctls(ma, false);
-		}
+		/*
+		 * Fail-closed: never downgrade from SAFETY_LEASE back to
+		 * unprotected SAFETY_LEGACY on daemon exit or crash. Keep
+		 * speaker kctls locked and hardware muted until a privileged
+		 * safety daemon re-acquires the lease.
+		 */
 		mutex_unlock(&ma->volume_lock_mutex);
 		return;
 	}
@@ -2698,36 +2695,36 @@ static const struct macaudio_mca_layout macaudio_t8132_6amp_layout = {
 	.num_routes = ARRAY_SIZE(macaudio_t8132_dapm_routes),
 };
 
-/*	enable	amp		speakers	stereo	gain	safe_vol */
+/*	enable	amp		speakers	stereo	gain	safe_vol	lease_only */
 struct macaudio_platform_cfg macaudio_j180_cfg = {
-	false,	AMP_SN012776,	SPKR_1W1T,	false,	10,	-20,
+	false,	AMP_SN012776,	SPKR_1W1T,	false,	10,	-20,		true,
 };
 struct macaudio_platform_cfg macaudio_j274_cfg = {
-	true,	AMP_TAS5770,	SPKR_1W,	false,	20,	-20,
+	true,	AMP_TAS5770,	SPKR_1W,	false,	20,	-20,		true,
 };
 
 struct macaudio_platform_cfg macaudio_j293_cfg = {
-	true,	AMP_TAS5770,	SPKR_2W,	true,	15,	-20,
+	true,	AMP_TAS5770,	SPKR_2W,	true,	15,	-20,		true,
 };
 
 struct macaudio_platform_cfg macaudio_j313_cfg = {
-	true,	AMP_TAS5770,	SPKR_1W,	true,	10,	-20,
+	true,	AMP_TAS5770,	SPKR_1W,	true,	10,	-20,		true,
 };
 
 struct macaudio_platform_cfg macaudio_j314_cfg = {
-	true,	AMP_SN012776,	SPKR_2W1T,	true,	15,	-20,
+	true,	AMP_SN012776,	SPKR_2W1T,	true,	15,	-20,		true,
 };
 
 struct macaudio_platform_cfg macaudio_j316_cfg = {
-	true,	AMP_SN012776,	SPKR_2W1T,	true,	15,	-20,
+	true,	AMP_SN012776,	SPKR_2W1T,	true,	15,	-20,		true,
 };
 
 struct macaudio_platform_cfg macaudio_j37x_j47x_cfg = {
-	true,	AMP_SN012776,	SPKR_1W,	false,	20,	-20,
+	true,	AMP_SN012776,	SPKR_1W,	false,	20,	-20,		true,
 };
 
 struct macaudio_platform_cfg macaudio_j413_cfg = {
-	true,	AMP_SN012776,	SPKR_1W1T,	true,	15,	-20,
+	true,	AMP_SN012776,	SPKR_1W1T,	true,	15,	-20,		true,
 };
 
 static const struct macaudio_platform_cfg macaudio_j713_cfg = {
@@ -2737,6 +2734,7 @@ static const struct macaudio_platform_cfg macaudio_j713_cfg = {
 	.stereo = true,
 	.amp_gain = 9,
 	.safe_vol = -20,
+	.lease_only = true,
 	.mca_layout = &macaudio_t8132_layout,
 };
 
@@ -2758,6 +2756,7 @@ static const struct macaudio_platform_cfg macaudio_j773g_cfg = {
 	.stereo = false,
 	.amp_gain = 0,
 	.safe_vol = -20,
+	.lease_only = true,
 	.mca_layout = &macaudio_t8132_layout,
 };
 
@@ -2795,15 +2794,15 @@ static const struct macaudio_platform_cfg macaudio_t8142_cfg = {
 };
 
 struct macaudio_platform_cfg macaudio_j415_cfg = {
-	true,	AMP_SN012776,	SPKR_2W1T,	true,	15,	-20,
+	true,	AMP_SN012776,	SPKR_2W1T,	true,	15,	-20,		true,
 };
 
 struct macaudio_platform_cfg macaudio_j45x_cfg = {
-	false,	AMP_SSM3515,	SPKR_1W1T,	true,	9,	-20, /* TODO: gain?? */
+	false,	AMP_SSM3515,	SPKR_1W1T,	true,	9,	-20,		true, /* TODO: gain?? */
 };
 
 struct macaudio_platform_cfg macaudio_j493_cfg = {
-	true,	AMP_SN012776,	SPKR_2W,	true,	15,	-20,
+	true,	AMP_SN012776,	SPKR_2W,	true,	15,	-20,		true,
 };
 
 struct macaudio_platform_cfg macaudio_fallback_cfg = {
