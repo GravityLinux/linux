@@ -42,17 +42,19 @@ MODULE_PARM_DESC(retire_unused, "Retire unused Apple display engines (default on
 
 bool dcp_retirement_policy_enabled(void)
 {
+	static const char * const compats[] = { "apple,dcpext", "apple,dcp" };
 	struct device_node *np;
+	unsigned int i;
 
 	if (!retire_unused)
 		return false;
-	if (of_machine_is_compatible("apple,t8132"))
-		return true;
-	for_each_compatible_node(np, NULL, "apple,dcpext") {
-		if (of_device_is_available(np) &&
-		    of_property_match_string(np, "power-domain-names", "cpu") >= 0) {
-			of_node_put(np);
-			return true;
+	for (i = 0; i < ARRAY_SIZE(compats); i++) {
+		for_each_compatible_node(np, NULL, compats[i]) {
+			if (of_device_is_available(np) &&
+			    of_property_match_string(np, "power-domain-names", "cpu") >= 0) {
+				of_node_put(np);
+				return true;
+			}
 		}
 	}
 	return false;
@@ -1095,17 +1097,13 @@ int dcp_retirement_init(struct apple_dcp *dcp)
 	    (dcp->fw_compat != DCP_FIRMWARE_V_26_6 &&
 	     dcp->fw_compat != DCP_FIRMWARE_V_26_6_T8140) ||
 	    (!of_device_is_compatible(dcp->dev->of_node, "apple,dcpext") &&
-	     !((of_machine_is_compatible("apple,j773g") ||
-	       of_machine_is_compatible("apple,j713")) &&
-	       of_device_is_compatible(dcp->dev->of_node, "apple,t8132-dcp"))))
+	     !of_device_is_compatible(dcp->dev->of_node, "apple,dcp")))
 		return 0;
 	idle = devm_kzalloc(dcp->dev, sizeof(*idle), GFP_KERNEL);
 	if (!idle)
 		return -ENOMEM;
 	idle->dcp = dcp;
-	idle->primary = (of_machine_is_compatible("apple,j773g") ||
-	       of_machine_is_compatible("apple,j713")) &&
-		of_device_is_compatible(dcp->dev->of_node, "apple,t8132-dcp");
+	idle->primary = !of_device_is_compatible(dcp->dev->of_node, "apple,dcpext");
 	/*
 	 * An engine wired to a fixed Type-C port is not unused until that port
 	 * has bound and reported whether a sink is present: the port can bind
