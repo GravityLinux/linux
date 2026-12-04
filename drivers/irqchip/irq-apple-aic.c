@@ -56,7 +56,9 @@
 #include <linux/jump_label.h>
 #include <linux/limits.h>
 #include <linux/of_address.h>
+#include <linux/sched/topology.h>
 #include <linux/slab.h>
+#include <linux/smp.h>
 #include <asm/apple_m1_pmu.h>
 #include <asm/cputype.h>
 #include <asm/exception.h>
@@ -191,6 +193,11 @@
 
 /* Deferred IPI countdown register */
 #define SYS_IMP_APL_IPI_CR_EL1		sys_reg(3, 5, 15, 3, 1)
+
+/* Per-CPU external IRQ delivery configuration (AICv2/v3) */
+#define SYS_IMP_APL_SIQ_CFG_EL1		sys_reg(3, 4, 15, 10, 4)
+#define SIQ_CFG_ENABLE			2
+#define SIQ_CFG_DISABLE			3
 
 /* Uncore PMC control register */
 #define SYS_IMP_APL_UPMCR0_EL1		sys_reg(3, 7, 15, 0, 4)
@@ -858,6 +865,35 @@ static int __init aic_init_smp(struct aic_irq_chip *irqc, struct device_node *no
 }
 
 /*
+ * Efficiency cores on asymmetric Apple SoCs. When at least one E-core is
+ * online, aic_ecore_routing is 1 and P-cores disable AIC external IRQ delivery
+ * via SIQ_CFG_EL1 so peripheral interrupts wake E-cores instead of pulling
+ * high-power P-clusters out of power-down idle.
+ */
+static cpumask_t aic_ecore_mask;
+static atomic_t aic_ecore_routing = ATOMIC_INIT(0);
+
+static void aic_apply_siq_cfg(void)
+{
+	u64 val = SIQ_CFG_ENABLE;
+
+	if (!aic_irqc || aic_irqc->info.version < 2 || !is_kernel_in_hyp_mode())
+		return;
+
+	if (atomic_read(&aic_ecore_routing) &&
+	    !cpumask_test_cpu(smp_processor_id(), &aic_ecore_mask))
+		val = SIQ_CFG_DISABLE;
+
+	write_sysreg_s(val, SYS_IMP_APL_SIQ_CFG_EL1);
+}
+
+static void aic_apply_siq_cfg_ipi(void *unused)
+{
+	aic_apply_siq_cfg();
+	isb();
+}
+
+/*
  * Mask the hard-wired per-CPU FIQ sources. This is all of the per-CPU setup
  * except clearing a pending fast IPI, so it is also safe to repeat after the
  * CPU has lost its state.
@@ -887,6 +923,8 @@ static void aic_mask_cpu_fiq_sources(void)
 		sysreg_clear_set_s(SYS_IMP_APL_UPMCR0_EL1, UPMCR0_IMODE,
 				   FIELD_PREP(UPMCR0_IMODE, UPMCR0_IMODE_OFF));
 	}
+
+	aic_apply_siq_cfg();
 }
 
 static DEFINE_PER_CPU(u64, aic_vm_tmr_fiq_ena);
@@ -1049,14 +1087,15 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 	irqc->info = *(struct aic_info *)match->data;
 
 	/*
-	 * T8132 currently uses suspend-to-idle with AIC still powered. There
-	 * is no separate hardware wake mask to program: generic IRQ PM keeps
-	 * only the IRQs selected by enable_irq_wake() unmasked and reports the
-	 * first one through pm_system_irq_wakeup(). Without this flag, the
-	 * absent irq_set_wake callback rejects those wake sources with ENXIO.
-	 * This does not unmask any IRQ or provide a deeper SoC sleep path.
+	 * AIC3 platforms currently use suspend-to-idle with AIC still powered.
+	 * There is no separate hardware wake mask to program: generic IRQ PM
+	 * keeps only the IRQs selected by enable_irq_wake() unmasked and
+	 * reports the first one through pm_system_irq_wakeup(). Without this
+	 * flag, the absent irq_set_wake callback rejects those wake sources
+	 * with ENXIO. This does not unmask any IRQ or provide a deeper SoC
+	 * sleep path.
 	 */
-	if (of_device_is_compatible(node, "apple,t8132-aic3"))
+	if (irqc->info.version >= 3)
 		aic2_chip.flags |= IRQCHIP_SKIP_SET_WAKE;
 
 	aic_irqc = irqc;
@@ -1154,6 +1193,7 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 	if (irqc->info.version == 2 || irqc->info.version == 3) {
 		u32 config = aic_ic_read(irqc, AIC2_CONFIG);
 
+		config &= ~AIC2_CONFIG_PREFER_PCPU;
 		config |= AIC2_CONFIG_ENABLE;
 		aic_ic_write(irqc, AIC2_CONFIG, config);
 	}
@@ -1167,8 +1207,8 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 	cpuhp_setup_state(CPUHP_AP_IRQ_APPLE_AIC_STARTING,
 			  "irqchip/apple-aic/ipi:starting",
 			  aic_init_cpu, NULL);
-	/* Only M4 (T8132) idles through states that lose the per-CPU setup. */
-	if (of_machine_is_compatible("apple,t8132"))
+	/* Lossy-WFI Apple CPUs (M4 and later) lose per-CPU setup across idle. */
+	if (apple_cpu_has_lossy_wfi())
 		cpu_pm_register_notifier(&aic_cpu_pm_nb);
 
 	if (is_kernel_in_hyp_mode()) {
@@ -1206,3 +1246,73 @@ err_unmap:
 IRQCHIP_DECLARE(apple_aic, "apple,aic", aic_of_ic_init);
 IRQCHIP_DECLARE(apple_aic2, "apple,aic2", aic_of_ic_init);
 IRQCHIP_DECLARE(apple_aic3, "apple,t8122-aic3", aic_of_ic_init);
+
+static int aic_siq_online_cpu(unsigned int cpu)
+{
+	if (cpumask_test_cpu(cpu, &aic_ecore_mask) &&
+	    !atomic_xchg(&aic_ecore_routing, 1))
+		on_each_cpu(aic_apply_siq_cfg_ipi, NULL, 1);
+	else
+		aic_apply_siq_cfg_ipi(NULL);
+
+	return 0;
+}
+
+static int aic_siq_offline_cpu(unsigned int cpu)
+{
+	unsigned int other;
+	bool has_ecore = false;
+
+	if (!cpumask_test_cpu(cpu, &aic_ecore_mask))
+		return 0;
+
+	for_each_cpu_and(other, &aic_ecore_mask, cpu_online_mask) {
+		if (other != cpu) {
+			has_ecore = true;
+			break;
+		}
+	}
+
+	if (!has_ecore && atomic_xchg(&aic_ecore_routing, 0))
+		on_each_cpu(aic_apply_siq_cfg_ipi, NULL, 1);
+
+	return 0;
+}
+
+static int __init aic_ecore_irq_routing_init(void)
+{
+	unsigned long min_cap = ULONG_MAX, max_cap = 0;
+	unsigned int cpu;
+	int ret;
+
+	if (!aic_irqc || aic_irqc->info.version < 2 || !is_kernel_in_hyp_mode())
+		return 0;
+
+	for_each_possible_cpu(cpu) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (cap < min_cap)
+			min_cap = cap;
+		if (cap > max_cap)
+			max_cap = cap;
+	}
+
+	if (min_cap >= max_cap)
+		return 0;
+
+	for_each_possible_cpu(cpu) {
+		if (arch_scale_cpu_capacity(cpu) < max_cap)
+			cpumask_set_cpu(cpu, &aic_ecore_mask);
+	}
+
+	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN,
+				"irqchip/apple-aic/siq:online",
+				aic_siq_online_cpu, aic_siq_offline_cpu);
+	if (ret < 0)
+		return ret;
+
+	pr_info("Routing external IRQs to efficiency CPUs %*pbl\n",
+		cpumask_pr_args(&aic_ecore_mask));
+	return 0;
+}
+subsys_initcall(aic_ecore_irq_routing_init);

@@ -148,6 +148,17 @@ void tick_setup_hrtimer_broadcast(void)
 }
 
 #ifdef CONFIG_SMP
+void tick_broadcast_hrtimer_set_default_cpu(int cpu)
+{
+	if (preferred_cpu >= 0)
+		return;
+	if (cpu < 0 || cpu >= nr_cpu_ids || !cpu_possible(cpu))
+		return;
+	preferred_cpu = cpu;
+	static_branch_enable(&tick_broadcast_hrtimer_preferred_key);
+	pr_info("bc_hrtimer: using CPU %d as default broadcast owner\n", cpu);
+}
+
 static int __init bc_preferred_cpu_init(void)
 {
 	/* Static-key patching needs process context, not time_init(). */

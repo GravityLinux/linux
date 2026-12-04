@@ -19,6 +19,7 @@
 
 #define pr_fmt(fmt) "cpuidle-apple-m4: " fmt
 
+#include <linux/clockchips.h>
 #include <linux/context_tracking.h>
 #include <linux/cpu.h>
 #include <linux/cpu_pm.h>
@@ -29,9 +30,11 @@
 #include <linux/platform_device.h>
 #include <linux/sched/clock.h>
 #include <linux/sched/idle.h>
+#include <linux/sched/topology.h>
 #include <linux/string.h>
 
 #include <asm/cpuidle.h>
+#include <asm/cputype.h>
 
 enum idle_state {
 	STATE_POLL,
@@ -237,12 +240,34 @@ static int apple_m4_cpuidle_probe(struct platform_device *pdev)
 	}
 
 	/*
-	 * The kernel boots T8132 polling in idle (see setup_arch()), because
-	 * the default idle's WFI would lose the CPU's registers. Now that idle
-	 * goes through this driver, whose only other state polls, stop forcing
-	 * the poll loop.
+	 * Prefer an efficiency (lowest-capacity) core as the hrtimer broadcast
+	 * owner when the user did not specify tick_broadcast_hrtimer.cpu=, so
+	 * large P-core clusters (e.g. M4 Pro/Max where CPU 0 is a P-core) can
+	 * power down instead of polling for timer broadcasts.
 	 */
-	apple_t8132_release_poll_idle();
+	{
+		unsigned long min_cap = ULONG_MAX;
+		int bc_cpu = -1, cpu;
+
+		for_each_cpu(cpu, &apple_m4_idle_cpus) {
+			unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+			if (cpu_online(cpu) && cap < min_cap) {
+				min_cap = cap;
+				bc_cpu = cpu;
+			}
+		}
+		if (bc_cpu >= 0)
+			tick_broadcast_hrtimer_set_default_cpu(bc_cpu);
+	}
+
+	/*
+	 * The kernel boots lossy-WFI Apple CPUs polling in idle (see
+	 * setup_arch()), because the default idle's WFI would lose the CPU's
+	 * registers. Now that idle goes through this driver, whose only other
+	 * state polls, stop forcing the poll loop.
+	 */
+	apple_lossy_wfi_release_poll_idle();
 
 	pr_info("registered power-down idle on CPUs %*pbl (exit %u us, residency %u us)\n",
 		cpumask_pr_args(&apple_m4_idle_cpus), exit_latency_us,
@@ -280,21 +305,19 @@ static int __init apple_m4_cpuidle_init(void)
 	if (!enable)
 		return 0;
 
+	if (!apple_cpu_has_lossy_wfi())
+		return 0;
+
 	/*
-	 * "hlt" undoes the poll idle that setup_arch() forces on T8132; probe
-	 * would then underflow cpu_idle_force_poll. WFI loses state here, so
-	 * don't pretend to manage idle after the user asked for it.
+	 * "hlt" undoes the poll idle that setup_arch() forces on lossy-WFI
+	 * Apple CPUs; probe would then underflow cpu_idle_force_poll. WFI
+	 * loses state here, so don't pretend to manage idle after the user
+	 * asked for it.
 	 */
 	if (apple_m4_cmdline_has("hlt")) {
-		pr_warn("hlt given: WFI loses state on T8132, not registering\n");
+		pr_warn("hlt given: WFI loses state on this Apple CPU, not registering\n");
 		return 0;
 	}
-
-	if (!of_machine_is_compatible("apple,arm-platform"))
-		return 0;
-
-	if (!of_machine_is_compatible("apple,t8132"))
-		return 0;
 
 	ret = platform_driver_register(&apple_m4_cpuidle_driver);
 	if (ret)
