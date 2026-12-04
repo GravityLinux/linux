@@ -1171,12 +1171,13 @@ static int apple_pcie_probe_port(struct device_node *np)
 }
 
 /* The caller holds the PCI rescan/remove lock. */
-static void apple_pcie_remove_downstream(struct pci_bus *bus)
+static void apple_pcie_remove_downstream(struct pci_bus *bus, bool lost)
 {
 	struct pci_dev *dev, *tmp;
 
 	/* A lost tunnel cannot service the drivers' shutdown MMIO accesses. */
-	pci_walk_bus(bus, pci_dev_set_disconnected, NULL);
+	if (lost)
+		pci_walk_bus(bus, pci_dev_set_disconnected, NULL);
 	list_for_each_entry_safe_reverse(dev, tmp, &bus->devices, bus_list) {
 		pci_dev_get(dev);
 		pci_stop_and_remove_bus_device(dev);
@@ -1200,6 +1201,51 @@ static void apple_pcie_tunnel_widen_buses(struct pci_dev *root)
 	pci_write_config_byte(root, PCI_SUBORDINATE_BUS, max);
 }
 
+static int apple_pcie_count_dev(struct pci_dev *pdev, void *data)
+{
+	(*(unsigned int *)data)++;
+	return 0;
+}
+
+/*
+ * Enumerate what the tunnel brought. Devices behind the tunnel often appear
+ * in stages: a dock's switch can be scanned before the links on its own
+ * downstream ports are up. Bridge windows that are already assigned cannot
+ * grow in place, so a device found later behind a non-hotplug switch port
+ * would get no space (and its driver fails to probe). When the hierarchy
+ * changed, enumerate it afresh and size the root port's windows from the
+ * host bridge apertures, which this one root port owns.
+ */
+static void apple_pcie_tunnel_rescan(struct pci_dev *root)
+{
+	struct pci_bus *bus = root->subordinate;
+	unsigned int before = 0, after = 0;
+	int i;
+
+	pci_walk_bus(bus, apple_pcie_count_dev, &before);
+	apple_pcie_tunnel_widen_buses(root);
+	pci_scan_child_bus(bus);
+	pci_walk_bus(bus, apple_pcie_count_dev, &after);
+
+	if (after == before) {
+		pci_assign_unassigned_bus_resources(bus);
+		pci_bus_add_devices(bus);
+		return;
+	}
+
+	if (before) {
+		pci_info(root, "tunnel hierarchy grew, re-enumerating\n");
+		apple_pcie_remove_downstream(bus, false);
+		pci_scan_child_bus(bus);
+	}
+
+	for (i = PCI_BRIDGE_RESOURCES; i <= PCI_BRIDGE_RESOURCE_END; i++)
+		pci_release_resource(root, i);
+	/* Sizes the windows with room for the hotplug ports below, too. */
+	pci_assign_unassigned_bridge_resources(root);
+	pci_bus_add_devices(bus);
+}
+
 static void apple_pcie_rescan(struct work_struct *work)
 {
 	struct apple_pcie *pcie = container_of(to_delayed_work(work),
@@ -1220,7 +1266,7 @@ static void apple_pcie_rescan(struct work_struct *work)
 			continue;
 		if (events & BIT(PORT_INT_LINK_DOWN)) {
 			if (root->subordinate)
-				apple_pcie_remove_downstream(root->subordinate);
+				apple_pcie_remove_downstream(root->subordinate, true);
 			WRITE_ONCE(port->recovering, true);
 		}
 
@@ -1231,8 +1277,9 @@ static void apple_pcie_rescan(struct work_struct *work)
 			WRITE_ONCE(port->recovering, false);
 			if (root->subordinate) {
 				if (pcie->hw->tunneled)
-					apple_pcie_tunnel_widen_buses(root);
-				pci_rescan_bus(root->subordinate);
+					apple_pcie_tunnel_rescan(root);
+				else
+					pci_rescan_bus(root->subordinate);
 			}
 		}
 		pci_dev_put(root);
