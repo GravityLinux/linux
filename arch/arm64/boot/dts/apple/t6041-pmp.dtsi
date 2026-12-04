@@ -114,7 +114,3 @@
 &gpu {
 	power-domains = <&pmp_report_gfx>;
 };
-
-&agx_mbox {
-	power-domains = <&pmp_report_gfx>;
-};
