@@ -7,6 +7,8 @@
 
 #include <linux/bits.h>
 #include <linux/clk.h>
+#include <linux/clockchips.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -66,9 +68,18 @@ struct apple_wdt {
 	void __iomem *regs;
 	unsigned long clk_rate;
 
-	/* WD0 interrupt as a wake alarm, exposed as an alarm-only RTC */
+	/*
+	 * WD0 sits in the always-on domain and is multiplexed between the
+	 * broadcast clockevent (deep-idle CPU wakeup) and the optional
+	 * alarm-only RTC (s2idle wakeup).
+	 */
+	raw_spinlock_t wd0_lock;
+#ifdef CONFIG_GENERIC_CLOCKEVENTS
+	struct clock_event_device ce;
+	bool ce_armed;
+	u64 ce_deadline_ns;
+#endif
 	struct rtc_device *rtc;
-	spinlock_t alarm_lock;
 	time64_t alarm_time;
 	bool alarm_enabled;
 };
@@ -163,60 +174,154 @@ static const struct watchdog_ops apple_wdt_ops = {
 	.restart = apple_wdt_restart,
 };
 
-#if IS_ENABLED(CONFIG_RTC_CLASS)
 /*
- * The block sits in the always-on domain and its counter keeps running in
- * suspend-to-idle, so WD0's interrupt can end a sleep at a given time. The
- * counter is 32 bits wide (about 179 s at 24 MHz): a later alarm is reached
- * in steps, and only the last step reports the alarm and wakes the system.
- * The alarm device reads the system's real time and has no time of its own
- * to set.
+ * WD0 sits in the always-on domain and its 32-bit counter keeps running across
+ * CPU power-down and suspend-to-idle (~179 s range at 24 MHz). Multiplex its
+ * bark interrupt between the tick-broadcast clockevent (which wakes CPUs from
+ * deep idle states where the per-CPU arch timer stops) and the optional
+ * alarm-only RTC device.
  */
-static void apple_wdt_alarm_program(struct apple_wdt *wdt)
+static void apple_wdt_wd0_program_locked(struct apple_wdt *wdt, u32 ce_ticks)
 {
-	s64 left_ns;
-	u64 ticks;
+	bool arm = false;
+	u64 ticks = U32_MAX;
 
 	writel_relaxed(APPLE_WDT_CTRL_IRQ_STATUS, wdt->regs + APPLE_WDT_WD0_CTRL);
-	if (!wdt->alarm_enabled)
+
+#ifdef CONFIG_GENERIC_CLOCKEVENTS
+	if (ce_ticks && !wdt->alarm_enabled) {
+		writel_relaxed(ce_ticks, wdt->regs + APPLE_WDT_WD0_BARK_TIME);
+		writel_relaxed(0, wdt->regs + APPLE_WDT_WD0_CUR_TIME);
+		writel(APPLE_WDT_CTRL_IRQ_EN | APPLE_WDT_CTRL_IRQ_STATUS,
+		       wdt->regs + APPLE_WDT_WD0_CTRL);
+		return;
+	}
+
+	if (wdt->ce_armed) {
+		u64 t;
+
+		if (ce_ticks) {
+			t = ce_ticks;
+		} else {
+			u64 now = ktime_get_mono_fast_ns();
+			u64 left_ns = wdt->ce_deadline_ns > now ?
+				      wdt->ce_deadline_ns - now : 0;
+
+			t = left_ns ?
+			    mul_u64_u32_div(left_ns, wdt->clk_rate, NSEC_PER_SEC) : 1;
+		}
+		ticks = min_t(u64, ticks, clamp_t(u64, t, 1, U32_MAX));
+		arm = true;
+	}
+#endif
+
+	if (wdt->alarm_enabled) {
+		s64 left_ns = wdt->alarm_time * NSEC_PER_SEC - ktime_get_real_ns();
+		u64 t = left_ns > 0 ?
+			mul_u64_u32_div(left_ns, wdt->clk_rate, NSEC_PER_SEC) : 1;
+
+		ticks = min_t(u64, ticks, clamp_t(u64, t, 1, U32_MAX));
+		arm = true;
+	}
+
+	if (!arm)
 		return;
 
-	left_ns = wdt->alarm_time * NSEC_PER_SEC - ktime_get_real_ns();
-	ticks = left_ns > 0 ? mul_u64_u32_div(left_ns, wdt->clk_rate, NSEC_PER_SEC) : 0;
-	ticks = clamp_t(u64, ticks, 1, U32_MAX);
-
-	writel_relaxed(0, wdt->regs + APPLE_WDT_WD0_CUR_TIME);
 	writel_relaxed(ticks, wdt->regs + APPLE_WDT_WD0_BARK_TIME);
+	writel_relaxed(0, wdt->regs + APPLE_WDT_WD0_CUR_TIME);
 	writel(APPLE_WDT_CTRL_IRQ_EN | APPLE_WDT_CTRL_IRQ_STATUS,
 	       wdt->regs + APPLE_WDT_WD0_CTRL);
 }
 
-static irqreturn_t apple_wdt_alarm_irq(int irq, void *data)
+#ifdef CONFIG_GENERIC_CLOCKEVENTS
+static int apple_wdt_ce_set_next_event(unsigned long delta,
+				       struct clock_event_device *ce)
+{
+	struct apple_wdt *wdt = container_of(ce, struct apple_wdt, ce);
+	u32 ticks = clamp_t(unsigned long, delta, 1, U32_MAX);
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&wdt->wd0_lock, flags);
+	wdt->ce_armed = true;
+	wdt->ce_deadline_ns = ktime_get_mono_fast_ns() +
+			      mul_u64_u32_div(ticks, NSEC_PER_SEC, wdt->clk_rate);
+	apple_wdt_wd0_program_locked(wdt, ticks);
+	raw_spin_unlock_irqrestore(&wdt->wd0_lock, flags);
+
+	return 0;
+}
+
+static int apple_wdt_ce_shutdown(struct clock_event_device *ce)
+{
+	struct apple_wdt *wdt = container_of(ce, struct apple_wdt, ce);
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&wdt->wd0_lock, flags);
+	wdt->ce_armed = false;
+	apple_wdt_wd0_program_locked(wdt, 0);
+	raw_spin_unlock_irqrestore(&wdt->wd0_lock, flags);
+
+	return 0;
+}
+#endif
+
+static irqreturn_t apple_wdt_wd0_irq(int irq, void *data)
 {
 	struct apple_wdt *wdt = data;
-	bool fired = false;
+	unsigned long flags;
+	bool ce_fired = false;
+	bool alarm_fired = false;
 
-	spin_lock(&wdt->alarm_lock);
+	raw_spin_lock_irqsave(&wdt->wd0_lock, flags);
 	if (!(readl_relaxed(wdt->regs + APPLE_WDT_WD0_CTRL) & APPLE_WDT_CTRL_IRQ_STATUS)) {
-		spin_unlock(&wdt->alarm_lock);
+		raw_spin_unlock_irqrestore(&wdt->wd0_lock, flags);
 		return IRQ_NONE;
 	}
+
+	/* Clear status and mask IRQ before deciding what needs re-arming. */
+	writel_relaxed(APPLE_WDT_CTRL_IRQ_STATUS, wdt->regs + APPLE_WDT_WD0_CTRL);
+
+#ifdef CONFIG_GENERIC_CLOCKEVENTS
+	if (wdt->ce_armed) {
+		if (!wdt->alarm_enabled ||
+		    ktime_get_mono_fast_ns() >= wdt->ce_deadline_ns) {
+			wdt->ce_armed = false;
+			ce_fired = true;
+		}
+	}
+#endif
+
 	if (wdt->alarm_enabled &&
 	    ktime_get_real_ns() >= wdt->alarm_time * NSEC_PER_SEC) {
 		wdt->alarm_enabled = false;
-		fired = true;
+		alarm_fired = true;
 	}
-	apple_wdt_alarm_program(wdt);
-	spin_unlock(&wdt->alarm_lock);
 
-	if (fired) {
+	if (
+#ifdef CONFIG_GENERIC_CLOCKEVENTS
+	    wdt->ce_armed ||
+#endif
+	    wdt->alarm_enabled)
+		apple_wdt_wd0_program_locked(wdt, 0);
+
+	raw_spin_unlock_irqrestore(&wdt->wd0_lock, flags);
+
+#ifdef CONFIG_GENERIC_CLOCKEVENTS
+	if (ce_fired && wdt->ce.event_handler)
+		wdt->ce.event_handler(&wdt->ce);
+#endif
+
+#if IS_ENABLED(CONFIG_RTC_CLASS)
+	if (alarm_fired && wdt->rtc) {
 		rtc_update_irq(wdt->rtc, 1, RTC_AF | RTC_IRQF);
 		pm_wakeup_hard_event(wdt->dev);
 	}
+#endif
 
 	return IRQ_HANDLED;
 }
 
+#if IS_ENABLED(CONFIG_RTC_CLASS)
 static int apple_wdt_rtc_read_time(struct device *dev, struct rtc_time *tm)
 {
 	rtc_time64_to_tm(ktime_get_real_seconds(), tm);
@@ -228,10 +333,10 @@ static int apple_wdt_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 	unsigned long flags;
 
-	spin_lock_irqsave(&wdt->alarm_lock, flags);
+	raw_spin_lock_irqsave(&wdt->wd0_lock, flags);
 	rtc_time64_to_tm(wdt->alarm_time, &alrm->time);
 	alrm->enabled = wdt->alarm_enabled;
-	spin_unlock_irqrestore(&wdt->alarm_lock, flags);
+	raw_spin_unlock_irqrestore(&wdt->wd0_lock, flags);
 
 	return 0;
 }
@@ -241,11 +346,11 @@ static int apple_wdt_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 	unsigned long flags;
 
-	spin_lock_irqsave(&wdt->alarm_lock, flags);
+	raw_spin_lock_irqsave(&wdt->wd0_lock, flags);
 	wdt->alarm_time = rtc_tm_to_time64(&alrm->time);
 	wdt->alarm_enabled = alrm->enabled;
-	apple_wdt_alarm_program(wdt);
-	spin_unlock_irqrestore(&wdt->alarm_lock, flags);
+	apple_wdt_wd0_program_locked(wdt, 0);
+	raw_spin_unlock_irqrestore(&wdt->wd0_lock, flags);
 
 	return 0;
 }
@@ -255,10 +360,10 @@ static int apple_wdt_rtc_alarm_irq_enable(struct device *dev, unsigned int enabl
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 	unsigned long flags;
 
-	spin_lock_irqsave(&wdt->alarm_lock, flags);
+	raw_spin_lock_irqsave(&wdt->wd0_lock, flags);
 	wdt->alarm_enabled = enabled;
-	apple_wdt_alarm_program(wdt);
-	spin_unlock_irqrestore(&wdt->alarm_lock, flags);
+	apple_wdt_wd0_program_locked(wdt, 0);
+	raw_spin_unlock_irqrestore(&wdt->wd0_lock, flags);
 
 	return 0;
 }
@@ -270,10 +375,9 @@ static const struct rtc_class_ops apple_wdt_rtc_ops = {
 	.alarm_irq_enable = apple_wdt_rtc_alarm_irq_enable,
 };
 
-static int apple_wdt_alarm_init(struct apple_wdt *wdt, struct platform_device *pdev)
+static int apple_wdt_rtc_register(struct apple_wdt *wdt, struct device *dev)
 {
-	struct device *dev = &pdev->dev;
-	int irq, ret;
+	int ret;
 
 	/*
 	 * Only with an rtc alias: the alarm device then gets a fixed number
@@ -281,18 +385,6 @@ static int apple_wdt_alarm_init(struct apple_wdt *wdt, struct platform_device *p
 	 */
 	if (of_alias_get_id(dev->of_node, "rtc") < 0)
 		return 0;
-
-	irq = platform_get_irq_optional(pdev, 0);
-	if (irq < 0)
-		return 0;
-
-	if (readl_relaxed(wdt->regs + APPLE_WDT_WD0_CTRL) & APPLE_WDT_CTRL_RESET_EN) {
-		dev_info(dev, "WD0 armed to reset, no wake alarm\n");
-		return 0;
-	}
-
-	spin_lock_init(&wdt->alarm_lock);
-	writel(APPLE_WDT_CTRL_IRQ_STATUS, wdt->regs + APPLE_WDT_WD0_CTRL);
 
 	wdt->rtc = devm_rtc_allocate_device(dev);
 	if (IS_ERR(wdt->rtc))
@@ -302,15 +394,6 @@ static int apple_wdt_alarm_init(struct apple_wdt *wdt, struct platform_device *p
 	wdt->rtc->range_max = KTIME_SEC_MAX - 1;
 	clear_bit(RTC_FEATURE_UPDATE_INTERRUPT, wdt->rtc->features);
 
-	/*
-	 * Kept enabled through suspend: the handler decides whether a step is
-	 * the alarm and only then reports a wakeup event.
-	 */
-	ret = devm_request_irq(dev, irq, apple_wdt_alarm_irq, IRQF_NO_SUSPEND,
-			       dev_name(dev), wdt);
-	if (ret)
-		return ret;
-
 	ret = devm_device_init_wakeup(dev);
 	if (ret)
 		return ret;
@@ -318,11 +401,65 @@ static int apple_wdt_alarm_init(struct apple_wdt *wdt, struct platform_device *p
 	return devm_rtc_register_device(wdt->rtc);
 }
 #else
-static int apple_wdt_alarm_init(struct apple_wdt *wdt, struct platform_device *pdev)
+static int apple_wdt_rtc_register(struct apple_wdt *wdt, struct device *dev)
 {
 	return 0;
 }
 #endif
+
+static int apple_wdt_wd0_init(struct apple_wdt *wdt, struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	int irq, ret;
+
+	irq = platform_get_irq_optional(pdev, 0);
+	if (irq < 0)
+		return 0;
+
+	if (readl_relaxed(wdt->regs + APPLE_WDT_WD0_CTRL) & APPLE_WDT_CTRL_RESET_EN) {
+		dev_info(dev, "WD0 armed to reset, skipping broadcast timer and wake alarm\n");
+		return 0;
+	}
+
+	raw_spin_lock_init(&wdt->wd0_lock);
+	writel(APPLE_WDT_CTRL_IRQ_STATUS, wdt->regs + APPLE_WDT_WD0_CTRL);
+
+	/*
+	 * Kept enabled through suspend: needed for always-on tick broadcast
+	 * and wake alarm handling.
+	 */
+	ret = devm_request_irq(dev, irq, apple_wdt_wd0_irq,
+			       IRQF_TIMER | IRQF_NOBALANCING | IRQF_NO_SUSPEND,
+			       dev_name(dev), wdt);
+	if (ret)
+		return ret;
+
+#ifdef CONFIG_GENERIC_CLOCKEVENTS
+	/*
+	 * Do not set CLOCK_EVT_FEAT_DYNIRQ: Apple AIC does not implement
+	 * .irq_set_affinity(). Pin module while a clockevent is registered
+	 * because clockevents cannot be unregistered.
+	 */
+	if (try_module_get(THIS_MODULE)) {
+		wdt->ce.name = "apple-wdt";
+		wdt->ce.features = CLOCK_EVT_FEAT_ONESHOT;
+		wdt->ce.rating = 350;
+		wdt->ce.cpumask = cpu_possible_mask;
+		wdt->ce.irq = irq;
+		wdt->ce.set_next_event = apple_wdt_ce_set_next_event;
+		wdt->ce.set_state_shutdown = apple_wdt_ce_shutdown;
+		wdt->ce.set_state_oneshot_stopped = apple_wdt_ce_shutdown;
+		clockevents_config_and_register(&wdt->ce, wdt->clk_rate,
+						0x100, U32_MAX);
+	}
+#endif
+
+	ret = apple_wdt_rtc_register(wdt, dev);
+	if (ret)
+		dev_warn(dev, "no wake alarm: %d\n", ret);
+
+	return 0;
+}
 
 static const struct watchdog_info apple_wdt_info = {
 	.identity = "Apple SoC Watchdog",
@@ -373,9 +510,9 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = apple_wdt_alarm_init(wdt, pdev);
+	ret = apple_wdt_wd0_init(wdt, pdev);
 	if (ret)
-		dev_warn(dev, "no wake alarm: %d\n", ret);
+		dev_warn(dev, "no WD0 timer/alarm: %d\n", ret);
 
 	return 0;
 }
@@ -414,6 +551,7 @@ static struct platform_driver apple_wdt_driver = {
 		.name = "apple-watchdog",
 		.of_match_table = apple_wdt_of_match,
 		.pm = pm_sleep_ptr(&apple_wdt_pm_ops),
+		.suppress_bind_attrs = true,
 	},
 	.probe = apple_wdt_probe,
 };
