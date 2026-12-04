@@ -2355,8 +2355,70 @@ static void __fw_devlink_link_to_consumers(struct device *dev)
  * aren't delete because they are needed later to create the device links
  * between the real consumer and supplier devices.
  */
+static void fw_devlink_purge_proxy_links(struct device *dev,
+					 struct fwnode_handle *sup,
+					 struct list_head *sync_list)
+{
+	struct device *sup_dev, *par_dev;
+
+	if (fw_devlink_is_permissive())
+		return;
+
+	if (fwnode_test_flag(sup, FWNODE_FLAG_NOT_DEVICE))
+		return;
+
+	sup_dev = get_dev_from_fwnode(sup);
+	if (!sup_dev)
+		return;
+
+	par_dev = fwnode_get_next_parent_dev(dev->fwnode);
+	while (par_dev) {
+		struct device *next_par;
+		struct device_link *dlink, *tmp;
+		struct fwnode_link *flink;
+		bool has_descendant = false;
+
+		list_for_each_entry(flink, &sup->consumers, s_hook) {
+			if (flink->consumer == par_dev->fwnode ||
+			    fwnode_is_ancestor_of(par_dev->fwnode, flink->consumer)) {
+				has_descendant = true;
+				break;
+			}
+		}
+
+		if (!has_descendant) {
+			device_links_write_lock();
+			list_for_each_entry_safe(dlink, tmp,
+						 &par_dev->links.suppliers,
+						 c_node) {
+				if (dlink->supplier != sup_dev)
+					continue;
+				if (!device_link_test(dlink, DL_FLAG_MANAGED) ||
+				    !device_link_test(dlink, DL_FLAG_INFERRED) ||
+				    !device_link_flag_is_sync_state_only(dlink->flags) ||
+				    device_link_test(dlink, DL_FLAG_CYCLE))
+					continue;
+				device_link_drop_managed(dlink);
+				if (defer_sync_state_count)
+					__device_links_supplier_defer_sync(sup_dev);
+				else
+					__device_links_queue_sync_state(sup_dev,
+									sync_list);
+			}
+			device_links_write_unlock();
+		}
+
+		next_par = fwnode_get_next_parent_dev(par_dev->fwnode);
+		put_device(par_dev);
+		par_dev = next_par;
+	}
+
+	put_device(sup_dev);
+}
+
 static void __fw_devlink_link_to_suppliers(struct device *dev,
-					   struct fwnode_handle *fwnode)
+					   struct fwnode_handle *fwnode,
+					   struct list_head *sync_list)
 {
 	bool own_link = (dev->fwnode == fwnode);
 	struct fwnode_link *link, *tmp;
@@ -2370,7 +2432,10 @@ static void __fw_devlink_link_to_suppliers(struct device *dev,
 		if (!own_link || ret == -EAGAIN)
 			continue;
 
+		fwnode_handle_get(sup);
 		__fwnode_link_del(link);
+		fw_devlink_purge_proxy_links(dev, sup, sync_list);
+		fwnode_handle_put(sup);
 	}
 
 	/*
@@ -2380,22 +2445,25 @@ static void __fw_devlink_link_to_suppliers(struct device *dev,
 	 * (@dev).
 	 */
 	while ((child = fwnode_get_next_available_child_node(fwnode, child)))
-		__fw_devlink_link_to_suppliers(dev, child);
+		__fw_devlink_link_to_suppliers(dev, child, sync_list);
 }
 
 static void fw_devlink_link_device(struct device *dev)
 {
 	struct fwnode_handle *fwnode = dev->fwnode;
+	LIST_HEAD(sync_list);
 
 	if (!fw_devlink_flags)
 		return;
 
 	fw_devlink_parse_fwtree(fwnode);
 
-	guard(mutex)(&fwnode_link_lock);
+	scoped_guard(mutex, &fwnode_link_lock) {
+		__fw_devlink_link_to_consumers(dev);
+		__fw_devlink_link_to_suppliers(dev, fwnode, &sync_list);
+	}
 
-	__fw_devlink_link_to_consumers(dev);
-	__fw_devlink_link_to_suppliers(dev, fwnode);
+	device_links_flush_sync_list(&sync_list, NULL);
 }
 
 /**
@@ -2416,9 +2484,19 @@ int fw_devlink_count_absent_consumers(struct fwnode_handle *fwnode)
 	if (!sup_dev)
 		return count;
 
-	list_for_each_entry_safe(dlink, dtmp, &sup_dev->links.consumers, s_node)
+	list_for_each_entry_safe(dlink, dtmp, &sup_dev->links.consumers, s_node) {
+		/*
+		 * Proxy SYNC_STATE_ONLY links are placed on ancestor bus nodes
+		 * (e.g. simple-mfd) that never bind a driver; their real
+		 * descendant consumers are already tracked individually via
+		 * fwnode->consumers or their own device links.
+		 */
+		if (device_link_flag_is_sync_state_only(dlink->flags) &&
+		    !device_link_test(dlink, DL_FLAG_CYCLE))
+			continue;
 		if (dlink->consumer->links.status != DL_DEV_DRIVER_BOUND)
 			count++;
+	}
 
 	return count;
 }
