@@ -437,7 +437,7 @@ static int afk_retained_control(struct apple_dcp_afkep *ep, u32 value, u8 reply)
 	__le32 request = cpu_to_le32(value);
 	int ret;
 
-	if (!dcp_is_t8132(ep->dcp) || !ep->txbfr.ready || !ep->rxbfr.ready)
+	if (!dcp_fw_is_26_6(ep->dcp) || !ep->txbfr.ready || !ep->rxbfr.ready)
 		return -EOPNOTSUPP;
 	mutex_lock(&ep->compact_tx_lock);
 	reinit_completion(&ep->retained_control_done);
@@ -509,8 +509,7 @@ int afk_set_idle(struct apple_dcp_afkep *ep, bool idle)
 	unsigned long flags;
 	int ret;
 
-	if (!ep ||
-	    (!ep->compact && ep->dcp->fw_compat != DCP_FIRMWARE_V_26_6_T8140))
+	if (!ep || (!ep->compact && !dcp_fw_is_26_6(ep->dcp)))
 		return -EOPNOTSUPP;
 	/* An endpoint with no services has not set compact from an announcement. */
 	if (!ep->txbfr.ready || !ep->rxbfr.ready)

@@ -811,14 +811,22 @@ static void dcp_typec_hpd_work(struct work_struct *work)
 		seq = dcp->typec_hpd_seq;
 		spin_unlock_irq(&dcp->typec_hpd_lock);
 
+		dcp_lifecycle_lock();
 		if (!hpd) {
 			if (dcp->dptxport[0].connected)
 				ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
-		} else if (!dcp->dptxport[0].connected) {
-			ret = dcp_dptx_connect(dcp, 0);
-		} else if (irq) {
-			ret = dptxport_hpd_irq(dcp->dptxport[0].service);
+			if (!ret)
+				dcp_retirement_unplug_locked(dcp);
+		} else {
+			ret = dcp_retirement_restart_locked(dcp);
+			if (!ret) {
+				if (!dcp->dptxport[0].connected)
+					ret = dcp_dptx_connect(dcp, 0);
+				else if (irq)
+					ret = dptxport_hpd_irq(dcp->dptxport[0].service);
+			}
 		}
+		dcp_lifecycle_unlock();
 		if (ret)
 			dev_warn(dcp->dev, "Type-C HPD=%u IRQ=%u sequence=%u failed: %d\n",
 				 hpd, irq, seq, ret);
@@ -894,8 +902,19 @@ static irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 		dev_info(dcp->dev, "DP2HDMI HPD irq, 500ms debounce: connected:%d\n", connected);
 	}
 
-	if (connected)
-		dcp_dptx_connect(dcp, 0);
+	dcp_lifecycle_lock();
+	if (connected) {
+		int ret = dcp_retirement_restart_locked(dcp);
+
+		if (ret)
+			dev_err(dcp->dev, "Failed to restart retired engine on HDMI HPD: %d\n",
+				ret);
+		else
+			dcp_dptx_connect(dcp, 0);
+	} else {
+		dcp_retirement_unplug_locked(dcp);
+	}
+	dcp_lifecycle_unlock();
 
 	return IRQ_HANDLED;
 }
@@ -1845,18 +1864,35 @@ int dcp_start(struct platform_device *pdev)
 		}
 		if (v26_6 && (enable_hdcp ||
 			     dcp_retirement_transport_required(dcp))) {
-			ret = dcp_start_hdcp(dcp);
-			if (ret)
-				return dev_err_probe(dcp->dev, ret,
-						     "Failed to start HDCP endpoint\n");
+			if (dcp->hw.dptx_endpoint == EPIC2C_ENDPOINT && !enable_hdcp) {
+				/*
+				 * On SoCs whose DPTX port lives on 0x2c, HDCP
+				 * interfaces sit on 0x2d (already started as
+				 * remoteallocep). Still start 0x2b if advertised
+				 * so retained retirement quiesces every active
+				 * transport.
+				 */
+				if (apple_rtkit_has_endpoint(dcp->rtk, HDCP_ENDPOINT)) {
+					ret = dcp_start_aux_ep(dcp, HDCP_ENDPOINT,
+							       &dcp->hdcpep);
+					if (ret)
+						return dev_err_probe(dcp->dev, ret,
+								     "Failed to start HDCP endpoint\n");
+				}
+			} else {
+				ret = dcp_start_hdcp(dcp);
+				if (ret)
+					return dev_err_probe(dcp->dev, ret,
+							     "Failed to start HDCP endpoint\n");
 
-			/* Retirement needs the complete retained transport set, not
-			 * content protection or an active HDCP controller.
-			 */
-			ret = enable_hdcp ? dcp_activate_hdcp(dcp, 0) : 0;
-			if (ret)
-				return dev_err_probe(dcp->dev, ret,
-						     "Failed to activate first HDCP controller\n");
+				/* Retirement needs the complete retained transport set, not
+				 * content protection or an active HDCP controller.
+				 */
+				ret = enable_hdcp ? dcp_activate_hdcp(dcp, 0) : 0;
+				if (ret)
+					return dev_err_probe(dcp->dev, ret,
+							     "Failed to activate first HDCP controller\n");
+			}
 		}
 		if (v26_6 && (enable_dpavctrl || dcp_typec_managed(dcp) ||
 			     dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140)) {
@@ -1929,6 +1965,20 @@ static void _dcp_poweroff(struct apple_dcp *dcp)
 
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
+	// check HPD state before enabling the edge triggered IRQ
+	if (dcp->hdmi_hpd) {
+		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+		dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
+
+		if (connected)
+			dcp_dptx_connect(dcp, 0);
+		else if (!dcp_retirement_transport_required(dcp))
+			_dcp_poweroff(dcp);
+	}
+
+	if (dcp->hdmi_hpd_irq)
+		enable_irq(dcp->hdmi_hpd_irq);
+
 	if (dcp_retirement_is_primary(dcp)) {
 		dcp_lifecycle_lock();
 		dcp_retirement_ready_locked(dcp);
@@ -1941,19 +1991,6 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 		spin_unlock_irq(&dcp->typec_hpd_lock);
 		queue_work(system_unbound_wq, &dcp->typec_hpd_work);
 	}
-	// check HPD state before enabling the edge triggered IRQ
-	if (dcp->hdmi_hpd) {
-		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-		dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
-
-		if (connected)
-			dcp_dptx_connect(dcp, 0);
-		else
-			_dcp_poweroff(dcp);
-	}
-
-	if (dcp->hdmi_hpd_irq)
-		enable_irq(dcp->hdmi_hpd_irq);
 
 	return 0;
 }
@@ -2555,7 +2592,10 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 	/* The crash callback can run before dcp_start() initializes IOMFB. */
 	init_completion(&dcp->start_done);
 	init_waitqueue_head(&dcp->swap_ack_wait);
-	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140) {
+	ret = dcp_retirement_init(dcp);
+	if (ret)
+		return ret;
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140 && !dcp->retirement) {
 		pm_runtime_get_noresume(dev);
 		ret = pm_runtime_set_active(dev);
 		if (ret) {
@@ -2574,7 +2614,7 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 		}
 	}
 
-	return dcp_retirement_init(dcp);
+	return 0;
 }
 
 int dcp_prepare_unbind(struct platform_device *pdev)
@@ -3076,6 +3116,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_dcp = {
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext = {
 	.num_dptx_ports = 1,
+	/* Native 26.6.2 announces dcpdptx-port-epic on 0x2c. */
+	.dptx_endpoint = EPIC2C_ENDPOINT,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_dcpext = {

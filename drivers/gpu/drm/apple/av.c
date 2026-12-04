@@ -702,7 +702,8 @@ int avep_init(struct apple_dcp *dcp)
 		audio_node = of_graph_get_remote_port_parent(endpoint);
 		of_node_put(endpoint);
 	}
-	if (!audio_node || !of_device_is_available(audio_node)) {
+	if (!audio_node || !of_device_is_available(audio_node) ||
+	    !of_device_is_compatible(audio_node, "apple,dpaudio")) {
 		of_node_put(audio_node);
 		dev_info(dev, "No audio support\n");
 		goto start_ep;
