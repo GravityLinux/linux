@@ -329,6 +329,7 @@ struct apple_dart_master_cfg {
 	/* Intersection of DART capabilitles */
 	u32 supports_bypass : 1;
 	u32 locked : 1;
+	u32 rpm_held : 1;
 
 	/*
 	 * DMA aperture start and end to be overridden by "iommus"' phandle
@@ -1275,19 +1276,56 @@ static struct iommu_domain apple_dart_blocked_domain = {
 	.ops = &apple_dart_blocked_ops,
 };
 
+static void apple_dart_hold_rpm(struct apple_dart_master_cfg *cfg)
+{
+	struct apple_dart_stream_map *stream_map;
+	int i;
+
+	if (cfg->rpm_held)
+		return;
+	for_each_stream_map(i, cfg, stream_map)
+		WARN_ON(pm_runtime_get_sync(stream_map->dart->dev) < 0);
+	cfg->rpm_held = 1;
+}
+
+static void apple_dart_release_rpm(struct apple_dart_master_cfg *cfg)
+{
+	struct apple_dart_stream_map *stream_map;
+	int i;
+
+	if (!cfg->rpm_held)
+		return;
+	cfg->rpm_held = 0;
+	for_each_stream_map(i, cfg, stream_map)
+		pm_runtime_put(stream_map->dart->dev);
+}
+
 static struct iommu_device *apple_dart_probe_device(struct device *dev)
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
 	struct apple_dart_stream_map *stream_map;
+	u32 flags = DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_SUPPLIER;
 	int i;
 
 	if (!dev_iommu_fwspec_get(dev) || !cfg)
 		return ERR_PTR(-ENODEV);
 
+	/*
+	 * PCI devices (and any already-active RPM-enabled devices) are active
+	 * before iommu probe_device runs, so they need DL_FLAG_RPM_ACTIVE so
+	 * their supplier DART stays powered until the consumer runtime-suspends.
+	 * Unbound platform devices (e.g. unused ANE/AVD/VENC blocks) omit
+	 * DL_FLAG_RPM_ACTIVE so their DARTs and parent SoC fabrics power off.
+	 */
+	if (dev_is_pci(dev) ||
+	    (pm_runtime_enabled(dev) && !pm_runtime_status_suspended(dev)))
+		flags |= DL_FLAG_RPM_ACTIVE;
+
 	for_each_stream_map(i, cfg, stream_map)
-		device_link_add(dev, stream_map->dart->dev,
-			DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_SUPPLIER |
-			DL_FLAG_RPM_ACTIVE);
+		device_link_add(dev, stream_map->dart->dev, flags);
+
+	if (!dev_is_pci(dev) && dev->driver && !pm_runtime_enabled(dev))
+		apple_dart_hold_rpm(cfg);
 
 	return &cfg->stream_maps[0].dart->iommu;
 }
@@ -1297,6 +1335,8 @@ static void apple_dart_release_device(struct device *dev)
 	int i, j;
 	struct apple_dart_stream_map *stream_map;
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
+
+	apple_dart_release_rpm(cfg);
 
 	for_each_stream_map(j, cfg, stream_map) {
 		if (stream_map->dart->locked)
@@ -2201,8 +2241,7 @@ static int apple_dart_retained_cfg(struct device *dev,
 	if (!cfg)
 		return -ENODEV;
 	for_each_stream_map(i, cfg, map) {
-		if (!of_device_is_compatible(map->dart->dev->of_node, "apple,t8132-dart") ||
-		    map->dart->hw->type != DART_T8110 || !map->dart->locked)
+		if (map->dart->hw->type != DART_T8110 || !map->dart->locked)
 			return -EOPNOTSUPP;
 	}
 	*out = cfg;
@@ -2358,7 +2397,71 @@ static struct platform_driver apple_dart_driver = {
 	.remove = apple_dart_remove,
 };
 
-module_platform_driver(apple_dart_driver);
+static int apple_dart_bus_notify(struct notifier_block *nb,
+				 unsigned long action, void *data)
+{
+	struct device *dev = data;
+	struct apple_dart_master_cfg *cfg;
+
+	if (!dev->iommu || !dev->iommu->iommu_dev ||
+	    dev->iommu->iommu_dev->ops != &apple_dart_iommu_ops)
+		return NOTIFY_DONE;
+
+	cfg = dev_iommu_priv_get(dev);
+	if (!cfg)
+		return NOTIFY_DONE;
+
+	switch (action) {
+	case BUS_NOTIFY_BOUND_DRIVER:
+		if (!pm_runtime_enabled(dev)) {
+			apple_dart_hold_rpm(cfg);
+		} else if (!pm_runtime_status_suspended(dev)) {
+			struct apple_dart_stream_map *stream_map;
+			int i;
+
+			for_each_stream_map(i, cfg, stream_map)
+				device_link_add(dev, stream_map->dart->dev,
+					DL_FLAG_PM_RUNTIME |
+					DL_FLAG_AUTOREMOVE_SUPPLIER |
+					DL_FLAG_RPM_ACTIVE);
+		}
+		break;
+	case BUS_NOTIFY_UNBOUND_DRIVER:
+		apple_dart_release_rpm(cfg);
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block apple_dart_bus_nb = {
+	.notifier_call = apple_dart_bus_notify,
+};
+
+static int __init apple_dart_init(void)
+{
+	int ret;
+
+	ret = bus_register_notifier(&platform_bus_type, &apple_dart_bus_nb);
+	if (ret)
+		return ret;
+
+	ret = platform_driver_register(&apple_dart_driver);
+	if (ret)
+		bus_unregister_notifier(&platform_bus_type, &apple_dart_bus_nb);
+
+	return ret;
+}
+module_init(apple_dart_init);
+
+static void __exit apple_dart_exit(void)
+{
+	platform_driver_unregister(&apple_dart_driver);
+	bus_unregister_notifier(&platform_bus_type, &apple_dart_bus_nb);
+}
+module_exit(apple_dart_exit);
 
 MODULE_DESCRIPTION("IOMMU API for Apple's DART");
 MODULE_AUTHOR("Sven Peter <sven@svenpeter.dev>");
