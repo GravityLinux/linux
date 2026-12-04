@@ -99,7 +99,10 @@ use crate::{
         VmOperandPool, //
     },
     pool::VmRenderPools,
-    power::PowerController,
+    power::{
+        PowerController,
+        RuntimePmGuard, //
+    },
     queue::{
         Queue,
         QueueBackend,
@@ -677,6 +680,7 @@ struct ActiveJob<'drm> {
     asid: u16,
     pinned_bos: Arc<KVec<ARef<Bo>>>,
     _work_guard: VmWorkGuard<'drm>,
+    _pm_guard: RuntimePmGuard,
     has_compute: bool,
     has_render: bool,
     is_microseq: bool,
@@ -1212,6 +1216,7 @@ impl<'drm> GravityExecShared<'drm> {
         let asid = acq.asid;
 
         let prov_res: Result = (|| {
+            let _pm_guard = self.power.runtime_get()?;
             let mut q_inner = queue.lock_inner();
             let mut fw = self.firmware.lock();
             if fw.has_crashed() {
@@ -1383,11 +1388,22 @@ impl<'drm> GravityExecShared<'drm> {
                     let _ = failed_imm.push_within_capacity((queue, jq_seqno, EINVAL));
                     continue;
                 }
+                let pm_guard = match self.power.runtime_get() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        self.release_submit_reservation(res_len);
+                        drop(work_guard);
+                        drop(pinned_bos);
+                        let _ = failed_imm.push_within_capacity((queue, jq_seqno, e));
+                        continue;
+                    }
+                };
                 let vm = queue.vm();
                 let acq = match self.slots.pin_vm_asid(vm.id()) {
                     Ok(a) => a,
                     Err(e) => {
                         self.release_submit_reservation(res_len);
+                        drop(pm_guard);
                         drop(work_guard);
                         drop(pinned_bos);
                         let _ = failed_imm.push_within_capacity((queue, jq_seqno, e));
@@ -1405,6 +1421,7 @@ impl<'drm> GravityExecShared<'drm> {
                     asid: acq.asid,
                     pinned_bos,
                     _work_guard: work_guard,
+                    _pm_guard: pm_guard,
                     has_compute,
                     has_render,
                     is_microseq,

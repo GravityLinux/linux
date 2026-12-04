@@ -257,6 +257,7 @@ impl<'drm> GravityRegistrationData<'drm> {
         driver_data: &GravityDriverData,
         queue: Arc<crate::queue::Queue<'drm>>,
     ) {
+        let _pm = self.power.runtime_get().ok();
         self.mmu.retire_queue(driver_data, queue);
         self.mmu.sweep_retiring_queues(driver_data);
     }
@@ -265,7 +266,11 @@ impl<'drm> GravityRegistrationData<'drm> {
     /// explicit `QUEUE_DESTROY` / `VM_DESTROY`, and sweep any previously
     /// retired queues whose `drm_gpu_scheduler` jobs have finished freeing.
     pub(crate) fn reap_closed_files(&self, driver_data: &GravityDriverData) {
+        let mut _pm = None;
         while let Some(file_id) = driver_data.pop_closed_file() {
+            if _pm.is_none() {
+                _pm = self.power.runtime_get().ok();
+            }
             while let Some(queue) = self.mmu.pop_file_queue(file_id) {
                 queue.kill();
                 self.mmu.retire_queue(driver_data, queue);
@@ -275,7 +280,12 @@ impl<'drm> GravityRegistrationData<'drm> {
                 drop(vm);
             }
         }
-        self.mmu.sweep_retiring_queues(driver_data);
+        if driver_data.retiring_queues_pending.load(Ordering::SeqCst) != 0 {
+            if _pm.is_none() {
+                _pm = self.power.runtime_get().ok();
+            }
+            self.mmu.sweep_retiring_queues(driver_data);
+        }
     }
 }
 
@@ -431,7 +441,7 @@ impl GravityPlatformDriver {
         let notify_hub = firmware.notify_hub();
         let firmware = Arc::pin_init(new_mutex!(firmware), GFP_KERNEL)?;
         let slots = MmuSlots::new(chip, firmware.clone())?;
-        let power = PowerController::new(chip, dt.core_opps.len(), firmware.clone())?;
+        let power = PowerController::new(pdev.into(), chip, dt.core_opps.len(), firmware.clone())?;
         let unreg_dev =
             drm::UnregisteredDevice::<GravityDrmDriver>::new(pdev, GravityDriverData::new())?;
         let drm_dev = ARef::from(&*unreg_dev);
@@ -488,6 +498,7 @@ impl GravityPlatformDriver {
                 unsafe {
                     dev_ref.register_reap_work(data.reap_work.get());
                 }
+                data.power.enable_runtime_pm();
             });
         }
         Ok(reg)
@@ -569,9 +580,11 @@ impl PinnedDrop for GravityRegistrationData<'_> {
         //    every DMA allocation and `TTBAT` slot is cleanly released.
         self.mmu.drain_all_resources();
 
-        // 4. Cancel power idle_work off-lock, release cached firmware PBState
+        // 4. Cancel power idle_work off-lock, ensure runtime PM is active and
+        //    disabled before RTKit teardown, release cached firmware PBState
         //    metadata, and shut down power/DVFS before RTKit stops.
         self.power.stop_work();
+        self.power.disable_runtime_pm();
         let mut fw = self.firmware.lock();
         self.mmu.slots().release_cached_tvbs(&mut fw);
         self.power.shutdown(Some(&mut fw));
