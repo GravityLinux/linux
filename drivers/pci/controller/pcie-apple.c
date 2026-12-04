@@ -1296,9 +1296,8 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	if (!hw)
 		return -ENODEV;
 
-	/* The internal T8132 controller exposes its AXI aperture as ADT reg[4]. */
-	if (!hw->tunneled &&
-	    of_device_is_compatible(dev->of_node, "apple,t8132-pcie")) {
+	/* Internal Apple PCIe controllers expose an AXI idle-control aperture. */
+	if (!hw->tunneled) {
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "axi");
 		/* Preserve compatibility with older DTs without this resource. */
 		if (res) {
@@ -1420,6 +1419,33 @@ static void apple_pcie_tunnel_root_port_fixup(struct pci_dev *pdev)
 }
 DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_APPLE, PCI_ANY_ID,
 			 apple_pcie_tunnel_root_port_fixup);
+
+/*
+ * Internal Apple PCIe root ports do not initialize L1 PM Substates / CLKREQ#
+ * PHY sequencing in Linux and report PortCommonModeRestoreTime=0us and
+ * PortTPowerOnTime=0us in L1SubCap (with ClockPM-). Enabling L1.1/L1.2 or
+ * ClockPM on downstream links drops the link (observed on both BCM4388 and
+ * GL9755). Keep ASPM L1 active while preventing L1SS/ClockPM transitions.
+ */
+static void apple_pcie_aspm_fixup(struct pci_dev *pdev)
+{
+	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
+	struct device *host = bridge->dev.parent;
+
+	if (!host || host->driver != &apple_pcie_driver.driver)
+		return;
+	if (apple_pcie_lookup(host)->hw->tunneled)
+		return;
+	if (pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT)
+		return;
+
+	pci_disable_link_state(pdev, PCIE_LINK_STATE_L1_1 |
+				     PCIE_LINK_STATE_L1_2 |
+				     PCIE_LINK_STATE_L1_1_PCIPM |
+				     PCIE_LINK_STATE_L1_2_PCIPM |
+				     PCIE_LINK_STATE_CLKPM);
+}
+DECLARE_PCI_FIXUP_FINAL(PCI_ANY_ID, PCI_ANY_ID, apple_pcie_aspm_fixup);
 module_platform_driver(apple_pcie_driver);
 
 MODULE_DESCRIPTION("Apple PCIe host bridge driver");
