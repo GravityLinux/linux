@@ -8,18 +8,24 @@
 #include <linux/io.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/soc/apple/pmp-report.h>
+#include <linux/topology.h>
 #include <linux/workqueue.h>
 
 #include "pmp-cpu-vote.h"
 #include "pmp-vote-policy.h"
 
+#define APPLE_PMP_MAX_CLUSTERS 8
+#define APPLE_CPM_CTRL_OFFSET 0x2f0
 #define CPU_VOTE_INTERVAL_MS 20
 #define CPU_VOTE_THRESHOLD 50
 #define CPU_VOTE_HOLD_MS 80
@@ -188,8 +194,10 @@ struct vote_source_stats {
 
 struct apple_pmp_cpu_vote {
 	struct device *dev;
-	void __iomem *events, *request;
-	struct cpm_cluster cpm[2];
+	struct regmap *events_map, *request_map;
+	u32 events_off, request_off;
+	struct cpm_cluster cpm[APPLE_PMP_MAX_CLUSTERS];
+	unsigned int cpm_count;
 	/* Serializes samples, release, statistics and teardown. */
 	struct mutex lock;
 	struct delayed_work release_work;
@@ -246,7 +254,7 @@ static void cpu_vote_cpm_apply(struct apple_pmp_cpu_vote *vote, bool raised,
 {
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(vote->cpm); i++) {
+	for (i = 0; i < vote->cpm_count; i++) {
 		struct cpm_cluster *cluster = &vote->cpm[i];
 		struct cpm_request request = { cluster, raised, restore };
 		int ret;
@@ -269,12 +277,23 @@ static void cpu_vote_cpm_apply(struct apple_pmp_cpu_vote *vote, bool raised,
 /* Caller holds vote->lock. Only bit0 is owned; bits27:20 are status. */
 static void cpu_vote_cpm_write(struct apple_pmp_cpu_vote *vote, bool raised)
 {
-	if (!vote->cpm[0].reg || (!READ_ONCE(cpu_vote_cpm) &&
-				  !vote->cpm[0].saved && !vote->cpm[1].saved))
+	bool any_saved = false, all_match = true;
+	unsigned int i;
+
+	if (!vote->cpm_count)
+		return;
+	for (i = 0; i < vote->cpm_count; i++)
+		any_saved |= vote->cpm[i].saved;
+	if (!READ_ONCE(cpu_vote_cpm) && !any_saved)
 		return;
 	raised = raised && READ_ONCE(cpu_vote_cpm);
-	if (vote->cpm[0].valid && vote->cpm[1].valid &&
-	    vote->cpm[0].raised == raised && vote->cpm[1].raised == raised)
+	for (i = 0; i < vote->cpm_count; i++) {
+		if (!vote->cpm[i].valid || vote->cpm[i].raised != raised) {
+			all_match = false;
+			break;
+		}
+	}
+	if (all_match)
 		return;
 	/*
 	 * The hotplug writer drains these workers. Never wait on it while holding
@@ -293,6 +312,20 @@ static void cpu_vote_cpm_write(struct apple_pmp_cpu_vote *vote, bool raised)
 	cpus_read_unlock();
 }
 
+static u32 cpu_vote_read_request(struct apple_pmp_cpu_vote *vote)
+{
+	u32 val = 0;
+
+	regmap_read(vote->request_map, vote->request_off, &val);
+	return val;
+}
+
+static void cpu_vote_write_request(struct apple_pmp_cpu_vote *vote, u32 value)
+{
+	regmap_write(vote->request_map, vote->request_off, value);
+	cpu_vote_read_request(vote);
+}
+
 /* Called with lock held, after PMP has completed its ready handshake. */
 static void cpu_vote_write(struct apple_pmp_cpu_vote *vote, unsigned int value)
 {
@@ -302,8 +335,7 @@ static void cpu_vote_write(struct apple_pmp_cpu_vote *vote, unsigned int value)
 	if (value == vote->active_vote)
 		return;
 	now = ktime_get_ns();
-	writel(value, vote->request);
-	readl(vote->request);
+	cpu_vote_write_request(vote, value);
 	if (vote->active_vote)
 		vote->on_ns += now - vote->changed_ns;
 	vote->changed_ns = now;
@@ -519,10 +551,10 @@ static int cpu_vote_online(unsigned int cpu, struct hlist_node *node)
 	sample->valid = true;
 	sample->enabled = true;
 	sample->p_run = (struct apple_pmp_vote_run){0};
-	if (cpumask_test_cpu(cpu, &vote->cpm[0].cpus))
-		vote->cpm[0].valid = false;
-	if (cpumask_test_cpu(cpu, &vote->cpm[1].cpus))
-		vote->cpm[1].valid = false;
+	for (unsigned int i = 0; i < vote->cpm_count; i++) {
+		if (cpumask_test_cpu(cpu, &vote->cpm[i].cpus))
+			vote->cpm[i].valid = false;
+	}
 	queue_delayed_work_on(cpu, system_wq, &sample->work,
 			      msecs_to_jiffies(CPU_VOTE_INTERVAL_MS));
 	mutex_unlock(&vote->lock);
@@ -544,7 +576,7 @@ static int cpu_vote_offline(unsigned int cpu, struct hlist_node *node)
 	{
 		unsigned int i;
 
-		for (i = 0; i < ARRAY_SIZE(vote->cpm); i++) {
+		for (i = 0; i < vote->cpm_count; i++) {
 			struct cpm_cluster *cluster = &vote->cpm[i];
 			cpumask_t online;
 			struct cpm_request request = { cluster, false, true };
@@ -584,11 +616,11 @@ static ssize_t cpu_vote_show(struct device *dev, struct device_attribute *attr,
 		buf,
 		"active=%u vote=%#x readback=%#x last_cpu=%u load=%u samples=%llu changes=%llu on_ns=%llu total_ns=%llu value=%#x interval_ms=%u hold_ms=%u threshold=%u cpm=%u cpm_deferred=%llu e_load=%u e_threshold=%u sources=%#x gpu_flights=%d gpu_last_ms=%lld\n",
 		vote->active, vote->active_vote,
-		vote->active ? readl(vote->request) : 0, vote->last_cpu,
+		vote->active ? cpu_vote_read_request(vote) : 0, vote->last_cpu,
 		vote->last_load, vote->ticks, vote->changes, on,
 		now - vote->started_ns, READ_ONCE(cpu_vote_value),
 		CPU_VOTE_INTERVAL_MS, CPU_VOTE_HOLD_MS, CPU_VOTE_THRESHOLD,
-		READ_ONCE(cpu_vote_cpm) && !!vote->cpm[0].reg,
+		READ_ONCE(cpu_vote_cpm) && !!vote->cpm_count,
 		vote->cpm_deferred, vote->last_e_load,
 		READ_ONCE(cpu_vote_e_threshold), READ_ONCE(cpu_vote_sources),
 		atomic_read(&gpu_flights),
@@ -628,16 +660,16 @@ static ssize_t cpu_vote_show(struct device *dev, struct device_attribute *attr,
 static DEVICE_ATTR_RO(cpu_vote);
 
 struct apple_pmp_cpu_vote *
-apple_pmp_cpu_vote_probe(struct platform_device *pdev, void __iomem *events)
+apple_pmp_cpu_vote_probe(struct platform_device *pdev,
+			 struct regmap *events_map, u32 events_off)
 {
+	struct device_node *np = pdev->dev.of_node;
 	struct apple_pmp_cpu_vote *vote;
-	bool cpm_e, cpm_p;
-	int cpu;
+	unsigned long min_cap = ULONG_MAX, max_cap = 0;
+	int cpm_count, cpu;
 
-	if (!cpu_vote_enabled || !events ||
-	    !of_device_is_compatible(pdev->dev.of_node,
-				     "apple,t8132-pmp-v2-report") ||
-	    !platform_get_resource_byname(pdev, IORESOURCE_MEM, "perf-vote"))
+	if (!cpu_vote_enabled || !events_map ||
+	    !of_property_present(np, "apple,pmgr-perf-vote"))
 		return NULL;
 	vote = devm_kzalloc(&pdev->dev, sizeof(*vote), GFP_KERNEL);
 	if (!vote)
@@ -646,54 +678,96 @@ apple_pmp_cpu_vote_probe(struct platform_device *pdev, void __iomem *events)
 				     sizeof(*vote->samples), GFP_KERNEL);
 	if (!vote->samples)
 		return ERR_PTR(-ENOMEM);
-	vote->request =
-		devm_platform_ioremap_resource_byname(pdev, "perf-vote");
-	if (IS_ERR(vote->request))
-		return ERR_CAST(vote->request);
-	/* Old DTBs retain the v13 policy without the optional CPM control. */
-	cpm_e = !!platform_get_resource_byname(pdev, IORESOURCE_MEM, "cpm-e");
-	cpm_p = !!platform_get_resource_byname(pdev, IORESOURCE_MEM, "cpm-p");
-	if (cpm_e != cpm_p)
-		return ERR_PTR(-EINVAL);
-	if (cpm_e) {
-		vote->cpm[0].reg =
-			devm_platform_ioremap_resource_byname(pdev, "cpm-e");
-		if (IS_ERR(vote->cpm[0].reg))
-			return ERR_CAST(vote->cpm[0].reg);
-		vote->cpm[1].reg =
-			devm_platform_ioremap_resource_byname(pdev, "cpm-p");
-		if (IS_ERR(vote->cpm[1].reg))
-			return ERR_CAST(vote->cpm[1].reg);
-	}
+	vote->request_map = syscon_regmap_lookup_by_phandle_args(
+		np, "apple,pmgr-perf-vote", 1, &vote->request_off);
+	if (IS_ERR(vote->request_map))
+		return ERR_CAST(vote->request_map);
 	vote->dev = &pdev->dev;
-	vote->events = events;
+	vote->events_map = events_map;
+	vote->events_off = events_off;
 	vote->hotplug_state = -1;
 	mutex_init(&vote->lock);
 	INIT_DELAYED_WORK(&vote->release_work, cpu_vote_release);
-	for_each_possible_cpu(cpu) {
-		struct device_node *np = of_cpu_device_node_get(cpu);
-		struct cpu_sample *sample = &vote->samples[cpu];
 
-		if (of_device_is_compatible(np, "apple,donan-p")) {
+	for_each_possible_cpu(cpu) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (cap < min_cap)
+			min_cap = cap;
+		if (cap > max_cap)
+			max_cap = cap;
+	}
+
+	for_each_possible_cpu(cpu) {
+		struct cpu_sample *sample = &vote->samples[cpu];
+		bool is_p = false, is_e = false;
+
+		if (max_cap > min_cap) {
+			if (arch_scale_cpu_capacity(cpu) < max_cap)
+				is_e = true;
+			else
+				is_p = true;
+		} else {
+			struct device_node *cpu_np = of_cpu_device_node_get(cpu);
+
+			is_p = of_device_is_compatible(cpu_np, "apple,donan-p");
+			is_e = of_device_is_compatible(cpu_np, "apple,donan-e");
+			of_node_put(cpu_np);
+		}
+
+		if (is_p)
 			cpumask_set_cpu(cpu, &vote->p_cpus);
-			cpumask_set_cpu(cpu, &vote->cpm[1].cpus);
-		}
-		if (of_device_is_compatible(np, "apple,donan-e")) {
+		if (is_e)
 			cpumask_set_cpu(cpu, &vote->e_cpus);
-			cpumask_set_cpu(cpu, &vote->cpm[0].cpus);
-		}
-		if (of_device_is_compatible(np, "apple,donan-p") ||
-		    of_device_is_compatible(np, "apple,donan-e")) {
+		if (is_p || is_e) {
 			cpumask_set_cpu(cpu, &vote->sample_cpus);
 			sample->cpu = cpu;
 			sample->vote = vote;
 			INIT_DEFERRABLE_WORK(&sample->work, cpu_vote_sample);
 		}
-		of_node_put(np);
 	}
-	if (cpumask_empty(&vote->p_cpus) ||
-	    (vote->cpm[0].reg && cpumask_empty(&vote->cpm[0].cpus)))
+
+	cpm_count = of_count_phandle_with_args(np, "apple,cpm-clusters", NULL);
+	if (cpm_count > 0) {
+		if (cpm_count > APPLE_PMP_MAX_CLUSTERS)
+			return ERR_PTR(-EINVAL);
+		for (int idx = 0; idx < cpm_count; idx++) {
+			struct device_node *cpm_np;
+			struct resource res;
+			void __iomem *base;
+			struct cpm_cluster *cluster;
+			int ret;
+
+			cpm_np = of_parse_phandle(np, "apple,cpm-clusters", idx);
+			if (!cpm_np)
+				return ERR_PTR(-EINVAL);
+			ret = of_address_to_resource(cpm_np, 0, &res);
+			of_node_put(cpm_np);
+			if (ret)
+				return ERR_PTR(ret);
+			if (resource_size(&res) < APPLE_CPM_CTRL_OFFSET + sizeof(u64))
+				return ERR_PTR(-EINVAL);
+			base = devm_ioremap_resource(&pdev->dev, &res);
+			if (IS_ERR(base))
+				return ERR_CAST(base);
+			cluster = &vote->cpm[vote->cpm_count];
+			cluster->reg = base + APPLE_CPM_CTRL_OFFSET;
+			for_each_possible_cpu(cpu) {
+				if (topology_cluster_id(cpu) == idx)
+					cpumask_set_cpu(cpu, &cluster->cpus);
+			}
+			if (cpumask_empty(&cluster->cpus))
+				return ERR_PTR(-ENODEV);
+			vote->cpm_count++;
+		}
+	}
+
+	if (cpumask_empty(&vote->p_cpus))
 		return ERR_PTR(-ENODEV);
+	for (unsigned int i = 0; i < vote->cpm_count; i++) {
+		if (cpumask_empty(&vote->cpm[i].cpus))
+			return ERR_PTR(-ENODEV);
+	}
 	return vote;
 }
 
@@ -712,14 +786,15 @@ void apple_pmp_cpu_vote_start(struct apple_pmp_cpu_vote *vote)
 		return;
 	}
 	vote->hotplug_state = ret;
-	writel(0, vote->request);
-	readl(vote->request);
+	cpu_vote_write_request(vote, 0);
 	for (i = 0; i < 2; i++) {
-		u32 old = readl(vote->events + 4 * i);
+		u32 old = 0, dummy;
 
+		regmap_read(vote->events_map, vote->events_off + 4 * i, &old);
 		vote->saved_enables[i] = old & BIT(1);
-		writel(old | BIT(1), vote->events + 4 * i);
-		readl(vote->events + 4 * i);
+		regmap_write(vote->events_map, vote->events_off + 4 * i,
+			     old | BIT(1));
+		regmap_read(vote->events_map, vote->events_off + 4 * i, &dummy);
 	}
 	cpu_vote_cpm_write(vote, false);
 	vote->started_ns = ktime_get_ns();
@@ -828,14 +903,16 @@ void apple_pmp_cpu_vote_stop(struct apple_pmp_cpu_vote *vote)
 	mutex_lock(&vote->lock);
 	if (vote->active) {
 		cpu_vote_write(vote, 0);
-		writel(0, vote->request);
-		readl(vote->request);
+		cpu_vote_write_request(vote, 0);
 		for (i = 0; i < 2; i++) {
-			u32 old = readl(vote->events + 4 * i);
+			u32 old = 0, dummy;
 
-			writel((old & ~BIT(1)) | vote->saved_enables[i],
-			       vote->events + 4 * i);
-			readl(vote->events + 4 * i);
+			regmap_read(vote->events_map, vote->events_off + 4 * i,
+				    &old);
+			regmap_write(vote->events_map, vote->events_off + 4 * i,
+				     (old & ~BIT(1)) | vote->saved_enables[i]);
+			regmap_read(vote->events_map, vote->events_off + 4 * i,
+				    &dummy);
 		}
 		cpu_vote_cpm_apply(vote, false, true);
 		vote->active = false;

@@ -26,6 +26,7 @@ properties:
           - apple,t6041-pmp-v2-report
           - apple,t8112-pmp-v2-report
           - apple,t8122-pmp-v2-report
+          - apple,t8132-pmp-v2-report
           - apple,t8140-pmp-v2-report
       - items:
           - const: apple,t6031-pmp-v2-report
@@ -58,6 +59,36 @@ properties:
       platform report numbering and acknowledgement behaviour are retained.
       A disabled controller without firmware metadata also retains the
       existing ready-bit check, allowing operation without PMP firmware.
+
+  apple,pmgr-events:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: Phandle to the PMGR syscon containing event config registers
+          - description: Byte offset of the event-config register bank
+    description:
+      Reference to the PMGR syscon and byte offset of the event-channel
+      configuration registers used by PMP post-ready and CPU/DRAM voting.
+
+  apple,pmgr-perf-vote:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: Phandle to the PMGR syscon containing the perf-vote register
+          - description: Byte offset of the CPU/GPU memory/fabric vote register
+    description:
+      Reference to the PMGR syscon and byte offset of the CPU/GPU memory
+      and fabric performance-vote request register.
+
+  apple,cpm-clusters:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 1
+    maxItems: 8
+    items:
+      maxItems: 1
+    description:
+      Phandles to the per-cluster ACC/CPM MMIO blocks ordered by topology
+      cluster ID (0..N-1), used for 64-bit cluster CPM control updates.
 
 patternProperties:
   "^report@[0-9a-f]+$":
