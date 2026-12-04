@@ -147,6 +147,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "fab2_soc";
+		apple,always-on;
 		power-domains = <&ps_afi>;
 	};
 	ps_atc3_common: power-controller@408 {
