@@ -9,7 +9,14 @@
 &{/soc} {
 	pmp_report: power-management@5003c0000 {
 		compatible = "apple,t6041-pmp-v2-report";
-		reg = <5 0x003c0000 0 0x20000>;
+		reg = <5 0x003c0000 0 0x20000>,
+		      <5 0x048ac000 0 0x2c>,
+		      <5 0x04804000 0 0x4>,
+		      <2 0x10e402f0 0 0x8>,
+		      <2 0x11e402f0 0 0x8>,
+		      <2 0x12e402f0 0 0x8>;
+		reg-names = "report", "event-config", "perf-vote",
+			    "cpm-cluster0", "cpm-cluster1", "cpm-cluster2";
 		power-domains = <&ps_pms_sram>;
 		#address-cells = <1>;
 		#size-cells = <0>;

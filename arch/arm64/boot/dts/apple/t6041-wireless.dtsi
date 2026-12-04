@@ -35,8 +35,9 @@
 		compatible = "apple,t6041-pcie", "apple,t6020-pcie";
 		device_type = "pci";
 		reg = <0x1c 0xb0000000 0 0x1000000>, <4 0x14000000 0 0x4000>,
-			<4 0x10028000 0 0x8000>, <4 0x17020000 0 0x4000>;
-		reg-names = "config", "rc", "port0", "phy0";
+			<4 0x10028000 0 0x8000>, <4 0x17020000 0 0x4000>,
+			<4 0x16000000 0 0x1000>;
+		reg-names = "config", "rc", "port0", "phy0", "axi";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1723 IRQ_TYPE_LEVEL_HIGH>;
 		msi-controller;
