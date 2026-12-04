@@ -13,6 +13,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/stddef.h>
@@ -77,16 +78,18 @@ static inline int reg_read(struct pasemi_smbus *smbus, int reg)
 #define TXFIFO_WR(smbus, reg)	reg_write((smbus), REG_MTXFIFO, (reg))
 #define RXFIFO_RD(smbus)	reg_read((smbus), REG_MRXFIFO)
 
-static void pasemi_reset(struct pasemi_smbus *smbus)
+void pasemi_i2c_reset(struct pasemi_smbus *smbus)
 {
 	u32 val = (CTL_MTR | CTL_MRR | CTL_UJM | (smbus->clk_div & CTL_CLK_M));
 
 	if (smbus->hw_rev >= 6)
 		val |= CTL_EN;
 
+	reg_write(smbus, REG_IMASK, 0);
 	reg_write(smbus, REG_CTL, val);
 	reinit_completion(&smbus->irq_completion);
 }
+EXPORT_SYMBOL_GPL(pasemi_i2c_reset);
 
 static int pasemi_smb_clear(struct pasemi_smbus *smbus)
 {
@@ -110,7 +113,7 @@ static int pasemi_smb_clear(struct pasemi_smbus *smbus)
 	    !(status & SMSTA_MTE)) {
 		dev_warn(smbus->dev, "Issuing reset due to status 0x%08x (xfstatus 0x%08x)\n",
 			 status, reg_read(smbus, REG_XFSTA));
-		pasemi_reset(smbus);
+		pasemi_i2c_reset(smbus);
 	}
 
 	/* Clear the flags */
@@ -234,7 +237,7 @@ static int pasemi_i2c_xfer_msg(struct i2c_adapter *adapter,
 	return 0;
 
  reset_out:
-	pasemi_reset(smbus);
+	pasemi_i2c_reset(smbus);
 	return err;
 }
 
@@ -244,12 +247,24 @@ static int pasemi_i2c_xfer(struct i2c_adapter *adapter,
 	struct pasemi_smbus *smbus = adapter->algo_data;
 	int ret, i;
 
+	if (smbus->has_rpm) {
+		ret = pm_runtime_resume_and_get(smbus->dev);
+		if (ret < 0)
+			return ret;
+	}
+
 	ret = pasemi_smb_clear(smbus);
 	if (ret)
-		return ret;
+		goto out;
 
 	for (i = 0; i < num && !ret; i++)
 		ret = pasemi_i2c_xfer_msg(adapter, &msgs[i], (i == (num - 1)));
+
+out:
+	if (smbus->has_rpm) {
+		pm_runtime_mark_last_busy(smbus->dev);
+		pm_runtime_put_autosuspend(smbus->dev);
+	}
 
 	return ret ? ret : num;
 }
@@ -263,13 +278,19 @@ static int pasemi_smb_xfer(struct i2c_adapter *adapter,
 	int read_flag, err;
 	int len = 0, i;
 
+	if (smbus->has_rpm) {
+		err = pm_runtime_resume_and_get(smbus->dev);
+		if (err < 0)
+			return err;
+	}
+
 	/* All our ops take 8-bit shifted addresses */
 	addr <<= 1;
 	read_flag = read_write == I2C_SMBUS_READ;
 
 	err = pasemi_smb_clear(smbus);
 	if (err)
-		return err;
+		goto out;
 
 	switch (size) {
 	case I2C_SMBUS_QUICK:
@@ -350,7 +371,8 @@ static int pasemi_smb_xfer(struct i2c_adapter *adapter,
 
 	default:
 		dev_warn(&adapter->dev, "Unsupported transaction %d\n", size);
-		return -EINVAL;
+		err = -EINVAL;
+		goto out;
 	}
 
 	err = pasemi_smb_waitready(smbus);
@@ -358,7 +380,7 @@ static int pasemi_smb_xfer(struct i2c_adapter *adapter,
 		goto reset_out;
 
 	if (read_write == I2C_SMBUS_WRITE)
-		return 0;
+		goto out;
 
 	switch (size) {
 	case I2C_SMBUS_BYTE:
@@ -399,10 +421,15 @@ static int pasemi_smb_xfer(struct i2c_adapter *adapter,
 		break;
 	}
 
-	return 0;
+	goto out;
 
  reset_out:
-	pasemi_reset(smbus);
+	pasemi_i2c_reset(smbus);
+ out:
+	if (smbus->has_rpm) {
+		pm_runtime_mark_last_busy(smbus->dev);
+		pm_runtime_put_autosuspend(smbus->dev);
+	}
 	return err;
 }
 
@@ -438,9 +465,7 @@ int pasemi_i2c_common_probe(struct pasemi_smbus *smbus)
 	if (smbus->hw_rev != PASEMI_HW_REV_PCI)
 		smbus->hw_rev = reg_read(smbus, REG_REV);
 
-	reg_write(smbus, REG_IMASK, 0);
-
-	pasemi_reset(smbus);
+	pasemi_i2c_reset(smbus);
 
 	error = devm_i2c_add_adapter(smbus->dev, &smbus->adapter);
 	if (error)
