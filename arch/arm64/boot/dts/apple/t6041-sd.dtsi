@@ -22,10 +22,10 @@
 &pcie0 {
 	reg = <0x1c 0xb0000000 0 0x1000000>,
 	      <4 0x14000000 0 0x4000>,
-	      <4 0x10028000 0 0x8000>, <4 0x17020000 0 0x4000>,
-	      <4 0x11028000 0 0x8000>, <4 0x17024000 0 0x4000>,
+	      <4 0x10028000 0 0x8000>, <4 0x11028000 0 0x8000>,
+	      <4 0x17020000 0 0x4000>, <4 0x17024000 0 0x4000>,
 	      <4 0x16000000 0 0x1000>;
-	reg-names = "config", "rc", "port0", "phy0", "port1", "phy1", "axi";
+	reg-names = "config", "rc", "port0", "port1", "phy0", "phy1", "axi";
 	interrupts = <AIC_IRQ 1723 IRQ_TYPE_LEVEL_HIGH>,
 		     <AIC_IRQ 1732 IRQ_TYPE_LEVEL_HIGH>;
 	iommu-map = <0x100 &pcie0_dart 0 1>, <0x101 &pcie0_dart 1 1>,

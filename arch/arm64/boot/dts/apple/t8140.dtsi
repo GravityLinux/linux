@@ -608,14 +608,14 @@
 
 			reg = <0x1c 0xb0000000 0x0 0x1000000>,	/* config */
 			       <0x3 0x94000000 0x0 0x4000>,	/* rc */
-			       <0x3 0x96000000 0x0 0x1000>,	/* axi */
 			       <0x3 0x90028000 0x0 0x4000>,	/* port0 */
 			       <0x3 0x91028000 0x0 0x4000>,	/* port1 */
 			       <0x3 0x92028000 0x0 0x4000>,	/* port2 */
 			       <0x3 0x97020000 0x0 0x4000>,	/* phy0 */
 			       <0x3 0x97024000 0x0 0x4000>,	/* phy1 */
-			       <0x3 0x97028000 0x0 0x4000>;	/* phy2 */
-			reg-names = "config", "rc", "axi", "port0", "port1", "port2", "phy0", "phy1", "phy2";
+			       <0x3 0x97028000 0x0 0x4000>,	/* phy2 */
+			       <0x3 0x96000000 0x0 0x1000>;	/* axi */
+			reg-names = "config", "rc", "port0", "port1", "port2", "phy0", "phy1", "phy2", "axi";
 
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1205 IRQ_TYPE_LEVEL_HIGH>,
@@ -863,8 +863,8 @@
 			compatible = "apple,t8140-nvme-ans2", "apple,t8132-nvme-ans2";
 			reg = <0x3 0xcdcc0000 0x0 0x60000>,
 			      <0x3 0x89600000 0x0 0x4000>,
-			      /* ANS ADT reg[4] + 0x108: automatic idle permission. */
-			      <0x3 0x8b000108 0x0 0x4>;
+			      /* ANS ADT reg[4]: automatic idle control aperture. */
+			      <0x3 0x8b000000 0x0 0x4000>;
 			reg-names = "nvme", "ans", "idle";
 
 			interrupt-parent = <&aic>;
