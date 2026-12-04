@@ -501,11 +501,28 @@ impl<T: Zeroable> AudioSetDeviceProp<T> {
     }
 }
 
+const AOP_RET_UNSUPPORTED: u32 = 0xe00002c7;
+const AOP_RET_NOT_FOUND: u32 = 0xe00002f0;
+
+const DAI_F_PROP701: u32 = 1 << 0;
+const DAI_F_PROP700_MUTE: u32 = 1 << 1;
+const DAI_F_FLOAT_DMA: u32 = 1 << 2;
+const DAI_F_START_BEFORE_PWRD: u32 = 1 << 3;
+const DAI_F_RAW_MIC_RX: u32 = 1 << 4;
+
 struct SndSocAopHwConfig {
     bytes_per_sample: u32,
     hf_decimator: bool,
     /// Native property 300 payload, when property 301 is read-only.
     lpai_channel_map: Option<[u32; 3]>,
+    /// Resident T8140/T8142 firmware pre-configures PDM/decimator and uses raw LEAP RX0.
+    skip_pdm_decim: bool,
+    /// Ignore EOPNOTSUPP on LPAI channel map writes (T8140/T8142).
+    lpai_optional: bool,
+    /// Hardware quirk flags forwarded to aop_dai.c.
+    dai_flags: u32,
+    /// Optional 109-byte AOP cout serializer configuration for headphones.
+    headphone_config: Option<&'static [u8; 109]>,
 }
 
 struct SndSocAopData {
@@ -646,6 +663,9 @@ impl SndSocAopData {
             self.epic_wrapped_call(&msg)?
         };
         if ret != 0 {
+            if self.hwdata.lpai_optional && ret == AOP_RET_UNSUPPORTED {
+                return Ok(());
+            }
             dev_err!(
                 self.dev,
                 "Unable to set lpai channel config, return code {}",
@@ -698,9 +718,11 @@ impl SndSocAopData {
         self.adata
             .epic_call(&self.service, EPIC_SUBTYPE_WRAPPED_CALL, msg_bytes)
     }
-    fn speaker_property(&self, modifier: u32, payload: &[u8]) -> Result<()> {
-        if payload.len() > 109 { return Err(EINVAL); }
-        let mut header = AudioSetDeviceProp::new(from_fourcc(b"spkr"), modifier, [0u8; 0]);
+    fn audio_property_raw(&self, dev: u32, modifier: u32, payload: &[u8]) -> Result<u32> {
+        if payload.len() > 109 {
+            return Err(EINVAL);
+        }
+        let mut header = AudioSetDeviceProp::new(dev, modifier, [0u8; 0]);
         header.len = 48 + payload.len() as u32;
         header.len2 = payload.len() as u32;
         let mut wire = [0u8; 161];
@@ -709,9 +731,11 @@ impl SndSocAopData {
             slice::from_raw_parts((&header as *const AudioSetDeviceProp<[u8; 0]>).cast(), 52)
         });
         wire[52..52 + payload.len()].copy_from_slice(payload);
-        let ret = self.adata.epic_call(&self.service, EPIC_SUBTYPE_WRAPPED_CALL,
-                                      &wire[..52 + payload.len()])?;
-        if ret == 0 { Ok(()) } else { Err(EIO) }
+        self.adata.epic_call(
+            &self.service,
+            EPIC_SUBTYPE_WRAPPED_CALL,
+            &wire[..52 + payload.len()],
+        )
     }
     fn request_dma_channel(&self) -> Result<*mut bindings::dma_chan> {
         let res = unsafe {
@@ -727,37 +751,55 @@ impl SndSocAopData {
     }
 }
 
-// The C card owns one Arc reference until its device resources are released.
+// The C DAI platform driver owns one Arc reference until device teardown.
 unsafe extern "C" {
-    fn apple_aop_speaker_new(dev: *mut core::ffi::c_void,
-                             context: *const core::ffi::c_void) -> i32;
+    fn apple_aop_dai_register(
+        dev: *mut core::ffi::c_void,
+        context: *const core::ffi::c_void,
+        flags: u32,
+    ) -> i32;
+    fn apple_aop_headphone_new(
+        dev: *mut core::ffi::c_void,
+        context: *const core::ffi::c_void,
+    ) -> i32;
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn apple_aop_speaker_context_put(context: *const core::ffi::c_void) {
-    // SAFETY: the C card relinquishes its sole owned reference exactly once.
-    unsafe { Arc::<SndSocAopData>::from_foreign(context.cast_mut()); }
+unsafe extern "C" fn apple_aop_audio_context_put(context: *const core::ffi::c_void) {
+    // SAFETY: the C DAI driver relinquishes its sole owned reference exactly once.
+    unsafe {
+        Arc::<SndSocAopData>::from_foreign(context.cast_mut());
+    }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn apple_aop_speaker_power(context: *const core::ffi::c_void,
-                                              state: u32, unknown: u32) -> i32 {
-    // SAFETY: context remains owned by the C card throughout this call.
+unsafe extern "C" fn apple_aop_audio_power(
+    context: *const core::ffi::c_void,
+    dev_id: u32,
+    state: u32,
+    active: u32,
+) -> i32 {
+    // SAFETY: context remains owned by the C DAI driver throughout this call.
     let data = unsafe { Arc::<SndSocAopData>::borrow(context.cast_mut()) };
-    let spkr = from_fourcc(b"spkr");
-    let power = PowerSetting::new(spkr, data.pstate_cookie.fetch_add(1, Relaxed), state, unknown);
-    let msg = AudioSetDeviceProp::new(spkr, 202, power);
+    let power = PowerSetting::new(
+        dev_id,
+        data.pstate_cookie.fetch_add(1, Relaxed),
+        state,
+        active,
+    );
+    let msg = AudioSetDeviceProp::new(dev_id, 202, power);
     match data.epic_wrapped_call(&msg) {
         Ok(0) => 0,
+        Ok(AOP_RET_UNSUPPORTED) => EOPNOTSUPP.to_errno(),
+        Ok(AOP_RET_NOT_FOUND) => ENOENT.to_errno(),
         Ok(_) => EIO.to_errno(),
         Err(e) => e.to_errno(),
     }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn apple_aop_speaker_configure(context: *const core::ffi::c_void) -> i32 {
+unsafe extern "C" fn apple_aop_audio_configure_prop701(context: *const core::ffi::c_void) -> i32 {
     // Native Max property701 is a packed 109-byte clock/serializer graph.
-    // Keep the complete captured data template, including its unknown constants.
     const TEMPLATE: [u8; 109] = [
         0x20, 0x53, 0x70, 0x73, 0x30, 0x6b, 0x63, 0x6d, 0x20, 0x30, 0x69, 0x78,
         0x00, 0x1b, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x67, 0x6b, 0x63,
@@ -770,12 +812,58 @@ unsafe extern "C" fn apple_aop_speaker_configure(context: *const core::ffi::c_vo
         0x00, 0x00, 0x10, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00,
     ];
-    // SAFETY: context remains owned by the C card throughout this call.
+    // SAFETY: context remains owned by the C DAI driver throughout this call.
     let data = unsafe { Arc::<SndSocAopData>::borrow(context.cast_mut()) };
-    match data.speaker_property(701, &TEMPLATE) {
-        Ok(()) => 0,
+    match data.audio_property_raw(from_fourcc(b"spkr"), 701, &TEMPLATE) {
+        Ok(0) => 0,
+        Ok(AOP_RET_UNSUPPORTED) => EOPNOTSUPP.to_errno(),
+        Ok(AOP_RET_NOT_FOUND) => ENOENT.to_errno(),
+        Ok(_) => EIO.to_errno(),
         Err(e) => e.to_errno(),
     }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn apple_aop_audio_set_mute_prop700(
+    context: *const core::ffi::c_void,
+    muted: bool,
+) -> i32 {
+    // SAFETY: context remains owned by the C DAI driver throughout this call.
+    let data = unsafe { Arc::<SndSocAopData>::borrow(context.cast_mut()) };
+    let val = (muted as u32).to_le_bytes();
+    match data.audio_property_raw(from_fourcc(b"spkr"), 700, &val) {
+        Ok(0) => 0,
+        Ok(AOP_RET_UNSUPPORTED) => EOPNOTSUPP.to_errno(),
+        Ok(AOP_RET_NOT_FOUND) => ENOENT.to_errno(),
+        Ok(rc) => {
+            dev_warn!(data.dev, "spkr prop700(muted={}) returned 0x{:08x}\n", muted, rc);
+            EIO.to_errno()
+        }
+        Err(e) => e.to_errno(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn apple_aop_headphone_configure(context: *const core::ffi::c_void) -> i32 {
+    // SAFETY: context remains owned by the C child card throughout this call.
+    let data = unsafe { Arc::<SndSocAopData>::borrow(context.cast_mut()) };
+    let Some(template) = data.hwdata.headphone_config else {
+        return ENODEV.to_errno();
+    };
+    match data.audio_property_raw(from_fourcc(b"cout"), 701, template) {
+        Ok(0) => 0,
+        Ok(AOP_RET_UNSUPPORTED) => EOPNOTSUPP.to_errno(),
+        Ok(AOP_RET_NOT_FOUND) => ENOENT.to_errno(),
+        Ok(_) => EIO.to_errno(),
+        Err(e) => e.to_errno(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn apple_aop_audio_is_healthy(context: *const core::ffi::c_void) -> bool {
+    // SAFETY: context remains owned by the C DAI driver throughout this call.
+    let data = unsafe { Arc::<SndSocAopData>::borrow(context.cast_mut()) };
+    data.adata.is_healthy()
 }
 
 #[repr(transparent)]
@@ -999,11 +1087,31 @@ impl SndSocAopDriver {
             copy_str(&mut (*pcm).name, c"aop_audio".to_bytes_with_nul());
         }
 
-        if data.fwnode.property_present(c_str!("apple,protected-speakers")) {
+        let register_dai = data.hwdata.dai_flags != 0
+            || data.fwnode.property_present(c_str!("#sound-dai-cells"))
+            || data.fwnode.property_present(c_str!("apple,protected-speakers"));
+        if register_dai {
             let context = data.clone().into_foreign();
-            // SAFETY: C consumes the Arc on every return path and owns the card.
-            let ret = unsafe { apple_aop_speaker_new(data.dev.as_raw().cast(), context) };
-            if ret < 0 { return Err(Error::from_errno(ret)); }
+            // SAFETY: C consumes the Arc on every return path and owns the DAI child.
+            let ret = unsafe {
+                apple_aop_dai_register(data.dev.as_raw().cast(), context, data.hwdata.dai_flags)
+            };
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
+            }
+        }
+
+        if data.fwnode.property_present(c_str!("apple,headphone-codec")) {
+            if data.hwdata.headphone_config.is_none() {
+                return Err(ENODEV);
+            }
+            data.audio_attach_device(from_fourcc(b"cout"))?;
+            let context = data.clone().into_foreign();
+            // SAFETY: C consumes this Arc on every return path.
+            let ret = unsafe { apple_aop_headphone_new(data.dev.as_raw().cast(), context) };
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
+            }
         }
 
         let ret = unsafe { bindings::snd_card_register(this.0) };
@@ -1032,17 +1140,69 @@ const HW_CFG_T8013: SndSocAopHwConfig = SndSocAopHwConfig {
     bytes_per_sample: 2,
     hf_decimator: false,
     lpai_channel_map: None,
+    skip_pdm_decim: false,
+    lpai_optional: false,
+    dai_flags: 0,
+    headphone_config: None,
 };
 
 const HW_CFG_T6030: SndSocAopHwConfig = SndSocAopHwConfig {
     bytes_per_sample: 3,
     hf_decimator: true,
     lpai_channel_map: None,
+    skip_pdm_decim: false,
+    lpai_optional: false,
+    dai_flags: 0,
+    headphone_config: None,
 };
+
+// Native J616c cout property 701: 109-byte 3.072-MHz clock/serializer graph.
+const HEADPHONE_CFG_T6041: [u8; 109] = [
+    0x20, 0x53, 0x6f, 0x63, 0x32, 0x6b, 0x63, 0x6d, 0x6f, 0x63, 0x6e, 0x61,
+    0x00, 0xe0, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x67, 0x6b, 0x63,
+    0x32, 0x6b, 0x63, 0x6d, 0x01, 0x04, 0x00, 0x00, 0x00, 0x32, 0x6e, 0x79,
+    0x73, 0x32, 0x67, 0x6b, 0x63, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x3f,
+    0x00, 0x00, 0x00, 0x32, 0x30, 0x73, 0x6d, 0x00, 0x01, 0x01, 0x00, 0x00,
+    0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x18, 0x04,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6c, 0x6c, 0x75, 0x6e,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+];
 
 const HW_CFG_T6041: SndSocAopHwConfig = SndSocAopHwConfig {
     lpai_channel_map: Some([7, 7, 7]),
+    dai_flags: DAI_F_PROP701,
+    headphone_config: Some(&HEADPHONE_CFG_T6041),
     ..HW_CFG_T6030
+};
+
+const HW_CFG_T8132: SndSocAopHwConfig = SndSocAopHwConfig {
+    lpai_channel_map: Some([7, 7, 7]),
+    ..HW_CFG_T6030
+};
+
+const HW_CFG_T8140: SndSocAopHwConfig = SndSocAopHwConfig {
+    bytes_per_sample: 4,
+    hf_decimator: false,
+    lpai_channel_map: Some([3, 3, 3]),
+    skip_pdm_decim: true,
+    lpai_optional: true,
+    dai_flags: DAI_F_PROP700_MUTE
+        | DAI_F_FLOAT_DMA
+        | DAI_F_START_BEFORE_PWRD
+        | DAI_F_RAW_MIC_RX,
+    headphone_config: None,
+};
+
+const HW_CFG_T8142: SndSocAopHwConfig = SndSocAopHwConfig {
+    bytes_per_sample: 4,
+    hf_decimator: false,
+    lpai_channel_map: Some([3, 3, 3]),
+    skip_pdm_decim: true,
+    lpai_optional: true,
+    dai_flags: DAI_F_PROP700_MUTE | DAI_F_RAW_MIC_RX,
+    headphone_config: None,
 };
 
 kernel::of_device_table!(
@@ -1061,7 +1221,15 @@ kernel::of_device_table!(
         // T8132 runs the same M4 generation AOP audio interface (three mics).
         (
             of::DeviceId::new(c_str!("apple,t8132-aop-audio")),
-            &HW_CFG_T6041
+            &HW_CFG_T8132
+        ),
+        (
+            of::DeviceId::new(c_str!("apple,t8140-aop-audio")),
+            &HW_CFG_T8140
+        ),
+        (
+            of::DeviceId::new(c_str!("apple,t8142-aop-audio")),
+            &HW_CFG_T8142
         ),
     ]
 );
@@ -1093,6 +1261,18 @@ impl platform::Driver for SndSocAopDriver {
             return Err(ENODEV);
         }
         let data = SndSocAopData::new(dev, adata, svc, fwnode, info)?;
+        if info.skip_pdm_decim {
+            data.set_lpai_channel_cfg()?;
+            let context = data.clone().into_foreign();
+            // SAFETY: C consumes the Arc on every return path and owns the DAI/mic child.
+            let ret = unsafe {
+                apple_aop_dai_register(data.dev.as_raw().cast(), context, info.dai_flags)
+            };
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
+            }
+            return Ok(SndSocAopDriver(ptr::null_mut()));
+        }
         for dev in [AUDIO_DEV_PDM0, AUDIO_DEV_HPAI, AUDIO_DEV_LPAI] {
             data.audio_attach_device(dev)?;
         }
