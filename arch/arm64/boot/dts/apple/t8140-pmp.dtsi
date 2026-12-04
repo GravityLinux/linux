@@ -49,15 +49,20 @@
 		status = "disabled";
 	};
 
+	cpm_cluster0: power-management@210e40000 {
+		reg = <0x2 0x10e40000 0 0x9000>;
+	};
+
+	cpm_cluster1: power-management@211e40000 {
+		reg = <0x2 0x11e40000 0 0x9000>;
+	};
+
 	pmp_report: pmp-report@3003c0000 {
 		compatible = "apple,t8140-pmp-v2-report";
-		reg = <0x3 0x003c0000 0 0x30000>,
-		      <0x3 0x028ac000 0 0x2c>,
-		      <0x3 0x02804000 0 0x4>,
-		      <0x2 0x10e402f0 0 0x8>,
-		      <0x2 0x11e402f0 0 0x8>;
-		reg-names = "report", "event-config", "perf-vote",
-			    "cpm-cluster0", "cpm-cluster1";
+		reg = <0x3 0x003c0000 0 0x30000>;
+		apple,pmgr-events = <&pmgr_dcp 0xac000>;
+		apple,pmgr-perf-vote = <&pmgr_dcp 0x4000>;
+		apple,cpm-clusters = <&cpm_cluster0>, <&cpm_cluster1>;
 		/* Per-record flags distinguish notifications from acknowledged reports. */
 		apple,pmp = <&pmp>;
 		power-domains = <&ps_pms_sram>;
