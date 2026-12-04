@@ -37,7 +37,8 @@
 
 #define APPLE_ANS_BOOT_TIMEOUT	  USEC_PER_SEC
 
-/* Optional DT-described T8132 idle-control register. */
+/* Optional DT-described ANS idle-control aperture (offset 0x108 in ANS reg[4]). */
+#define APPLE_ANS_IDLE_CTRL   0x108
 #define APPLE_ANS_IDLE_ENABLE BIT(0)
 
 #define APPLE_ANS_COPROC_CPU_CONTROL	 0x44
@@ -1701,25 +1702,33 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 		goto put_dev;
 
 	/*
-	 * T8132 retains firmware configuration in this separate control word.
-	 * Bit 0 permits automatic ANS power gating while the firmware is idle;
-	 * it does not stop the coprocessor. Keep all other firmware-programmed
-	 * bits. Older DTs omit this resource.
+	 * M4-generation ANS retains firmware configuration in this separate
+	 * idle-control aperture (register at offset 0x108; legacy 4-byte DTBs
+	 * point directly at that register). Bit 0 permits automatic ANS power
+	 * gating while the firmware is idle; it does not stop the coprocessor.
+	 * Keep all other firmware-programmed bits. Older DTs omit this resource.
 	 *
 	 * The previous stage may have shut ANS down (U-Boot does, and so does
 	 * this driver's shutdown), so keep the bit clear until reset_work has
 	 * the CPU running again; see apple_nvme_set_auto_idle().
 	 */
-	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "idle")) {
-		anv->mmio_idle = devm_platform_ioremap_resource_byname(pdev,
-								       "idle");
-		if (IS_ERR(anv->mmio_idle)) {
-			ret = PTR_ERR(anv->mmio_idle);
-			anv->mmio_idle = NULL;
-			goto put_dev;
+	{
+		struct resource *idle_res =
+			platform_get_resource_byname(pdev, IORESOURCE_MEM, "idle");
+
+		if (idle_res) {
+			void __iomem *idle_base = devm_ioremap_resource(dev, idle_res);
+
+			if (IS_ERR(idle_base)) {
+				ret = PTR_ERR(idle_base);
+				goto put_dev;
+			}
+			anv->mmio_idle =
+				resource_size(idle_res) >= APPLE_ANS_IDLE_CTRL + sizeof(u32) ?
+				idle_base + APPLE_ANS_IDLE_CTRL : idle_base;
+			apple_nvme_set_auto_idle(anv, false);
+			dev_info(dev, "Automatic ANS idle supported\n");
 		}
-		apple_nvme_set_auto_idle(anv, false);
-		dev_info(dev, "Automatic ANS idle supported\n");
 	}
 
 	anv->rtk =
@@ -1849,15 +1858,16 @@ static int apple_nvme_suspend(struct device *dev)
 	struct apple_nvme *anv = dev_get_drvdata(dev);
 	int ret = 0;
 
-	if (of_machine_is_compatible("apple,j713") &&
+	if (anv->mmio_idle &&
 	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
 		if (nvme_ctrl_state(&anv->ctrl) != NVME_CTRL_LIVE)
 			return -EBUSY;
 
 		/*
-		 * ANS already hardware-gates while idle on J713. Retain its
-		 * initialized state: the cold restart does not service I/O
-		 * reliably before tasks thaw. Drain deferred flushes first.
+		 * ANS already hardware-gates while idle when automatic idle
+		 * permission is enabled. Retain its initialized state: the
+		 * cold restart does not service I/O reliably before tasks
+		 * thaw. Drain deferred flushes first.
 		 */
 		flush_delayed_work(&anv->flush_dwork);
 		nvme_start_freeze(&anv->ctrl);
