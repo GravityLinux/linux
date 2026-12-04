@@ -21,6 +21,7 @@
 	dcpext0_dart: iommu@416340000 {
 		compatible = "apple,t8140-dart", "apple,t8110-dart";
 		reg = <0x4 0x16340000 0 0xc000>;
+		power-domains = <&ps_dispext0_fe>;
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 770 IRQ_TYPE_LEVEL_HIGH>;
@@ -30,6 +31,7 @@
 	dcpext0_mbox: mailbox@416e08000 {
 		compatible = "apple,t8140-asc-mailbox", "apple,asc-mailbox-v4";
 		reg = <0x4 0x16e08000 0 0x4000>;
+		power-domains = <&ps_dispext0_fe>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 751 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 752 IRQ_TYPE_LEVEL_HIGH>,
