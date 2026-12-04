@@ -69,7 +69,7 @@ static int apple_pmgr_parse_gate(struct apple_pmgr_ps *ps, struct device_node *n
 
 	if (!of_property_present(node, "apple,power-gate"))
 		return 0;
-	if (!of_device_is_compatible(node, "apple,t8132-pmgr-pwrstate"))
+	if (!of_device_is_compatible(node, "apple,t8103-pmgr-pwrstate"))
 		return -EOPNOTSUPP;
 	ps->gate_map = syscon_regmap_lookup_by_phandle_args(node,
 		"apple,power-gate", 1, &ps->gate_offset);
@@ -292,7 +292,7 @@ int apple_pmgr_read_state(struct device_node *node, u32 *value)
 	struct regmap *map;
 	u32 offset;
 
-	if (!of_device_is_compatible(node, "apple,t8132-pmgr-pwrstate") ||
+	if (!of_device_is_compatible(node, "apple,t8103-pmgr-pwrstate") ||
 	    of_property_read_u32(node, "reg", &offset))
 		return -EINVAL;
 	map = syscon_node_to_regmap(node->parent);
