@@ -17,6 +17,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 
 /*
  * T602x register interface is cleary different so most of the names below are
@@ -95,6 +96,8 @@ struct apple_dpxbar_hw {
 struct apple_dpxbar {
 	struct device *dev;
 	void __iomem *regs;
+	const struct apple_dpxbar_hw *hw;
+	bool is_t6020;
 	int selected_dispext[MUX_MAX];
 	spinlock_t lock;
 };
@@ -126,7 +129,7 @@ static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 	unsigned int mux_state;
 	unsigned int dispext_bit;
 	unsigned int dispext_bit_en;
-	bool enable;
+	bool enable, was_active, now_active;
 	int ret = 0;
 
 	if (state == MUX_IDLE_DISCONNECT) {
@@ -146,6 +149,10 @@ static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 		return -EINVAL;
 	}
 
+	ret = pm_runtime_resume_and_get(dpxbar->dev);
+	if (ret < 0)
+		return ret;
+
 	spin_lock_irqsave(&dpxbar->lock, flags);
 
 	/* ensure the selected dispext isn't already used in this crossbar */
@@ -155,10 +162,13 @@ static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 				continue;
 			if (dpxbar->selected_dispext[i] == state) {
 				spin_unlock_irqrestore(&dpxbar->lock, flags);
+				pm_runtime_put_sync(dpxbar->dev);
 				return -EBUSY;
 			}
 		}
 	}
+
+	was_active = dpxbar->selected_dispext[index] >= 0;
 
 	if (dpxbar->selected_dispext[index] >= 0) {
 		u32 prev_dispext_bit = 1 << dpxbar->selected_dispext[index];
@@ -209,7 +219,15 @@ static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 		dpxbar->selected_dispext[index] = state;
 	}
 
+	now_active = dpxbar->selected_dispext[index] >= 0;
 	spin_unlock_irqrestore(&dpxbar->lock, flags);
+
+	if (was_active && !now_active) {
+		pm_runtime_put_noidle(dpxbar->dev);
+		pm_runtime_put_sync(dpxbar->dev);
+	} else if (was_active == now_active) {
+		pm_runtime_put_sync(dpxbar->dev);
+	}
 
 	if (enable)
 		dev_info(dpxbar->dev, "Switched %s to dispext%u,%u\n",
@@ -231,7 +249,7 @@ static int apple_dpxbar_set(struct mux_control *mux, int state)
 	unsigned int dispext_bit;
 	unsigned int dispext_bit_en;
 	unsigned int atc_bit;
-	bool enable;
+	bool enable, was_active, now_active;
 	int ret = 0;
 	u32 mux_mask, mux_set;
 
@@ -281,6 +299,10 @@ static int apple_dpxbar_set(struct mux_control *mux, int state)
 		return -EINVAL;
 	}
 
+	ret = pm_runtime_resume_and_get(dpxbar->dev);
+	if (ret < 0)
+		return ret;
+
 	spin_lock_irqsave(&dpxbar->lock, flags);
 
 	/* ensure the selected dispext isn't already used in this crossbar */
@@ -290,10 +312,13 @@ static int apple_dpxbar_set(struct mux_control *mux, int state)
 				continue;
 			if (dpxbar->selected_dispext[i] == state) {
 				spin_unlock_irqrestore(&dpxbar->lock, flags);
+				pm_runtime_put_sync(dpxbar->dev);
 				return -EBUSY;
 			}
 		}
 	}
+
+	was_active = dpxbar->selected_dispext[index] >= 0;
 
 	dpxbar_set32(dpxbar, OUT_N_CLK_EN, atc_bit);
 	dpxbar_clear32(dpxbar, OUT_UNK_EN, atc_bit);
@@ -344,7 +369,15 @@ static int apple_dpxbar_set(struct mux_control *mux, int state)
 		dpxbar->selected_dispext[index] = state;
 	}
 
+	now_active = dpxbar->selected_dispext[index] >= 0;
 	spin_unlock_irqrestore(&dpxbar->lock, flags);
+
+	if (was_active && !now_active) {
+		pm_runtime_put_noidle(dpxbar->dev);
+		pm_runtime_put_sync(dpxbar->dev);
+	} else if (was_active == now_active) {
+		pm_runtime_put_sync(dpxbar->dev);
+	}
 
 	if (enable)
 		dev_info(dpxbar->dev, "Switched %s to dispext%u,%u\n",
@@ -356,6 +389,22 @@ static int apple_dpxbar_set(struct mux_control *mux, int state)
 
 	return ret;
 }
+
+static int apple_dpxbar_runtime_resume(struct device *dev)
+{
+	struct apple_dpxbar *dpxbar = dev_get_drvdata(dev);
+
+	if (!dpxbar->is_t6020) {
+		readl(dpxbar->regs + UNK_TUNABLE);
+		writel(dpxbar->hw->tunable, dpxbar->regs + UNK_TUNABLE);
+		readl(dpxbar->regs + UNK_TUNABLE);
+	}
+
+	return 0;
+}
+
+static DEFINE_RUNTIME_DEV_PM_OPS(apple_dpxbar_pm_ops, NULL,
+				 apple_dpxbar_runtime_resume, NULL);
 
 static const struct mux_control_ops apple_dpxbar_ops = {
 	.set = apple_dpxbar_set,
@@ -383,11 +432,13 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 	spin_lock_init(&dpxbar->lock);
 
 	dpxbar->dev = dev;
+	dpxbar->hw = hw;
+	dpxbar->is_t6020 = of_device_is_compatible(dev->of_node, "apple,t6020-display-crossbar");
 	dpxbar->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dpxbar->regs))
 		return PTR_ERR(dpxbar->regs);
 
-	if (!of_device_is_compatible(dev->of_node, "apple,t6020-display-crossbar")) {
+	if (!dpxbar->is_t6020) {
 		readl(dpxbar->regs + UNK_TUNABLE);
 		writel(hw->tunable, dpxbar->regs + UNK_TUNABLE);
 		readl(dpxbar->regs + UNK_TUNABLE);
@@ -398,6 +449,13 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 		mux_chip->mux[i].idle_state = MUX_IDLE_DISCONNECT;
 		dpxbar->selected_dispext[i] = -1;
 	}
+
+	platform_set_drvdata(pdev, dpxbar);
+
+	pm_runtime_set_active(dev);
+	ret = devm_pm_runtime_enable(dev);
+	if (ret < 0)
+		return ret;
 
 	ret = devm_mux_chip_register(dev, mux_chip);
 	if (ret < 0)
@@ -454,6 +512,7 @@ static struct platform_driver apple_dpxbar_driver = {
 	.driver = {
 		.name = "apple-display-crossbar",
 		.of_match_table	= apple_dpxbar_ids,
+		.pm = pm_ptr(&apple_dpxbar_pm_ops),
 	},
 	.probe = apple_dpxbar_probe,
 };
