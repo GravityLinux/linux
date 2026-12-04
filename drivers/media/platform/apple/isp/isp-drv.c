@@ -724,6 +724,7 @@ static const struct apple_isp_hw apple_isp_hw_t6040 = {
 	.trace_enable = true,
 	.start_rpc = true,
 	.scl1 = true,
+	.setfile_factory_lsc = true,
 };
 
 static const struct apple_isp_hw apple_isp_hw_t6041 = {
@@ -756,6 +757,7 @@ static const struct apple_isp_hw apple_isp_hw_t6041 = {
 	.trace_enable = true,
 	.start_rpc = true,
 	.scl1 = true,
+	.setfile_factory_lsc = true,
 };
 
 /* T8142 revision 0x110001: common modern boot/mailbox protocol, with
