@@ -2241,8 +2241,7 @@ static int apple_dart_retained_cfg(struct device *dev,
 	if (!cfg)
 		return -ENODEV;
 	for_each_stream_map(i, cfg, map) {
-		if (!of_device_is_compatible(map->dart->dev->of_node, "apple,t8132-dart") ||
-		    map->dart->hw->type != DART_T8110 || !map->dart->locked)
+		if (map->dart->hw->type != DART_T8110 || !map->dart->locked)
 			return -EOPNOTSUPP;
 	}
 	*out = cfg;
