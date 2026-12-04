@@ -1049,14 +1049,15 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 	irqc->info = *(struct aic_info *)match->data;
 
 	/*
-	 * T8132 currently uses suspend-to-idle with AIC still powered. There
-	 * is no separate hardware wake mask to program: generic IRQ PM keeps
-	 * only the IRQs selected by enable_irq_wake() unmasked and reports the
-	 * first one through pm_system_irq_wakeup(). Without this flag, the
-	 * absent irq_set_wake callback rejects those wake sources with ENXIO.
-	 * This does not unmask any IRQ or provide a deeper SoC sleep path.
+	 * AIC3 platforms currently use suspend-to-idle with AIC still powered.
+	 * There is no separate hardware wake mask to program: generic IRQ PM
+	 * keeps only the IRQs selected by enable_irq_wake() unmasked and
+	 * reports the first one through pm_system_irq_wakeup(). Without this
+	 * flag, the absent irq_set_wake callback rejects those wake sources
+	 * with ENXIO. This does not unmask any IRQ or provide a deeper SoC
+	 * sleep path.
 	 */
-	if (of_device_is_compatible(node, "apple,t8132-aic3"))
+	if (irqc->info.version >= 3)
 		aic2_chip.flags |= IRQCHIP_SKIP_SET_WAKE;
 
 	aic_irqc = irqc;
@@ -1167,8 +1168,8 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 	cpuhp_setup_state(CPUHP_AP_IRQ_APPLE_AIC_STARTING,
 			  "irqchip/apple-aic/ipi:starting",
 			  aic_init_cpu, NULL);
-	/* Only M4 (T8132) idles through states that lose the per-CPU setup. */
-	if (of_machine_is_compatible("apple,t8132"))
+	/* Lossy-WFI Apple CPUs (M4 and later) lose per-CPU setup across idle. */
+	if (apple_cpu_has_lossy_wfi())
 		cpu_pm_register_notifier(&aic_cpu_pm_nb);
 
 	if (is_kernel_in_hyp_mode()) {
