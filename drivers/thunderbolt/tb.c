@@ -3449,9 +3449,12 @@ struct tb *tb_probe(struct tb_nhi *nhi)
 	/*
 	 * Device links are needed to make sure we establish tunnels
 	 * before the PCIe/USB stack is resumed so complain here if we
-	 * found them missing.
+	 * found them missing. A platform NHI (Apple silicon) has no such
+	 * PCI ports: its ACIO either refuses system suspend while connected
+	 * or keeps the tunnels up across it.
 	 */
-	if (!tb_apple_add_links(nhi) && !tb_acpi_add_links(nhi))
+	if (dev_is_pci(nhi->dev) && !tb_apple_add_links(nhi) &&
+	    !tb_acpi_add_links(nhi))
 		tb_warn(tb, "device links to tunneled native ports are missing!\n");
 
 	return tb;
