@@ -9,11 +9,14 @@ use core::sync::atomic::{
 };
 
 use kernel::{
-    drm::gem::{
+    drm::{
         self,
-        shmem,
-        BaseObject,
-        IntoGEMObject, //
+        gem::{
+            self,
+            shmem,
+            BaseObject,
+            IntoGEMObject, //
+        }, //
     },
     prelude::*,
     sync::aref::ARef,
@@ -77,6 +80,15 @@ impl gem::DriverObject for BoData {
             flags: 0,
             private_vm_id: None,
         })
+    }
+
+    fn close(obj: &Bo, file: &drm::File<crate::file::GravityFile>) {
+        let inner = file.inner();
+        if let Some(guard) = inner.drm_dev().registration_guard() {
+            guard.registration_data_with(|data| {
+                let _ = data.mmu.unbind_bo_for_file(inner.file_id(), obj);
+            });
+        };
     }
 
     fn export(obj: &Bo, flags: u32) -> Result<gem::DmaBuf<Bo>> {

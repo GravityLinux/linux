@@ -104,6 +104,15 @@ pub(crate) struct GravityFile {
 }
 
 impl GravityFile {
+    #[inline]
+    pub(crate) fn file_id(&self) -> u64 {
+        self.file_id
+    }
+
+    #[inline]
+    pub(crate) fn drm_dev(&self) -> &GravityDrmDevice {
+        &self.drm_dev
+    }
 
     /// Resolve a `DRM_IOCTL_ASAHI_GEM_BIND_OBJECT` timestamp handle + offset
     /// into a validated [`BoundTimestamp`].
@@ -530,6 +539,7 @@ impl GravityFile {
         let vm = reg_data.mmu.find_vm(file_id, data.vm_id)?;
         let queue_id = reg_data.mmu.slots().alloc_queue_id()?;
 
+        let _pm_guard = reg_data.power.runtime_get()?;
         let mut fw = reg_data.firmware.lock();
         fw.reap_deferred_releases(reg_data.mmu.slots());
         let queue = Queue::new(

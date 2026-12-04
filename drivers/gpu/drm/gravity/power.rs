@@ -17,8 +17,11 @@ use core::sync::atomic::{
 
 use kernel::{
     bindings,
+    error::to_result,
+    platform,
     prelude::*,
     sync::{
+        aref::ARef,
         new_mutex,
         Arc,
         Mutex, //
@@ -52,11 +55,34 @@ use crate::{
 };
 
 const PMP_DVFS_TAG_BIT61: u64 = 1u64 << 61;
-const IDLE_RELEASE_MS: i64 = 450;
-const PMP_KEEPALIVE_MS: u32 = 2;
-const BOOST_SUBMIT_THRESHOLD: u32 = 2;
+const IDLE_RELEASE_MS: i64 = 120;
+const PMP_KEEPALIVE_MS: u32 = 25;
+const BOOST_BURST_WINDOW_NS: u64 = 50_000_000;
+const BOOST_SUBMIT_THRESHOLD: u32 = 4;
+const RPM_AUTOSUSPEND_DELAY_MS: i32 = 50;
 const PSTATE_IDLE: u32 = 1;
 const PSTATE_MAX_DEFAULT: u32 = 10;
+
+/// RAII runtime-PM reference for the GPU platform device.
+///
+/// While held, `pmp-gfx` (and its parent genpd hierarchy) stays active; on drop
+/// the last-busy timestamp is updated and autosuspend is armed.
+pub(crate) struct RuntimePmGuard {
+    dev: Option<ARef<platform::Device>>,
+}
+
+impl Drop for RuntimePmGuard {
+    fn drop(&mut self) {
+        if let Some(ref pdev) = self.dev {
+            let raw = pdev.as_ref().as_raw();
+            // SAFETY: Matches the `pm_runtime_resume_and_get` taken in `runtime_get`.
+            unsafe {
+                bindings::pm_runtime_mark_last_busy(raw);
+                let _ = bindings::pm_runtime_put_autosuspend(raw);
+            }
+        }
+    }
+}
 
 struct PtdIo {
     read_base: *mut c_void,
@@ -138,6 +164,8 @@ struct PowerState {
     boosted: bool,
     steady_logged: bool,
     we_asserted_ps_req: bool,
+    initial_pmp_idle_retries: u8,
+    boost_rpm: Option<RuntimePmGuard>,
     target_pstate: u32,
     boost_start: Instant<Monotonic>,
     last_pmp_refresh: Instant<Monotonic>,
@@ -146,13 +174,16 @@ struct PowerState {
 
 #[pin_data]
 pub(crate) struct PowerController {
+    pdev: ARef<platform::Device>,
     chip: &'static ChipConfig,
     spec: PowerSpec,
     max_pstate: u32,
     firmware: Arc<Mutex<KBox<FirmwareSession>>>,
+    rpm_enabled: AtomicBool,
     boosted_fast: AtomicBool,
     boost_pending: AtomicBool,
     last_submit_ns: AtomicU64,
+    burst_start_ns: AtomicU64,
     submit_count: AtomicU32,
     #[pin]
     state: Mutex<PowerState>,
@@ -211,6 +242,11 @@ impl PowerController {
     }
 
     fn run_host_dvfs(&self, prof: &DvfsPmpProfile) -> Option<u32> {
+        if let Some(retry_ms) = self.try_initial_pmp_idle(prof) {
+            if !self.boost_pending.load(Ordering::Acquire) {
+                return Some(retry_ms);
+            }
+        }
         match self.try_async_boost(prof) {
             PowerStep::Done => return None,
             PowerStep::RescheduleMs(ms) => return Some(ms),
@@ -222,6 +258,28 @@ impl PowerController {
             PowerStep::Continue => {}
         }
         self.release_idle(prof)
+    }
+
+    fn try_initial_pmp_idle(&self, prof: &DvfsPmpProfile) -> Option<u32> {
+        let mut st = self.state.lock();
+        if st.stopped || st.boosted || st.initial_pmp_idle_retries == 0 {
+            return None;
+        }
+        if let Some(ref io) = st.io {
+            if io.pmp_ready() {
+                let dvfs_idx = prof.ptd_dvfs_index + prof.pmp_dvfs_slot;
+                io.write_ptd(dvfs_idx, PMP_DVFS_TAG_BIT61);
+                st.initial_pmp_idle_retries = 0;
+                return None;
+            }
+            st.initial_pmp_idle_retries -= 1;
+            if st.initial_pmp_idle_retries > 0 {
+                return Some(500);
+            }
+        } else {
+            st.initial_pmp_idle_retries = 0;
+        }
+        None
     }
 
     /// Async boost path: runs off the submit hot path (never blocks submitters).
@@ -280,14 +338,17 @@ impl PowerController {
         }
         unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(1) };
         let target_ps = st.target_pstate;
+        let rpm_managed = self.rpm_enabled.load(Ordering::Acquire);
         let mut asserted = false;
         if let Some(ref io) = st.io {
             if io.pmp_ready() {
-                let bit = 1u64 << prof.pmp_power_report_bit;
-                let cur_req = io.read_ptd(prof.ptd_ps_req_index);
-                if (cur_req & bit) == 0 {
-                    io.write_ptd(prof.ptd_ps_req_index, cur_req | bit);
-                    asserted = true;
+                if !rpm_managed {
+                    let bit = 1u64 << prof.pmp_power_report_bit;
+                    let cur_req = io.read_ptd(prof.ptd_ps_req_index);
+                    if (cur_req & bit) == 0 {
+                        io.write_ptd(prof.ptd_ps_req_index, cur_req | bit);
+                        asserted = true;
+                    }
                 }
                 let dvfs_idx = prof.ptd_dvfs_index + prof.pmp_dvfs_slot;
                 let dvfs_val = PMP_DVFS_TAG_BIT61 | u64::from(target_ps);
@@ -340,6 +401,7 @@ impl WorkItem for PowerController {
 
 impl PowerController {
     pub(crate) fn new(
+        pdev: ARef<platform::Device>,
         chip: &'static ChipConfig,
         opp_count: usize,
         firmware: Arc<Mutex<KBox<FirmwareSession>>>,
@@ -357,19 +419,24 @@ impl PowerController {
         let now = Instant::<Monotonic>::now();
         Arc::pin_init(
             try_pin_init!(PowerController {
+                pdev,
                 chip,
                 spec,
                 max_pstate,
                 firmware,
+                rpm_enabled: AtomicBool::new(false),
                 boosted_fast: AtomicBool::new(false),
                 boost_pending: AtomicBool::new(false),
                 last_submit_ns: AtomicU64::new(0),
+                burst_start_ns: AtomicU64::new(0),
                 submit_count: AtomicU32::new(0),
                 state <- new_mutex!(PowerState {
                     io,
                     boosted: false,
                     steady_logged: false,
                     we_asserted_ps_req: false,
+                    initial_pmp_idle_retries: 0,
+                    boost_rpm: None,
                     target_pstate: PSTATE_IDLE,
                     boost_start: now,
                     last_pmp_refresh: now,
@@ -381,14 +448,101 @@ impl PowerController {
         )
     }
 
+    /// Program the GPU DVFS/PMP idle floor once after cold firmware boot so
+    /// boot-time pstates do not linger before the first workload burst.
+    fn apply_initial_idle(self: &Arc<Self>) {
+        match self.spec {
+            PowerSpec::FirmwareAutonomous => {}
+            PowerSpec::PmpActivityVoteOnly => {
+                unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(0) };
+            }
+            PowerSpec::HostDvfsAndPmpPtd(prof) => {
+                let mut fw = self.firmware.lock();
+                let mut st = self.state.lock();
+                if !st.stopped && !fw.has_crashed() {
+                    let _ = apply_hwdata_pstate(&prof, &mut fw, PSTATE_IDLE, self.max_pstate);
+                }
+                st.target_pstate = PSTATE_IDLE;
+                unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(0) };
+                let mut need_retry = false;
+                if let Some(ref io) = st.io {
+                    if io.pmp_ready() {
+                        let dvfs_idx = prof.ptd_dvfs_index + prof.pmp_dvfs_slot;
+                        io.write_ptd(dvfs_idx, PMP_DVFS_TAG_BIT61);
+                    } else {
+                        st.initial_pmp_idle_retries = 12;
+                        need_retry = true;
+                    }
+                }
+                drop(st);
+                drop(fw);
+                if need_retry {
+                    let jiffies = kernel::time::msecs_to_jiffies(500);
+                    let _ = workqueue::system_highpri().enqueue_delayed(self.clone(), jiffies);
+                }
+            }
+        }
+    }
+
+    /// Enable Linux runtime PM autosuspend on the GPU platform device so its
+    /// attached power domain (`pmp-gfx`) powers down automatically when idle.
+    pub(crate) fn enable_runtime_pm(self: &Arc<Self>) {
+        if self.rpm_enabled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.apply_initial_idle();
+        let raw = self.pdev.as_ref().as_raw();
+        // SAFETY: `self.pdev` is bound and active after cold firmware boot;
+        // `get_noresume` pairs with `put_autosuspend` so `usage_count` stays balanced.
+        unsafe {
+            bindings::pm_runtime_get_noresume(raw);
+            let _ = bindings::pm_runtime_set_active(raw);
+            bindings::pm_runtime_set_autosuspend_delay(raw, RPM_AUTOSUSPEND_DELAY_MS);
+            bindings::pm_runtime_use_autosuspend(raw);
+            bindings::pm_runtime_enable(raw);
+            bindings::pm_runtime_mark_last_busy(raw);
+            let _ = bindings::pm_runtime_put_autosuspend(raw);
+        }
+    }
+
+    /// Ensure the GPU power domain is active and disable runtime PM before teardown.
+    pub(crate) fn disable_runtime_pm(&self) {
+        if !self.rpm_enabled.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let raw = self.pdev.as_ref().as_raw();
+        // SAFETY: Matches `enable_runtime_pm`; brings the device active before
+        // disabling runtime PM so `FirmwareSession::drop` can shut down RTKit safely.
+        unsafe {
+            let _ = bindings::pm_runtime_resume_and_get(raw);
+            bindings::pm_runtime_dont_use_autosuspend(raw);
+            bindings::pm_runtime_disable(raw);
+            bindings::pm_runtime_put_noidle(raw);
+        }
+    }
+
+    /// Resume the GPU platform device and return an RAII guard that arms
+    /// runtime-PM autosuspend when dropped.
+    pub(crate) fn runtime_get(&self) -> Result<RuntimePmGuard> {
+        if !self.rpm_enabled.load(Ordering::Acquire) {
+            return Ok(RuntimePmGuard { dev: None });
+        }
+        let raw = self.pdev.as_ref().as_raw();
+        // SAFETY: `self.pdev` is valid for the lifetime of `PowerController`.
+        to_result(unsafe { bindings::pm_runtime_resume_and_get(raw) })?;
+        Ok(RuntimePmGuard {
+            dev: Some(self.pdev.clone()),
+        })
+    }
+
     /// Record GPU activity lock-free on the submission hot path; async boost,
     /// keepalive, and idle release run on `system_highpri()`.
     pub(crate) fn on_submit(self: &Arc<Self>) {
         if matches!(self.spec, PowerSpec::FirmwareAutonomous) {
             return;
         }
-        self.last_submit_ns
-            .store(crate::mem::gpu_timestamp_ns(), Ordering::Relaxed);
+        let now_ns = crate::mem::gpu_timestamp_ns();
+        self.last_submit_ns.store(now_ns, Ordering::Relaxed);
         if self.boosted_fast.load(Ordering::Acquire) {
             return;
         }
@@ -397,7 +551,18 @@ impl PowerController {
             PowerSpec::HostDvfsAndPmpPtd(_) => BOOST_SUBMIT_THRESHOLD,
             PowerSpec::FirmwareAutonomous => return,
         };
-        let cnt = self.submit_count.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let burst_start = self.burst_start_ns.load(Ordering::Relaxed);
+        let cnt = if burst_start == 0
+            || now_ns.saturating_sub(burst_start) > BOOST_BURST_WINDOW_NS
+        {
+            self.burst_start_ns.store(now_ns, Ordering::Relaxed);
+            self.submit_count.store(1, Ordering::Relaxed);
+            1
+        } else {
+            self.submit_count
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1)
+        };
         if cnt >= threshold && !self.boost_pending.swap(true, Ordering::AcqRel) {
             let _ = workqueue::system_highpri().enqueue_delayed(self.clone(), 0);
         }
@@ -446,6 +611,11 @@ impl PowerController {
         st: &mut PowerState,
         pstate: u32,
     ) {
+        if st.boost_rpm.is_none() {
+            if let Ok(guard) = self.runtime_get() {
+                st.boost_rpm = Some(guard);
+            }
+        }
         unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(1) };
         let Some(ref io) = st.io else {
             st.boosted = true;
@@ -456,16 +626,18 @@ impl PowerController {
             return;
         }
 
-        let bit = 1u64 << prof.pmp_power_report_bit;
-        let cur_req = io.read_ptd(prof.ptd_ps_req_index);
-        if (cur_req & bit) == 0 {
-            io.write_ptd(prof.ptd_ps_req_index, cur_req | bit);
-            st.we_asserted_ps_req = true;
-            for _ in 0..200 {
-                if (io.read_ptd(prof.ptd_ps_ack_index) & bit) != 0 {
-                    break;
+        if !self.rpm_enabled.load(Ordering::Acquire) {
+            let bit = 1u64 << prof.pmp_power_report_bit;
+            let cur_req = io.read_ptd(prof.ptd_ps_req_index);
+            if (cur_req & bit) == 0 {
+                io.write_ptd(prof.ptd_ps_req_index, cur_req | bit);
+                st.we_asserted_ps_req = true;
+                for _ in 0..200 {
+                    if (io.read_ptd(prof.ptd_ps_ack_index) & bit) != 0 {
+                        break;
+                    }
+                    fsleep(Delta::from_micros(50));
                 }
-                fsleep(Delta::from_micros(50));
             }
         }
 
@@ -478,6 +650,7 @@ impl PowerController {
     fn release_pmp_locked(&self, prof: &DvfsPmpProfile, st: &mut PowerState) {
         unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(0) };
         if !st.boosted {
+            st.boost_rpm = None;
             return;
         }
         st.boosted = false;
@@ -494,6 +667,7 @@ impl PowerController {
                 }
             }
         }
+        st.boost_rpm = None;
     }
 }
 

@@ -46,7 +46,8 @@ use crate::{
     fw::{
         hwdata::{
             encode_bundle_g16g,
-            encode_extra0_g16g, //
+            encode_extra0_g16g,
+            g16g_effective_max_power_mw, //
         },
         initdata::{
             write_region_c,
@@ -110,7 +111,7 @@ pub(super) fn boot_g16g(
     pdev: &platform::Device<Bound>,
     chip: &'static ChipConfig,
     dt: &DeviceTreeConfig,
-    _hw_id: &HardwareId,
+    hw_id: &HardwareId,
     sgx_io: &SgxIoMem<'_>,
     asc_primary: &AscIoMem<'_>,
 ) -> Result<KBox<FirmwareSession>> {
@@ -134,7 +135,13 @@ pub(super) fn boot_g16g(
         bundle_va + 0x32c8,
         COMPUTE_STATS_VA,
     ];
-    session.core_mask = u64::from(dt.power.core_mask.unwrap_or(0x3ff));
+    session.core_mask = u64::from(dt.power.core_mask.filter(|&m| m != 0).unwrap_or_else(|| {
+        if hw_id.core_masks[0] != 0 {
+            hw_id.core_masks[0]
+        } else {
+            0x3ff
+        }
+    }));
 
     let mut mem = FirmwareMemory::new(&dt.regions)?;
     let pt = FirmwarePageTables::new(dev, &mut mem, chip.uat.ias, false)?;
@@ -236,8 +243,16 @@ pub(super) fn boot_g16g(
         alloc_and_map(mem, 0xffff_fc20_c050_0000, page, uat::PTE_FW_PRIVATE_RW)?;
 
         // 2. Map all 19 firmware MMIO register windows with 1-page guard gaps.
-        let active_mcc = dt.power.active_mcc_mask.unwrap_or(3).max(1);
-        let sw_irq_phys = dt.power.firmware_sw_interrupt.unwrap_or(0);
+        let active_mcc = dt
+            .power
+            .active_mcc_mask
+            .unwrap_or(chip.boot_profile.default_active_mcc_mask)
+            .max(1);
+        let sw_irq_phys = dt
+            .power
+            .firmware_sw_interrupt
+            .or(chip.boot_profile.firmware_sw_interrupt)
+            .unwrap_or(0);
         let mut mmio_entries: KVec<(usize, MmioRegionEntry)> = KVec::new();
         let mut cursor = g16g::REGISTER_VA_BASE;
         for spec in &g16g::MMIO_APERTURES {
@@ -395,7 +410,8 @@ pub(super) fn boot_g16g(
         let entropy = unsafe { kernel::bindings::get_random_u32() };
         let mut bundle = KVVec::new();
         bundle.extend_with(g16g::BUNDLE_SIZE, 0u8, GFP_KERNEL)?;
-        encode_bundle_g16g(&mut bundle, chip, dt, &mmio_entries, entropy).map_err(|_| EINVAL)?;
+        encode_bundle_g16g(&mut bundle, chip, dt, hw_id, &mmio_entries, entropy)
+            .map_err(|_| EINVAL)?;
         pt.write_fw_bytes(mem, bundle_va, &bundle)?;
 
         let mut extra0 = [0u8; g16g::EXTRA0_SIZE];
@@ -415,8 +431,12 @@ pub(super) fn boot_g16g(
 
         let mut region_c = KVVec::new();
         region_c.extend_with(chip.boot_profile.region_c_size, 0u8, GFP_KERNEL)?;
-        write_region_c(&mut region_c, chip.boot_profile, dt.power.max_power_mw)
-            .map_err(|_| EINVAL)?;
+        write_region_c(
+            &mut region_c,
+            chip.boot_profile,
+            Some(g16g_effective_max_power_mw(chip, dt)),
+        )
+        .map_err(|_| EINVAL)?;
         pt.write_fw_bytes(mem, region_c_va, &region_c)?;
 
         let en = crate::fw::initdata::StatusControlHeader {
@@ -458,6 +478,7 @@ pub(super) fn boot_g16g(
                 stamp_self: 1,
                 uuid: 1,
                 external: false,
+                wait_fw_ts: false,
                 internal_barrier_type: 0,
             },
             &mut bbuf,

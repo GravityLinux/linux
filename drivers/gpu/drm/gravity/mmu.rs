@@ -95,7 +95,7 @@ pub(crate) const FW_DYNAMIC_ARENA_SIZE: u64 = 58u64 << 30;
 pub(crate) const MAX_VMS_PER_FILE: usize = 64;
 /// Maximum number of persistent queues a single open DRM file may own simultaneously.
 /// Bounded to prevent a single unprivileged process from exhausting hardware EventGrids.
-pub(crate) const MAX_QUEUES_PER_FILE: usize = 32;
+pub(crate) const MAX_QUEUES_PER_FILE: usize = 48;
 
 /// Allowed `DRM_ASAHI_VM_BIND` flag bits.
 pub(crate) const ALLOWED_BIND_FLAGS: u32 = uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND
@@ -421,6 +421,27 @@ impl<'drm> MmuManager<'drm> {
         Ok(())
     }
 
+    /// Unbind every mapping of `bo` across all live VMs owned by `file_id`.
+    ///
+    /// Called from [`crate::gem::BoData::close`] on `DRM_IOCTL_GEM_CLOSE` so
+    /// closed BOs (e.g. Mesa `agx-bo-reaper`) unpin and release backing shmem
+    /// pages immediately instead of staying pinned for the lifetime of the VM.
+    pub(crate) fn unbind_bo_for_file(&self, file_id: u64, bo: &Bo) -> Result {
+        let mut file_vms: KVec<Arc<Vm<'drm>>> = KVec::new();
+        {
+            let vms = self.vms.lock();
+            for e in vms.iter() {
+                if e.owner_file_id == file_id {
+                    file_vms.push(e.vm.clone(), GFP_KERNEL)?;
+                }
+            }
+        }
+        for vm in file_vms {
+            let _ = vm.unbind_bo(bo);
+        }
+        Ok(())
+    }
+
     /// Look up a [`Vm`] belonging to `file_id`.
     pub(crate) fn find_vm(&self, file_id: u64, vm_id: u32) -> Result<Arc<Vm<'drm>>> {
         let vms = self.vms.lock();
@@ -480,7 +501,7 @@ impl<'drm> MmuManager<'drm> {
         } else {
             MAX_QUEUES_PER_FILE
         };
-        MAX_QUEUES_PER_FILE.min((hw_total / 2).max(8))
+        MAX_QUEUES_PER_FILE.min(hw_total.saturating_sub(6).max(24))
     }
 
     /// Pre-check per-file queue quota before allocating firmware queue storage.
@@ -835,7 +856,7 @@ struct KernelRegion {
 const COMPACT_RESERVED_START: u64 = TVB_CONTEXT_BASE + 0x06_0000;
 /// Base of the dynamic compact render VA sub-arena (`+16 MiB` above `0x10_0000_0000`,
 /// safely above fixed metadata & initial TVB blocks, below Mesa's `context_heap`).
-const COMPACT_DYNAMIC_BASE: u64 = TVB_CONTEXT_BASE + 0x0100_0000;
+pub(crate) const COMPACT_DYNAMIC_BASE: u64 = TVB_CONTEXT_BASE + 0x0100_0000;
 /// Fallback compact render VA sub-arena size when `kernel_start < TVB_CONTEXT_LIMIT` (`48 MiB`).
 const COMPACT_DYNAMIC_SIZE_LOW_KERNEL: u64 = 0x0300_0000;
 /// Top-of-compact-aperture overflow window (`0x10_c000_0000..0x11_0000_0000`, `1 GiB`)
@@ -1237,6 +1258,18 @@ impl VmInner<'_> {
         }
         if unmapped_any && asid.is_none() {
             crate::mem::tlbi_vmalle1os();
+        }
+        if unmapped_any && self.in_flight_works == 0 {
+            if self.pinned_bos_dirty && !self.pinned_bos.is_empty() {
+                if let Ok(empty) = Arc::new(KVec::new(), GFP_NOWAIT) {
+                    self.pinned_bos = empty;
+                }
+            }
+            if self.dmabuf_gen == 0 && !self.dmabuf_bos.is_empty() {
+                if let Ok(empty) = Arc::new(KVec::new(), GFP_NOWAIT) {
+                    self.dmabuf_bos = empty;
+                }
+            }
         }
         drop(retired);
         Ok(())
@@ -1741,6 +1774,115 @@ impl<'drm> Vm<'drm> {
         let mut inner = self.inner.lock();
         let _ = inner.detach_overlapping(asid, self.uat_cfg.vm_start, self.uat_cfg.vm_end);
         let _ = inner.drain_deferred(asid);
+    }
+
+    /// Unbind every live mapping referencing `bo` in this VM (used on
+    /// `DRM_IOCTL_GEM_CLOSE` via [`crate::gem::BoData::close`]).
+    ///
+    /// Drops `PinnedSGTable` and `ARef<Bo>` off-lock after TLB invalidation so
+    /// backing shmem pages unpin and free immediately once the GPU is idle.
+    pub(crate) fn unbind_bo(&self, bo: &Bo) -> Result {
+        let target_raw = bo.as_raw();
+        let asid = self.slots.lookup_vm_asid(self.vm_id);
+        let mut retired_pins: KVec<
+            Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
+        > = KVec::new();
+        let mut retired_bos: KVec<ARef<Bo>> = KVec::new();
+        let mut old_pinned_snap: Option<Arc<KVec<ARef<Bo>>>> = None;
+        let mut old_dmabuf_snap: Option<Arc<KVec<(ARef<Bo>, bool)>>> = None;
+
+        {
+            let mut inner = self.inner.lock();
+            if inner.in_flight_works == 0 {
+                let _ = inner.drain_deferred(asid);
+            }
+            let mut idx = 0usize;
+            let mut mutated = false;
+            let mut unmapped_count = 0usize;
+            let mut single_range: Option<(u64, u64)> = None;
+
+            while idx < inner.mappings.len() {
+                if inner.mappings[idx].bo.as_raw() != target_raw {
+                    idx += 1;
+                    continue;
+                }
+                if inner.in_flight_works != 0 {
+                    if inner.deferred_unmaps.reserve(1, GFP_KERNEL).is_err() {
+                        // Leave mapping in place on OOM while work is in flight
+                        // rather than unmapping/unpinning under active GPU DMA.
+                        idx += 1;
+                        continue;
+                    }
+                    let old = match inner.mappings.remove(idx) {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    };
+                    mutated = true;
+                    let retire_after_seq = inner.work_seq;
+                    let _ = inner.deferred_unmaps.push_within_capacity(DeferredUnmap {
+                        va: old.va,
+                        range: old.range,
+                        retire_after_seq,
+                        _sgt_pin: old.sgt_pin,
+                        _bo: old.bo,
+                    });
+                } else {
+                    let old = match inner.mappings.remove(idx) {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    };
+                    mutated = true;
+                    let _ = inner.pgtable.unmap_range(old.va, old.range);
+                    unmapped_count += 1;
+                    single_range = if unmapped_count == 1 {
+                        Some((old.va, old.range))
+                    } else {
+                        None
+                    };
+                    let _ = retired_pins.push(old.sgt_pin, GFP_KERNEL);
+                    let _ = retired_bos.push(old.bo, GFP_KERNEL);
+                }
+            }
+
+            if mutated {
+                if unmapped_count > 0 {
+                    let eff_asid = self.slots.lookup_vm_asid(self.vm_id).or(asid);
+                    if let Some(a) = eff_asid {
+                        if let Some((va, range)) = single_range {
+                            crate::mem::tlbi_va_range(a, va, range);
+                        } else {
+                            crate::mem::tlbi_aside1os(a);
+                        }
+                    } else {
+                        crate::mem::tlbi_vmalle1os();
+                    }
+                }
+                inner.dmabuf_gen = 0;
+                inner.pinned_bos_dirty = true;
+                if inner.in_flight_works == 0 {
+                    if !inner.pinned_bos.is_empty() {
+                        if let Ok(empty) = Arc::new(KVec::new(), GFP_KERNEL) {
+                            old_pinned_snap =
+                                Some(core::mem::replace(&mut inner.pinned_bos, empty));
+                        }
+                    }
+                    if !inner.dmabuf_bos.is_empty() {
+                        if let Ok(empty) = Arc::new(KVec::new(), GFP_KERNEL) {
+                            old_dmabuf_snap =
+                                Some(core::mem::replace(&mut inner.dmabuf_bos, empty));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Drop all BO/pin references strictly after releasing `self.inner` and
+        // issuing GPU UAT TLB invalidation.
+        drop(old_pinned_snap);
+        drop(old_dmabuf_snap);
+        drop(retired_pins);
+        drop(retired_bos);
+        Ok(())
     }
 
     /// Walk this VM's UAT page table for `va` and return its mapped physical address.

@@ -1532,8 +1532,12 @@ fn encode_barrier_g16g(p: &MicroseqBarrierParams, out: &mut [u8]) -> Result<usiz
     b.wait_event_slot = p.wait_event_slot.into();
     b.stamp_self = p.stamp_self.into();
     b.uuid = p.uuid.into();
-    // Leave `external` (`dependency_kind`) at 0 on G16G; host timestamps are
-    // already serialized in the scheduler before kicking follow-up work.
+    // Leave `external` (`dependency_kind`) at 0 on G16G for normal work,
+    // but set `external = 1` when waiting on firmware-written user timestamps
+    // so follow-up GPU reads (e.g. `vkCmdCopyQueryPoolResults`) observe them.
+    if p.wait_fw_ts {
+        b.external = 1u32.into();
+    }
     Ok(BarrierG16G::WIRE_SIZE)
 }
 
@@ -2535,6 +2539,11 @@ pub(crate) const BOOT_PROFILE_G16G: BootProfile = BootProfile {
     operand_initial_buffers: 20,
     default_max_power_mw: 18_000,
     fast_die0_release_temp: 80,
+    firmware_sw_interrupt: Some(0x3_8101_4048),
+    default_active_mcc_mask: 0x3,
+    default_sample_period_ms: 8,
+    default_sample_period_aic_clks: 200_000,
+    default_gpc_enabled: true,
     region_c_size: 0x4000,
     primary_status_size: 0x4000,
     region_c_defaults: REGION_C_DEFAULTS,
@@ -2561,7 +2570,6 @@ pub(crate) const CHIP_T8132_G16G: ChipConfig = ChipConfig {
     sgx_mmio_large: true,
     needs_l2_region: true,
     needs_firmware_region: true,
-    needs_private_vm_prop: true,
     fault_reg_layout: FaultRegLayout::SplitG14X,
     core_mask_layout: CoreMaskLayout::PackedG14X,
     accepted_fw_compats: COMPAT_G16G,
