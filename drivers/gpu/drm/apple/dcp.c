@@ -541,6 +541,57 @@ int dcp_get_connector_type(struct platform_device *pdev)
 
 #define DPTX_CONNECT_TIMEOUT msecs_to_jiffies(2000)
 
+static int dcp_hdmi_phy_set(struct apple_dcp *dcp, bool on)
+{
+	int ret = 0;
+
+	if (!dcp->hdmi_hpd || !dcp->typec_mux)
+		return 0;
+
+	if (on) {
+		if (!dcp->hdmi_phy_active) {
+			struct typec_altmode alt = {
+				.svid = USB_TYPEC_DP_SID,
+			};
+			struct typec_mux_state state = {
+				.alt = &alt,
+				.mode = TYPEC_DP_STATE_C,
+			};
+
+			ret = typec_mux_set(dcp->typec_mux, &state);
+			if (ret) {
+				dev_warn(dcp->dev, "HDMI PHY enable failed: %d\n", ret);
+				return ret;
+			}
+			dcp->hdmi_phy_active = true;
+		}
+		if (dcp->xbar && !dcp->xbar_selected) {
+			ret = mux_control_select(dcp->xbar, dcp->xbar_mux_index);
+			if (ret)
+				dev_warn(dcp->dev, "mux_control_select failed: %d\n", ret);
+			else
+				dcp->xbar_selected = true;
+		}
+	} else {
+		if (dcp->xbar && dcp->xbar_selected) {
+			mux_control_deselect(dcp->xbar);
+			dcp->xbar_selected = false;
+		}
+		if (dcp->hdmi_phy_active) {
+			struct typec_mux_state state = {
+				.mode = TYPEC_STATE_SAFE,
+			};
+
+			ret = typec_mux_set(dcp->typec_mux, &state);
+			if (ret)
+				dev_warn(dcp->dev, "HDMI PHY disable failed: %d\n", ret);
+			dcp->hdmi_phy_active = false;
+		}
+	}
+
+	return ret;
+}
+
 static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 {
 	int ret = 0;
@@ -563,6 +614,12 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 
 	if (dcp->dptxport[port].connected)
 		goto out_unlock;
+
+	if (dcp->hdmi_hpd && dcp->typec_mux) {
+		ret = dcp_hdmi_phy_set(dcp, true);
+		if (ret)
+			goto out_unlock;
+	}
 
 	reinit_completion(&dcp->dptxport[port].linkcfg_completion);
 	dcp->dptxport[port].atcphy = dcp->phy;
@@ -660,6 +717,8 @@ static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 		if (!ret)
 			dcp->dptxport[port].connected = false;
 	}
+	if (dcp->hdmi_hpd && dcp->typec_mux)
+		dcp_hdmi_phy_set(dcp, false);
 	mutex_unlock(&dcp->hpd_mutex);
 
 	return ret;
@@ -1770,9 +1829,14 @@ int dcp_start(struct platform_device *pdev)
 				dcp_dptx_connect(dcp, 0);
 #endif
 		}
-		/* A Type-C link starts only after PD has configured the PHY and HPD. */
+		/*
+		 * A Type-C link starts only after PD has configured the PHY and
+		 * HPD; a fixed HDMI port with an HPD GPIO likewise starts only
+		 * when a sink is actually connected.
+		 */
 		if (v26_6 && !ret && dcp->dptxport[0].enabled &&
-		    !dcp_typec_managed(dcp)) {
+		    !dcp_typec_managed(dcp) &&
+		    (!dcp->hdmi_hpd || gpiod_get_value_cansleep(dcp->hdmi_hpd))) {
 			ret = dcp_dptx_connect(dcp, 0);
 			if (ret)
 				dev_warn(dcp->dev,
@@ -2873,20 +2937,23 @@ static int dcp_platform_probe(struct platform_device *pdev)
 
 		ret = of_property_read_u32(dev->of_node, "mux-index", &mux_index);
 		if (!ret) {
+			dcp->xbar_mux_index = mux_index;
 			dcp->xbar = devm_mux_control_get(dev, "dp-xbar");
 			if (IS_ERR(dcp->xbar)) {
 				dev_err(dev, "Failed to get dp-xbar: %ld\n", PTR_ERR(dcp->xbar));
 				return PTR_ERR(dcp->xbar);
 			}
-			ret = mux_control_select(dcp->xbar, mux_index);
-			if (ret)
-				dev_warn(dev, "mux_control_select failed: %d\n", ret);
 
 			/*
 			 * Switch atcphy to DP-only. should move to a Macbook Pro
 			 * 14-/16-inch specific DP-to-HDMI drm_bridge.
 			 */
 			if (of_property_present(dev->of_node, "apple,typec-connector")) {
+				ret = mux_control_select(dcp->xbar, mux_index);
+				if (ret)
+					dev_warn(dev, "mux_control_select failed: %d\n", ret);
+				else
+					dcp->xbar_selected = true;
 				ret = dcp_typec_hpd_register(dcp);
 				if (ret)
 					return ret;
@@ -2894,20 +2961,32 @@ static int dcp_platform_probe(struct platform_device *pdev)
 			}
 
 			dcp->typec_mux = fwnode_typec_mux_get(dev_fwnode(dcp->dev));
-			if (!IS_ERR_OR_NULL(dcp->typec_mux)) {
-				struct typec_altmode alt = {
-					.svid = USB_TYPEC_DP_SID,
-				};
-				struct typec_mux_state state = {
-					.alt = &alt,
-					.mode = TYPEC_DP_STATE_C,
-				};
-				int ret = typec_mux_set(dcp->typec_mux, &state);
-				dev_info(dev, "typec_mux_set() returned: %d\n", ret);
-			} else {
+			if (IS_ERR_OR_NULL(dcp->typec_mux)) {
 				dev_info(dev, "fwnode_typec_mux_get() returned: %ld\n",
 						IS_ERR(dcp->typec_mux) ? PTR_ERR(dcp->typec_mux) : 0);
 				dcp->typec_mux = NULL;
+			}
+
+			if (dcp->hdmi_hpd && dcp->typec_mux) {
+				if (gpiod_get_value_cansleep(dcp->hdmi_hpd))
+					dcp_hdmi_phy_set(dcp, true);
+			} else {
+				ret = mux_control_select(dcp->xbar, mux_index);
+				if (ret)
+					dev_warn(dev, "mux_control_select failed: %d\n", ret);
+				else
+					dcp->xbar_selected = true;
+				if (dcp->typec_mux) {
+					struct typec_altmode alt = {
+						.svid = USB_TYPEC_DP_SID,
+					};
+					struct typec_mux_state state = {
+						.alt = &alt,
+						.mode = TYPEC_DP_STATE_C,
+					};
+					int ret = typec_mux_set(dcp->typec_mux, &state);
+					dev_info(dev, "typec_mux_set() returned: %d\n", ret);
+				}
 			}
 		}
 	}

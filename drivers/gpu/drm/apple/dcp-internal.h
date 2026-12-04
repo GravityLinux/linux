@@ -346,6 +346,9 @@ struct apple_dcp {
 	/* these fields are output port specific */
 	struct phy *phy;
 	struct mux_control *xbar;
+	u32 xbar_mux_index;
+	bool xbar_selected;
+	bool hdmi_phy_active;
 	/* Permanent Type-C wiring, protected by the lifecycle mutex. */
 	struct apple_fixed_dp *fixed_dp;
 	bool typec_routing_ready;
