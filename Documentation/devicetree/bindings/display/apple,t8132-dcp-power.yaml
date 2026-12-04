@@ -22,7 +22,7 @@ select:
       contains:
         enum:
           - apple,t8132-dcp
-          - apple,t8132-dcpext
+          - apple,dcpext
   required:
     - compatible
 
