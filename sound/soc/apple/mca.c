@@ -42,6 +42,9 @@
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
+
+#include "mca.h"
+#include "speaker_safety.h"
 #include <sound/dmaengine_pcm.h>
 
 #define USE_RXB_FOR_CAPTURE
@@ -190,6 +193,9 @@ struct mca_cluster {
 	int tdm_slots[SNDRV_PCM_STREAM_LAST + 1];
 	int tdm_slot_width[SNDRV_PCM_STREAM_LAST + 1];
 	unsigned int tdm_mask[SNDRV_PCM_STREAM_LAST + 1];
+
+	/* Explicitly marked by macaudio when a speaker lease constrains this FE. */
+	bool lease_constrained[SNDRV_PCM_STREAM_LAST + 1];
 };
 
 struct mca_data {
@@ -1380,6 +1386,50 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 	return snd_soc_set_runtime_hwparams(substream, &hw);
 }
 
+void apple_mca_set_stream_constrained(struct snd_soc_dai *dai, int stream,
+				      bool constrained)
+{
+	struct mca_cluster *cl;
+
+	if (!dai || stream < 0 || stream > SNDRV_PCM_STREAM_LAST)
+		return;
+	cl = mca_dai_to_cluster(dai);
+	if (!cl)
+		return;
+	WRITE_ONCE(cl->lease_constrained[stream], constrained);
+}
+EXPORT_SYMBOL_GPL(apple_mca_set_stream_constrained);
+
+void apple_mca_mute_atomic(struct snd_soc_dai *dai, int stream)
+{
+	struct mca_cluster *cl;
+	struct dma_chan *chan;
+
+	if (!dai || stream != SNDRV_PCM_STREAM_PLAYBACK)
+		return;
+
+	cl = mca_dai_to_cluster(dai);
+	if (!cl || !READ_ONCE(cl->lease_constrained[stream]))
+		return;
+
+	if (cl->host->variant->staged_enables) {
+		void __iomem *base = cl->host->base;
+		u32 bit = BIT(cl->no);
+
+		writel_relaxed(bit, base + REG_T8132_TX_CLR);
+		writel_relaxed(1, base + REG_T8132_LATCH);
+		WRITE_ONCE(cl->tx_running, false);
+	} else {
+		mca_modify(cl, CLUSTER_TX_OFF + REG_SERDES_STATUS,
+			   SERDES_STATUS_EN, 0);
+	}
+
+	chan = READ_ONCE(cl->dma_chans[stream]);
+	if (chan)
+		dmaengine_terminate_async(chan);
+}
+EXPORT_SYMBOL_GPL(apple_mca_mute_atomic);
+
 static int mca_pcm_open(struct snd_soc_component *component,
 			struct snd_pcm_substream *substream)
 {
@@ -1390,6 +1440,8 @@ static int mca_pcm_open(struct snd_soc_component *component,
 
 	if (rtd->dai_link->no_pcm)
 		return 0;
+
+	WRITE_ONCE(cl->lease_constrained[substream->stream], false);
 
 	ret = mca_set_runtime_hwparams(component, substream, chan);
 	if (ret)
@@ -1458,9 +1510,14 @@ static snd_pcm_uframes_t mca_pointer(struct snd_soc_component *component,
 				     struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct mca_cluster *cl;
 
 	if (rtd->dai_link->no_pcm)
 		return -ENOTSUPP;
+
+	cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(rtd, 0));
+	if (cl && READ_ONCE(cl->lease_constrained[substream->stream]))
+		apple_speaker_safety_enforce_sw_params(substream->runtime);
 
 	return snd_dmaengine_pcm_pointer(substream);
 }
