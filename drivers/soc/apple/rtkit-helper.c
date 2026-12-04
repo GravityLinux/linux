@@ -110,12 +110,14 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 				     "Failed to intialize RTKit");
 
 	/*
-	 * T8132 MTP crashes if restarted after quiesce, and has no CPU reset.
-	 * U-Boot leaves the session live with its buffers in the SRAM resource.
-	 * Its system endpoints are crashlog, IOReport and OSLog (no syslog).
-	 * Cold boots, old DTs, and other helpers keep the regular wake path.
+	 * M4-family MTP (T8132, T604x, T8140) crashes if restarted after
+	 * quiesce, and has no CPU reset. U-Boot leaves the session live with
+	 * its buffers in the SRAM resource. Its system endpoints started by
+	 * U-Boot are crashlog, IOReport and OSLog (U-Boot does not start
+	 * syslog or tracekit). Cold boots, old DTs, and other helpers keep
+	 * the regular wake path.
 	 */
-	if (of_device_is_compatible(dev->of_node, "apple,t8132-mtp") &&
+	if (of_device_is_compatible(dev->of_node, "apple,mtp") &&
 	    of_property_read_bool(dev->of_node, "apple,rtkit-live-handoff") &&
 	    helper->sram &&
 	    (readl_relaxed(helper->asc_base + APPLE_ASC_CPU_CONTROL) &
