@@ -191,6 +191,11 @@ static void apple_pmp_report_finalize_work(struct work_struct *work)
 		return;
 	}
 
+	if (!rep->offsets->finalize_after_ready) {
+		apple_pmp_cpu_vote_start(rep->cpu_vote);
+		return;
+	}
+
 	/* Native T8132 stages event channel 5 before asking PMP to enable its
 	 * post-ready report bit.  The other three channels are enabled only
 	 * after PMP acknowledges the request. */
@@ -329,7 +334,8 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(dev, ret, "PMP firmware did not become ready\n");
 	}
-	if (rep->offsets->has_event_config) {
+	if (rep->offsets->has_event_config ||
+	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "event-config")) {
 		rep->event_config = devm_platform_ioremap_resource_byname(pdev, "event-config");
 		if (IS_ERR(rep->event_config))
 			return PTR_ERR(rep->event_config);
@@ -345,7 +351,7 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to create child devices\n");
 
-	if (rep->offsets->finalize_after_ready) {
+	if (rep->offsets->finalize_after_ready || rep->cpu_vote) {
 		INIT_DELAYED_WORK(&rep->finalize_work, apple_pmp_report_finalize_work);
 		schedule_delayed_work(&rep->finalize_work, 0);
 	}
@@ -357,7 +363,7 @@ static void apple_pmp_report_remove(struct platform_device *pdev)
 {
 	struct apple_pmp_report *rep = platform_get_drvdata(pdev);
 
-	if (rep->offsets->finalize_after_ready)
+	if (rep->offsets->finalize_after_ready || rep->cpu_vote)
 		cancel_delayed_work_sync(&rep->finalize_work);
 	apple_pmp_cpu_vote_stop(rep->cpu_vote);
 	of_platform_depopulate(&pdev->dev);
@@ -374,7 +380,7 @@ static void apple_pmp_report_shutdown(struct platform_device *pdev)
 {
 	struct apple_pmp_report *rep = platform_get_drvdata(pdev);
 
-	if (rep->offsets->finalize_after_ready)
+	if (rep->offsets->finalize_after_ready || rep->cpu_vote)
 		cancel_delayed_work_sync(&rep->finalize_work);
 	apple_pmp_cpu_vote_stop(rep->cpu_vote);
 }
