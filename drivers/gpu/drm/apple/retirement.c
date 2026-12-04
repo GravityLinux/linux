@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Opt-in T8132 display-engine lifecycle. Keep all providers bound. */
 #include <linux/debugfs.h>
+#include <linux/gpio/consumer.h>
 #include <drm/drm_modeset_lock.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
@@ -37,11 +38,24 @@
 
 static bool retire_unused = true;
 module_param(retire_unused, bool, 0444);
-MODULE_PARM_DESC(retire_unused, "Retire unused T8132 display engines (default on)");
+MODULE_PARM_DESC(retire_unused, "Retire unused Apple display engines (default on)");
 
 bool dcp_retirement_policy_enabled(void)
 {
-	return retire_unused && of_machine_is_compatible("apple,t8132");
+	struct device_node *np;
+
+	if (!retire_unused)
+		return false;
+	if (of_machine_is_compatible("apple,t8132"))
+		return true;
+	for_each_compatible_node(np, NULL, "apple,dcpext") {
+		if (of_device_is_available(np) &&
+		    of_property_match_string(np, "power-domain-names", "cpu") >= 0) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
 }
 
 enum dcp_idle_state { DCP_IDLE_BOOTING, DCP_IDLE_READY, DCP_IDLE_RETIRING,
@@ -225,6 +239,34 @@ static bool idle_crtc_inactive(struct apple_dcp *dcp)
 	return state && !state->active;
 }
 
+static bool dcp_hdmi_hpd(struct apple_dcp *dcp)
+{
+	return dcp->hdmi_hpd && gpiod_get_value_cansleep(dcp->hdmi_hpd);
+}
+
+static bool dcp_typec_hpd(struct apple_dcp *dcp)
+{
+	unsigned long flags;
+	bool hpd;
+
+	if (!dcp->typec_hpd_mux)
+		return false;
+	spin_lock_irqsave(&dcp->typec_hpd_lock, flags);
+	hpd = dcp->typec_hpd_level;
+	spin_unlock_irqrestore(&dcp->typec_hpd_lock, flags);
+	return hpd;
+}
+
+static bool dcp_has_fixed_output(struct apple_dcp *dcp)
+{
+	return dcp->fixed_dp || dcp->hdmi_hpd || dcp->typec_hpd_mux;
+}
+
+static bool dcp_fixed_output_hpd(struct apple_dcp *dcp)
+{
+	return dcp_fixed_dp_hpd(dcp) || dcp_hdmi_hpd(dcp) || dcp_typec_hpd(dcp);
+}
+
 static bool idle_eligible(struct apple_dcp *dcp)
 {
 	struct dcp_retirement *idle = dcp->retirement;
@@ -235,7 +277,7 @@ static bool idle_eligible(struct apple_dcp *dcp)
 	return idle && !idle->stopping &&
 		(idle->primary ? (READ_ONCE(idle->logical_off) &&
 		 idle_crtc_inactive(dcp)) :
-		 (dcp->fixed_dp ? (!dcp_fixed_dp_hpd(dcp) &&
+		 (dcp_has_fixed_output(dcp) ? (!dcp_fixed_output_hpd(dcp) &&
 		 !dcp->dptxport[0].connected &&
 		 idle_crtc_inactive(dcp)) :
 		 (!READ_ONCE(idle->ever_used) && !dcp->phy))) &&
@@ -343,6 +385,9 @@ static int idle_shared_lifecycle(struct dcp_retirement *idle, bool on)
 	const u32 offsets[] = { 0xc028, 0x4000, 0x9c14, 0xc020 };
 	unsigned int enable, request, power, value[4];
 	int i, ret;
+
+	if (!idle->shared)
+		return 0;
 
 	if (on) {
 		ret = regmap_update_bits(idle->shared, 0xc024, 3, 3);
@@ -478,7 +523,7 @@ static int idle_retire_locked(struct apple_dcp *dcp)
 	 */
 	idle_stage(idle, idle->primary ? "display-state-off/A500" : "engine-power/A500");
 	ret = iomfb_retained_display_off_v26_6_0(dcp,
-		(idle->primary || dcp->fixed_dp) && idle->ever_used);
+		(idle->primary || dcp_has_fixed_output(dcp)) && idle->ever_used);
 	if (ret)
 		return idle_failure(idle, ret);
 	idle_stage(idle, "block-RPC");
@@ -497,10 +542,6 @@ static int idle_retire_locked(struct apple_dcp *dcp)
 	ret = idle_shared_lifecycle(idle, true);
 	if (ret)
 		return idle_failure(idle, ret);
-	if (dcp->hdmi_hpd_irq) {
-		disable_irq(dcp->hdmi_hpd_irq);
-		idle->hpd_parked = true;
-	}
 	idle->state = DCP_IDLE_RETIRING;
 	idle_stage(idle, "AP-201");
 	ret = apple_rtkit_idle_ap(dcp->rtk);
@@ -549,7 +590,7 @@ static int idle_retire_locked(struct apple_dcp *dcp)
 	 * retired whether or not genpd has switched its CPU domain off yet
 	 * (during system sleep that happens at noirq).
 	 */
-	idle->retained_client = dcp->fixed_dp && idle->ever_used;
+	idle->retained_client = dcp_has_fixed_output(dcp) && idle->ever_used;
 	idle->state = DCP_IDLE_RETIRED;
 	idle_stage(idle, "off");
 	idle->retire_count++;
@@ -723,7 +764,7 @@ static int idle_restart_locked(struct apple_dcp *dcp, bool system_resume)
 		idle_kick(idle);
 	if (idle->primary)
 		idle->logical_off = false;
-	if (idle->primary || dcp->fixed_dp)
+	if (idle->primary || dcp_has_fixed_output(dcp))
 		dcp->hotplug_keepalive = false;
 	if (idle->hpd_parked) {
 		enable_irq(dcp->hdmi_hpd_irq);
@@ -751,8 +792,8 @@ static bool idle_should_retry(struct apple_dcp *dcp, int ret)
 	if ((ret != -EBUSY && ret != -EPROBE_DEFER) || idle->stopping ||
 	    idle->state != DCP_IDLE_READY)
 		return false;
-	if (dcp->fixed_dp)
-		return !dcp_fixed_dp_hpd(dcp);
+	if (dcp_has_fixed_output(dcp))
+		return !dcp_fixed_output_hpd(dcp);
 	return !READ_ONCE(idle->ever_used);
 }
 
@@ -794,7 +835,7 @@ void dcp_retirement_crtc_off(struct apple_dcp *dcp)
 {
 	struct dcp_retirement *idle = dcp->retirement;
 
-	if (idle && !idle->primary && dcp->fixed_dp && !READ_ONCE(idle->stopping))
+	if (idle && !idle->primary && dcp_has_fixed_output(dcp) && !READ_ONCE(idle->stopping))
 		mod_delayed_work(system_unbound_wq, &idle->work, 0);
 }
 
@@ -828,8 +869,8 @@ int dcp_retirement_suspend(struct apple_dcp *dcp)
 	struct dcp_retirement *idle = dcp->retirement;
 	int ret;
 
-	if (!idle || (READ_ONCE(idle->ever_used) && !dcp->fixed_dp) ||
-	    dcp_fixed_dp_hpd(dcp))
+	if (!idle || (READ_ONCE(idle->ever_used) && !dcp_has_fixed_output(dcp)) ||
+	    dcp_fixed_output_hpd(dcp))
 		return 0;
 	dcp_lifecycle_lock();
 	if (idle->state == DCP_IDLE_RETIRED ||
@@ -910,15 +951,22 @@ int dcp_retirement_runtime_resume(struct device *dev)
 
 int dcp_retirement_mapping_context(struct device *dev)
 {
-	if (!dcp_retirement_policy_enabled())
+	int ret;
+
+	if (!dcp_retirement_policy_enabled() || pm_runtime_enabled(dev))
 		return 0;
 	/*
 	 * The DRM allocation context does not issue DMA. DART map/unmap
 	 * operations take their own temporary RPM references; the real DCP owns
-	 * the persistent hardware vote, including its PIODMA child. Drop only
-	 * the allocation context's redundant initial DL_FLAG_RPM_ACTIVE vote.
+	 * the persistent hardware vote, including its PIODMA child. Enable
+	 * runtime PM in the suspended state before driver bind completes so
+	 * apple-dart's BUS_NOTIFY_BOUND_DRIVER notifier does not pin every
+	 * attached DART (including retired external display engines) active.
 	 */
-	return pm_runtime_set_suspended(dev);
+	ret = pm_runtime_set_suspended(dev);
+	if (ret)
+		return ret;
+	return devm_pm_runtime_enable(dev);
 }
 
 static int idle_show(struct seq_file *m, void *data)
@@ -955,11 +1003,12 @@ static int idle_show(struct seq_file *m, void *data)
 	}
 #if IS_REACHABLE(CONFIG_APPLE_PMP_REPORT)
 	{
-		struct device_node *node;
+		struct device_node *node = idle->report_node ?
+			of_get_parent(idle->report_node) :
+			of_find_compatible_node(NULL, NULL, "apple,t8132-pmp-v2-report");
 		struct platform_device *provider;
 		u64 target, actual, status;
 
-		node = of_find_compatible_node(NULL, NULL, "apple,t8132-pmp-v2-report");
 		provider = node ? of_find_device_by_node(node) : NULL;
 		of_node_put(node);
 		if (provider) {
@@ -1043,8 +1092,9 @@ int dcp_retirement_init(struct apple_dcp *dcp)
 	int ret;
 
 	if (!dcp_retirement_policy_enabled() || !dcp->cpu_pm_dev ||
-	    dcp->fw_compat != DCP_FIRMWARE_V_26_6 ||
-	    (!of_device_is_compatible(dcp->dev->of_node, "apple,t8132-dcpext") &&
+	    (dcp->fw_compat != DCP_FIRMWARE_V_26_6 &&
+	     dcp->fw_compat != DCP_FIRMWARE_V_26_6_T8140) ||
+	    (!of_device_is_compatible(dcp->dev->of_node, "apple,dcpext") &&
 	     !((of_machine_is_compatible("apple,j773g") ||
 	       of_machine_is_compatible("apple,j713")) &&
 	       of_device_is_compatible(dcp->dev->of_node, "apple,t8132-dcp"))))
@@ -1082,7 +1132,7 @@ int dcp_retirement_init(struct apple_dcp *dcp)
 		if (ret)
 			goto put_nodes;
 	}
-	{
+	if (of_property_present(dcp->dev->of_node, "apple,retirement-shared-control")) {
 		u32 bits[2];
 
 		ret = of_property_read_u32_array(dcp->dev->of_node,
@@ -1100,26 +1150,32 @@ int dcp_retirement_init(struct apple_dcp *dcp)
 			goto put_nodes;
 		}
 	}
-	pm_runtime_get_noresume(dcp->dev);
-	ret = pm_runtime_set_active(dcp->dev);
-	if (ret) {
-		pm_runtime_put_noidle(dcp->dev);
+	/*
+	 * Use enable() + resume_and_get() rather than set_active() because
+	 * IOMMU/mailbox RPM suppliers may have already runtime-suspended while
+	 * DCP deferred probe. dcp_retirement_runtime_resume() is a no-op while
+	 * dcp->fe_pm_held is already true.
+	 */
+	pm_runtime_enable(dcp->dev);
+	ret = pm_runtime_resume_and_get(dcp->dev);
+	if (ret < 0) {
+		pm_runtime_disable(dcp->dev);
 		goto put_nodes;
 	}
-	pm_runtime_enable(dcp->dev);
 	idle->pm_held = true;
 	/* Keep both firmware and PIODMA/scanout DART contexts live while the
 	 * coprocessor can DMA. Restore them before CPU/RUN on a later wake.
+	 * Use resume_and_get() because the PIODMA IOMMU supplier may have
+	 * already runtime-suspended while DCP deferred probe.
 	 */
-	pm_runtime_get_noresume(&dcp->piodma->dev);
-	ret = pm_runtime_set_active(&dcp->piodma->dev);
-	if (ret) {
-		pm_runtime_put_noidle(&dcp->piodma->dev);
+	pm_runtime_enable(&dcp->piodma->dev);
+	ret = pm_runtime_resume_and_get(&dcp->piodma->dev);
+	if (ret < 0) {
+		pm_runtime_disable(&dcp->piodma->dev);
 		pm_runtime_disable(dcp->dev);
 		pm_runtime_put_noidle(dcp->dev);
 		goto put_nodes;
 	}
-	pm_runtime_enable(&dcp->piodma->dev);
 	idle->piodma_held = true;
 	dcp->retirement = idle;
 	idle->debugfs = debugfs_create_dir(dev_name(dcp->dev), NULL);

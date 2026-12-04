@@ -875,7 +875,7 @@ static int apple_platform_probe(struct platform_device *pdev)
 {
 	struct device *mdev = &pdev->dev;
 	struct component_match *match = NULL;
-	int num_dcp;
+	int num_dcp, ret;
 
 	if (defer_master)
 		return -EPROBE_DEFER;
@@ -884,6 +884,10 @@ static int apple_platform_probe(struct platform_device *pdev)
 	num_dcp = add_dcp_components(mdev, &match);
 	if (num_dcp < 1)
 		return -ENODEV;
+
+	ret = dcp_retirement_mapping_context(mdev);
+	if (ret)
+		return ret;
 
 	return component_master_add_with_match(mdev, &apple_drm_ops, match);
 }
