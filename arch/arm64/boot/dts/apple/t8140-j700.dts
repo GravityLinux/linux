@@ -96,8 +96,10 @@
 	};
 };
 
+/* This kernel adopts the MTP session U-Boot leaves running. */
 &mtp {
 	status = "okay";
+	apple,live-handoff-capable;
 };
 &mtp_mbox {
 	status = "okay";
