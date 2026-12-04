@@ -18,6 +18,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/soc/apple/tunable.h>
 #include <linux/suspend.h>
@@ -287,9 +288,20 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc)
 	probe_data.skip_core_init_mode = true;
 	probe_data.properties = DWC3_DEFAULT_PROPERTIES;
 
+	/*
+	 * dwc3_core_probe() calls pm_runtime_set_active(), pm_runtime_enable(),
+	 * and pm_runtime_forbid() on dwc->dev. Temporarily disable our runtime
+	 * PM enablement around dwc3_core_probe() to keep disable_depth balanced,
+	 * then allow runtime suspend again so dwc3_apple_exit() can power-gate
+	 * the controller and its ATC USB domain when the cable is unplugged.
+	 */
+	pm_runtime_disable(appledwc->dev);
 	ret = dwc3_core_probe(&probe_data);
-	if (ret)
+	if (ret) {
+		pm_runtime_enable(appledwc->dev);
 		return ret;
+	}
+	pm_runtime_allow(appledwc->dev);
 
 	/*
 	 * Started interrupt IN transfers stop all IN traffic on this core
@@ -360,6 +372,10 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 
 	lockdep_assert_held(&appledwc->lock);
 
+	ret = pm_runtime_resume_and_get(appledwc->dev);
+	if (ret < 0)
+		return ret;
+
 	/*
 	 * The USB2 PHY on this platform must be configured for host or device mode while it is
 	 * still powered off and before dwc3 tries to access it. Otherwise, the new configuration
@@ -376,13 +392,14 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		break;
 	default:
 		/* Unreachable unless there's a bug in this driver */
-		return -EINVAL;
+		ret = -EINVAL;
+		goto pm_put;
 	}
 
 	ret = reset_control_deassert(appledwc->reset);
 	if (ret) {
 		dev_err(appledwc->dev, "Failed to deassert reset, err=%d\n", ret);
-		return ret;
+		goto pm_put;
 	}
 
 	ret = dwc3_apple_core_init(appledwc);
@@ -476,6 +493,8 @@ reset_assert:
 	ret_reset = reset_control_assert(appledwc->reset);
 	if (ret_reset)
 		dev_warn(appledwc->dev, "Failed to assert reset, err=%d\n", ret_reset);
+pm_put:
+	pm_runtime_put_sync(appledwc->dev);
 
 	return ret;
 }
@@ -509,12 +528,11 @@ static int dwc3_apple_exit(struct dwc3_apple *appledwc)
 	appledwc->state = DWC3_APPLE_NO_CABLE;
 
 	ret = reset_control_assert(appledwc->reset);
-	if (ret) {
+	if (ret)
 		dev_err(appledwc->dev, "Failed to assert reset, err=%d\n", ret);
-		return ret;
-	}
 
-	return 0;
+	pm_runtime_put_sync(appledwc->dev);
+	return ret;
 }
 
 static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role role)
@@ -858,11 +876,19 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	 */
 	appledwc->state = DWC3_APPLE_PROBE_PENDING;
 	platform_set_drvdata(pdev, &appledwc->dwc);
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+
 	if (device_property_read_bool(dev, "apple,shared-host-ports")) {
-		if (dr_mode != USB_DR_MODE_HOST)
-			return -EINVAL;
+		if (dr_mode != USB_DR_MODE_HOST) {
+			ret = -EINVAL;
+			goto err_rpm;
+		}
 		appledwc->dwc.current_dr_role = DWC3_GCTL_PRTCAP_HOST;
-		return dwc3_apple_setup_host_ports(appledwc);
+		ret = dwc3_apple_setup_host_ports(appledwc);
+		if (ret)
+			goto err_rpm;
+		return 0;
 	}
 	if (dr_mode == USB_DR_MODE_HOST) {
 		/*
@@ -873,16 +899,24 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 		appledwc->dwc.current_dr_role = DWC3_GCTL_PRTCAP_HOST;
 		guard(mutex)(&appledwc->lock);
 		ret = dwc3_apple_init(appledwc, DWC3_APPLE_HOST);
-		if (ret)
+		if (ret) {
+			pm_runtime_disable(dev);
 			return dev_err_probe(dev, ret, "Failed to start fixed host controller\n");
+		}
 		return 0;
 	}
 
 	ret = dwc3_apple_setup_role_switch(appledwc);
-	if (ret)
+	if (ret) {
+		pm_runtime_disable(dev);
 		return dev_err_probe(&pdev->dev, ret, "Failed to setup role switch\n");
+	}
 
 	return 0;
+
+err_rpm:
+	pm_runtime_disable(dev);
+	return ret;
 }
 
 static void dwc3_apple_remove(struct platform_device *pdev)
@@ -903,8 +937,12 @@ static void dwc3_apple_remove(struct platform_device *pdev)
 	 * dwc3_apple_exit can be called unconditionally because it checks the state itself.
 	 */
 	dwc3_apple_exit(appledwc);
-	if (appledwc->state != DWC3_APPLE_PROBE_PENDING)
+	if (appledwc->state != DWC3_APPLE_PROBE_PENDING) {
+		pm_runtime_forbid(&pdev->dev);
 		dwc3_core_remove(&appledwc->dwc);
+	} else {
+		pm_runtime_disable(&pdev->dev);
+	}
 }
 
 static int dwc3_apple_suspend(struct device *dev)
