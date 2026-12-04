@@ -9,7 +9,7 @@ use kernel::{drm::gem, page, prelude::*, sync::aref::ARef};
 pub(crate) const MAX_BO_SIZE: u64 = 1 << 30;
 
 #[pin_data]
-pub(crate) struct AneObject;
+pub(crate) struct AneObject {}
 
 #[vtable]
 impl gem::DriverObject for AneObject {
@@ -17,11 +17,11 @@ impl gem::DriverObject for AneObject {
     type Args = ();
 
     fn new(_dev: &AneDevice, _size: usize, _args: ()) -> impl PinInit<Self, Error> {
-        Ok(Self)
+        try_pin_init!(AneObject {})
     }
 
     fn create_imported(_dev: &AneDevice, _size: usize) -> impl PinInit<Self, Error> {
-        Ok(Self)
+        try_pin_init!(AneObject {})
     }
 }
 
