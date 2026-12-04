@@ -279,8 +279,9 @@
 
 		mtp: mtp@314600000 {
 			compatible = "apple,t8140-mtp", "apple,t8140-rtk-helper-asc4", "apple,mtp", "apple,rtk-helper-asc4";
+			/* SRAM tail above iBoot's __TEXT and __DATA firmware segments. */
 			reg = <0x3 0x14600000 0x0 0x4000>,
-			      <0x3 0x14c00000 0x0 0x100000>;
+			      <0x3 0x14ccc000 0x0 0x34000>;
 			reg-names = "asc", "sram";
 			mboxes = <&mtp_mbox>;
 			iommus = <&mtp_dart 0>;

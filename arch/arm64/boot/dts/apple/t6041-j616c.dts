@@ -24,6 +24,11 @@
 	apple,chassis-name = "J616";
 	apple,machine-kind = "MacBook Pro";
 };
+
+/* This kernel adopts the MTP session U-Boot leaves running. */
+&mtp {
+	apple,live-handoff-capable;
+};
 / {
     compatible = "apple,j616c", "apple,t6041", "apple,arm-platform";
     model = "Apple MacBook Pro (16-inch, M4 Max, 2024)";
