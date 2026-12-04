@@ -1849,15 +1849,16 @@ static int apple_nvme_suspend(struct device *dev)
 	struct apple_nvme *anv = dev_get_drvdata(dev);
 	int ret = 0;
 
-	if (of_machine_is_compatible("apple,j713") &&
+	if (anv->mmio_idle &&
 	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
 		if (nvme_ctrl_state(&anv->ctrl) != NVME_CTRL_LIVE)
 			return -EBUSY;
 
 		/*
-		 * ANS already hardware-gates while idle on J713. Retain its
-		 * initialized state: the cold restart does not service I/O
-		 * reliably before tasks thaw. Drain deferred flushes first.
+		 * ANS already hardware-gates while idle when automatic idle
+		 * permission is enabled. Retain its initialized state: the
+		 * cold restart does not service I/O reliably before tasks
+		 * thaw. Drain deferred flushes first.
 		 */
 		flush_delayed_work(&anv->flush_dwork);
 		nvme_start_freeze(&anv->ctrl);
