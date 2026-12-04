@@ -149,8 +149,12 @@ static void apple_rtkit_management_rx_hello(struct apple_rtkit *rtk, u64 msg)
 		goto abort_boot;
 	}
 
-	dev_info(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
-		 want_ver);
+	if (rtk->retained_boot)
+		dev_dbg(rtk->dev, "RTKit: Resuming retained (protocol version %d)\n",
+			want_ver);
+	else
+		dev_info(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
+			 want_ver);
 	rtk->version = want_ver;
 
 	reply = FIELD_PREP(APPLE_RTKIT_MGMT_HELLO_MINVER, want_ver);
@@ -181,7 +185,7 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 		ep = 32 * base + i;
 		dev_dbg(rtk->dev, "RTKit: Discovered endpoint 0x%02x\n", ep);
 		set_bit(ep, rtk->endpoints);
-		if (!rtk->retained_resume &&
+		if (!rtk->retained_resume && !rtk->retained_boot &&
 		    apple_rtkit_has_quirk(rtk,
 					  APPLE_RTKIT_QUIRK_EARLY_CRASHLOG) &&
 		    ep == APPLE_RTKIT_EP_CRASHLOG)
@@ -1207,7 +1211,12 @@ int apple_rtkit_idle(struct apple_rtkit *rtk)
 {
 	int ret = apple_rtkit_idle_ap(rtk);
 
-	return ret ? ret : apple_rtkit_idle_iop(rtk);
+	if (ret)
+		return ret;
+	ret = apple_rtkit_idle_iop(rtk);
+	if (ret)
+		apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_ON);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_idle);
 
