@@ -18,6 +18,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmaengine.h>
 #include <linux/hrtimer.h>
@@ -385,15 +386,25 @@ static bool aop_leap_poll_locked(struct aop_dai_priv *d,
 				 u64 now, bool *notify, bool *fatal_out)
 {
 	struct snd_pcm_runtime *rt = stream->runtime;
-	u32 ring, rptr, residue, delta, slot;
-	u64 old = d->hwbytes, queued;
-	bool fatal = false, starved = false;
+	u32 ring, ring2, rptr, residue, delta, slot;
+	u64 old = d->hwbytes, pos, queued;
+	unsigned int tries = 0;
+	bool advanced, fatal = false, starved = false;
 
-	ring = readl(d->tx_regs + LEAP_TX_CH + 0x70);
+	do {
+		ring = readl(d->tx_regs + LEAP_TX_CH + 0x70);
+		residue = readl(d->tx_regs + LEAP_TX_CH + 0x64);
+		ring2 = readl(d->tx_regs + LEAP_TX_CH + 0x70);
+	} while (ring != ring2 && ++tries < 4);
+	if ((ring & LEAP_RING_EMPTY) && !residue) {
+		udelay(2);
+		ring = readl(d->tx_regs + LEAP_TX_CH + 0x70);
+		residue = readl(d->tx_regs + LEAP_TX_CH + 0x64);
+	}
 	rptr = (ring >> 4) & 3;
-	residue = readl(d->tx_regs + LEAP_TX_CH + 0x64);
 
 	delta = (rptr - d->rptr) & 3;
+	advanced = delta != 0;
 	slot = d->rptr;
 	d->rptr = rptr;
 	while (delta--) {
@@ -409,9 +420,25 @@ static bool aop_leap_poll_locked(struct aop_dai_priv *d,
 		d->active = false;
 		d->active_bytes = 0;
 	}
-	d->hwbytes = d->completed;
-	if (d->active)
-		d->hwbytes += d->active_bytes - min(residue, d->active_bytes);
+	pos = d->completed;
+	if (d->active) {
+		/*
+		 * Guard against LEAP TX hardware skew between rptr (0x70) and
+		 * byte residue (0x64) at descriptor boundaries:
+		 * - If rptr advanced before 0x64 reloaded (residue still 0
+		 *   while ring is non-empty), treat the new descriptor as just
+		 *   starting rather than jumping a full period ahead.
+		 * - If 0x64 reloaded for the next descriptor before rptr
+		 *   advanced, clamp pos to old below so d->hwbytes never steps
+		 *   backwards and trips a false ALSA buffer-wrap XRUN.
+		 */
+		if (advanced && !residue && !(ring & LEAP_RING_EMPTY))
+			residue = d->active_bytes;
+		pos += d->active_bytes - min(residue, d->active_bytes);
+	}
+	if (pos < old)
+		pos = old;
+	d->hwbytes = pos;
 	if (d->hwbytes != old)
 		d->progress_ns = now;
 	starved = (ring & LEAP_RING_EMPTY) && !residue;
