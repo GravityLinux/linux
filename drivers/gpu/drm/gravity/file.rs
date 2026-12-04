@@ -539,6 +539,7 @@ impl GravityFile {
         let vm = reg_data.mmu.find_vm(file_id, data.vm_id)?;
         let queue_id = reg_data.mmu.slots().alloc_queue_id()?;
 
+        let _pm_guard = reg_data.power.runtime_get()?;
         let mut fw = reg_data.firmware.lock();
         fw.reap_deferred_releases(reg_data.mmu.slots());
         let queue = Queue::new(
