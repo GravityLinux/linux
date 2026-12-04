@@ -2991,9 +2991,12 @@ static int atcphy_dpphy_set_mode(struct phy *phy, enum phy_mode mode, int submod
 		if (mode == PHY_MODE_DP && !submode)
 			return t6040_dp_enable(atcphy);
 		if (mode == PHY_MODE_INVALID) {
-			core_set32(atcphy, 0x7000, BIT(0));
+			if (atcphy->cio4_powered)
+				core_set32(atcphy, 0x7000, BIT(0));
 			atcphy->mode = APPLE_ATCPHY_MODE_OFF;
 			atcphy->dp_link_rate = -1;
+			if (atcphy->fixed_dp)
+				return t6040_cio4_power_off(atcphy);
 			return 0;
 		}
 		return -EINVAL;
@@ -3332,6 +3335,15 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
 				return t6040_dp_enable(atcphy);
 			return -EOPNOTSUPP;
 		}
+		if (state->mode == TYPEC_STATE_SAFE) {
+			if (atcphy->cio4_powered &&
+			    atcphy->mode == APPLE_ATCPHY_MODE_DP) {
+				core_set32(atcphy, 0x7000, BIT(0));
+				atcphy->dp_link_rate = -1;
+			}
+			atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+			return t6040_cio4_power_off(atcphy);
+		}
 		if (state->alt && state->alt->svid == USB_TYPEC_DP_SID &&
 		    (state->mode == TYPEC_DP_STATE_C || state->mode == TYPEC_DP_STATE_E))
 			return t6040_dp_enable(atcphy);
@@ -3647,8 +3659,7 @@ static int atcphy_probe(struct platform_device *pdev)
 
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T6040) {
 		const struct dev_pm_domain_attach_data pd_data = {
-			.pd_flags = atcphy->fixed_dp ? PD_FLAG_DEV_LINK_ON :
-						     PD_FLAG_NO_DEV_LINK,
+			.pd_flags = PD_FLAG_NO_DEV_LINK,
 		};
 
 		ret = devm_pm_domain_attach_list(dev, &pd_data, &atcphy->cio4_pd_list);
@@ -3692,7 +3703,7 @@ static void atcphy_remove(struct platform_device *pdev)
 	struct apple_atcphy *atcphy = platform_get_drvdata(pdev);
 	int ret;
 
-	if (atcphy->hw->gen != ATCPHY_GENERATION_T6040 || atcphy->fixed_dp)
+	if (atcphy->hw->gen != ATCPHY_GENERATION_T6040)
 		return;
 	guard(mutex)(&atcphy->lock);
 	ret = t6040_cio4_disable(atcphy);
