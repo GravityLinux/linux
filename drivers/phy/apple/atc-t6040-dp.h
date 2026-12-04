@@ -345,6 +345,10 @@ static int t6040_dp_apply(struct apple_atcphy *atcphy,
 	return 0;
 }
 
+static int t6040_cio4_domain_on(struct apple_atcphy *atcphy, unsigned int i);
+static void t6040_cio4_domain_off(struct apple_atcphy *atcphy, unsigned int i);
+static int t6040_cio4_power_off(struct apple_atcphy *atcphy);
+
 static int t6040_dp_power_on(struct apple_atcphy *atcphy)
 {
 	static const u32 fabric_ungate[] = {
@@ -357,22 +361,47 @@ static int t6040_dp_power_on(struct apple_atcphy *atcphy)
 	u32 value;
 	int ret;
 
+	if (!atcphy->cio4_powered) {
+		/* Hold the common/APB supplies while PHYMXWRAP is still reset. */
+		for (unsigned int i = 0; i < atcphy->cio4_pd_list->num_pds; i++) {
+			if (i == 2)
+				continue;
+			ret = t6040_cio4_domain_on(atcphy, i);
+			if (ret)
+				goto err_domains;
+		}
+		atcphy->cio4_powered = true;
+	}
+
 	/* CIO4 moved the PHY power/APB controls outside the analog core. */
 	set32(power, BIT(0));
 	ret = readl_poll_timeout(power + 4, value, value & BIT(0), 1, 10000);
 	if (ret)
-		return ret;
+		goto err_power;
 	set32(power, BIT(1));
 	ret = readl_poll_timeout(power + 4, value, value & BIT(1), 1, 10000);
 	if (ret)
-		return ret;
+		goto err_power;
 	clear32(power, BIT(2));
+	if (!atcphy->cio4_pd_list->pd_links[2]) {
+		ret = t6040_cio4_domain_on(atcphy, 2);
+		if (ret)
+			goto err_power;
+	}
 	clear32(power + 0x28, BIT(0));
 	set32(power, BIT(3));
 	for (size_t i = 0; i < ARRAY_SIZE(fabric_ungate); i++)
 		clear32(atcphy->regs.cio4_fabric + fabric_ungate[i], BIT(15));
 	set32(atcphy->regs.cio4_common + 8, BIT(0));
 	return 0;
+
+err_power:
+	t6040_cio4_power_off(atcphy);
+	return ret;
+err_domains:
+	for (int i = atcphy->cio4_pd_list->num_pds - 1; i >= 0; i--)
+		t6040_cio4_domain_off(atcphy, i);
+	return ret;
 }
 
 static int t6040_dp_enable(struct apple_atcphy *atcphy)

@@ -123,7 +123,8 @@ static int t6040_cio4_power_off(struct apple_atcphy *atcphy)
 		return 0;
 	/* Native order: stop the firmware, remove PHYMXWRAP, then gate analog. */
 	if (list->pd_links[CIO4_PD_PHYMXWRAP]) {
-		writel(~(u32)BIT(4), atcphy->regs.cio4_cpu + 0x28);
+		if (atcphy->regs.cio4_cpu)
+			writel(~(u32)BIT(4), atcphy->regs.cio4_cpu + 0x28);
 		t6040_cio4_domain_off(atcphy, CIO4_PD_PHYMXWRAP);
 		pm_runtime_barrier(mxwrap);
 		ret = read_poll_timeout(pm_runtime_suspended, suspended, suspended,
