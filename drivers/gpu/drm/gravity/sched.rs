@@ -762,6 +762,15 @@ struct RetiredScratchEntry {
     mark_tvb_init: bool,
 }
 
+struct FailedImmediateJob<'drm> {
+    queue: QueueJobRef<'drm>,
+    jq_seqno: u64,
+    err: Error,
+    work_guard: Option<VmWorkGuard<'drm>>,
+    pinned_bos: Option<Arc<KVec<ARef<Bo>>>>,
+    render_pools: Option<Arc<Mutex<VmRenderPools>>>,
+}
+
 struct CompletionState<'drm> {
     stopped: bool,
     next_job_id: u64,
@@ -777,7 +786,7 @@ struct CompletionState<'drm> {
     blocked_queues: KVec<u32>,
     finished_scratch: KVec<(ActiveJob<'drm>, Result, bool)>,
     failed_active_scratch: KVec<(ActiveJob<'drm>, Error)>,
-    failed_immediate_scratch: KVec<(QueueJobRef<'drm>, u64, Error)>,
+    failed_immediate_scratch: KVec<FailedImmediateJob<'drm>>,
     quarantine_scratch: KVec<QuarantinedJob<'drm>>,
 }
 
@@ -1087,8 +1096,12 @@ impl<'drm> GravityExecShared<'drm> {
         for job in active {
             self.finish_job(job, Err(ECANCELED), false);
         }
-        // Release quarantined references on final driver unbind once firmware is down.
-        self.state.lock().quarantined.clear();
+        // Release quarantined references off-lock on final driver unbind once firmware is down.
+        let quarantined = {
+            let mut st = self.state.lock();
+            core::mem::take(&mut st.quarantined)
+        };
+        drop(quarantined);
     }
 
     /// Pre-provision VM operand/render pools, render lane, initial work slot `0`,
@@ -1350,16 +1363,25 @@ impl<'drm> GravityExecShared<'drm> {
             batch.reverse();
             while let Some(mut raw_job) = batch.pop() {
                 let jq_seqno = raw_job.jq_seqno;
-                let Some(queue) = raw_job.queue.take() else {
+                let queue = raw_job.queue.take();
+                let pinned_bos = raw_job.pinned_bos.take();
+                let work_guard = raw_job.work_guard.take();
+                let Some(queue) = queue else {
                     continue;
                 };
-                let Some(pinned_bos) = raw_job.pinned_bos.take() else {
-                    let _ = failed_imm.push_within_capacity((queue, jq_seqno, EINVAL));
-                    continue;
-                };
-                let Some(work_guard) = raw_job.work_guard.take() else {
-                    let _ = failed_imm.push_within_capacity((queue, jq_seqno, EINVAL));
-                    continue;
+                let (pinned_bos, work_guard) = match (pinned_bos, work_guard) {
+                    (Some(p), Some(w)) => (p, w),
+                    (pinned_bos, work_guard) => {
+                        let _ = failed_imm.push_within_capacity(FailedImmediateJob {
+                            queue,
+                            jq_seqno,
+                            err: EINVAL,
+                            work_guard,
+                            pinned_bos,
+                            render_pools: None,
+                        });
+                        continue;
+                    }
                 };
                 let reserved = core::mem::take(&mut raw_job.reserved_batch_len);
                 let cmds = core::mem::replace(&mut raw_job.cmds, KVec::new());
@@ -1376,25 +1398,40 @@ impl<'drm> GravityExecShared<'drm> {
 
                 if st.stopped {
                     self.release_submit_reservation(res_len);
-                    drop(work_guard);
-                    drop(pinned_bos);
-                    let _ = failed_imm.push_within_capacity((queue, jq_seqno, ENODEV));
+                    let _ = failed_imm.push_within_capacity(FailedImmediateJob {
+                        queue,
+                        jq_seqno,
+                        err: ENODEV,
+                        work_guard: Some(work_guard),
+                        pinned_bos: Some(pinned_bos),
+                        render_pools: None,
+                    });
                     continue;
                 }
                 if batch_len == 0 {
                     self.release_submit_reservation(res_len);
-                    drop(work_guard);
-                    drop(pinned_bos);
-                    let _ = failed_imm.push_within_capacity((queue, jq_seqno, EINVAL));
+                    let _ = failed_imm.push_within_capacity(FailedImmediateJob {
+                        queue,
+                        jq_seqno,
+                        err: EINVAL,
+                        work_guard: Some(work_guard),
+                        pinned_bos: Some(pinned_bos),
+                        render_pools: None,
+                    });
                     continue;
                 }
                 let pm_guard = match self.power.runtime_get() {
                     Ok(g) => g,
                     Err(e) => {
                         self.release_submit_reservation(res_len);
-                        drop(work_guard);
-                        drop(pinned_bos);
-                        let _ = failed_imm.push_within_capacity((queue, jq_seqno, e));
+                        let _ = failed_imm.push_within_capacity(FailedImmediateJob {
+                            queue,
+                            jq_seqno,
+                            err: e,
+                            work_guard: Some(work_guard),
+                            pinned_bos: Some(pinned_bos),
+                            render_pools: None,
+                        });
                         continue;
                     }
                 };
@@ -1404,9 +1441,14 @@ impl<'drm> GravityExecShared<'drm> {
                     Err(e) => {
                         self.release_submit_reservation(res_len);
                         drop(pm_guard);
-                        drop(work_guard);
-                        drop(pinned_bos);
-                        let _ = failed_imm.push_within_capacity((queue, jq_seqno, e));
+                        let _ = failed_imm.push_within_capacity(FailedImmediateJob {
+                            queue,
+                            jq_seqno,
+                            err: e,
+                            work_guard: Some(work_guard),
+                            pinned_bos: Some(pinned_bos),
+                            render_pools: None,
+                        });
                         continue;
                     }
                 };
@@ -1464,10 +1506,14 @@ impl<'drm> GravityExecShared<'drm> {
                                 render_pools,
                                 ..
                             } = job;
-                            drop(_work_guard);
-                            drop(pinned_bos);
-                            drop(render_pools);
-                            let _ = failed_imm.push_within_capacity((queue, jq_seqno, e));
+                            let _ = failed_imm.push_within_capacity(FailedImmediateJob {
+                                queue,
+                                jq_seqno,
+                                err: e,
+                                work_guard: Some(_work_guard),
+                                pinned_bos: Some(pinned_bos),
+                                render_pools,
+                            });
                             continue;
                         }
                     }
@@ -1488,7 +1534,19 @@ impl<'drm> GravityExecShared<'drm> {
 
         if !failed_immediate.is_empty() {
             failed_immediate.reverse();
-            while let Some((queue, jq_seqno, err)) = failed_immediate.pop() {
+            while let Some(FailedImmediateJob {
+                queue,
+                jq_seqno,
+                err,
+                work_guard,
+                pinned_bos,
+                render_pools,
+            }) = failed_immediate.pop()
+            {
+                // Release VM work guard and BO refs strictly off `state.lock()`.
+                drop(work_guard);
+                drop(pinned_bos);
+                drop(render_pools);
                 queue.complete_job(jq_seqno, Err(err));
                 drop(queue);
                 self.drm_dev.schedule_reap_if_retiring();
