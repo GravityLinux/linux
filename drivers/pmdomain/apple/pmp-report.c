@@ -7,6 +7,7 @@
 
 #include <linux/bitops.h>
 #include <linux/iopoll.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
 #include <linux/of.h>
@@ -15,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 #include <linux/jiffies.h>
@@ -61,7 +63,8 @@ struct apple_pmp_report {
 	const struct apple_pmp_report_offsets *offsets;
 	struct apple_pmp_report_offsets ptd_offsets;
 	void __iomem *base;
-	void __iomem *event_config;
+	struct regmap *event_map;
+	u32 event_off;
 	struct apple_pmp_cpu_vote *cpu_vote;
 	struct delayed_work finalize_work;
 	unsigned long probed;
@@ -199,9 +202,9 @@ static void apple_pmp_report_finalize_work(struct work_struct *work)
 	/* Native T8132 stages event channel 5 before asking PMP to enable its
 	 * post-ready report bit.  The other three channels are enabled only
 	 * after PMP acknowledges the request. */
-	if (rep->event_config)
-		writel(readl(rep->event_config + 0x20) | BIT(2),
-		       rep->event_config + 0x20);
+	if (rep->event_map)
+		regmap_update_bits(rep->event_map, rep->event_off + 0x20,
+				   BIT(2), BIT(2));
 
 	spin_lock_irqsave(&rep->lock, flags);
 	target = readq(rep->base + rep->offsets->tgt_read) | BIT_ULL(12);
@@ -216,13 +219,13 @@ static void apple_pmp_report_finalize_work(struct work_struct *work)
 	if (ret)
 		return;
 
-	if (rep->event_config) {
-		writel(readl(rep->event_config + 0x00) | BIT(2),
-		       rep->event_config + 0x00);
-		writel(readl(rep->event_config + 0x04) | BIT(2),
-		       rep->event_config + 0x04);
-		writel(readl(rep->event_config + 0x08) | BIT(2),
-		       rep->event_config + 0x08);
+	if (rep->event_map) {
+		regmap_update_bits(rep->event_map, rep->event_off + 0x00,
+				   BIT(2), BIT(2));
+		regmap_update_bits(rep->event_map, rep->event_off + 0x04,
+				   BIT(2), BIT(2));
+		regmap_update_bits(rep->event_map, rep->event_off + 0x08,
+				   BIT(2), BIT(2));
 	}
 
 	/* Native 26.6 drops the boot-time bit 18 vote after bit 12 is live. */
@@ -236,9 +239,9 @@ static void apple_pmp_report_finalize_work(struct work_struct *work)
 	dev_info(rep->dev,
 		 "post-ready disable bit 18: target=%#llx actual=%#llx ret=%d\n",
 		 target, actual, ret);
-	if (rep->event_config)
-		writel(readl(rep->event_config + 0x20) & ~BIT(2),
-		       rep->event_config + 0x20);
+	if (rep->event_map)
+		regmap_update_bits(rep->event_map, rep->event_off + 0x20,
+				   BIT(2), 0);
 	if (!ret)
 		apple_pmp_cpu_vote_start(rep->cpu_vote);
 }
@@ -335,15 +338,17 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "PMP firmware did not become ready\n");
 	}
 	if (rep->offsets->has_event_config ||
-	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "event-config")) {
-		rep->event_config = devm_platform_ioremap_resource_byname(pdev, "event-config");
-		if (IS_ERR(rep->event_config))
-			return PTR_ERR(rep->event_config);
+	    of_property_present(np, "apple,pmgr-events")) {
+		rep->event_map = syscon_regmap_lookup_by_phandle_args(
+			np, "apple,pmgr-events", 1, &rep->event_off);
+		if (IS_ERR(rep->event_map))
+			return dev_err_probe(dev, PTR_ERR(rep->event_map),
+					     "failed to look up apple,pmgr-events\n");
 	}
 	ret = apple_pmp_report_read_device_flags(rep);
 	if (ret)
 		return ret;
-	rep->cpu_vote = apple_pmp_cpu_vote_probe(pdev, rep->event_config);
+	rep->cpu_vote = apple_pmp_cpu_vote_probe(pdev, rep->event_map, rep->event_off);
 	if (IS_ERR(rep->cpu_vote))
 		return PTR_ERR(rep->cpu_vote);
 	dev_set_drvdata(dev, rep);

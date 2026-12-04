@@ -19,6 +19,8 @@ config APPLE_PMP_REPORT
 	depends on 64BIT
 	depends on OF
 	depends on PM
+	select REGMAP
+	select MFD_SYSCON
 	select PM_GENERIC_DOMAINS
 
 endif
