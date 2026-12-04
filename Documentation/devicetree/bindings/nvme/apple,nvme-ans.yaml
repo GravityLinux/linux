@@ -37,7 +37,7 @@ properties:
     items:
       - description: NVMe and NVMMU registers
       - description: ANS2 co-processor control registers
-      - description: T8132 ANS automatic-idle control register
+      - description: ANS automatic-idle control aperture (idle permission at +0x108)
 
   reg-names:
     minItems: 2

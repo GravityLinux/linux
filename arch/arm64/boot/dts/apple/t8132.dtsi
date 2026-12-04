@@ -378,16 +378,20 @@
 			status = "disabled";
 		};
 
+		cpm_cluster0: power-management@210e40000 {
+			reg = <0x2 0x10e40000 0x0 0xd000>;
+		};
+
+		cpm_cluster1: power-management@211e40000 {
+			reg = <0x2 0x11e40000 0x0 0xd000>;
+		};
+
 		pmp_report: pmp-report@3803c0000 {
 			compatible = "apple,t8132-pmp-v2-report";
-			reg = <0x3 0x803c0000 0x0 0x20000>,
-			      /* Includes DCS/SoC request enables at +0/+4. */
-			      <0x3 0x828ac000 0x0 0x2c>,
-			      <0x3 0x82804000 0x0 0x4>,
-			      <0x2 0x10e402f0 0x0 0x8>,
-			      <0x2 0x11e402f0 0x0 0x8>;
-			reg-names = "report", "event-config", "perf-vote",
-				    "cpm-e", "cpm-p";
+			reg = <0x3 0x803c0000 0x0 0x20000>;
+			apple,pmgr-events = <&pmgr_dcp 0xac000>;
+			apple,pmgr-perf-vote = <&pmgr_dcp 0x4000>;
+			apple,cpm-clusters = <&cpm_cluster0>, <&cpm_cluster1>;
 			power-domains = <&ps_pms_sram>;
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -740,6 +744,7 @@
 		};
 
 		pmgr_dcp: power-management@382800000 {
+			compatible = "syscon";
 			reg = <0x3 0x82800000 0x0 0xbc000>;
 			reg-names = "dcp-fw-pmgr";
 			#apple,bw-scratch-cells = <3>;
@@ -1723,8 +1728,8 @@
 			compatible = "apple,t8132-nvme-ans2";
 			reg = <0x4 0xc5cc0000 0x0 0x60000>,
 			      <0x4 0x81600000 0x0 0x4000>,
-			      /* ANS ADT reg[4] + 0x108: automatic idle permission. */
-			      <0x4 0x83000108 0x0 0x4>;
+			      /* ANS ADT reg[4]: automatic idle control aperture. */
+			      <0x4 0x83000000 0x0 0x4000>;
 			reg-names = "nvme", "ans", "idle";
 
 			interrupt-parent = <&aic>;
