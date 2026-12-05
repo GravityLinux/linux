@@ -5,7 +5,7 @@
  * target-type: J614s (Mac16,8)
  *
  * EXPERIMENTAL: T6040 (M4 Pro) SoC with the 14-inch J614 board layout
- * (302x196 mm panel, mriya radio, AID34 6-amp AOP speakers, HDMI on dcpext2).
+ * (302x196 mm panel, mriya radio, AID34 6-amp AOP speakers, HDMI on dcpext0).
  */
 /dts-v1/;
 #include "t6040.dtsi"
@@ -22,7 +22,7 @@
 #include "t6041-aop.dtsi"
 #include "t6041-audio.dtsi"
 #include "t6041-display.dtsi"
-#include "t6040-j614s-hdmi.dtsi"
+#include "t6041-hdmi.dtsi"
 #include "t6041-usb4.dtsi"
 #include "t6041-usb4-right.dtsi"
 #include "t6041-usb.dtsi"
