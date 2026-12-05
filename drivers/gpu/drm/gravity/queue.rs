@@ -534,10 +534,14 @@ impl<'drm> Queue<'drm> {
         in_fences: KVec<ARef<Fence>>,
         out_syncs: KVec<OutSync>,
     ) -> Result {
-        let exec_guard = DrmExecGuard::prepare_dmabuf_bos(dmabuf_bos)?;
+        // Allocate `job_box` before locking `dma_resv` via `DrmExecGuard` so
+        // any early error path releases `exec_guard` BEFORE dropping `job_box`
+        // (whose `VmWorkGuard` may drop retired `PinnedSGTable`s and take
+        // `dma_resv_lock`).
         let job_box = KBox::new(job, GFP_KERNEL)?;
         self.pending.reserve_one()?;
         let token = self.pending.alloc_token();
+        let mut exec_guard = DrmExecGuard::prepare_dmabuf_bos(dmabuf_bos)?;
 
         let _sub_guard = self.submit_lock.lock();
         if self.closed.load(Ordering::Acquire) {
@@ -555,12 +559,17 @@ impl<'drm> Queue<'drm> {
             }
         }
         self.pending.insert(token, job_box);
-        let finished = jq_job.submit();
+        // Attach the armed fence to locked PRIME `dma_buf` BOs and drop
+        // `exec_guard` BEFORE `run_job()` executes so `dma_resv_lock` is never
+        // held across scheduler/firmware/VM locks.
+        let finished = jq_job.submit_with(|fence| {
+            if let Some(g) = exec_guard.take() {
+                g.attach_bookkeep_fence(dmabuf_bos, fence);
+                drop(g);
+            }
+        });
         drop(_sub_guard);
 
-        if let Some(ref g) = exec_guard {
-            g.attach_bookkeep_fence(dmabuf_bos, &finished);
-        }
         for out in out_syncs {
             out.install_fence(&finished);
         }

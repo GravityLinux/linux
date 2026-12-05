@@ -1002,6 +1002,7 @@ pub(crate) struct VmTlbBatch {
     flush_asid: bool,
     observed_asid: Option<u16>,
     retired_pins: KVec<Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>>,
+    retired_bos: KVec<ARef<Bo>>,
 }
 
 impl VmTlbBatch {
@@ -1013,6 +1014,7 @@ impl VmTlbBatch {
             flush_asid: false,
             observed_asid: None,
             retired_pins: KVec::new(),
+            retired_bos: KVec::new(),
         }
     }
 
@@ -1022,6 +1024,11 @@ impl VmTlbBatch {
         pin: Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
     ) {
         let _ = self.retired_pins.push(pin, GFP_KERNEL);
+    }
+
+    #[inline]
+    fn defer_bo(&mut self, bo: ARef<Bo>) {
+        let _ = self.retired_bos.push(bo, GFP_KERNEL);
     }
 
     #[inline]
@@ -1074,16 +1081,46 @@ impl VmTlbBatch {
             self.observed_asid = None;
         }
         self.retired_pins.clear();
+        self.retired_bos.clear();
+    }
+}
+
+/// BO and shmem `PinnedSGTable` references detached under `Vm::inner` that MUST
+/// be dropped strictly after `Vm::inner` is unlocked.
+///
+/// Dropping a `PinnedSGTable` or the final `ARef<Bo>` calls `dma_resv_lock()`
+/// inside `drm_gem_shmem_put_pages_sgt()`, so dropping them while holding
+/// `Vm::inner` would invert lock ordering against callers that hold `dma_resv`.
+struct RetiredRefs {
+    deferred: KVec<DeferredUnmap>,
+    pins: KVec<Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>>,
+    bos: KVec<ARef<Bo>>,
+    pinned_snaps: KVec<Arc<KVec<ARef<Bo>>>>,
+    dmabuf_snaps: KVec<Arc<KVec<(ARef<Bo>, bool)>>>,
+}
+
+impl RetiredRefs {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            deferred: KVec::new(),
+            pins: KVec::new(),
+            bos: KVec::new(),
+            pinned_snaps: KVec::new(),
+            dmabuf_snaps: KVec::new(),
+        }
     }
 }
 
 impl VmInner<'_> {
-    fn rebuild_pinned_bos(&mut self) -> Result {
+    fn rebuild_pinned_bos(&mut self, retired: &mut RetiredRefs) -> Result {
         let mut list = KVec::with_capacity(self.mappings.len(), GFP_KERNEL)?;
         for m in self.mappings.iter() {
             list.push(m.bo.clone(), GFP_KERNEL)?;
         }
-        self.pinned_bos = Arc::new(list, GFP_KERNEL)?;
+        retired.pinned_snaps.reserve(1, GFP_KERNEL)?;
+        let old = core::mem::replace(&mut self.pinned_bos, Arc::new(list, GFP_KERNEL)?);
+        let _ = retired.pinned_snaps.push_within_capacity(old);
         self.pinned_bos_dirty = false;
         Ok(())
     }
@@ -1091,10 +1128,17 @@ impl VmInner<'_> {
     /// Unmap/trim all live user mappings overlapping `[addr, end)`.
     ///
     /// When `in_flight_works == 0`, clears PTEs immediately, issues targeted
-    /// ASID `TLBI`, and drops removed BO references. When GPU work is in
-    /// flight, moves removed ranges to `deferred_unmaps` until work retires.
-    fn detach_overlapping(&mut self, asid: Option<u16>, addr: u64, end: u64) -> Result {
-        self.detach_overlapping_batched(asid, addr, end, None)
+    /// ASID `TLBI`, and moves removed BO/pin references into `retired` to drop
+    /// off-lock. When GPU work is in flight, moves removed ranges to
+    /// `deferred_unmaps` until work retires.
+    fn detach_overlapping(
+        &mut self,
+        asid: Option<u16>,
+        addr: u64,
+        end: u64,
+        retired: &mut RetiredRefs,
+    ) -> Result {
+        self.detach_overlapping_batched(asid, addr, end, None, retired)
     }
 
     fn detach_overlapping_batched(
@@ -1103,9 +1147,10 @@ impl VmInner<'_> {
         addr: u64,
         end: u64,
         mut batch: Option<&mut VmTlbBatch>,
+        retired: &mut RetiredRefs,
     ) -> Result {
         // Pre-reserve worst-case vector growth BEFORE mutating `self.mappings`
-        // or page tables so OOM can never leave torn PTEs or dropped mappings.
+        // or page tables so OOM can never leave torn PTEs or drop BOs under lock.
         let start_idx = self.mappings.partition_point(|m| m.end() <= addr);
         let mut overlap_count = 0usize;
         for m in self.mappings[start_idx..].iter() {
@@ -1120,13 +1165,16 @@ impl VmInner<'_> {
         self.mappings.reserve(2, GFP_KERNEL)?;
         if self.in_flight_works != 0 {
             self.deferred_unmaps.reserve(overlap_count, GFP_KERNEL)?;
+        } else if let Some(ref mut b) = batch {
+            b.retired_pins.reserve(overlap_count, GFP_KERNEL)?;
+            b.retired_bos.reserve(overlap_count, GFP_KERNEL)?;
+        } else {
+            retired.pins.reserve(overlap_count, GFP_KERNEL)?;
+            retired.bos.reserve(overlap_count, GFP_KERNEL)?;
         }
 
         let mut idx = start_idx;
         let mut mutated = false;
-        let mut local_retired_pins: KVec<
-            Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
-        > = KVec::new();
 
         while idx < self.mappings.len() {
             let m_va = self.mappings[idx].va;
@@ -1193,8 +1241,10 @@ impl VmInner<'_> {
                 let _ = self.pgtable.unmap_range(overlap_start, overlap_len)?;
                 if let Some(ref mut b) = batch {
                     b.defer_pin(old.sgt_pin);
+                    b.defer_bo(old.bo);
                 } else {
-                    let _ = local_retired_pins.push(old.sgt_pin, GFP_KERNEL);
+                    let _ = retired.pins.push_within_capacity(old.sgt_pin);
+                    let _ = retired.bos.push_within_capacity(old.bo);
                 }
             } else {
                 self.deferred_unmaps.push(
@@ -1226,34 +1276,51 @@ impl VmInner<'_> {
             self.dmabuf_gen = 0;
             self.pinned_bos_dirty = true;
         }
-        drop(local_retired_pins);
         Ok(())
     }
 
-    fn drain_deferred(&mut self, asid: Option<u16>) -> Result {
+    fn drain_deferred(&mut self, asid: Option<u16>, retired: &mut RetiredRefs) -> Result {
         if self.deferred_unmaps.is_empty() {
             return Ok(());
         }
         let min_active = self.active_work_seqs.iter().copied().min();
-        let mut idx = 0usize;
         let mut unmapped_any = false;
-        let mut retired: KVec<DeferredUnmap> = KVec::new();
-        while idx < self.deferred_unmaps.len() {
-            let can_drain = match min_active {
-                None => true,
-                Some(min_seq) => self.deferred_unmaps[idx].retire_after_seq < min_seq,
-            };
-            if can_drain {
-                if let Ok(item) = self.deferred_unmaps.remove(idx) {
-                    let _ = self.pgtable.unmap_range(item.va, item.range)?;
-                    if let Some(a) = asid {
-                        crate::mem::tlbi_va_range(a, item.va, item.range);
-                    }
-                    unmapped_any = true;
-                    let _ = retired.push(item, GFP_NOWAIT);
+        if min_active.is_none() && retired.deferred.is_empty() {
+            // Fast OOM-proof full drain: unmap every deferred entry in place,
+            // then move the whole vector into `retired` with zero allocation.
+            for item in self.deferred_unmaps.iter() {
+                let _ = self.pgtable.unmap_range(item.va, item.range)?;
+                if let Some(a) = asid {
+                    crate::mem::tlbi_va_range(a, item.va, item.range);
                 }
-            } else {
-                idx += 1;
+                unmapped_any = true;
+            }
+            retired.deferred = core::mem::take(&mut self.deferred_unmaps);
+        } else {
+            let mut idx = 0usize;
+            while idx < self.deferred_unmaps.len() {
+                let can_drain = match min_active {
+                    None => true,
+                    Some(min_seq) => self.deferred_unmaps[idx].retire_after_seq < min_seq,
+                };
+                if can_drain {
+                    if retired.deferred.reserve(1, GFP_KERNEL).is_err() {
+                        // Leave remaining entries queued rather than dropping a
+                        // `PinnedSGTable` under `Vm::inner`.
+                        break;
+                    }
+                    if let Ok(item) = self.deferred_unmaps.remove(idx) {
+                        let res = self.pgtable.unmap_range(item.va, item.range);
+                        if let Some(a) = asid {
+                            crate::mem::tlbi_va_range(a, item.va, item.range);
+                        }
+                        unmapped_any = true;
+                        let _ = retired.deferred.push_within_capacity(item);
+                        let _ = res?;
+                    }
+                } else {
+                    idx += 1;
+                }
             }
         }
         if unmapped_any && asid.is_none() {
@@ -1261,21 +1328,26 @@ impl VmInner<'_> {
         }
         if unmapped_any && self.in_flight_works == 0 {
             if self.pinned_bos_dirty && !self.pinned_bos.is_empty() {
-                if let Ok(empty) = Arc::new(KVec::new(), GFP_NOWAIT) {
-                    self.pinned_bos = empty;
+                if retired.pinned_snaps.reserve(1, GFP_NOWAIT).is_ok() {
+                    if let Ok(empty) = Arc::new(KVec::new(), GFP_NOWAIT) {
+                        let old = core::mem::replace(&mut self.pinned_bos, empty);
+                        let _ = retired.pinned_snaps.push_within_capacity(old);
+                    }
                 }
             }
             if self.dmabuf_gen == 0 && !self.dmabuf_bos.is_empty() {
-                if let Ok(empty) = Arc::new(KVec::new(), GFP_NOWAIT) {
-                    self.dmabuf_bos = empty;
+                if retired.dmabuf_snaps.reserve(1, GFP_NOWAIT).is_ok() {
+                    if let Ok(empty) = Arc::new(KVec::new(), GFP_NOWAIT) {
+                        let old = core::mem::replace(&mut self.dmabuf_bos, empty);
+                        let _ = retired.dmabuf_snaps.push_within_capacity(old);
+                    }
                 }
             }
         }
-        drop(retired);
         Ok(())
     }
 
-    fn rebuild_dmabuf_bos(&mut self, cur_gen: u64) -> Result {
+    fn rebuild_dmabuf_bos(&mut self, cur_gen: u64, retired: &mut RetiredRefs) -> Result {
         let mut raw_list: KVec<(usize, ARef<Bo>, bool)> = KVec::new();
         for m in self.mappings.iter() {
             if !crate::gem::is_dmabuf_bo(&m.bo) {
@@ -1299,7 +1371,9 @@ impl VmInner<'_> {
                 dedup.push((bo, writable), GFP_KERNEL)?;
             }
         }
-        self.dmabuf_bos = Arc::new(dedup, GFP_KERNEL)?;
+        retired.dmabuf_snaps.reserve(1, GFP_KERNEL)?;
+        let old = core::mem::replace(&mut self.dmabuf_bos, Arc::new(dedup, GFP_KERNEL)?);
+        let _ = retired.dmabuf_snaps.push_within_capacity(old);
         self.dmabuf_gen = cur_gen;
         Ok(())
     }
@@ -1633,6 +1707,7 @@ impl<'drm> Vm<'drm> {
         let asid = self.slots.lookup_vm_asid(self.vm_id);
 
         let wait_start = kernel::time::Instant::<kernel::time::Monotonic>::now();
+        let mut retired = RetiredRefs::new();
         let mut inner = loop {
             let mut guard = self.inner.lock();
             if guard
@@ -1677,7 +1752,7 @@ impl<'drm> Vm<'drm> {
                     .any(|d| addr < d.va + d.range && end > d.va);
             if guard.in_flight_works == 0 || !overlaps_live_or_deferred {
                 if guard.in_flight_works == 0 {
-                    guard.drain_deferred(asid)?;
+                    guard.drain_deferred(asid, &mut retired)?;
                 }
                 break guard;
             }
@@ -1688,7 +1763,7 @@ impl<'drm> Vm<'drm> {
             kernel::time::delay::fsleep(kernel::time::Delta::from_micros(200));
         };
         let asid = self.slots.lookup_vm_asid(self.vm_id);
-        inner.detach_overlapping(asid, addr, end)?;
+        inner.detach_overlapping(asid, addr, end, &mut retired)?;
 
         let map_res = if single_page {
             let phys = find_sgt_page_phys(sgt, bo_offset)?;
@@ -1753,27 +1828,41 @@ impl<'drm> Vm<'drm> {
     ) -> Result {
         let end = self.validate_user_range(addr, range)?;
         let asid = self.slots.lookup_vm_asid(self.vm_id);
-        let mut inner = self.inner.lock();
-        if inner
-            .kernel_regions
-            .iter()
-            .any(|r| addr < r.va + r.size && end > r.va)
-            || inner
-                .aliased_render_ranges
+        let mut retired = RetiredRefs::new();
+        let res = {
+            let mut inner = self.inner.lock();
+            if inner
+                .kernel_regions
                 .iter()
-                .any(|&(r_va, r_len)| addr < r_va + r_len && end > r_va)
-        {
-            return Err(EPERM);
-        }
-        inner.detach_overlapping_batched(asid, addr, end, batch)
+                .any(|r| addr < r.va + r.size && end > r.va)
+                || inner
+                    .aliased_render_ranges
+                    .iter()
+                    .any(|&(r_va, r_len)| addr < r_va + r_len && end > r_va)
+            {
+                return Err(EPERM);
+            }
+            inner.detach_overlapping_batched(asid, addr, end, batch, &mut retired)
+        };
+        drop(retired);
+        res
     }
 
     /// Tear down all user mappings in this VM (called on `VM_DESTROY`).
     pub(crate) fn unmap_all(&self) {
         let asid = self.slots.lookup_vm_asid(self.vm_id);
-        let mut inner = self.inner.lock();
-        let _ = inner.detach_overlapping(asid, self.uat_cfg.vm_start, self.uat_cfg.vm_end);
-        let _ = inner.drain_deferred(asid);
+        let mut retired = RetiredRefs::new();
+        {
+            let mut inner = self.inner.lock();
+            let _ = inner.detach_overlapping(
+                asid,
+                self.uat_cfg.vm_start,
+                self.uat_cfg.vm_end,
+                &mut retired,
+            );
+            let _ = inner.drain_deferred(asid, &mut retired);
+        }
+        drop(retired);
     }
 
     /// Unbind every live mapping referencing `bo` in this VM (used on
@@ -1784,6 +1873,7 @@ impl<'drm> Vm<'drm> {
     pub(crate) fn unbind_bo(&self, bo: &Bo) -> Result {
         let target_raw = bo.as_raw();
         let asid = self.slots.lookup_vm_asid(self.vm_id);
+        let mut retired = RetiredRefs::new();
         let mut retired_pins: KVec<
             Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
         > = KVec::new();
@@ -1794,7 +1884,7 @@ impl<'drm> Vm<'drm> {
         {
             let mut inner = self.inner.lock();
             if inner.in_flight_works == 0 {
-                let _ = inner.drain_deferred(asid);
+                let _ = inner.drain_deferred(asid, &mut retired);
             }
             let mut idx = 0usize;
             let mut mutated = false;
@@ -1882,6 +1972,7 @@ impl<'drm> Vm<'drm> {
         drop(old_dmabuf_snap);
         drop(retired_pins);
         drop(retired_bos);
+        drop(retired);
         Ok(())
     }
 
@@ -1893,11 +1984,16 @@ impl<'drm> Vm<'drm> {
     /// Fast O(1) snapshot of all currently bound BOs, refreshing lazily only
     /// when bindings changed since the previous snapshot.
     pub(crate) fn snapshot_bos(&self) -> Result<Arc<KVec<ARef<Bo>>>> {
-        let mut inner = self.inner.lock();
-        if inner.pinned_bos_dirty {
-            inner.rebuild_pinned_bos()?;
-        }
-        Ok(inner.pinned_bos.clone())
+        let mut retired = RetiredRefs::new();
+        let res = {
+            let mut inner = self.inner.lock();
+            if inner.pinned_bos_dirty {
+                inner.rebuild_pinned_bos(&mut retired)?;
+            }
+            Ok(inner.pinned_bos.clone())
+        };
+        drop(retired);
+        res
     }
 
     /// Fast O(1) snapshot of PRIME-exported/imported `dma_buf` BOs currently
@@ -1905,11 +2001,16 @@ impl<'drm> Vm<'drm> {
     /// bind/unbind or PRIME export.
     pub(crate) fn snapshot_dmabuf_bos(&self) -> Result<Arc<KVec<(ARef<Bo>, bool)>>> {
         let cur_gen = crate::gem::export_generation();
-        let mut inner = self.inner.lock();
-        if inner.dmabuf_gen != cur_gen {
-            inner.rebuild_dmabuf_bos(cur_gen)?;
-        }
-        Ok(inner.dmabuf_bos.clone())
+        let mut retired = RetiredRefs::new();
+        let res = {
+            let mut inner = self.inner.lock();
+            if inner.dmabuf_gen != cur_gen {
+                inner.rebuild_dmabuf_bos(cur_gen, &mut retired)?;
+            }
+            Ok(inner.dmabuf_bos.clone())
+        };
+        drop(retired);
+        res
     }
 
     /// Root L0 physical address of this VM's live page table.
@@ -3055,31 +3156,41 @@ impl<'drm> Vm<'drm> {
     /// Increment `in_flight_works`, register a monotonic work epoch, and take
     /// an O(1) pinned snapshot of all currently bound user BOs.
     pub(crate) fn begin_work(&self) -> Result<(u64, Arc<KVec<ARef<Bo>>>)> {
-        let mut inner = self.inner.lock();
-        if inner.pinned_bos_dirty {
-            inner.rebuild_pinned_bos()?;
-        }
-        let next_works = inner.in_flight_works.checked_add(1).ok_or(EOVERFLOW)?;
-        let seq = inner.work_seq.wrapping_add(1).max(1);
-        inner.active_work_seqs.push(seq, GFP_KERNEL)?;
-        inner.work_seq = seq;
-        inner.in_flight_works = next_works;
-        Ok((seq, inner.pinned_bos.clone()))
+        let mut retired = RetiredRefs::new();
+        let res = {
+            let mut inner = self.inner.lock();
+            if inner.pinned_bos_dirty {
+                inner.rebuild_pinned_bos(&mut retired)?;
+            }
+            let next_works = inner.in_flight_works.checked_add(1).ok_or(EOVERFLOW)?;
+            let seq = inner.work_seq.wrapping_add(1).max(1);
+            inner.active_work_seqs.push(seq, GFP_KERNEL)?;
+            inner.work_seq = seq;
+            inner.in_flight_works = next_works;
+            Ok((seq, inner.pinned_bos.clone()))
+        };
+        drop(retired);
+        res
     }
 
     /// Decrement `in_flight_works` after GPU retirement and drain any deferred
     /// unmaps whose epoch precedes every remaining in-flight work on this VM.
     pub(crate) fn end_work(&self, seq: u64) -> Result {
         let asid = self.slots.lookup_vm_asid(self.vm_id);
-        let mut inner = self.inner.lock();
-        if inner.in_flight_works == 0 {
-            return Err(EINVAL);
-        }
-        inner.in_flight_works -= 1;
-        if let Some(pos) = inner.active_work_seqs.iter().position(|&s| s == seq) {
-            let _ = inner.active_work_seqs.remove(pos);
-        }
-        inner.drain_deferred(asid)
+        let mut retired = RetiredRefs::new();
+        let res = {
+            let mut inner = self.inner.lock();
+            if inner.in_flight_works == 0 {
+                return Err(EINVAL);
+            }
+            inner.in_flight_works -= 1;
+            if let Some(pos) = inner.active_work_seqs.iter().position(|&s| s == seq) {
+                let _ = inner.active_work_seqs.remove(pos);
+            }
+            inner.drain_deferred(asid, &mut retired)
+        };
+        drop(retired);
+        res
     }
 
     /// Returns `true` if any GPU work is currently in flight on this VM.
