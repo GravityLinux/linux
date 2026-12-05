@@ -17,6 +17,7 @@
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x120 4>; #power-domain-cells = <0>; #reset-cells = <0>;
 		label = "sio"; power-domains = <&ps_fab3_soc>;
+		apple,always-on;
 	};
 	ps_i2c1: power-controller@158 {
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -34,6 +35,7 @@
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x178 4>; #power-domain-cells = <0>; #reset-cells = <0>;
 		label = "afc";
+		apple,always-on;
 	};
 };
 &pinctrl_ap {

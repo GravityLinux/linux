@@ -478,6 +478,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "afc";
+		apple,always-on;
 	};
 };
 
@@ -497,6 +498,7 @@
 		#reset-cells = <0>;
 		label = "sio";
 		power-domains = <&ps_fab3_soc>;
+		apple,always-on;
 	};
 	ps_i2c2: power-controller@160 {
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
