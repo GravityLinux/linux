@@ -2507,7 +2507,9 @@ static int bcm4377_suspend(struct device *dev)
 	if (ret)
 		return ret;
 
-	if (of_machine_is_compatible("apple,j713") &&
+	if ((of_machine_is_compatible("apple,j713") ||
+	     of_machine_is_compatible("apple,t6040") ||
+	     of_machine_is_compatible("apple,t6041")) &&
 	    bcm4377->hw->reinit_on_resume &&
 	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
 		/*
