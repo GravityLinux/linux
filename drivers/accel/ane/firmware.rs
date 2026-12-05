@@ -1051,6 +1051,13 @@ impl<'bound> Firmware<'bound> {
         }
         Ok(())
     }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn retain_for_s2idle(&self) {
+        if self.running {
+            self.power.set_awake_path();
+        }
+    }
 }
 
 pub(crate) trait Tensor {
