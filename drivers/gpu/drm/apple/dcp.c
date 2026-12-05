@@ -3093,6 +3093,23 @@ static int dcp_platform_resume(struct device *dev)
 	if (dcp->avep)
 		av_service_connect(dcp);
 
+	/*
+	 * dcp_platform_suspend() disconnects fixed HDMI ports and powers down
+	 * their PHY. Because hdmi_hpd_irq is edge-triggered, a display that
+	 * stayed plugged in across sleep will not raise a new edge on wake:
+	 * re-check the HPD GPIO and reconnect (or retire if unplugged).
+	 */
+	if (dcp->hdmi_hpd_irq && dcp->hdmi_hpd) {
+		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+
+		dcp_lifecycle_lock();
+		if (connected)
+			dcp_dptx_connect(dcp, 0);
+		else
+			dcp_retirement_unplug_locked(dcp);
+		dcp_lifecycle_unlock();
+	}
+
 	return 0;
 }
 
