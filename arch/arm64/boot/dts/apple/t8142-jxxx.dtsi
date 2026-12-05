@@ -109,6 +109,13 @@
 						remote-endpoint = <&atcphy0_typec_lanes>;
 					};
 				};
+
+				port@3 {
+					reg = <3>;
+					typec0_dp_hpd: endpoint {
+						remote-endpoint = <&dp_altmode0_hpd>;
+					};
+				};
 			};
 		};
 	};
@@ -143,6 +150,13 @@
 					reg = <1>;
 					typec1_connector_ss: endpoint {
 						remote-endpoint = <&atcphy1_typec_lanes>;
+					};
+				};
+
+				port@3 {
+					reg = <3>;
+					typec1_dp_hpd: endpoint {
+						remote-endpoint = <&dp_altmode1_hpd>;
 					};
 				};
 			};
