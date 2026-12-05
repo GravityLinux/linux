@@ -659,7 +659,9 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 
 	always_on = of_property_read_bool(node, "apple,always-on");
 	if (always_on)
-		ent->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP | GENPD_FLAG_ALWAYS_ON;
+		ent->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
+	/* Honor device_set_awake_path() from retained consumers across s2idle. */
+	ent->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 	/* Parent report domains must start on before adding powered children. */
 	boot_on = always_on || of_property_read_bool(node, "apple,boot-on");
 
