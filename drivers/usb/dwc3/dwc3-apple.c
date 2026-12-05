@@ -955,13 +955,17 @@ static int dwc3_apple_suspend(struct device *dev)
 	/*
 	 * No system-PM context save/restore exists in this glue yet. Letting
 	 * genpd cut power loses a configured gadget while its UDC still says
-	 * configured, and on J773g the host controller behind the internal
-	 * hub stops answering commands after resume. Keep the controller and
-	 * its PHY dependency powered for J713 and J773g s2idle; hardware
-	 * automatic gating remains available.
+	 * configured, and host controllers stop answering commands after
+	 * resume. Keep initialized controllers and their PHY dependency
+	 * powered during s2idle on J713, J773g, T6040/T6041, and T8140;
+	 * empty ports stay runtime-suspended and hardware automatic gating
+	 * remains available.
 	 */
 	if ((of_machine_is_compatible("apple,j713") ||
-	     of_machine_is_compatible("apple,j773g")) &&
+	     of_machine_is_compatible("apple,j773g") ||
+	     of_machine_is_compatible("apple,t6040") ||
+	     of_machine_is_compatible("apple,t6041") ||
+	     of_machine_is_compatible("apple,t8140")) &&
 	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
 	    (appledwc->state == DWC3_APPLE_HOST ||
 	     appledwc->state == DWC3_APPLE_DEVICE))
