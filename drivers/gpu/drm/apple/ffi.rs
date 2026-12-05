@@ -92,6 +92,7 @@ pub unsafe extern "C" fn dcp_rs_is_soc_compat(compat: *const c_char) -> bool {
     matches!(
         compat,
         b"apple,t8142-dcp"
+            | b"apple,t8142-dcpext"
             | b"apple,t8140-dcp"
             | b"apple,t8140-dcpext"
             | b"apple,t8132-dcp"
@@ -118,7 +119,7 @@ pub unsafe extern "C" fn dcp_rs_select_chip(
     let fw_compat = unsafe { cstr_bytes(fw_compat, 32) }.unwrap_or(b"");
 
     match compat {
-        b"apple,t8142-dcp" => {
+        b"apple,t8142-dcp" | b"apple,t8142-dcpext" => {
             // m1n1 encodes macOS 27.3 beta (V27_3B1) as `{27, 2, 98, 1}` ("27.2.98.1").
             if fw_ver == b"27.3.0" || fw_ver.starts_with(b"27.2.98.") {
                 ChipProfile::M5 as u32

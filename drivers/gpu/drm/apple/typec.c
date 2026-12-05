@@ -267,7 +267,9 @@ put_engine:
 }
 
 static const struct of_device_id fixed_dp_match[] = {
-	{ .compatible = "apple,t8132-fixed-dp" }, {}
+	{ .compatible = "apple,t8142-fixed-dp" },
+	{ .compatible = "apple,t8132-fixed-dp" },
+	{}
 };
 MODULE_DEVICE_TABLE(of, fixed_dp_match);
 static struct platform_driver fixed_dp_driver = {

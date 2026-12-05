@@ -3114,6 +3114,7 @@ static const struct of_device_id of_match[] = {
 	{ .compatible = "apple,t8132-dcp", .data = &apple_dcp_hw_t8132,  },
 	{ .compatible = "apple,t8140-dcp", .data = &apple_dcp_hw_dcp, },
 	{ .compatible = "apple,t8142-dcp", .data = &apple_dcp_hw_dcp, },
+	{ .compatible = "apple,t8142-dcpext", .data = &apple_dcp_hw_dcpext, },
 	{ .compatible = "apple,t8140-dcpext", .data = &apple_dcp_hw_t8140_dcpext, },
 	{ .compatible = "apple,dcp",       .data = &apple_dcp_hw_dcp,    },
 	{ .compatible = "apple,dcpext",    .data = &apple_dcp_hw_dcpext, },
