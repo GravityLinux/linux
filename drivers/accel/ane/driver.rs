@@ -8,7 +8,7 @@ use kernel::{
     new_mutex, of, platform,
     pm::DomainAttachments as Domains,
     prelude::*,
-    sync::{aref::ARef, Mutex},
+    sync::{aref::ARef, Arc, Mutex},
 };
 
 use crate::{file::File, firmware::Firmware, gem::AneObject, job::Job};
@@ -89,11 +89,13 @@ const T8142: Hardware = Hardware {
 
 pub(crate) struct RegistrationData<'bound> {
     pub(crate) hardware: &'static Hardware,
-    pub(crate) firmware: Option<Pin<KBox<Mutex<Firmware<'bound>>>>>,
+    pub(crate) firmware: Option<Arc<Mutex<Firmware<'bound>>>>,
     pub(crate) scheduler: Option<Scheduler<Job>>,
 }
 
 pub(crate) struct Ane<'bound> {
+    #[cfg(CONFIG_PM_SLEEP)]
+    firmware: Option<Arc<Mutex<Firmware<'bound>>>>,
     _drm: ARef<AneDevice>,
     _registration: drm::Registration<'bound, AneDrmDriver>,
 }
@@ -114,6 +116,8 @@ impl platform::Driver for AnePlatformDriver {
     type IdInfo = &'static Hardware;
     type Data<'bound> = Ane<'bound>;
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
+    #[cfg(CONFIG_PM_SLEEP)]
+    const HAS_PM: bool = true;
 
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
@@ -135,7 +139,7 @@ impl platform::Driver for AnePlatformDriver {
                     );
                     let scheduler = Scheduler::new(pdev.as_ref(), 4, 1, 0, 10000, c"apple-ane")?;
                     (
-                        Some(KBox::pin_init(new_mutex!(fw), GFP_KERNEL)?),
+                        Some(Arc::pin_init(new_mutex!(fw), GFP_KERNEL)?),
                         Some(scheduler),
                     )
                 }
@@ -148,6 +152,8 @@ impl platform::Driver for AnePlatformDriver {
         } else {
             (None, None)
         };
+        #[cfg(CONFIG_PM_SLEEP)]
+        let pm_firmware = firmware.clone();
         let drm = drm::UnregisteredDevice::<AneDrmDriver>::new(pdev, Ok(()))?;
         // SAFETY: The registration is owned by the bus driver data and dropped
         // on unbind. No references to the registration data can outlive it.
@@ -169,9 +175,25 @@ impl platform::Driver for AnePlatformDriver {
             hardware.chip_id
         );
         Ok(Ane {
+            #[cfg(CONFIG_PM_SLEEP)]
+            firmware: pm_firmware,
             _drm: registration.device().into(),
             _registration: registration,
         })
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        if let Some(ref fw) = this.firmware {
+            if !Domains::is_s2idle() {
+                return Err(EOPNOTSUPP);
+            }
+            fw.lock().retain_for_s2idle();
+        }
+        Ok(())
     }
 }
 
