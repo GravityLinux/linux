@@ -6,6 +6,7 @@
  */
 #include <dt-bindings/spmi/spmi.h>
 
+#ifndef T604X_CUSTOM_HPM2
 &pmgr3 {
 	ps_nub_spmi_a1: power-controller@70 {
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -49,6 +50,7 @@
 		};
 	};
 };
+#endif
 
 &pmgr1 {
 	ps_atc2_common: power-controller@3e0 {
