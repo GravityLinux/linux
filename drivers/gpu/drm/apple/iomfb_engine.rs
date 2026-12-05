@@ -2066,9 +2066,6 @@ impl IomfbEngine {
                 unsafe { dcp_host_set_mode_flags(self.host, -1, 1, -1, false, -1) };
                 return 0;
             }
-            if matches!(self.chip, ChipProfile::M5) {
-                return -95; // -EOPNOTSUPP
-            }
         }
 
         let actual = SetDigitalOutModeReq {

@@ -181,6 +181,7 @@ pub(crate) mod methods {
 
     iomfb_method!(pub(crate) struct LateInitSignal, tag = b"A000", name = "IOMFB::late_init_signal", req = (), resp = ());
     iomfb_method!(pub(crate) struct SetupVideoLimits, tag = b"A027", name = "IOMFB::setup_video_limits", req = (), resp = ());
+    iomfb_method!(pub(crate) struct UpdateNotifyClients, tag = b"A033", name = "IOMFB::update_notify_clients", req = [u8; 108] [108], resp = ());
     iomfb_method!(pub(crate) struct PmuServiceMatched, tag = b"A136", name = "IOMFB::pmu_service_matched", req = (), resp = ());
     iomfb_method!(pub(crate) struct BacklightServiceMatched, tag = b"A137", name = "IOMFB::backlight_service_matched", req = (), resp = ());
     iomfb_method!(pub(crate) struct GetModeInfo, tag = b"A364", name = "IOMFB::get_mode_info", req = GetModeInfoReqV26 [0x7c], resp = GetModeInfoRespV26 [0x74]);
@@ -192,6 +193,7 @@ pub(crate) mod methods {
     iomfb_method!(pub(crate) struct SwapSubmit, tag = b"A457", name = "IOMFB::swap_submit", req = wire::SwapSubmitReq [0x1e80], resp = SwapSubmitRespV26 [0xc]);
     iomfb_method!(pub(crate) struct SetDisplayDevice, tag = b"A461", name = "IOMFB::set_display_device", req = Le32 [4], resp = Le32 [4]);
     iomfb_method!(pub(crate) struct IsMainDisplay, tag = b"A462", name = "IOMFB::is_main_display", req = (), resp = Le32 [4]);
+    iomfb_method!(pub(crate) struct SetDigitalOutMode, tag = b"A463", name = "IOMFB::set_digital_out_mode", req = SetDigitalOutModeReq [8], resp = Le32 [4]);
     iomfb_method!(pub(crate) struct PrepareWake, tag = b"A464", name = "IOMFB::prepare_wake", req = [u8; 8] [8], resp = Le64 [8]);
     iomfb_method!(pub(crate) struct SetMatrix, tag = b"A473", name = "IOMFB::set_matrix", req = SetMatrixReq [0x50], resp = Le32 [4]);
     iomfb_method!(pub(crate) struct GetColorRemapMode, tag = b"A477", name = "IOMFB::get_color_remap_mode", req = GetColorRemapModeReq [8], resp = GetColorRemapModeResp [8]);
