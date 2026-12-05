@@ -619,6 +619,13 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 		ret = dcp_hdmi_phy_set(dcp, true);
 		if (ret)
 			goto out_unlock;
+	} else if (managed && dcp->xbar && !dcp->xbar_selected) {
+		ret = mux_control_select(dcp->xbar, dcp->xbar_mux_index);
+		if (ret) {
+			dev_warn(dcp->dev, "mux_control_select failed: %d\n", ret);
+			goto out_unlock;
+		}
+		dcp->xbar_selected = true;
 	}
 
 	reinit_completion(&dcp->dptxport[port].linkcfg_completion);
@@ -629,7 +636,7 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 		ret = phy_validate(dcp->phy, PHY_MODE_DP, 0, &limits);
 		if (ret || !limits.dp.lanes) {
 			ret = ret ?: -ENOLINK;
-			goto out_unlock;
+			goto out_xbar;
 		}
 		dcp->dptxport[port].lane_count = limits.dp.lanes;
 	}
@@ -638,14 +645,14 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 		ret = dptxport_validate_connection(dcp->dptxport[port].service, 0,
 					 dcp->dptx_phy, dcp->dptx_die);
 		if (ret)
-			goto out_unlock;
+			goto out_xbar;
 	}
 	ret = dptxport_connect(dcp->dptxport[port].service, 0,
 			       dcp->dptx_phy, dcp->dptx_die);
 	if (ret) {
 		dev_warn(dcp->dev, "DPTX port %d: connect failed: %d\n",
 			 port, ret);
-		goto out_unlock;
+		goto out_xbar;
 	}
 
 	dev_info(dcp->dev, "DPTX port %d: requesting display\n", port);
@@ -653,7 +660,7 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 	if (ret) {
 		dev_warn(dcp->dev, "DPTX port %d: display request failed: %d\n",
 			 port, ret);
-		goto out_unlock;
+		goto out_xbar;
 	}
 	dcp->dptxport[port].connected = true;
 	/* Firmware starts AUX discovery/training only after HPD is asserted. */
@@ -692,6 +699,11 @@ out_release:
 	dptxport_set_hpd(dcp->dptxport[port].service, false);
 	dptxport_release_display(dcp->dptxport[port].service);
 	dcp->dptxport[port].connected = false;
+out_xbar:
+	if (managed && dcp->xbar && dcp->xbar_selected) {
+		mux_control_deselect(dcp->xbar);
+		dcp->xbar_selected = false;
+	}
 out_unlock:
 	mutex_unlock(&dcp->hpd_mutex);
 	return ret;
@@ -717,8 +729,12 @@ static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 		if (!ret)
 			dcp->dptxport[port].connected = false;
 	}
-	if (dcp->hdmi_hpd && dcp->typec_mux)
+	if (dcp->hdmi_hpd && dcp->typec_mux) {
 		dcp_hdmi_phy_set(dcp, false);
+	} else if (dcp_typec_managed(dcp) && dcp->xbar && dcp->xbar_selected) {
+		mux_control_deselect(dcp->xbar);
+		dcp->xbar_selected = false;
+	}
 	mutex_unlock(&dcp->hpd_mutex);
 
 	return ret;
@@ -2137,6 +2153,8 @@ void dcp_poweroff(struct platform_device *pdev)
 			 "keeping IOMFB alive across external connector disconnect\n");
 		dcp->hotplug_keepalive = true;
 		dcp->valid_mode = false;
+		if (dcp->hdmi_hpd && !gpiod_get_value_cansleep(dcp->hdmi_hpd))
+			dcp_dptx_disconnect(dcp, 0);
 		dcp_retirement_crtc_off(dcp);
 		return;
 	}
@@ -2993,11 +3011,6 @@ static int dcp_platform_probe(struct platform_device *pdev)
 			 * 14-/16-inch specific DP-to-HDMI drm_bridge.
 			 */
 			if (of_property_present(dev->of_node, "apple,typec-connector")) {
-				ret = mux_control_select(dcp->xbar, mux_index);
-				if (ret)
-					dev_warn(dev, "mux_control_select failed: %d\n", ret);
-				else
-					dcp->xbar_selected = true;
 				ret = dcp_typec_hpd_register(dcp);
 				if (ret)
 					return ret;
