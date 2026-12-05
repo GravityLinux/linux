@@ -5,8 +5,9 @@
  * CIO4 has different PLL/PMA register blocks from T8130. Retain iBoot's
  * board calibration and update only bits changed by the native sequence.
  * Request/acknowledge transitions and PLL lock are checked before proceeding.
- * Fixed HDMI supports four-lane HBR3. Type-C supports the captured reversed
- * pin-D assignment with two-lane HBR2; SuperSpeed USB is not enabled here.
+ * Fixed HDMI supports four-lane HBR3. Type-C supports Pin-D (two-lane HBR2)
+ * in both normal (lane bank 1) and reversed (lane bank 0) orientations;
+ * SuperSpeed USB is not enabled here.
  */
 struct t6040_dp_step {
 	u32 reg, mask, value;
@@ -192,7 +193,7 @@ static const struct t6040_dp_step t6040_dp_hbr3[] = {
 /* J616c right-port native-4 reference: PMA0, two DP lanes, HBR2.
  * Masked writes preserve board calibration; request acknowledgements are polled.
  */
-static const struct t6040_dp_step t6040_dp_typec_common[] = {
+static const struct t6040_dp_step t6040_dp_typec_common_base[] = {
 	{ 0x0d094, 0x00080000, 0x00080000, false },
 	{ 0x0d098, 0x00080000, 0x00080000, false },
 	{ 0x0d0a4, 0x00800000, 0x00800000, false },
@@ -218,6 +219,9 @@ static const struct t6040_dp_step t6040_dp_typec_common[] = {
 	{ 0x1e0cc, 0x00380000, 0x00380000, false },
 	{ 0x0d090, 0x00380000, 0x00380000, false },
 	{ 0x1d090, 0x00380000, 0x00380000, false },
+};
+
+static const struct t6040_dp_step t6040_dp_typec_common_reverse[] = {
 	{ 0x0006c, 0x0100000c, 0x00000008, false },
 	{ 0x00078, 0x0000013b, 0x00000111, false },
 	{ 0x0000c, 0x0000002a, 0x00000000, false },
@@ -232,7 +236,22 @@ static const struct t6040_dp_step t6040_dp_typec_common[] = {
 	{ 0x28400, 0x00000200, 0x00000000, false },
 };
 
-static const struct t6040_dp_step t6040_dp_typec_hbr2[] = {
+static const struct t6040_dp_step t6040_dp_typec_common_normal[] = {
+	{ 0x0006c, 0x02000060, 0x00000040, false },
+	{ 0x00078, 0x0000013b, 0x00000110, false },
+	{ 0x0000c, 0x0000002a, 0x00000000, false },
+	{ 0x0000c, 0x00010000, 0x00000000, false },
+	{ 0x0000c, 0x00000100, 0x00000000, false },
+	{ 0x0000c, 0x00001000, 0x00000000, false },
+	{ 0x00120, 0x00000040, 0x00000000, false },
+	{ 0x00120, 0x00000004, 0x00000000, false },
+	{ 0x00120, 0x00000400, 0x00000000, false },
+	{ 0x28400, 0x00000002, 0x00000002, false },
+	{ 0x28400, 0x00000008, 0x00000008, false },
+	{ 0x28400, 0x00000200, 0x00000000, false },
+};
+
+static const struct t6040_dp_step t6040_dp_typec_hbr2_pll[] = {
 	{ 0x07000, 0x00001110, 0x00001110, false },
 	{ 0x03234, 0x00000001, 0x00000000, false },
 	{ 0x03080, 0xffffffff, 0x1e0e01c2, false },
@@ -249,14 +268,9 @@ static const struct t6040_dp_step t6040_dp_typec_hbr2[] = {
 	{ 0x0101c, 0x00000008, 0x00000000, false },
 	{ 0x0102c, 0x00000100, 0x00000000, true },
 	{ 0x07034, 0x00000008, 0x00000008, true },
-	{ 0x0c03c, 0x00010000, 0x00010000, false },
-	{ 0x07000, 0x0000000c, 0x0000000c, false },
-	{ 0x00120, 0x00000010, 0x00000010, false },
-	{ 0x00120, 0x00010000, 0x00010000, true },
-	{ 0x00120, 0x00000001, 0x00000001, false },
-	{ 0x00120, 0x00030000, 0x00030000, true },
-	{ 0x00120, 0x00000100, 0x00000000, false },
-	{ 0x00120, 0x00030000, 0x00030000, true },
+};
+
+static const struct t6040_dp_step t6040_dp_typec_hbr2_tx[] = {
 	{ 0x0f044, 0x0aafa880, 0x0aafa800, false },
 	{ 0x0f044, 0x01000000, 0x01000000, false },
 	{ 0x0f044, 0x04000000, 0x04000000, false },
@@ -288,16 +302,9 @@ static const struct t6040_dp_step t6040_dp_typec_hbr2[] = {
 	{ 0x0c02c, 0x000000b0, 0x000000b0, false },
 	{ 0x0c028, 0x00000800, 0x00000800, false },
 	{ 0x0c028, 0x000001c0, 0x00000180, false },
-	{ 0x00010, 0x00000010, 0x00000010, false },
-	{ 0x00010, 0x00000040, 0x00000040, false },
-	{ 0x00010, 0x00000001, 0x00000001, false },
-	{ 0x00010, 0x00000004, 0x00000004, false },
-	{ 0x0000c, 0x00000400, 0x00000400, false },
-	{ 0x0000c, 0x00800000, 0x00800000, true },
-	{ 0x0000c, 0x00000040, 0x00000040, false },
-	{ 0x0000c, 0x01800000, 0x01800000, true },
-	{ 0x0000c, 0x00004000, 0x00000000, false },
-	{ 0x0000c, 0x01800000, 0x01800000, true },
+};
+
+static const struct t6040_dp_step t6040_dp_typec_hbr2_post[] = {
 	{ 0x091d0, 0x00000001, 0x00000001, false },
 	{ 0x091d0, 0x00000002, 0x00000002, false },
 	{ 0x0c040, 0x00030000, 0x00030000, false },
@@ -318,36 +325,92 @@ static const struct t6040_dp_step t6040_dp_typec_hbr2[] = {
 	{ 0x0d0ac, 0x20000000, 0x20000000, false },
 	{ 0x0d0a8, 0x00001f81, 0x00000001, false },
 	{ 0x0d018, 0x00000028, 0x00000020, false },
-	{ 0x07000, 0x00000001, 0x00000000, false },
 };
 
-static int t6040_dp_apply(struct apple_atcphy *atcphy,
-			   const struct t6040_dp_step *steps, size_t count)
+static int t6040_dp_apply_offset(struct apple_atcphy *atcphy,
+				 const struct t6040_dp_step *steps,
+				 size_t count, u32 offset)
 {
 	u32 value;
 	int ret;
 
 	for (size_t i = 0; i < count; i++) {
 		const struct t6040_dp_step *step = &steps[i];
+		u32 reg = step->reg + offset;
 
 		if (step->wait) {
-			ret = readl_poll_timeout(atcphy->regs.core + step->reg, value,
+			ret = readl_poll_timeout(atcphy->regs.core + reg, value,
 					 (value & step->mask) == step->value, 1, 10000);
 			if (ret) {
 				dev_err(atcphy->dev, "CIO4 DP register %#x: timeout (%#x, mask %#x, expected %#x)\n",
-					step->reg, value, step->mask, step->value);
+					reg, value, step->mask, step->value);
 				return ret;
 			}
 		} else {
-			core_mask32(atcphy, step->reg, step->mask, step->value);
+			core_mask32(atcphy, reg, step->mask, step->value);
 		}
 	}
 	return 0;
 }
 
+static int t6040_dp_apply(struct apple_atcphy *atcphy,
+			   const struct t6040_dp_step *steps, size_t count)
+{
+	return t6040_dp_apply_offset(atcphy, steps, count, 0);
+}
+
+static int t6040_dp_apply_typec_hbr2(struct apple_atcphy *atcphy)
+{
+	unsigned int bank = atcphy->swap_lanes ? 0 : 1;
+	u32 off = bank * 0x10000;
+	const struct t6040_dp_step bank_pre[] = {
+		{ 0x0c03c + off, 0x00010000, 0x00010000, false },
+		{ 0x07000, 0x0000000c, 0x0000000c, false },
+		{ 0x00120, 0x00000010U << bank, 0x00000010U << bank, false },
+		{ 0x00120, 0x00010000, 0x00010000, true },
+		{ 0x00120, 0x00000001U << bank, 0x00000001U << bank, false },
+		{ 0x00120, 0x00030000, 0x00030000, true },
+		{ 0x00120, 0x00000100U << bank, 0x00000000, false },
+		{ 0x00120, 0x00030000, 0x00030000, true },
+	};
+	const struct t6040_dp_step bank_mid[] = {
+		{ 0x00010, 0x00000010U << bank, 0x00000010U << bank, false },
+		{ 0x00010, 0x00000040U << bank, 0x00000040U << bank, false },
+		{ 0x00010, 0x00000001U << bank, 0x00000001U << bank, false },
+		{ 0x00010, 0x00000004U << bank, 0x00000004U << bank, false },
+		{ 0x0000c, 0x00000400U << bank, 0x00000400U << bank, false },
+		{ 0x0000c, 0x00800000, 0x00800000, true },
+		{ 0x0000c, 0x00000040U << bank, 0x00000040U << bank, false },
+		{ 0x0000c, 0x01800000, 0x01800000, true },
+		{ 0x0000c, 0x00004000U << bank, 0x00000000, false },
+		{ 0x0000c, 0x01800000, 0x01800000, true },
+	};
+	const struct t6040_dp_step finish[] = {
+		{ 0x07000, 0x00000001, 0x00000000, false },
+	};
+	int ret;
+
+	ret = t6040_dp_apply(atcphy, t6040_dp_typec_hbr2_pll,
+			     ARRAY_SIZE(t6040_dp_typec_hbr2_pll));
+	if (!ret)
+		ret = t6040_dp_apply(atcphy, bank_pre, ARRAY_SIZE(bank_pre));
+	if (!ret)
+		ret = t6040_dp_apply_offset(atcphy, t6040_dp_typec_hbr2_tx,
+					    ARRAY_SIZE(t6040_dp_typec_hbr2_tx), off);
+	if (!ret)
+		ret = t6040_dp_apply(atcphy, bank_mid, ARRAY_SIZE(bank_mid));
+	if (!ret)
+		ret = t6040_dp_apply_offset(atcphy, t6040_dp_typec_hbr2_post,
+					    ARRAY_SIZE(t6040_dp_typec_hbr2_post), off);
+	if (!ret)
+		ret = t6040_dp_apply(atcphy, finish, ARRAY_SIZE(finish));
+	return ret;
+}
+
 static int t6040_cio4_domain_on(struct apple_atcphy *atcphy, unsigned int i);
 static void t6040_cio4_domain_off(struct apple_atcphy *atcphy, unsigned int i);
 static int t6040_cio4_power_off(struct apple_atcphy *atcphy);
+static int t6040_cio4_disable(struct apple_atcphy *atcphy);
 
 static int t6040_dp_power_on(struct apple_atcphy *atcphy)
 {
@@ -417,20 +480,33 @@ static int t6040_dp_enable(struct apple_atcphy *atcphy)
 	if (atcphy->mode == APPLE_ATCPHY_MODE_DP ||
 	    atcphy->mode == APPLE_ATCPHY_MODE_USB3_DP)
 		return 0;
-	/* Refuse an uncaptured routing before changing any hardware state. */
-	if (!atcphy->fixed_dp && !atcphy->swap_lanes)
-		return -EOPNOTSUPP;
+	if (!atcphy->fixed_dp && atcphy->cio4_powered) {
+		ret = t6040_cio4_disable(atcphy);
+		if (ret)
+			return ret;
+	}
 	ret = t6040_dp_power_on(atcphy);
 	if (ret)
 		return ret;
 	if (atcphy->fixed_dp) {
 		ret = t6040_dp_apply(atcphy, t6040_dp_common, ARRAY_SIZE(t6040_dp_common));
 	} else {
+		const struct t6040_dp_step *orient = atcphy->swap_lanes ?
+			t6040_dp_typec_common_reverse : t6040_dp_typec_common_normal;
+		size_t orient_len = atcphy->swap_lanes ?
+			ARRAY_SIZE(t6040_dp_typec_common_reverse) :
+			ARRAY_SIZE(t6040_dp_typec_common_normal);
+
 		apple_tunable_apply(atcphy->regs.cio4_fabric, atcphy->tunables.cio4_fabric);
 		apple_tunable_apply(atcphy->regs.cio4_common, atcphy->tunables.cio4_common);
 		apple_tunable_apply(atcphy->regs.core, atcphy->tunables.cio4_analog);
-		ret = t6040_dp_apply(atcphy, t6040_dp_typec_common,
-				      ARRAY_SIZE(t6040_dp_typec_common));
+		ret = t6040_dp_apply(atcphy, t6040_dp_typec_common_base,
+				     ARRAY_SIZE(t6040_dp_typec_common_base));
+		if (!ret)
+			ret = t6040_dp_apply(atcphy, orient, orient_len);
+		if (!ret)
+			mask32(atcphy->regs.cio4_power + 8, BIT(1),
+			       atcphy->swap_lanes ? BIT(1) : 0);
 	}
 	if (!ret) {
 		set32(atcphy->regs.cio4_power, BIT(4));
@@ -469,8 +545,7 @@ static int t6040_dp_configure(struct apple_atcphy *atcphy,
 	if (atcphy->fixed_dp)
 		ret = t6040_dp_apply(atcphy, t6040_dp_hbr3, ARRAY_SIZE(t6040_dp_hbr3));
 	else
-		ret = t6040_dp_apply(atcphy, t6040_dp_typec_hbr2,
-				      ARRAY_SIZE(t6040_dp_typec_hbr2));
+		ret = t6040_dp_apply_typec_hbr2(atcphy);
 	if (!ret) {
 		atcphy->dp_link_rate = atcphy->fixed_dp ? ATCPHY_DP_LINK_RATE_HBR3 :
 						    ATCPHY_DP_LINK_RATE_HBR2;
