@@ -79,6 +79,10 @@ unsafe impl<T: Driver> driver::RegistrationOps for Adapter<T> {
             (*pdrv.get()).remove = Some(Self::remove_callback);
             (*pdrv.get()).driver.of_match_table = of_table;
             (*pdrv.get()).driver.acpi_match_table = acpi_table;
+            #[cfg(CONFIG_PM_SLEEP)]
+            if T::HAS_PM {
+                (*pdrv.get()).driver.pm = &Self::PM_OPS;
+            }
         }
 
         // SAFETY: `pdrv` is guaranteed to be a valid `DriverType`.
@@ -124,6 +128,47 @@ impl<T: Driver> Adapter<T> {
         let data = unsafe { pdev.as_ref().drvdata_borrow::<T::Data<'_>>() };
 
         T::unbind(pdev, data);
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    const PM_OPS: bindings::dev_pm_ops = {
+        // SAFETY: `dev_pm_ops` is a plain C struct of nullable function pointers.
+        let mut ops: bindings::dev_pm_ops = unsafe { core::mem::zeroed() };
+        ops.suspend = Some(Self::suspend_callback);
+        ops.resume = Some(Self::resume_callback);
+        ops
+    };
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    extern "C" fn suspend_callback(dev: *mut bindings::device) -> kernel::ffi::c_int {
+        // SAFETY: The PM core invokes `suspend` only on a bound `platform_device`.
+        let pdev = unsafe {
+            &*container_of!(dev, bindings::platform_device, dev)
+                .cast::<Device<device::CoreInternal<'_>>>()
+        };
+        // SAFETY: `probe_callback` stored `Pin<KBox<T::Data<'_>>>` via `set_drvdata()`.
+        let data = unsafe { pdev.as_ref().drvdata_borrow::<T::Data<'_>>() };
+
+        from_result(|| {
+            T::suspend(pdev, data)?;
+            Ok(0)
+        })
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    extern "C" fn resume_callback(dev: *mut bindings::device) -> kernel::ffi::c_int {
+        // SAFETY: The PM core invokes `resume` only on a bound `platform_device`.
+        let pdev = unsafe {
+            &*container_of!(dev, bindings::platform_device, dev)
+                .cast::<Device<device::CoreInternal<'_>>>()
+        };
+        // SAFETY: `probe_callback` stored `Pin<KBox<T::Data<'_>>>` via `set_drvdata()`.
+        let data = unsafe { pdev.as_ref().drvdata_borrow::<T::Data<'_>>() };
+
+        from_result(|| {
+            T::resume(pdev, data)?;
+            Ok(0)
+        })
     }
 }
 
@@ -223,6 +268,10 @@ pub trait Driver {
     /// The table of ACPI device ids supported by the driver.
     const ACPI_ID_TABLE: Option<acpi::IdTable<Self::IdInfo>> = None;
 
+    /// Opt in to registering system-sleep `dev_pm_ops` (`suspend`/`resume`).
+    #[cfg(CONFIG_PM_SLEEP)]
+    const HAS_PM: bool = false;
+
     /// Platform driver probe.
     ///
     /// Called when a new platform device is added or discovered.
@@ -244,6 +293,26 @@ pub trait Driver {
     /// Otherwise, release operations for driver resources should be performed in `Drop`.
     fn unbind<'bound>(dev: &'bound Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) {
         let _ = (dev, this);
+    }
+
+    /// Platform driver system suspend (invoked only when [`Self::HAS_PM`] is `true`).
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend<'bound>(
+        dev: &'bound Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        let _ = (dev, this);
+        Ok(())
+    }
+
+    /// Platform driver system resume (invoked only when [`Self::HAS_PM`] is `true`).
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume<'bound>(
+        dev: &'bound Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        let _ = (dev, this);
+        Ok(())
     }
 }
 
