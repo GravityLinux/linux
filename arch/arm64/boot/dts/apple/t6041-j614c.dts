@@ -9,6 +9,7 @@
  * assignment awaits confirmation from a live J614c ADT.
  */
 /dts-v1/;
+#include <dt-bindings/leds/common.h>
 #include "t6041.dtsi"
 #include "t6041-pmgr.dtsi"
 #include "t6041-nvme.dtsi"
@@ -36,6 +37,22 @@
 	chassis-type = "laptop";
 	chosen { stdout-path = "serial0:115200n8"; };
 	memory@800000000 { device_type = "memory"; reg = <8 0 0 0>; };
+
+	led-controller {
+		compatible = "pwm-leds";
+		led-0 {
+			pwms = <&fpwm0 0 40000>;
+			label = "kbd_backlight";
+			function = LED_FUNCTION_KBD_BACKLIGHT;
+			color = <LED_COLOR_ID_WHITE>;
+			max-brightness = <255>;
+			default-state = "keep";
+		};
+	};
+};
+
+&fpwm0 {
+	status = "okay";
 };
 
 &sound {
