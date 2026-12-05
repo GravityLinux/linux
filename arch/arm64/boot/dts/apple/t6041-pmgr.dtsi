@@ -43,6 +43,14 @@
 			#reset-cells = <0>;
 			label = "ispsens0";
 		};
+		ps_fpwm0: power-controller@138 {
+			compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+			reg = <0x138 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "fpwm0";
+			power-domains = <&ps_sio>;
+		};
 		ps_disp_sys: power-controller@258 {
 			compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 			reg = <0x258 4>;
