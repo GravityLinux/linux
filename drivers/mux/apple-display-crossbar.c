@@ -95,6 +95,7 @@ struct apple_dpxbar_hw {
 
 struct apple_dpxbar {
 	struct device *dev;
+	struct mux_chip *mux_chip;
 	void __iomem *regs;
 	const struct apple_dpxbar_hw *hw;
 	bool is_t6020;
@@ -403,8 +404,32 @@ static int apple_dpxbar_runtime_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_RUNTIME_DEV_PM_OPS(apple_dpxbar_pm_ops, NULL,
-				 apple_dpxbar_runtime_resume, NULL);
+static int apple_dpxbar_resume(struct device *dev)
+{
+	struct apple_dpxbar *dpxbar = dev_get_drvdata(dev);
+	int ret;
+
+	ret = apple_dpxbar_runtime_resume(dev);
+	if (ret)
+		return ret;
+
+	for (unsigned int i = 0; i < MUX_MAX; ++i) {
+		int state = dpxbar->selected_dispext[i];
+
+		if (state >= 0) {
+			ret = dpxbar->hw->ops->set(&dpxbar->mux_chip->mux[i], state);
+			if (ret)
+				return ret;
+		}
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops apple_dpxbar_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(NULL, apple_dpxbar_resume)
+	RUNTIME_PM_OPS(NULL, apple_dpxbar_runtime_resume, NULL)
+};
 
 static const struct mux_control_ops apple_dpxbar_ops = {
 	.set = apple_dpxbar_set,
@@ -432,6 +457,7 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 	spin_lock_init(&dpxbar->lock);
 
 	dpxbar->dev = dev;
+	dpxbar->mux_chip = mux_chip;
 	dpxbar->hw = hw;
 	dpxbar->is_t6020 = of_device_is_compatible(dev->of_node, "apple,t6020-display-crossbar");
 	dpxbar->regs = devm_platform_ioremap_resource(pdev, 0);

@@ -1650,7 +1650,7 @@ static int neo_diag_idle_secondary(void)
 	if (!other || dcp_has_panel(other) || !other->connector ||
 	    other->connector->connected)
 		ret = -EBUSY;
-	else if (other->diag_idle_complete)
+	else if (other->retirement || other->diag_idle_complete)
 		ret = 0;
 	else
 		ret = neo_diag_idle_one(other);
