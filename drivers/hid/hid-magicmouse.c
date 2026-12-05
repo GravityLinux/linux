@@ -858,15 +858,15 @@ static int magicmouse_raw_event_neo_mtp(struct hid_device *hdev,
 				 (s16)get_unaligned_le16(finger + 4));
 		input_report_abs(input, ABS_MT_POSITION_Y,
 				 -(s16)get_unaligned_le16(finger + 6));
-		/* The wire ellipse carries radii; input reports axis diameters. */
+		/* Neo's wire ellipse already carries full axis diameters. */
 		input_report_abs(input, ABS_MT_TOUCH_MAJOR,
-				 get_unaligned_le16(finger + 12) * 2);
+				 get_unaligned_le16(finger + 12));
 		input_report_abs(input, ABS_MT_TOUCH_MINOR,
-				 get_unaligned_le16(finger + 14) * 2);
+				 get_unaligned_le16(finger + 14));
 		input_report_abs(input, ABS_MT_WIDTH_MAJOR,
-				 get_unaligned_le16(finger + 12) * 2);
+				 get_unaligned_le16(finger + 12));
 		input_report_abs(input, ABS_MT_WIDTH_MINOR,
-				 get_unaligned_le16(finger + 14) * 2);
+				 get_unaligned_le16(finger + 14));
 		/* Fold the ellipse axis into +/- pi/2, measured from vertical. */
 		if (orientation > J314_TP_MAX_FINGER_ORIENTATION)
 			orientation -= 2 * J314_TP_MAX_FINGER_ORIENTATION;
