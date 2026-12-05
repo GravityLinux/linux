@@ -24,6 +24,8 @@
 		aop = &aop;
 		aop1 = &aop_second_host;
 		gpu = &gpu;
+		/* WD0 wake alarm; rtc0 stays reserved for the SMC RTC. */
+		rtc1 = &wdt;
 	};
 
 	reserved-memory {

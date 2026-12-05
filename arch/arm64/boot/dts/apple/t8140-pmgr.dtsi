@@ -170,6 +170,12 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "gfx";
+		/*
+		 * Live dual-ASC GPU firmware and agx_mbox/agx1_mbox do not
+		 * survive losing ps_gfx across s2idle; pmp_report_gfx still
+		 * gates GPU runtime/PMP activity dynamically.
+		 */
+		apple,always-on;
 	};
 
 	ps_jpg: power-controller@230 {
