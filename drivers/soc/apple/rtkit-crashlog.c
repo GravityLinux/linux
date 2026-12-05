@@ -9,6 +9,7 @@
 	(((u32)(a) << 24) | ((u32)(b) << 16) | ((u32)(c) << 8) | ((u32)(d)))
 
 #define APPLE_RTKIT_CRASHLOG_HEADER FOURCC('C', 'L', 'H', 'E')
+#define APPLE_RTKIT_CRASHLOG_HEADER_V2 FOURCC('C', 'L', 'G', 'H')
 #define APPLE_RTKIT_CRASHLOG_STR FOURCC('C', 's', 't', 'r')
 #define APPLE_RTKIT_CRASHLOG_VERSION FOURCC('C', 'v', 'e', 'r')
 #define APPLE_RTKIT_CRASHLOG_MBOX FOURCC('C', 'm', 'b', 'x')
@@ -285,7 +286,8 @@ void apple_rtkit_crashlog_dump(struct apple_rtkit *rtk, u8 *bfr, size_t size)
 	struct apple_rtkit_crashlog_header header;
 
 	memcpy(&header, bfr, sizeof(header));
-	if (header.fourcc != APPLE_RTKIT_CRASHLOG_HEADER) {
+	if (header.fourcc != APPLE_RTKIT_CRASHLOG_HEADER &&
+	    header.fourcc != APPLE_RTKIT_CRASHLOG_HEADER_V2) {
 		dev_warn(rtk->dev, "RTKit: Expected crashlog header but got %x",
 			 header.fourcc);
 		return;
@@ -313,6 +315,7 @@ void apple_rtkit_crashlog_dump(struct apple_rtkit *rtk, u8 *bfr, size_t size)
 
 		switch (section_fourcc) {
 		case APPLE_RTKIT_CRASHLOG_HEADER:
+		case APPLE_RTKIT_CRASHLOG_HEADER_V2:
 			dev_dbg(rtk->dev, "RTKit: End of crashlog reached");
 			return;
 		case APPLE_RTKIT_CRASHLOG_STR:
