@@ -303,17 +303,32 @@ static unsigned int idle_endpoints(struct apple_dcp *dcp,
 		dcp->remoteallocep, dcp->epicep2c, dcp->expertep,
 		dcp->epicep25, dcp->hdcpep, dcp->dcpavservep,
 	};
-	unsigned int i, n = 0;
+	unsigned int i, j, n = 0;
 
 	for (i = 0; i < ARRAY_SIZE(all); i++)
 		if (!IS_ERR_OR_NULL(all[i]))
 			eps[n++] = all[i];
+	for (i = 0; i < ARRAY_SIZE(dcp->diag_aux_eps); i++) {
+		struct apple_dcp_afkep *aux = dcp->diag_aux_eps[i];
+		bool seen = false;
+
+		if (IS_ERR_OR_NULL(aux))
+			continue;
+		for (j = 0; j < n; j++) {
+			if (eps[j] == aux) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen)
+			eps[n++] = aux;
+	}
 	return n;
 }
 
 static int idle_drain_services(struct apple_dcp *dcp)
 {
-	struct apple_dcp_afkep *eps[16];
+	struct apple_dcp_afkep *eps[32];
 	unsigned int i, j, n = idle_endpoints(dcp, eps);
 	unsigned long flags;
 	bool busy;
@@ -340,7 +355,7 @@ static int idle_drain_services(struct apple_dcp *dcp)
 
 static int idle_prepare_endpoints(struct apple_dcp *dcp)
 {
-	struct apple_dcp_afkep *eps[16], *tmp;
+	struct apple_dcp_afkep *eps[32], *tmp;
 	unsigned int i, j, n = idle_endpoints(dcp, eps);
 	int ret;
 
@@ -360,7 +375,7 @@ static int idle_prepare_endpoints(struct apple_dcp *dcp)
 
 static int idle_resume_endpoints(struct apple_dcp *dcp)
 {
-	struct apple_dcp_afkep *eps[16], *tmp;
+	struct apple_dcp_afkep *eps[32], *tmp;
 	unsigned int i, j, n = idle_endpoints(dcp, eps);
 	int ret;
 
