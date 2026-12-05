@@ -376,12 +376,18 @@ static int t6040_dp_power_on(struct apple_atcphy *atcphy)
 	/* CIO4 moved the PHY power/APB controls outside the analog core. */
 	set32(power, BIT(0));
 	ret = readl_poll_timeout(power + 4, value, value & BIT(0), 1, 10000);
-	if (ret)
+	if (ret) {
+		dev_err(atcphy->dev, "CIO4 DP power BIT(0) timeout: ctrl=%#x sts=%#x reg8=%#x reg28=%#x\n",
+			readl(power), value, readl(power + 8), readl(power + 0x28));
 		goto err_power;
+	}
 	set32(power, BIT(1));
 	ret = readl_poll_timeout(power + 4, value, value & BIT(1), 1, 10000);
-	if (ret)
+	if (ret) {
+		dev_err(atcphy->dev, "CIO4 DP power BIT(1) timeout: ctrl=%#x sts=%#x reg8=%#x reg28=%#x\n",
+			readl(power), value, readl(power + 8), readl(power + 0x28));
 		goto err_power;
+	}
 	clear32(power, BIT(2));
 	if (!atcphy->cio4_pd_list->pd_links[2]) {
 		ret = t6040_cio4_domain_on(atcphy, 2);
