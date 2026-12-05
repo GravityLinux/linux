@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/of.h>
+#include <linux/suspend.h>
 
 #include "mt7932.h"
 #include "mcu.h"
@@ -617,6 +618,14 @@ static int mt7932_pci_suspend(struct device *device)
 		mt7932_pci_enable_io(dev);
 		goto restore_native_hif;
 	}
+
+	/*
+	 * Keep the parent PCIe root complex domain powered across s2idle so
+	 * the link and shared MT7932/MT793B radio stay alive even when the
+	 * Bluetooth function is unbound.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+		device_set_wakeup_path(device);
 
 	return 0;
 
