@@ -90,6 +90,8 @@ struct dcp_retirement {
 /* Callers hold the lifecycle lock. */
 static void idle_kick(struct dcp_retirement *idle)
 {
+	if (READ_ONCE(idle->stopping))
+		return;
 	idle->retry_delay = DCP_IDLE_RETRY_MIN;
 	mod_delayed_work(system_unbound_wq, &idle->work, 0);
 }
@@ -1185,6 +1187,29 @@ put_nodes:
 	of_node_put(idle->sys_node);
 	of_node_put(idle->fe_node);
 	of_node_put(idle->cpu_node);
+	return ret;
+}
+
+/*
+ * Bring a cleanly retired engine back online before DRM unregister, atomic
+ * shutdown, and component unbind so DART TLB maintenance and endpoint/IOMFB
+ * teardown run against powered hardware. Never attempt recovery on an engine
+ * whose retirement previously failed.
+ */
+int dcp_retirement_prepare_unbind(struct apple_dcp *dcp)
+{
+	struct dcp_retirement *idle = dcp->retirement;
+	int ret = 0;
+
+	if (!idle)
+		return 0;
+
+	WRITE_ONCE(idle->stopping, true);
+	cancel_delayed_work_sync(&idle->work);
+	dcp_lifecycle_lock();
+	if (idle->state == DCP_IDLE_RETIRED)
+		ret = idle_restart_locked(dcp, false);
+	dcp_lifecycle_unlock();
 	return ret;
 }
 
