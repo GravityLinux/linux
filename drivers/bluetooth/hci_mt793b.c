@@ -15,6 +15,7 @@
 #include <linux/pci.h>
 #include <linux/property.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 #include <linux/unaligned.h>
 #include <net/bluetooth/bluetooth.h>
@@ -83,6 +84,9 @@ struct mt_bt {
 	struct sk_buff_head pending;
 	struct delayed_work poll;
 	bool running;
+	bool suspended;
+	bool s2idle_retained;
+	bool s2idle_had_no_d3;
 	u64 tx_packets, rx_packets, malformed;
 };
 
@@ -371,7 +375,7 @@ static void mt_poll(struct work_struct *work)
 {
 	struct mt_bt *bt = container_of(to_delayed_work(work), struct mt_bt, poll);
 	struct sk_buff *skb;
-	if (!READ_ONCE(bt->running))
+	if (!READ_ONCE(bt->running) || READ_ONCE(bt->suspended))
 		return;
 	mt_receive(bt, 2, HCI_EVENT_PKT);
 	mt_receive(bt, 4, HCI_SCODATA_PKT);
@@ -399,7 +403,8 @@ static int mt_open(struct hci_dev *hdev)
 {
 	struct mt_bt *bt = hci_get_drvdata(hdev);
 	WRITE_ONCE(bt->running, true);
-	schedule_delayed_work(&bt->poll, 0);
+	if (!READ_ONCE(bt->suspended))
+		schedule_delayed_work(&bt->poll, 0);
 	return 0;
 }
 
@@ -444,6 +449,8 @@ static int mt_send(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct mt_bt *bt = hci_get_drvdata(hdev);
 	unsigned type = hci_skb_pkt_type(skb);
+	if (READ_ONCE(bt->suspended))
+		return -EBUSY;
 	if (type != HCI_COMMAND_PKT && type != HCI_ACLDATA_PKT && type != HCI_SCODATA_PKT)
 		return -EOPNOTSUPP;
 	if (skb->len > bt->q[type == HCI_COMMAND_PKT ? 1 : type == HCI_ACLDATA_PKT ? 5 : 3].capacity)
@@ -527,6 +534,61 @@ static void mt_remove(struct pci_dev *pdev)
 	hci_free_dev(bt->hdev);
 }
 
+static int mt_suspend(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct mt_bt *bt = pci_get_drvdata(pdev);
+	int ret;
+
+	/*
+	 * Only suspend-to-idle with retained firmware/rings is supported;
+	 * deeper sleep states lose MT793B state and would need full re-boot
+	 * coordinated with the sibling MT7932 Wi-Fi function.
+	 */
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return -EOPNOTSUPP;
+
+	ret = hci_suspend_dev(bt->hdev);
+	if (ret)
+		return ret;
+
+	/* Stop polling before the PCIe function or sibling radio quiesces. */
+	WRITE_ONCE(bt->suspended, true);
+	cancel_delayed_work_sync(&bt->poll);
+
+	/*
+	 * Keep Function 1 in D0 and its parent PCIe domain powered across
+	 * s2idle so Converged IPC rings and firmware survive resume without
+	 * touching the shared radio power/reset GPIOs.
+	 */
+	bt->s2idle_had_no_d3 = !!(pdev->dev_flags & PCI_DEV_FLAGS_NO_D3);
+	pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
+	bt->s2idle_retained = true;
+	device_set_wakeup_path(dev);
+
+	return 0;
+}
+
+static int mt_resume(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct mt_bt *bt = pci_get_drvdata(pdev);
+
+	if (bt->s2idle_retained) {
+		if (!bt->s2idle_had_no_d3)
+			pdev->dev_flags &= ~PCI_DEV_FLAGS_NO_D3;
+		bt->s2idle_retained = false;
+	}
+
+	WRITE_ONCE(bt->suspended, false);
+	if (READ_ONCE(bt->running))
+		schedule_delayed_work(&bt->poll, 0);
+
+	return hci_resume_dev(bt->hdev);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mt_pm_ops, mt_suspend, mt_resume);
+
 static const struct pci_device_id mt_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x793b) },
 	{}
@@ -535,6 +597,7 @@ MODULE_DEVICE_TABLE(pci, mt_ids);
 static struct pci_driver mt_driver = {
 	.name = "mt793b-bt-private", .id_table = mt_ids, .probe = mt_probe,
 	.remove = mt_remove,
+	.driver.pm = pm_sleep_ptr(&mt_pm_ops),
 };
 module_pci_driver(mt_driver);
 MODULE_LICENSE("GPL");
