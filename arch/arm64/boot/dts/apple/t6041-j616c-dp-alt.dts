@@ -3,7 +3,11 @@
 #include "t6041-j616c.dts"
 #include "t6041-usbc-dp.dtsi"
 
+/ { aliases { /delete-property/ dcpext3; }; };
 &atcphy3 { status = "disabled"; };
+&dcpext3 { status = "disabled"; };
+&dcpext3_dp { /delete-property/ remote-endpoint; };
+&typec2_dp_hpd { /delete-property/ remote-endpoint; };
 &usb4_2_acio { status = "disabled"; };
 &usb4_2_typec { /delete-property/ remote-endpoint; };
 &atcphy3_dp { /delete-property/ remote-endpoint; };
