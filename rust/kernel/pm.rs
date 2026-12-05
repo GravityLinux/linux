@@ -131,6 +131,28 @@ impl<'bound> DomainAttachments<'bound> {
         }
         Ok(active)
     }
+
+    /// Keep the parent device and every persistently activated domain awake
+    /// across system suspend-to-idle.
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub fn set_awake_path(&self) {
+        // SAFETY: `self.parent` is a bound device valid during system suspend.
+        unsafe { (*self.parent.as_raw()).power.set_wakeup_path(true) };
+        for (index, &dev) in self.devices.iter().enumerate() {
+            if self.active.get(index) == Some(&true) {
+                // SAFETY: Each attachment holds a live virtual `struct device`.
+                unsafe { (*dev).power.set_wakeup_path(true) };
+            }
+        }
+    }
+
+    /// Returns whether the active system sleep target is suspend-to-idle.
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub fn is_s2idle() -> bool {
+        // SAFETY: `pm_suspend_target_state` is set by the PM core before device
+        // suspend callbacks run (`PM_SUSPEND_TO_IDLE == 1`).
+        unsafe { bindings::pm_suspend_target_state == 1 }
+    }
 }
 
 impl Drop for DomainAttachments<'_> {
