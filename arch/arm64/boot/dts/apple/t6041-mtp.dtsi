@@ -67,6 +67,7 @@
 			interrupt-names = "tx", "rx";
 			apple,fifo-size = <0x800>;
 			apple,helper-cpu = <&mtp>;
+			wakeup-source;
 
 			mtp_keyboard: keyboard {
 				hid-country-code = <0>;
