@@ -579,9 +579,7 @@ static int cd321x_mux_set(struct tps6598x *tps)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 
-	/* Neo keeps its shared HS controller live; its PHY detaches PIPE itself. */
-	if (!of_machine_is_compatible("apple,j700") &&
-	    usb_role_switch_get_role(tps->role_sw) != USB_ROLE_NONE)
+	if (usb_role_switch_get_role(tps->role_sw) != USB_ROLE_NONE)
 		usb_role_switch_set_role(tps->role_sw, USB_ROLE_NONE);
 	return typec_mux_set(cd321x->mux, &cd321x->state);
 }
@@ -652,10 +650,12 @@ static void cd321x_typec_update_mode(struct tps6598x *tps, struct cd321x_status 
 			 (int)('A' + mode - TYPEC_DP_STATE_A), st->data_status,
 			 dp_data.conf, !!(dp_data.status & DP_STATUS_HPD_STATE),
 			 !!(dp_data.status & DP_STATUS_IRQ_HPD));
-		if (of_machine_is_compatible("apple,t8132") && same_assignment)
+		if (same_assignment) {
 			typec_mux_set(cd321x->mux, &cd321x->state);
-		else
-			cd321x_mux_set(tps);
+		} else if (cd321x_mux_set(tps)) {
+			cd321x->state.alt = NULL;
+			cd321x->state.mode = TYPEC_STATE_SAFE;
+		}
 	} else if (!cd321x->tbt_switch &&
 		   (st->data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
 				       CD321X_DATA_STATUS_USB4_CONNECTION))) {
