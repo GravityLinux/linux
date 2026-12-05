@@ -42,7 +42,7 @@
 
 #define DART_MAX_STREAMS 256
 #define DART_MAX_TTBR 4
-#define MAX_DARTS_PER_DEVICE 3
+#define MAX_DARTS_PER_DEVICE 8
 
 /* Common registers */
 
