@@ -10,7 +10,12 @@
     compatible = "apple,t6041", "apple,arm-platform";
     #address-cells = <2>;
     #size-cells = <2>;
-    aliases { gpu = &gpu; serial0 = &serial0; };
+    aliases {
+        gpu = &gpu;
+        /* WD0 wake alarm; rtc0 stays reserved for the SMC RTC. */
+        rtc1 = &wdt;
+        serial0 = &serial0;
+    };
     cpus {
         #address-cells = <2>;
         #size-cells = <0>;
