@@ -57,7 +57,7 @@ static bool defer_master;
 module_param(defer_master, bool, 0644);
 MODULE_PARM_DESC(defer_master, "Defer display master probing until disabled for diagnostic binding");
 
-#define MAX_COPROCESSORS 3
+#define MAX_COPROCESSORS 8
 
 struct apple_drm_private {
 	struct drm_device drm;
@@ -659,6 +659,13 @@ static int apple_drm_init_dcp(struct device *dev)
 		}
 		dcp_ext = of_device_is_compatible(np, "apple,dcpext") ||
 		          of_property_present(np, "phys");
+
+		if (num_dcp >= MAX_COPROCESSORS) {
+			dev_warn(dev, "Too many DCP nodes (>%d), ignoring %pOF\n",
+				 MAX_COPROCESSORS, np);
+			of_node_put(np);
+			continue;
+		}
 
 		dcp[num_dcp] = of_find_device_by_node(np);
 		of_node_put(np);
