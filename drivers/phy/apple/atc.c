@@ -3807,15 +3807,23 @@ static int atcphy_suspend(struct device *dev)
 	guard(mutex)(&atcphy->lock);
 
 	/*
-	 * The USB4/Thunderbolt host router only lets suspend-to-idle proceed with a link up
-	 * when it keeps that link, and it can only do so while the PHY carrying it stays
-	 * configured. Keep our power domain on in that case instead of relying on the DWC3
-	 * controller that shares it, which a USB4 device without a USB 2.0 connection leaves
-	 * unused.
+	 * Keep any actively configured PHY powered across suspend-to-idle so
+	 * live USB4/Thunderbolt, DisplayPort/HDMI, and USB3 lane/PLL state is
+	 * not lost when genpd runs. Empty ports (APPLE_ATCPHY_MODE_OFF) stay
+	 * powered down. On T6040/T6041 CIO4 PHYs, power domains live on
+	 * separate virtual devices in cio4_pd_list that must each be marked
+	 * awake when currently powered.
 	 */
 	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
-	    (atcphy->mode == APPLE_ATCPHY_MODE_USB4 || atcphy->mode == APPLE_ATCPHY_MODE_TBT))
+	    atcphy->mode != APPLE_ATCPHY_MODE_OFF) {
 		device_set_awake_path(dev);
+		if (atcphy->cio4_pd_list && atcphy->cio4_powered) {
+			for (unsigned int i = 0; i < atcphy->cio4_pd_list->num_pds; i++) {
+				if (atcphy->cio4_pd_list->pd_links[i])
+					device_set_awake_path(atcphy->cio4_pd_list->pd_devs[i]);
+			}
+		}
+	}
 
 	return 0;
 }
