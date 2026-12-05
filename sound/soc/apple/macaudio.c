@@ -766,12 +766,48 @@ static int macaudio_lease_set_mute(void *priv, bool muted)
 		}
 
 		/*
-		 * If the board owns a shared SDZ cutoff line, ALWAYS ensure
-		 * TAS2764 regcache is reset to cache-only DVC=MAX even if
-		 * mute_atomic() already asserted SDZ low (H2), and skip live
-		 * I2C accesses while SDZ is cut.
+		 * If the board owns a shared SDZ cutoff line, softly ramp down
+		 * active TAS2764 amps (DVC=MAX + MUTE -> 6-7 ms -> SHUTDOWN ->
+		 * 2-3 ms) on graceful mute before pulling SDZ low to avoid
+		 * class-D pop. ALWAYS ensure regcache is reset to cache-only
+		 * DVC=MAX even if mute_atomic() already asserted SDZ low (H2),
+		 * and skip live I2C accesses while SDZ is cut.
 		 */
 		if (ma->sdz_pin || ma->enable_gpio) {
+			if (!READ_ONCE(ma->sdz_cut) && ma->cfg->amp == AMP_SN012776) {
+				bool need_ramp = false;
+
+				for_each_card_rtds(&ma->card, rtd) {
+					if (!ma->link_props[rtd->dai_link->id].is_speakers)
+						continue;
+					for_each_rtd_codec_dais(rtd, i, dai) {
+						unsigned int pwr;
+
+						pwr = snd_soc_component_read(dai->component,
+									     TAS2764_PWR_CTRL);
+						if ((pwr & TAS2764_PWR_CTRL_MASK) !=
+						    TAS2764_PWR_CTRL_SHUTDOWN)
+							need_ramp = true;
+						macaudio_codec_set_mute(ma, dai->component, true);
+					}
+				}
+				if (need_ramp) {
+					usleep_range(6000, 7000);
+					if (!READ_ONCE(ma->sdz_cut)) {
+						for_each_card_rtds(&ma->card, rtd) {
+							if (!ma->link_props[rtd->dai_link->id].is_speakers)
+								continue;
+							for_each_rtd_codec_dais(rtd, i, dai)
+								snd_soc_component_update_bits(
+									dai->component,
+									TAS2764_PWR_CTRL,
+									TAS2764_PWR_CTRL_MASK,
+									TAS2764_PWR_CTRL_SHUTDOWN);
+						}
+						usleep_range(2000, 3000);
+					}
+				}
+			}
 			if (!READ_ONCE(ma->sdz_cut) || READ_ONCE(ma->tas_regcache_dirty)) {
 				macaudio_reset_all_tas2764(ma, true);
 				WRITE_ONCE(ma->tas_regcache_dirty, false);
