@@ -1,0 +1,1364 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T8142 "M5" SoC
+ *
+ * Extracted from the J813 (MacBook Air M5, 2026) ADT, following the
+ * structure and conventions of t8132.dtsi and t8140.dtsi.
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/apple-aic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/phy/phy.h>
+#include <dt-bindings/pinctrl/apple.h>
+#include <dt-bindings/spmi/spmi.h>
+
+/ {
+	compatible = "apple,t8142", "apple,arm-platform";
+
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	cpus {
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu_e0>;
+				};
+				core1 {
+					cpu = <&cpu_e1>;
+				};
+				core2 {
+					cpu = <&cpu_e2>;
+				};
+				core3 {
+					cpu = <&cpu_e3>;
+				};
+				core4 {
+					cpu = <&cpu_e4>;
+				};
+				core5 {
+					cpu = <&cpu_e5>;
+				};
+			};
+
+			cluster1 {
+				core0 {
+					cpu = <&cpu_p0>;
+				};
+				core1 {
+					cpu = <&cpu_p1>;
+				};
+				core2 {
+					cpu = <&cpu_p2>;
+				};
+				core3 {
+					cpu = <&cpu_p3>;
+				};
+			};
+		};
+
+		cpu_e0: cpu@0 {
+			compatible = "apple,t8142-e", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x0>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			operating-points-v2 = <&t8142_e_opp>;
+			performance-domains = <&cpufreq_e>;
+			capacity-dmips-mhz = <600>;
+			next-level-cache = <&l2_cache_0>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+
+		cpu_e1: cpu@1 {
+			compatible = "apple,t8142-e", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x1>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			operating-points-v2 = <&t8142_e_opp>;
+			performance-domains = <&cpufreq_e>;
+			capacity-dmips-mhz = <600>;
+			next-level-cache = <&l2_cache_0>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+
+		cpu_e2: cpu@2 {
+			compatible = "apple,t8142-e", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x2>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			operating-points-v2 = <&t8142_e_opp>;
+			performance-domains = <&cpufreq_e>;
+			capacity-dmips-mhz = <600>;
+			next-level-cache = <&l2_cache_0>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+
+		cpu_e3: cpu@3 {
+			compatible = "apple,t8142-e", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x3>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			operating-points-v2 = <&t8142_e_opp>;
+			performance-domains = <&cpufreq_e>;
+			capacity-dmips-mhz = <600>;
+			next-level-cache = <&l2_cache_0>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+
+		cpu_e4: cpu@4 {
+			compatible = "apple,t8142-e", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x4>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			operating-points-v2 = <&t8142_e_opp>;
+			performance-domains = <&cpufreq_e>;
+			capacity-dmips-mhz = <600>;
+			next-level-cache = <&l2_cache_0>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+
+		cpu_e5: cpu@5 {
+			compatible = "apple,t8142-e", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x5>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			operating-points-v2 = <&t8142_e_opp>;
+			performance-domains = <&cpufreq_e>;
+			capacity-dmips-mhz = <600>;
+			next-level-cache = <&l2_cache_0>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+
+		cpu_p0: cpu@10100 {
+			compatible = "apple,t8142-p", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x10100>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			operating-points-v2 = <&t8142_p_opp>;
+			performance-domains = <&cpufreq_p>;
+			capacity-dmips-mhz = <1024>;
+			next-level-cache = <&l2_cache_1>;
+			i-cache-size = <0x30000>;
+			d-cache-size = <0x20000>;
+		};
+
+		cpu_p1: cpu@10101 {
+			compatible = "apple,t8142-p", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x10101>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			operating-points-v2 = <&t8142_p_opp>;
+			performance-domains = <&cpufreq_p>;
+			capacity-dmips-mhz = <1024>;
+			next-level-cache = <&l2_cache_1>;
+			i-cache-size = <0x30000>;
+			d-cache-size = <0x20000>;
+		};
+
+		cpu_p2: cpu@10102 {
+			compatible = "apple,t8142-p", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x10102>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			operating-points-v2 = <&t8142_p_opp>;
+			performance-domains = <&cpufreq_p>;
+			capacity-dmips-mhz = <1024>;
+			next-level-cache = <&l2_cache_1>;
+			i-cache-size = <0x30000>;
+			d-cache-size = <0x20000>;
+		};
+
+		cpu_p3: cpu@10103 {
+			compatible = "apple,t8142-p", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x10103>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			operating-points-v2 = <&t8142_p_opp>;
+			performance-domains = <&cpufreq_p>;
+			capacity-dmips-mhz = <1024>;
+			next-level-cache = <&l2_cache_1>;
+			i-cache-size = <0x30000>;
+			d-cache-size = <0x20000>;
+		};
+
+		l2_cache_0: l2-cache-0 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-unified;
+			cache-size = <0x600000>;
+		};
+
+		l2_cache_1: l2-cache-1 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-unified;
+			cache-size = <0x1000000>;
+		};
+	};
+
+	t8142_e_opp: opp-table-e {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp02 {
+			opp-hz = /bits/ 64 <972000000>;
+			opp-level = <2>;
+			clock-latency-ns = <700000>;
+		};
+		opp03 {
+			opp-hz = /bits/ 64 <1152000000>;
+			opp-level = <3>;
+			clock-latency-ns = <700000>;
+		};
+		opp04 {
+			opp-hz = /bits/ 64 <1584000000>;
+			opp-level = <4>;
+			clock-latency-ns = <700000>;
+		};
+		opp05 {
+			opp-hz = /bits/ 64 <1992000000>;
+			opp-level = <5>;
+			clock-latency-ns = <700000>;
+		};
+		opp06 {
+			opp-hz = /bits/ 64 <2352000000>;
+			opp-level = <6>;
+			clock-latency-ns = <700000>;
+		};
+		opp07 {
+			opp-hz = /bits/ 64 <2700000000>;
+			opp-level = <7>;
+			clock-latency-ns = <700000>;
+		};
+		opp08 {
+			opp-hz = /bits/ 64 <2964000000>;
+			opp-level = <8>;
+			clock-latency-ns = <700000>;
+		};
+		opp09 {
+			opp-hz = /bits/ 64 <3048000000>;
+			opp-level = <9>;
+			clock-latency-ns = <700000>;
+		};
+	};
+
+	t8142_p_opp: opp-table-p {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp02 {
+			opp-hz = /bits/ 64 <1308000000>;
+			opp-level = <2>;
+			clock-latency-ns = <700000>;
+		};
+		opp03 {
+			opp-hz = /bits/ 64 <1608000000>;
+			opp-level = <3>;
+			clock-latency-ns = <700000>;
+		};
+		opp04 {
+			opp-hz = /bits/ 64 <1932000000>;
+			opp-level = <4>;
+			clock-latency-ns = <700000>;
+		};
+		opp05 {
+			opp-hz = /bits/ 64 <2220000000>;
+			opp-level = <5>;
+			clock-latency-ns = <700000>;
+		};
+		opp06 {
+			opp-hz = /bits/ 64 <2508000000>;
+			opp-level = <6>;
+			clock-latency-ns = <700000>;
+		};
+		opp07 {
+			opp-hz = /bits/ 64 <2820000000>;
+			opp-level = <7>;
+			clock-latency-ns = <700000>;
+		};
+		opp08 {
+			opp-hz = /bits/ 64 <3072000000>;
+			opp-level = <8>;
+			clock-latency-ns = <700000>;
+		};
+		opp09 {
+			opp-hz = /bits/ 64 <3300000000>;
+			opp-level = <9>;
+			clock-latency-ns = <700000>;
+		};
+		opp10 {
+			opp-hz = /bits/ 64 <3516000000>;
+			opp-level = <10>;
+			clock-latency-ns = <700000>;
+		};
+		opp11 {
+			opp-hz = /bits/ 64 <3720000000>;
+			opp-level = <11>;
+			clock-latency-ns = <700000>;
+		};
+		opp12 {
+			opp-hz = /bits/ 64 <3876000000>;
+			opp-level = <12>;
+			clock-latency-ns = <700000>;
+		};
+		opp13 {
+			opp-hz = /bits/ 64 <4020000000>;
+			opp-level = <13>;
+			clock-latency-ns = <700000>;
+		};
+		opp14 {
+			opp-hz = /bits/ 64 <4176000000>;
+			opp-level = <14>;
+			clock-latency-ns = <700000>;
+		};
+		opp15 {
+			opp-hz = /bits/ 64 <4248000000>;
+			opp-level = <15>;
+			clock-latency-ns = <700000>;
+		};
+		opp16 {
+			opp-hz = /bits/ 64 <4272000000>;
+			opp-level = <16>;
+			clock-latency-ns = <700000>;
+		};
+		opp17 {
+			opp-hz = /bits/ 64 <4332000000>;
+			opp-level = <17>;
+			clock-latency-ns = <700000>;
+		};
+		opp18 {
+			opp-hz = /bits/ 64 <4428000000>;
+			opp-level = <18>;
+			clock-latency-ns = <700000>;
+		};
+		opp19 {
+			opp-hz = /bits/ 64 <4416000000>;
+			opp-level = <19>;
+			clock-latency-ns = <700000>;
+		};
+		opp20 {
+			opp-hz = /bits/ 64 <4464000000>;
+			opp-level = <20>;
+			clock-latency-ns = <700000>;
+		};
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupt-parent = <&aic>;
+		interrupt-names = "phys", "virt", "hyp-phys", "hyp-virt";
+		interrupts = <AIC_FIQ AIC_TMR_GUEST_PHYS IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_GUEST_VIRT IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_HV_PHYS IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	clkref: clock-ref {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+		clock-output-names = "clkref";
+	};
+
+	soc: soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		dma-ranges = <0 0 0 0 0xffffffff 0xffffc000>;
+		nonposted-mmio;
+
+		cpufreq_e: performance-controller@210e20000 {
+			compatible = "apple,t8142-cluster-cpufreq", "apple,t8112-cluster-cpufreq";
+			reg = <0x2 0x10e20000 0x0 0x1000>;
+			#performance-domain-cells = <0>;
+		};
+
+		cpufreq_p: performance-controller@211e20000 {
+			compatible = "apple,t8142-cluster-cpufreq", "apple,t8112-cluster-cpufreq";
+			reg = <0x2 0x11e20000 0x0 0x1000>;
+			#performance-domain-cells = <0>;
+		};
+
+		/* Internal display (disp0 / dcp) */
+		disp0_dart: iommu@286300000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x2 0x86300000 0x0 0xc000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 800 IRQ_TYPE_LEVEL_HIGH>;
+			apple,dma-range = <0x100 0x0 0x10 0x0>;
+			power-domains = <&ps_disp_fe>;
+		};
+
+		dcp_dart: iommu@286340000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x2 0x86340000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 800 IRQ_TYPE_LEVEL_HIGH>;
+			apple,dma-range = <0x100 0x0 0x10 0x0>;
+			power-domains = <&ps_disp_fe>;
+		};
+
+		dcp_mbox: mailbox@286e08000 {
+			compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+			reg = <0x2 0x86e08000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 776 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 777 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 778 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 779 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_disp_cpu>;
+		};
+
+		dcp_bw: bandwidth-registers@382700000 {
+			reg = <0x3 0x82700000 0x0 0x114000>;
+			#apple,bw-scratch-cells = <3>;
+		};
+
+		dcp: dcp@286e00000 {
+			phandle = <&dcp>;
+			compatible = "apple,t8142-dcp", "apple,dcp";
+			mboxes = <&dcp_mbox>;
+			mbox-names = "mbox";
+			iommus = <&dcp_dart 23>;
+			power-domains = <&ps_disp_cpu>;
+			reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
+			reg = <0x2 0x86e00000 0x0 0x4000>,
+			      <0x2 0x84000000 0x0 0xb1c000>,
+			      <0x2 0x86240000 0x0 0x10000>,
+			      <0x2 0x863ac000 0x0 0x4000>,
+			      <0x2 0x86800000 0x0 0x800000>;
+			apple,bw-scratch = <&dcp_bw 0 4 0x20000>;
+			apple,iomfb-surfaces = <1 0 0 0>;
+			clocks = <&clkref>;
+			status = "disabled";
+
+			disp0_piodma: piodma {
+				phandle = <&disp0_piodma>;
+				iommus = <&disp0_dart 16>;
+			};
+		};
+
+		/* External display 0 (dispext0 / dcpext0) */
+		dispext0_dart: iommu@506300000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x5 0x06300000 0x0 0xc000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 872 IRQ_TYPE_LEVEL_HIGH>;
+			apple,dma-range = <0x100 0x0 0x10 0x0>;
+			power-domains = <&ps_dispext0_fe>;
+			status = "disabled";
+		};
+
+		dcpext0_dart: iommu@506340000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x5 0x06340000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 872 IRQ_TYPE_LEVEL_HIGH>;
+			apple,dma-range = <0x100 0x0 0x10 0x0>;
+			power-domains = <&ps_dispext0_fe>;
+			status = "disabled";
+		};
+
+		dcpext0_mbox: mailbox@506e08000 {
+			compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+			reg = <0x5 0x06e08000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 853 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 854 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 855 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 856 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_dispext0_cpu>;
+			status = "disabled";
+		};
+
+		dcpext0: dcp@506e00000 {
+			phandle = <&dcpext0>;
+			compatible = "apple,t8142-dcpext", "apple,dcp";
+			mboxes = <&dcpext0_mbox>;
+			mbox-names = "mbox";
+			iommus = <&dcpext0_dart 23>;
+			power-domains = <&ps_dispext0_cpu>;
+			reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
+			reg = <0x5 0x06e00000 0x0 0x4000>,
+			      <0x5 0x04000000 0x0 0xb1c000>,
+			      <0x5 0x06240000 0x0 0x10000>,
+			      <0x5 0x063ac000 0x0 0x4000>,
+			      <0x5 0x06800000 0x0 0x800000>;
+			apple,bw-scratch = <&dcp_bw 0 4 0x28000>;
+			apple,iomfb-surfaces = <1 0 0 0>;
+			apple,dcp-index = <1>;
+			apple,connector-type = "DP";
+			clocks = <&clkref>;
+			status = "disabled";
+
+			dispext0_piodma: piodma {
+				phandle = <&dispext0_piodma>;
+				iommus = <&dispext0_dart 16>;
+			};
+		};
+
+		/* External display 1 (dispext1 / dcpext1) */
+		dispext1_dart: iommu@3aa300000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x3 0xaa300000 0x0 0xc000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 947 IRQ_TYPE_LEVEL_HIGH>;
+			apple,dma-range = <0x100 0x0 0x10 0x0>;
+			power-domains = <&ps_dispext1_fe>;
+			status = "disabled";
+		};
+
+		dcpext1_dart: iommu@3aa340000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x3 0xaa340000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 947 IRQ_TYPE_LEVEL_HIGH>;
+			apple,dma-range = <0x100 0x0 0x10 0x0>;
+			power-domains = <&ps_dispext1_fe>;
+			status = "disabled";
+		};
+
+		dcpext1_mbox: mailbox@3aae08000 {
+			compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+			reg = <0x3 0xaae08000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 925 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 926 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 927 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 928 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_dispext1_cpu>;
+			status = "disabled";
+		};
+
+		dcpext1: dcp@3aae00000 {
+			phandle = <&dcpext1>;
+			compatible = "apple,t8142-dcpext", "apple,dcp";
+			mboxes = <&dcpext1_mbox>;
+			mbox-names = "mbox";
+			iommus = <&dcpext1_dart 23>;
+			power-domains = <&ps_dispext1_cpu>;
+			reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
+			reg = <0x3 0xaae00000 0x0 0x4000>,
+			      <0x3 0xa8000000 0x0 0xb1c000>,
+			      <0x3 0xaa240000 0x0 0x10000>,
+			      <0x3 0xaa3ac000 0x0 0x4000>,
+			      <0x3 0xaa800000 0x0 0x800000>;
+			apple,bw-scratch = <&dcp_bw 0 4 0x30000>;
+			apple,iomfb-surfaces = <1 0 0 0>;
+			apple,dcp-index = <2>;
+			apple,connector-type = "DP";
+			clocks = <&clkref>;
+			status = "disabled";
+
+			dispext1_piodma: piodma {
+				phandle = <&dispext1_piodma>;
+				iommus = <&dispext1_dart 16>;
+			};
+		};
+
+		display: display-subsystem {
+			phandle = <&display>;
+			compatible = "apple,display-subsystem";
+			iommus = <&disp0_dart 0>;
+			dma-noncoherent;
+			apple,scanout-memory-is-nomap;
+			status = "disabled";
+		};
+
+		/* Power Management Processor (PMP) and PTD power-report controller */
+		pmp_dart: iommu@380300000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x3 0x80300000 0x0 0xc000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1004 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_pmp>;
+		};
+
+		pmp_mbox: mailbox@380e08000 {
+			compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+			reg = <0x3 0x80e08000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1000 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1001 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1002 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1003 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_pmp>, <&ps_pms_sram>;
+		};
+
+		pmp: pmp@380500000 {
+			compatible = "apple,t8142-pmp-v2", "apple,t6000-pmp-v2";
+			reg = <0x3 0x80500000 0x0 0xd0000>,
+			      <0x3 0x80e00000 0x0 0x4000>;
+			reg-names = "pmp", "asc";
+			mboxes = <&pmp_mbox>;
+			mbox-names = "mbox";
+			iommus = <&pmp_dart 0>;
+			power-domains = <&ps_pmp>;
+			/* Loader populates tunables and enables when ready. */
+			status = "disabled";
+		};
+
+		/*
+		 * PMP PTD report indices match the ADT /arm-io/pmp/iop-pmp-nub
+		 * soc-device table (32 x 124-byte entries).
+		 */
+		pmp_report: pmp-report@3803c0000 {
+			compatible = "apple,t8142-pmp-v2-report";
+			reg = <0x3 0x803c0000 0x0 0x20000>;
+			apple,pmp = <&pmp>;
+			power-domains = <&ps_pms_sram>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+
+			pmp_report_soc_ni0: report@2 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <2>;
+				label = "pmp-soc-ni0";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni1: report@3 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <3>;
+				label = "pmp-soc-ni1";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni2: report@4 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <4>;
+				label = "pmp-soc-ni2";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni3: report@5 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <5>;
+				label = "pmp-soc-ni3";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni4: report@6 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <6>;
+				label = "pmp-soc-ni4";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni5: report@7 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <7>;
+				label = "pmp-soc-ni5";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_agx: report@c {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <12>;
+				label = "pmp-agx";
+				#power-domain-cells = <0>;
+				power-domains = <&ps_gfx>;
+			};
+
+			pmp_report_ane: report@d {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <13>;
+				label = "pmp-ane";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_isp: report@e {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <14>;
+				label = "pmp-isp";
+				#power-domain-cells = <0>;
+				power-domains = <&ps_isp_sys>;
+			};
+
+			pmp_report_disp: report@f {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <15>;
+				label = "pmp-disp";
+				#power-domain-cells = <0>;
+				power-domains = <&ps_disp_cpu>;
+			};
+
+			pmp_report_dispext0: report@10 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <16>;
+				label = "pmp-dispext0";
+				#power-domain-cells = <0>;
+				power-domains = <&ps_dispext0_cpu>;
+			};
+
+			pmp_report_dispext1: report@11 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <17>;
+				label = "pmp-dispext1";
+				#power-domain-cells = <0>;
+				power-domains = <&ps_dispext1_cpu>;
+			};
+
+			pmp_report_ave: report@12 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <18>;
+				label = "pmp-ave";
+				#power-domain-cells = <0>;
+				power-domains = <&ps_venc_sys>;
+			};
+
+			pmp_report_avd: report@13 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <19>;
+				label = "pmp-avd";
+				#power-domain-cells = <0>;
+				power-domains = <&ps_avd_sys>;
+			};
+
+			pmp_report_atc0: report@18 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <24>;
+				label = "pmp-atc0";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_atc1: report@19 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <25>;
+				label = "pmp-atc1";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_ans: report@1c {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <28>;
+				label = "pmp-ans";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_pcie: report@1d {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <29>;
+				label = "pmp-pcie";
+				#power-domain-cells = <0>;
+			};
+		};
+
+		/* Power Management (PMGR) */
+		pmgr: power-management@380700000 {
+			compatible = "apple,t8142-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x3 0x80700000 0x0 0x18000>;
+		};
+
+		pmgr_mini: power-management@388280000 {
+			compatible = "apple,t8142-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x3 0x88280000 0x0 0x10000>;
+		};
+
+		pmgr_gfx: power-management@580e80000 {
+			compatible = "apple,t8142-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x5 0x80e80000 0x0 0x4000>;
+		};
+
+		/* Apple Interrupt Controller (AIC3) */
+		aic: interrupt-controller@381000000 {
+			compatible = "apple,t8142-aic3", "apple,t8122-aic3";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			reg = <0x3 0x81000000 0x0 0x1cc000>,
+			      <0x3 0x81040000 0x0 0x4>;
+			reg-names = "core", "event";
+			power-domains = <&ps_aic>;
+		};
+
+		wdt: watchdog@3882b0000 {
+			compatible = "apple,t8142-wdt", "apple,t8103-wdt";
+			reg = <0x3 0x882b0000 0x0 0x4000>;
+			clocks = <&clkref>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 361 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		/* GPIO / Pinctrl controllers */
+		pinctrl_nub: pinctrl@3881f0000 {
+			compatible = "apple,t8142-pinctrl", "apple,t8103-pinctrl";
+			reg = <0x3 0x881f0000 0x0 0x4000>;
+			power-domains = <&ps_nub_gpio>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl_nub 0 0 40>;
+			apple,npins = <40>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 574 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 575 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 576 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 578 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 579 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 580 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		pinctrl_smc: pinctrl@38c820000 {
+			compatible = "apple,t8142-pinctrl", "apple,t8103-pinctrl";
+			reg = <0x3 0x8c820000 0x0 0x4000>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl_smc 0 0 18>;
+			apple,npins = <18>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 624 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 625 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 626 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 627 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 628 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 629 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 630 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		pinctrl_aop: pinctrl@390824000 {
+			compatible = "apple,t8142-pinctrl", "apple,t8103-pinctrl";
+			reg = <0x3 0x90824000 0x0 0x4000>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl_aop 0 0 77>;
+			apple,npins = <77>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 480 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 481 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 482 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 483 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 484 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 485 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 486 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		pinctrl_ap: pinctrl@39a000000 {
+			compatible = "apple,t8142-pinctrl", "apple,t8103-pinctrl";
+			reg = <0x3 0x9a000000 0x0 0x100000>;
+			power-domains = <&ps_gpio>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl_ap 0 0 224>;
+			gpio-reserved-ranges = <78 1 203 1>;
+			apple,npins = <224>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 347 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 348 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 349 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 350 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 351 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 352 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 353 IRQ_TYPE_LEVEL_HIGH>;
+
+			i2c1_pins: i2c1-pins {
+				pinmux = <APPLE_PINMUX(108, 1)>,
+					 <APPLE_PINMUX(107, 1)>;
+			};
+
+			i2c2_pins: i2c2-pins {
+				pinmux = <APPLE_PINMUX(45, 1)>,
+					 <APPLE_PINMUX(44, 1)>;
+			};
+
+			i2c3_pins: i2c3-pins {
+				pinmux = <APPLE_PINMUX(43, 1)>,
+					 <APPLE_PINMUX(42, 1)>;
+			};
+
+			pcie_pins: pcie-pins {
+				pinmux = <APPLE_PINMUX(164, 1)>;
+			};
+		};
+
+		/* SIO DMA */
+		sio_dart: iommu@3a5060000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x3 0xa5060000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1259 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_sio_cpu>;
+			apple,dma-range = <0x100 0x0 0x10 0x0>;
+			status = "disabled";
+		};
+
+		sio_mbox: mailbox@3a5e08000 {
+			compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+			reg = <0x3 0xa5e08000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1263 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1264 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1265 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1266 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_sio_cpu>;
+			status = "disabled";
+		};
+
+		sio: dma-controller@3a5e00000 {
+			compatible = "apple,t8142-sio", "apple,t8132-sio", "apple,sio";
+			reg = <0x3 0xa5e00000 0x0 0x8000>;
+			dma-channels = <128>;
+			#dma-cells = <1>;
+			mboxes = <&sio_mbox>;
+			iommus = <&sio_dart 0>;
+			power-domains = <&ps_sio_cpu>;
+			status = "disabled";
+		};
+
+		/* I2C, SPI, PWM, UART */
+		i2c1: i2c@3a5014000 {
+			compatible = "apple,t8142-i2c", "apple,t8103-i2c";
+			reg = <0x3 0xa5014000 0x0 0x4000>;
+			clocks = <&clkref>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1248 IRQ_TYPE_LEVEL_HIGH>;
+			pinctrl-0 = <&i2c1_pins>;
+			pinctrl-names = "default";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			power-domains = <&ps_i2c1>;
+			status = "disabled";
+		};
+
+		i2c2: i2c@3a5018000 {
+			compatible = "apple,t8142-i2c", "apple,t8103-i2c";
+			reg = <0x3 0xa5018000 0x0 0x4000>;
+			clocks = <&clkref>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1249 IRQ_TYPE_LEVEL_HIGH>;
+			pinctrl-0 = <&i2c2_pins>;
+			pinctrl-names = "default";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			power-domains = <&ps_i2c2>;
+			status = "disabled";
+		};
+
+		i2c3: i2c@3a501c000 {
+			compatible = "apple,t8142-i2c", "apple,t8103-i2c";
+			reg = <0x3 0xa501c000 0x0 0x4000>;
+			clocks = <&clkref>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1250 IRQ_TYPE_LEVEL_HIGH>;
+			pinctrl-0 = <&i2c3_pins>;
+			pinctrl-names = "default";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			power-domains = <&ps_i2c3>;
+			status = "disabled";
+		};
+
+		fpwm0: pwm@3a5040000 {
+			compatible = "apple,t8142-fpwm", "apple,s5l-fpwm";
+			reg = <0x3 0xa5040000 0x0 0x4000>;
+			power-domains = <&ps_fpwm0>;
+			clocks = <&clkref>;
+			#pwm-cells = <2>;
+			status = "disabled";
+		};
+
+		spi2: spi@3a5108000 {
+			compatible = "apple,t8142-spi", "apple,t8103-spi";
+			reg = <0x3 0xa5108000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1241 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			power-domains = <&ps_spi2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		spi4: spi@3a5110000 {
+			compatible = "apple,t8142-spi", "apple,t8103-spi";
+			reg = <0x3 0xa5110000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1243 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			power-domains = <&ps_spi4>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		serial0: serial@3a5200000 {
+			compatible = "apple,s5l-uart";
+			reg = <0x3 0xa5200000 0x0 0x1000>;
+			reg-io-width = <4>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1231 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>, <&clkref>;
+			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart0>;
+			status = "disabled";
+		};
+
+		/* System Management Controller (SMC) */
+		smc_mbox: mbox@38c608000 {
+			compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+			reg = <0x3 0x8c608000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 633 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 634 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 635 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 636 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+		};
+
+		smc: smc@38c600000 {
+			compatible = "apple,t8142-smc", "apple,t8103-smc";
+			reg = <0x3 0x8c600000 0x0 0x4000>,
+			      <0x3 0x8de00000 0x0 0x120000>;
+			reg-names = "smc", "sram";
+			mboxes = <&smc_mbox>;
+
+			smc_rtc: rtc {
+				compatible = "apple,smc-rtc";
+				nvmem-cells = <&rtc_offset>;
+				nvmem-cell-names = "rtc_offset";
+			};
+
+			smc_gpio: gpio {
+				compatible = "apple,smc-gpio";
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+
+			smc_hwmon: hwmon {
+				compatible = "apple,smc-hwmon";
+			};
+
+			smc_reboot: reboot {
+				compatible = "apple,smc-reboot";
+				nvmem-cells = <&shutdown_flag>, <&boot_stage>,
+					      <&boot_error_count>, <&panic_count>;
+				nvmem-cell-names = "shutdown_flag", "boot_stage",
+						   "boot_error_count", "panic_count";
+			};
+		};
+
+		/* SPMI controllers & main Abbey PMIC */
+		nub_spmi_a0: spmi@388908000 {
+			compatible = "apple,t8142-spmi";
+			reg = <0x3 0x88908000 0x0 0x4000>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			#interrupt-cells = <2>;
+			interrupt-controller;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 591 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_nub_spmi_a0>;
+		};
+
+		nub_spmi0: spmi@388714000 {
+			compatible = "apple,t8142-spmi";
+			reg = <0x3 0x88714000 0x0 0x4000>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			power-domains = <&ps_nub_spmi0>;
+
+			pmic1: pmic@e {
+				compatible = "apple,abbey-pmic", "apple,spmi-nvmem";
+				reg = <0xe SPMI_USID>;
+
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					pm_setting: pm-setting@2001 {
+						reg = <0x2001 0x1>;
+					};
+
+					rtc_offset: rtc-offset@2100 {
+						reg = <0x2100 0x6>;
+					};
+
+					boot_stage: boot-stage@f801 {
+						reg = <0xf801 0x1>;
+					};
+
+					boot_error_count: boot-error-count@f802,0 {
+						reg = <0xf802 0x1>;
+						bits = <0 4>;
+					};
+
+					panic_count: panic-count@f802,4 {
+						reg = <0xf802 0x1>;
+						bits = <4 4>;
+					};
+
+					shutdown_flag: shutdown-flag@f80f,3 {
+						reg = <0xf80f 0x1>;
+						bits = <3 1>;
+					};
+				};
+			};
+		};
+
+		/* USB-C / DWC3 / ATC PHYs (ports 0 and 1) */
+		dwc3_0: usb@402280000 {
+			compatible = "apple,t8142-dwc3", "apple,t8132-dwc3", "apple,t8103-dwc3";
+			reg = <0x4 0x02280000 0x0 0xcd00>,
+			      <0x4 0x0228cd00 0x0 0x3200>;
+			reg-names = "dwc3-core", "dwc3-apple";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1511 IRQ_TYPE_LEVEL_HIGH>;
+			dr_mode = "otg";
+			usb-role-switch;
+			role-switch-default-mode = "host";
+			iommus = <&dwc3_0_dart_0 0>,
+				 <&dwc3_0_dart_1 1>;
+			power-domains = <&ps_atc0_usb>;
+			resets = <&atcphy0>;
+			phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
+			phy-names = "usb2-phy", "usb3-phy";
+		};
+
+		dwc3_0_dart_0: iommu@402f00000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x4 0x02f00000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1515 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc0_usb>;
+			#iommu-cells = <1>;
+		};
+
+		dwc3_0_dart_1: iommu@402f80000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x4 0x02f80000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1515 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc0_usb>;
+			#iommu-cells = <1>;
+		};
+
+		atcphy0: phy@403000000 {
+			compatible = "apple,t8142-atcphy", "apple,t8132-atcphy", "apple,t8122-atcphy";
+			reg = <0x4 0x03000000 0x0 0x4c000>,
+			      <0x4 0x03050000 0x0 0x8000>,
+			      <0x4 0x00000000 0x0 0x8000>,
+			      <0x4 0x02a90000 0x0 0x4000>,
+			      <0x4 0x02a84000 0x0 0x4000>;
+			reg-names = "core", "lpdptx", "axi2af", "usb2phy", "pipehandler";
+			#phy-cells = <1>;
+			#reset-cells = <0>;
+			orientation-switch;
+			mode-switch;
+			power-domains = <&ps_atc0_usb>;
+		};
+
+		dwc3_1: usb@40a280000 {
+			compatible = "apple,t8142-dwc3", "apple,t8132-dwc3", "apple,t8103-dwc3";
+			reg = <0x4 0x0a280000 0x0 0xcd00>,
+			      <0x4 0x0a28cd00 0x0 0x3200>;
+			reg-names = "dwc3-core", "dwc3-apple";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1574 IRQ_TYPE_LEVEL_HIGH>;
+			dr_mode = "otg";
+			usb-role-switch;
+			role-switch-default-mode = "host";
+			iommus = <&dwc3_1_dart_0 0>,
+				 <&dwc3_1_dart_1 1>;
+			power-domains = <&ps_atc1_usb>;
+			resets = <&atcphy1>;
+			phys = <&atcphy1 PHY_TYPE_USB2>, <&atcphy1 PHY_TYPE_USB3>;
+			phy-names = "usb2-phy", "usb3-phy";
+		};
+
+		dwc3_1_dart_0: iommu@40af00000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x4 0x0af00000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1578 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc1_usb>;
+			#iommu-cells = <1>;
+		};
+
+		dwc3_1_dart_1: iommu@40af80000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x4 0x0af80000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1578 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc1_usb>;
+			#iommu-cells = <1>;
+		};
+
+		atcphy1: phy@40b000000 {
+			compatible = "apple,t8142-atcphy", "apple,t8132-atcphy", "apple,t8122-atcphy";
+			reg = <0x4 0x0b000000 0x0 0x4c000>,
+			      <0x4 0x0b050000 0x0 0x8000>,
+			      <0x4 0x08000000 0x0 0x8000>,
+			      <0x4 0x0aa90000 0x0 0x4000>,
+			      <0x4 0x0aa84000 0x0 0x4000>;
+			reg-names = "core", "lpdptx", "axi2af", "usb2phy", "pipehandler";
+			#phy-cells = <1>;
+			#reset-cells = <0>;
+			orientation-switch;
+			mode-switch;
+			power-domains = <&ps_atc1_usb>;
+		};
+
+		/* PCIe (Centauri N1 Wi-Fi / Bluetooth) */
+		pcie0_dart: iommu@488000000 {
+			compatible = "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x4 0x88000000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1463 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		pcie0: pcie@1cb0000000 {
+			compatible = "apple,t8142-pcie";
+			device_type = "pci";
+			reg = <0x1c 0xb0000000 0x0 0x10000000>,
+			      <0x4 0x8c000000 0x0 0x4000>,
+			      <0x4 0x88028000 0x0 0x8000>,
+			      <0x4 0x8f010000 0x0 0x4000>;
+			reg-names = "config", "rc", "port0", "phy0";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1462 IRQ_TYPE_LEVEL_HIGH>;
+			msi-controller;
+			msi-parent = <&pcie0>;
+			msi-ranges = <&aic AIC_IRQ 1741 IRQ_TYPE_EDGE_RISING 32>;
+			bus-range = <0 8>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges = <0x43000000 0xb 0xc0000000 0xb 0xc0000000 0x0 0x20000000>,
+				 <0x02000000 0x0 0x80000000 0xb 0x80000000 0x0 0x40000000>;
+			iommu-map = <0x100 &pcie0_dart 1 3>;
+			iommu-map-mask = <0xffff>;
+			power-domains = <&ps_st0_aus5>;
+
+			port00: pci@0,0 {
+				compatible = "pciclass,0604";
+				device_type = "pci";
+				reg = <0 0 0 0 0>;
+				reset-gpios = <&pinctrl_ap 192 GPIO_ACTIVE_LOW>;
+				bus-range = <1 1>;
+				#address-cells = <3>;
+				#size-cells = <2>;
+				ranges;
+				interrupt-controller;
+				#interrupt-cells = <1>;
+				interrupt-map-mask = <0 0 0 7>;
+				interrupt-map = <0 0 0 1 &port00 0 0 0 0>,
+						<0 0 0 2 &port00 0 0 0 1>,
+						<0 0 0 3 &port00 0 0 0 2>,
+						<0 0 0 4 &port00 0 0 0 3>;
+			};
+		};
+
+		/* Internal NVMe storage (ANS2 + SART) */
+		ans_mbox: mbox@481608000 {
+			compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+			reg = <0x4 0x81608000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1143 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1144 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1145 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1146 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_ans>;
+		};
+
+		sart: sart@485c50000 {
+			compatible = "apple,t8142-sart", "apple,t6000-sart";
+			reg = <0x4 0x85c50000 0x0 0x10000>;
+			power-domains = <&ps_ans>;
+		};
+
+		nvme: nvme@4c5cc0000 {
+			compatible = "apple,t8142-nvme-ans2", "apple,t8132-nvme-ans2";
+			reg = <0x4 0xc5cc0000 0x0 0x60000>,
+			      <0x4 0x81600000 0x0 0x4000>,
+			      <0x4 0x83000108 0x0 0x4>;
+			reg-names = "nvme", "ans", "idle";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1155 IRQ_TYPE_LEVEL_HIGH>;
+			mboxes = <&ans_mbox>;
+			power-domains = <&ps_ans>, <&ps_apcie_sys_st>;
+			power-domain-names = "ans", "apcie0";
+			resets = <&ps_ans>;
+			apple,sart = <&sart>;
+		};
+	};
+};
+
+#include "t8142-pmgr.dtsi"
+
+&ps_pmp {
+	power-domains = <&ps_pmc>;
+};

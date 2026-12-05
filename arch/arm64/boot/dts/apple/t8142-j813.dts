@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple MacBook Air (13-inch, M5, 2026)
+ *
+ * target-type: J813
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t8142.dtsi"
+#include "t8142-jxxx.dtsi"
+#include "t8142-gpu.dtsi"
+#include "t8142-aop.dtsi"
+#include "t8142-mtp.dtsi"
+#include "t8142-avd.dtsi"
+#include "t8142-ave.dtsi"
+#include "t8142-ane.dtsi"
+#include "t8142-isp.dtsi"
+#include <dt-bindings/leds/common.h>
+
+/ {
+	compatible = "apple,j813", "apple,t8142", "apple,arm-platform";
+	model = "Apple MacBook Air (13-inch, M5, 2026)";
+
+	aliases {
+		keyboard = &keyboard;
+	};
+
+	/* Keyboard backlight on fpwm0 (ADT /arm-io/fpwm0/kbd-backlight) */
+	led-controller {
+		compatible = "pwm-leds";
+
+		led-0 {
+			pwms = <&fpwm0 0 40000>;
+			label = "kbd_backlight";
+			function = LED_FUNCTION_KBD_BACKLIGHT;
+			color = <LED_COLOR_ID_WHITE>;
+			max-brightness = <255>;
+			default-state = "keep";
+		};
+	};
+
+	/*
+	 * Speakers: four SN012776 amplifiers on i2c3 sharing one SDZ line
+	 * (AP GPIO 151), driven via AOP audio + speaker_admac under beatdropd
+	 * lease enforcement (apple,t8142-macaudio).
+	 */
+	speaker_sdz_supply: regulator-speaker-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "Speaker SDZ reference";
+	};
+
+	sound {
+		compatible = "apple,j813-macaudio", "apple,t8142-macaudio", "apple,macaudio";
+		model = "MacBook Air J813";
+		speaker-enable-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		apple,shared-aop-enable-gpio;
+
+		dai-link@0 {
+			link-name = "Speakers";
+
+			cpu {
+				sound-dai = <&aop_audio>;
+			};
+
+			codec {
+				sound-dai = <&amp_left_woofer>, <&amp_right_woofer>,
+					    <&amp_left_tweeter>, <&amp_right_tweeter>;
+			};
+		};
+	};
+};
+
+/* Internal 13.6" notched eDP panel (ADT dot-pitch 224 dpi) */
+&dcp {
+	panel: panel {
+		compatible = "apple,panel-j813", "apple,panel";
+		width-mm = <290>;
+		height-mm = <189>;
+		adj-height-mm = <181>;
+		apple,max-brightness = <100>;
+	};
+};
+
+&fpwm0 {
+	status = "okay";
+};
+
+/* MTP keyboard and Force Touch trackpad */
+&mtp {
+	status = "okay";
+};
+
+&mtp_mbox {
+	status = "okay";
+};
+
+&mtp_dart {
+	status = "okay";
+};
+
+&mtp_dockchannel {
+	status = "okay";
+};
+
+&mtp_hid {
+	status = "okay";
+
+	multi-touch {
+		firmware-name = "apple/tpmtfw-j813.bin";
+	};
+
+	mtp {
+	};
+
+	keyboard: keyboard {
+		hid-country-code = <0>;
+		apple,keyboard-layout-id = <0>;
+	};
+
+	stm {
+	};
+
+	actuator {
+	};
+
+	tp-accel {
+	};
+};
+
+/* AOP + speaker DMA + LEAP microphone */
+&aop_dart {
+	status = "okay";
+};
+
+&aop_mbox {
+	status = "okay";
+};
+
+&aop_second_host_mbox {
+	status = "okay";
+};
+
+&aop_second_host {
+	status = "okay";
+};
+
+&speaker_admac {
+	status = "okay";
+};
+
+&aop {
+	status = "okay";
+};
+
+/* Headphone jack codec on i2c1 (ADT /arm-io/i2c1/audio-codec-output) */
+&i2c1 {
+	status = "okay";
+
+	jack_codec: codec@4b {
+		compatible = "cirrus,cs42l84";
+		reg = <0x4b>;
+		#sound-dai-cells = <0>;
+		reset-gpios = <&pinctrl_nub 18 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 100 IRQ_TYPE_LEVEL_LOW>;
+		sound-name-prefix = "Jack";
+	};
+};
+
+/* Four SN012776 speaker amplifiers on i2c3 */
+&i2c3 {
+	status = "okay";
+
+	amp_left_woofer: amplifier@38 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x38>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <0>;
+		ti,imon-slot-no = <2>;
+	};
+
+	amp_left_tweeter: amplifier@39 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x39>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Tweeter";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <8>;
+		ti,imon-slot-no = <10>;
+	};
+
+	amp_right_woofer: amplifier@3b {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3b>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <4>;
+		ti,imon-slot-no = <6>;
+	};
+
+	amp_right_tweeter: amplifier@3c {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3c>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Tweeter";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <12>;
+		ti,imon-slot-no = <14>;
+	};
+};
+
+/* PMP PTD steady votes for active boot/system domains (mirroring t8132-j71x.dtsi) */
+&pmp_report_soc_ni0 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni1 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni2 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni3 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni4 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni5 {
+	apple,always-on;
+};
+
+&pmp_report_disp {
+	apple,always-on;
+};
+
+&pmp_report_atc0 {
+	apple,always-on;
+};
+
+&pmp_report_atc1 {
+	apple,always-on;
+};
+
+&pmp_report_ans {
+	apple,always-on;
+};
+
+&pmp_report_pcie {
+	apple,always-on;
+};
+
+&pmp_report {
+	status = "okay";
+};
+
+/* Enable media & neural accelerators */
+&avd_dart {
+	status = "okay";
+};
+
+&avd {
+	status = "okay";
+};
+
+&ave_dart0 {
+	status = "okay";
+};
+
+&ave_dart1 {
+	status = "okay";
+};
+
+&ave {
+	status = "okay";
+};
+
+&ane_dart0 {
+	status = "okay";
+};
+
+&ane_dart1 {
+	status = "okay";
+};
+
+&ane_dart2 {
+	status = "okay";
+};
+
+&ane {
+	status = "okay";
+};
+
+/* Internal IMX958 camera on J813 (ADT /arm-io/isp sensor-type 113) */
+&pmp_report_isp {
+	status = "okay";
+	apple,boot-on;
+};
+
+&isp {
+	firmware-name = "apple/isp/j813-imx958.dat";
+	apple,platform-id = <113>;
+
+	sensor-presets {
+		preset0 {
+			apple,config-index = <0>;
+			apple,input-size = <3072 3024>;
+			apple,output-size = <1536 1512>;
+			apple,crop = <0 0 3072 3024>;
+		};
+
+		preset5 {
+			apple,config-index = <5>;
+			apple,input-size = <1920 2160>;
+			apple,output-size = <1920 1080>;
+			apple,crop = <0 0 1920 1080>;
+		};
+
+		preset8 {
+			apple,config-index = <8>;
+			apple,input-size = <1520 1440>;
+			apple,output-size = <1520 1440>;
+			apple,crop = <0 0 1520 1440>;
+		};
+	};
+};
+
+/* SMC hardware monitoring */
+#include "hwmon-common.dtsi"
+#include "hwmon-laptop.dtsi"
+
+/* J813 MacBook Air has only two USB-C ports (ATC0/ATC1); disable unused ATC2/ATC3 domains. */
+&ps_atc2_common { status = "disabled"; };
+&ps_atc2_pcie { status = "disabled"; };
+&ps_atc2_cio { status = "disabled"; };
+&ps_atc2_cio_pcie { status = "disabled"; };
+&ps_atc2_cio_usb { status = "disabled"; };
+&ps_atc2_usb_aon { status = "disabled"; };
+&ps_atc2_usb { status = "disabled"; };
+&ps_atc3_common { status = "disabled"; };
+&ps_atc3_pcie { status = "disabled"; };
+&ps_atc3_cio { status = "disabled"; };
+&ps_atc3_cio_pcie { status = "disabled"; };
+&ps_atc3_cio_usb { status = "disabled"; };
+&ps_atc3_usb_aon { status = "disabled"; };
+&ps_atc3_usb { status = "disabled"; };

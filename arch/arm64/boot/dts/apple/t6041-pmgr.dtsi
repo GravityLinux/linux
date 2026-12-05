@@ -23,7 +23,12 @@
 			#reset-cells = <0>;
 			label = "gfx";
 			power-domains = <&ps_afr>;
-			/* The GPU driver acquires this domain before starting RTKit. */
+			/*
+			 * Live GPU ASC firmware and agx_mbox do not survive
+			 * losing ps_gfx across s2idle; pmp_report_gfx still
+			 * gates GPU runtime/PMP activity dynamically.
+			 */
+			apple,always-on;
 		};
 	};
 	pmgr0: power-management@502280000 {
