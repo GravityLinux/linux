@@ -897,6 +897,14 @@ void tas2764_external_reset(struct snd_soc_component *component)
 {
 	struct tas2764_priv *tas = snd_soc_component_get_drvdata(component);
 
+	/*
+	 * Dropping the board's shared SDZ line powers the amplifier down.
+	 * Clear the cached DAC/mute state so the next external restore or PM
+	 * resume keeps PWR_CTRL in SHUTDOWN until soc_pcm_prepare() starts
+	 * TDM clocks and steps cleanly through SHUTDOWN -> MUTE -> ACTIVE.
+	 */
+	tas->dac_powered = false;
+	tas->unmuted = false;
 	regcache_cache_only(tas->regmap, true);
 	regcache_mark_dirty(tas->regmap);
 }
@@ -920,6 +928,17 @@ int tas2764_external_restore(struct snd_soc_component *component)
 	if (ret < 0) {
 		tas2764_external_reset(component);
 		return ret;
+	}
+	/*
+	 * Hidden-page Apple init quirks (0xfdXX) are marked volatile so
+	 * regcache_sync() does not restore them after an SDZ power-cycle.
+	 */
+	if (tas->devid == DEVID_SN012776 && legacy_apple_init) {
+		ret = tas2764_apply_init_quirks(tas);
+		if (ret < 0) {
+			tas2764_external_reset(component);
+			return ret;
+		}
 	}
 	return tas2764_update_pwr_ctrl(tas);
 }
