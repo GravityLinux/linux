@@ -1877,6 +1877,11 @@ static int apple_nvme_suspend(struct device *dev)
 		}
 		nvme_quiesce_io_queues(&anv->ctrl);
 		device_set_wakeup_path(dev);
+		/* Multi-domain consumers use unparented virtual PM devices. */
+		if (anv->pd_count > 1) {
+			for (int i = 0; i < anv->pd_count; i++)
+				device_set_wakeup_path(anv->pd_dev[i]);
+		}
 		anv->s2idle_retained = true;
 		return 0;
 	}
