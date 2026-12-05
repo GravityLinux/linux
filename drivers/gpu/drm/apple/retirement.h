@@ -13,6 +13,7 @@ bool dcp_retirement_display_was_used(struct apple_dcp *dcp);
 bool dcp_retirement_logically_off(struct apple_dcp *dcp);
 
 int dcp_retirement_init(struct apple_dcp *dcp);
+int dcp_retirement_prepare_unbind(struct apple_dcp *dcp);
 void dcp_retirement_stop(struct apple_dcp *dcp);
 void dcp_retirement_fini(struct apple_dcp *dcp);
 void dcp_retirement_ready_locked(struct apple_dcp *dcp);

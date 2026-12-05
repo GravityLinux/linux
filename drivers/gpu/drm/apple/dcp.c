@@ -2629,6 +2629,10 @@ int dcp_prepare_unbind(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = dcp_retirement_prepare_unbind(dcp);
+	if (ret)
+		return ret;
+
 	/* Final blanking must leave the transport available for shutdown. */
 	dcp->unbinding = true;
 	return 0;
