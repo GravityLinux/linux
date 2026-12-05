@@ -2945,16 +2945,22 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	if (atcphy->pipehandler_up)
 		return 0;
 
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T6040 &&
-	    atcphy->mode == APPLE_ATCPHY_MODE_USB3) {
-		if (mode != PHY_MODE_USB_HOST)
-			return -EOPNOTSUPP;
-		ret = t6040_cio4_usb3_enable(atcphy);
-		if (ret)
-			return ret;
-	}
-
-	if (atcphy->fixed_usb3 && atcphy->mode == APPLE_ATCPHY_MODE_OFF) {
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T6040) {
+		if (atcphy->fixed_usb3 && atcphy->mode == APPLE_ATCPHY_MODE_OFF) {
+			if (mode != PHY_MODE_USB_HOST)
+				return -EOPNOTSUPP;
+			atcphy->swap_lanes = atcphy->fixed_lane_swap;
+			ret = t6040_cio4_usb3_enable(atcphy);
+			if (ret)
+				return ret;
+		} else if (atcphy->mode == APPLE_ATCPHY_MODE_USB3) {
+			if (mode != PHY_MODE_USB_HOST)
+				return -EOPNOTSUPP;
+			ret = t6040_cio4_usb3_enable(atcphy);
+			if (ret)
+				return ret;
+		}
+	} else if (atcphy->fixed_usb3 && atcphy->mode == APPLE_ATCPHY_MODE_OFF) {
 		ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_USB3);
 		if (ret)
 			return ret;
@@ -3180,6 +3186,16 @@ static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsign
 	struct apple_atcphy *atcphy = container_of(rcdev, struct apple_atcphy, rcdev);
 
 	guard(mutex)(&atcphy->lock);
+
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T6040 &&
+	    atcphy->fixed_usb3 && atcphy->mode == APPLE_ATCPHY_MODE_OFF) {
+		int ret;
+
+		atcphy->swap_lanes = atcphy->fixed_lane_swap;
+		ret = t6040_cio4_usb3_enable(atcphy);
+		if (ret)
+			return ret;
+	}
 
 	if (atcphy->fixed_usb3 || atcphy->hw->t8130 ||
 	    atcphy->hw->gen == ATCPHY_GENERATION_T6040) {
@@ -3598,14 +3614,16 @@ static int atcphy_probe_finalize(struct apple_atcphy *atcphy)
 			if (ret)
 				return ret;
 		}
-		/* The fixed HDMI route has no USB/PIPE consumer to reset. */
-		ret = atcphy_probe_mux(atcphy);
-		if (ret)
-			return ret;
-		if (!atcphy->fixed_dp) {
-			ret = atcphy_probe_switch(atcphy);
+		if (!atcphy->fixed_usb3) {
+			/* The fixed HDMI route has no USB/PIPE consumer to reset. */
+			ret = atcphy_probe_mux(atcphy);
 			if (ret)
 				return ret;
+			if (!atcphy->fixed_dp) {
+				ret = atcphy_probe_switch(atcphy);
+				if (ret)
+					return ret;
+			}
 		}
 		return atcphy_probe_phy(atcphy);
 	}
