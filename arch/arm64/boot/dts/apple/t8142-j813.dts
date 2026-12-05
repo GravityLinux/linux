@@ -243,6 +243,14 @@
 	apple,always-on;
 };
 
+&pmp_report_dispext0 {
+	apple,always-on;
+};
+
+&pmp_report_dispext1 {
+	apple,always-on;
+};
+
 &pmp_report_atc0 {
 	apple,always-on;
 };
@@ -353,3 +361,44 @@
 &ps_atc3_cio_usb { status = "disabled"; };
 &ps_atc3_usb_aon { status = "disabled"; };
 &ps_atc3_usb { status = "disabled"; };
+
+/* External displays (dcpext0/1 + DP Alt-Mode on ATC0/ATC1) */
+&dispext0_dart {
+	status = "okay";
+};
+
+&dcpext0_dart {
+	status = "okay";
+};
+
+&dcpext0_mbox {
+	status = "okay";
+};
+
+&dispext1_dart {
+	status = "okay";
+};
+
+&dcpext1_dart {
+	status = "okay";
+};
+
+&dcpext1_mbox {
+	status = "okay";
+};
+
+&atcphy0_dpxbar {
+	status = "okay";
+};
+
+&dp_altmode0 {
+	status = "okay";
+};
+
+&atcphy1_dpxbar {
+	status = "okay";
+};
+
+&dp_altmode1 {
+	status = "okay";
+};
