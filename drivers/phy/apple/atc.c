@@ -1437,9 +1437,13 @@ static int atcphy_configure_pipehandler_usb3_host_t8122(struct apple_atcphy *atc
 			goto out;
 	}
 out:
-	if (cio4 && ret)
+	if (cio4 && ret) {
 		dev_err(atcphy->dev, "CIO4 USB handoff failed: %d, status %#x\n",
 			ret, readl(atcphy->regs.core + status2));
+		core_clear32(atcphy, ov2,
+			     ACIOPHY_BIST_MAC_USBPHY_CFG_OV2_LN0_RESET_N_OV |
+			     ACIOPHY_BIST_MAC_USBPHY_CFG_OV2_LN0_PWR_DOWN_OV);
+	}
 	core_clear32(atcphy, cfg1, usb_en);
 	core_clear32(atcphy, cfg1, ACIOPHY_BIST_CFG1_CLOCK_EN);
 	return cio4 ? ret : 0;
@@ -1682,6 +1686,19 @@ static int atcphy_configure_pipehandler(struct apple_atcphy *atcphy, bool host)
 	int ret = -EINVAL;
 
 	lockdep_assert_held(&atcphy->lock);
+
+	/*
+	 * CIO4 Type-C Pin D enables only the DP lanes without booting CIO4
+	 * USB3 firmware; keep DWC3's PIPE interface on the dummy backend so
+	 * USB2 works without poking USB3 BIST/handoff registers on a live DP PHY.
+	 */
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T6040 &&
+	    atcphy->mode == APPLE_ATCPHY_MODE_USB3_DP) {
+		ret = atcphy_configure_pipehandler_dummy(atcphy, false);
+		if (!ret)
+			atcphy->pipehandler_up = false;
+		return ret;
+	}
 
 	switch (atcphy_modes[atcphy->mode].pipehandler_state) {
 	case ATCPHY_PIPEHANDLER_STATE_USB3:
