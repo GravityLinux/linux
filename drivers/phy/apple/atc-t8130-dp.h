@@ -79,6 +79,15 @@ static int t8130_dp_stop(struct apple_atcphy *atcphy)
 	const struct atcphy_mode_configuration *mode;
 	int ret;
 
+	/*
+	 * Type-C unplug powers down the PHY synchronously before DCP's HPD
+	 * disconnect work asks for rate 0; do not poke APB once stopped/off.
+	 */
+	if (atcphy->mode == APPLE_ATCPHY_MODE_OFF || atcphy->dp_link_rate < 0) {
+		atcphy->dp_link_rate = -1;
+		return 0;
+	}
+
 	mode = atcphy_get_mode_config(atcphy, atcphy->mode);
 	core_set32(atcphy, 0x7000, DP_PMA_BYTECLK_RESET);
 	for (int pma = 0; pma < 2; pma++) {
