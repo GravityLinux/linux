@@ -534,14 +534,21 @@ static int t6040_dp_configure(struct apple_atcphy *atcphy,
 		atcphy->dp_link_rate = -1;
 		return 0;
 	}
-	if (opts->link_rate != (atcphy->fixed_dp ? 8100 : 5400))
+	if (opts->link_rate != (atcphy->fixed_dp ? 8100 : 5400)) {
+		dev_warn(atcphy->dev, "CIO4 DP unsupported link rate %u Mb/s (fixed=%u)\n",
+			 opts->link_rate, atcphy->fixed_dp);
 		return -EOPNOTSUPP;
+	}
 	if (atcphy->mode != APPLE_ATCPHY_MODE_DP &&
-	    atcphy->mode != APPLE_ATCPHY_MODE_USB3_DP)
+	    atcphy->mode != APPLE_ATCPHY_MODE_USB3_DP) {
+		dev_warn(atcphy->dev, "CIO4 DP configure in non-DP mode %d\n", atcphy->mode);
 		return -EPIPE;
+	}
 	if (atcphy->dp_link_rate == (atcphy->fixed_dp ? ATCPHY_DP_LINK_RATE_HBR3 :
 				 ATCPHY_DP_LINK_RATE_HBR2))
 		return 0;
+	dev_info(atcphy->dev, "CIO4 DP configuring %u Mb/s (%u lanes, swap=%u)\n",
+		 opts->link_rate, atcphy->fixed_dp ? 4 : 2, atcphy->swap_lanes);
 	if (atcphy->fixed_dp)
 		ret = t6040_dp_apply(atcphy, t6040_dp_hbr3, ARRAY_SIZE(t6040_dp_hbr3));
 	else
