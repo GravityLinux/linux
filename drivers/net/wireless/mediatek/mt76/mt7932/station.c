@@ -416,7 +416,7 @@ mt7932_host_set_monitor(struct mt792x_dev *dev,
 static int mt7932_host_receive_mode(struct mt792x_dev *dev)
 {
 	struct mt7932_host *host = mt7932_priv(dev)->host_auth;
-	u16 aid = READ_ONCE(host->authorized_aid);
+	u16 aid = dev->mphy.offchannel ? 0 : READ_ONCE(host->authorized_aid);
 	struct mt7932_host_monitor receive = {
 		.enable = !aid,
 		.aid = cpu_to_le16(aid),
@@ -585,13 +585,21 @@ int mt7932_host_tune(struct mt792x_phy *phy)
 	ret = mt7932_host_build_fc0(&dev->mphy.chandef, &monitor);
 	if (ret)
 		return ret;
-	if (geometry == old_geometry && READ_ONCE(host->ready))
-		return scanning ? 0 :
-				  mt7932_mcu_set_channel(phy, MT7932_HOST_BSS);
+	if (geometry == old_geometry && READ_ONCE(host->ready)) {
+		if (scanning)
+			return 0;
+		ret = mt7932_mcu_set_channel(phy, MT7932_HOST_BSS);
+		if (!ret)
+			ret = mt7932_host_receive_mode(dev);
+		return ret;
+	}
 
-	/* Retuning an initialized raw receiver must not cycle its mode. */
+	/* Retuning an initialized raw receiver must not cycle its mode, except
+	 * to enable raw receive while off-channel during a connected scan.
+	 */
 	if (READ_ONCE(host->ready)) {
-		u16 aid = READ_ONCE(host->authorized_aid);
+		u16 aid = dev->mphy.offchannel ? 0 :
+			  READ_ONCE(host->authorized_aid);
 
 		monitor.enable = !aid;
 		monitor.aid = cpu_to_le16(aid);
@@ -1053,6 +1061,43 @@ int mt7932_host_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	struct mt76_wcid *wcid;
 	struct mt7932_key_command request = {};
 	int ret;
+
+	if (!sta && !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
+	    key->cipher == WLAN_CIPHER_SUITE_AES_CMAC &&
+	    key->keylen == WLAN_KEY_LEN_AES_CMAC &&
+	    (key->keyidx == 4 || key->keyidx == 5)) {
+		if (cmd != SET_KEY || vif->type != NL80211_IFTYPE_STATION ||
+		    mvif->bss_conf.mt76.idx != MT7932_HOST_BSS ||
+		    !vif->cfg.assoc)
+			return -EOPNOTSUPP;
+
+		mt792x_mutex_acquire(dev);
+		if (!mt7932_host_ready(dev)) {
+			ret = -ESHUTDOWN;
+			goto out;
+		}
+		request.add = 1;
+		request.key_type = 0;
+		eth_broadcast_addr(request.peer);
+		request.bss_idx = mvif->bss_conf.mt76.idx;
+		request.key_id = key->keyidx;
+		request.wlan_idx = MT7932_BMC_WCID;
+		request.management_protection = 1;
+		request.algorithm = MT_CIPHER_BIP_CMAC_128;
+		request.key_len = key->keylen;
+		memcpy(request.key, key->key, key->keylen);
+		ret = mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_ADD_REMOVE_KEY,
+					&request, sizeof(request), false);
+		memzero_explicit(&request, sizeof(request));
+		if (ret)
+			goto out;
+		mt792x_mutex_release(dev);
+		/* Keep mac80211 software BIP verification while arming firmware
+		 * PMF state so firmware-generated robust management frames
+		 * (such as ADDBA Request) are protected on MFP/WPA3 links.
+		 */
+		return -EOPNOTSUPP;
+	}
 
 	if (!sta || !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ||
 	    key->cipher != WLAN_CIPHER_SUITE_CCMP ||
