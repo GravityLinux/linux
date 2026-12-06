@@ -554,7 +554,8 @@ static int t6040_dp_configure(struct apple_atcphy *atcphy,
 		return 0;
 	if (!opts->link_rate) {
 		/* Native rate-zero disconnect leaves board calibration intact. */
-		core_set32(atcphy, 0x7000, BIT(0));
+		if (atcphy->cio4_powered)
+			core_set32(atcphy, 0x7000, BIT(0));
 		atcphy->dp_link_rate = -1;
 		return 0;
 	}
