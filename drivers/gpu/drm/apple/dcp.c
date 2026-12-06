@@ -773,16 +773,24 @@ int dcp_dptx_phy_activate_oob(struct platform_device *pdev)
 int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
-
-	disconnected_hpd_event(dcp->connector);
+	int ret;
 
 	if (dcp->avep)
 		av_service_unplug(dcp);
 
+	/*
+	 * Quiesce DCP's display/PIODMA pipeline before notifying DRM of the
+	 * disconnect; otherwise userspace can disable the CRTC and unmap the
+	 * active scanout buffer before shutdown_link_gated finishes.
+	 */
 	if (dcp->dptxport[port].enabled)
 		dptxport_set_hpd(dcp->dptxport[port].service, false);
 
-	return dcp_dptx_disconnect(dcp, port);
+	ret = dcp_dptx_disconnect(dcp, port);
+
+	disconnected_hpd_event(dcp->connector);
+
+	return ret;
 }
 
 void dcp_hotplug_mark_disconnected_oob(struct platform_device *pdev)
