@@ -571,13 +571,13 @@ int mt7932_host_tune(struct mt792x_phy *phy)
 	unsigned int epoch = READ_ONCE(host->epoch);
 	u32 old_geometry = READ_ONCE(host->calibrated_geometry);
 	u32 geometry = mt7932_host_geometry(&dev->mphy.chandef);
-	/* A connected scan must retain the operating RF/peer context. Its
-	 * off-channel visits and return use the native channel manager; only
-	 * an unassociated final return needs a new manual operating program.
+	/* SCANNING remains set during the final retune to the operating
+	 * channel. That return needs the full operating program, not just
+	 * the preload used for temporary off-channel visits.
 	 */
-	bool scanning = host->scan_vif &&
-			test_bit(MT76_SCANNING, &dev->mphy.state) &&
-			(host->scan_vif->cfg.assoc || dev->mphy.offchannel);
+	bool scanning = host->scan_vif && !host->scan_vif->cfg.assoc &&
+			dev->mphy.offchannel &&
+			test_bit(MT76_SCANNING, &dev->mphy.state);
 	int ret;
 
 	lockdep_assert_held(&dev->mt76.mutex);
@@ -590,8 +590,12 @@ int mt7932_host_tune(struct mt792x_phy *phy)
 				  mt7932_mcu_set_channel(phy, MT7932_HOST_BSS);
 
 	/* Retuning an initialized raw receiver must not cycle its mode. */
-	if (READ_ONCE(host->ready))
-		monitor.enable = 1;
+	if (READ_ONCE(host->ready)) {
+		u16 aid = READ_ONCE(host->authorized_aid);
+
+		monitor.enable = !aid;
+		monitor.aid = cpu_to_le16(aid);
+	}
 
 	/* The shared mt76 channel setter has stopped its TX worker and
 	 * published the requested chandef. Keep TX disabled until the
@@ -1247,7 +1251,7 @@ int mt7932_host_scan_prepare(struct mt792x_dev *dev)
 	int ret;
 
 	lockdep_assert_wiphy(mt76_hw(dev)->wiphy);
-	if (!vif)
+	if (!vif || vif->cfg.assoc)
 		return 0;
 	/* The previous channel must be released before calibration/retuning,
 	 * especially across bands. This synchronizes the ROC timer/worker
@@ -1265,7 +1269,7 @@ int mt7932_host_scan_switch(struct mt792x_dev *dev)
 	int ret;
 
 	lockdep_assert_wiphy(mt76_hw(dev)->wiphy);
-	if (!vif)
+	if (!vif || vif->cfg.assoc)
 		return 0;
 	if (!mt7932_host_ready(dev))
 		return -ESHUTDOWN;
@@ -1277,7 +1281,7 @@ int mt7932_host_scan_switch(struct mt792x_dev *dev)
 				     !dev->mphy.offchannel && vif->cfg.assoc ?
 					     MT7932_ROC_REQ_JOIN :
 					     MT7932_ROC_REQ_ROC);
-	if (!ret) {
+	if (!ret && !vif->cfg.assoc) {
 		mt792x_mutex_acquire(dev);
 		ret = mt7932_host_receive_mode(dev);
 		mt792x_mutex_release(dev);
