@@ -231,11 +231,11 @@ static int t6040_cio4_disable(struct apple_atcphy *atcphy)
 	return t6040_cio4_power_off(atcphy);
 }
 
-/* Native right-port USB3 attachment: PMA0. Board calibration above is
- * supplied by m1n1. These are protocol controls, not calibration constants.
- * Crossbar masks are experimental and cover the observed mode transitions.
+/* Native right-port USB3 attachment: bank 0 (normal) or bank 1 (reverse).
+ * Board calibration above is supplied by m1n1. These are protocol controls,
+ * not calibration constants.
  */
-static const struct t6040_dp_step t6040_usb3_start_steps[] = {
+static const struct t6040_dp_step t6040_usb3_start_common_steps[] = {
 	{ 0x00800, BIT(9), 0, false },
 	{ 0x00818, 0x3000, 0x3000, false },
 	{ 0x03888, 0xc, 0x4, false },
@@ -245,6 +245,9 @@ static const struct t6040_dp_step t6040_usb3_start_steps[] = {
 	{ 0x1e0cc, 0x380000, 0x380000, false },
 	{ 0x0d090, 0x380000, 0x380000, false },
 	{ 0x1d090, 0x380000, 0x380000, false },
+};
+
+static const struct t6040_dp_step t6040_usb3_start_normal_steps[] = {
 	{ 0x0006c, 0x0300006c, 0x01000044, false },
 	{ 0x00078, 0x0002233e, 0x00000110, false },
 	{ 0x0000c, 0x2a, 0, false },
@@ -258,6 +261,20 @@ static const struct t6040_dp_step t6040_usb3_start_steps[] = {
 	{ 0x00120, BIT(10), 0, false },
 };
 
+static const struct t6040_dp_step t6040_usb3_start_reverse_steps[] = {
+	{ 0x0006c, 0x0300006c, 0x02000028, false },
+	{ 0x00078, 0x0002233e, 0x00000110, false },
+	{ 0x0000c, 0x2a, 0, false },
+	{ 0x00010, BIT(1), 0, false },
+	{ 0x00010, BIT(3), 0, false },
+	{ 0x0000c, BIT(17), 0, false },
+	{ 0x0000c, BIT(9), 0, false },
+	{ 0x0000c, BIT(13), 0, false },
+	{ 0x00120, BIT(7), 0, false },
+	{ 0x00120, BIT(3), 0, false },
+	{ 0x00120, BIT(11), 0, false },
+};
+
 static int t6040_cio4_start(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 {
 	int ret;
@@ -268,16 +285,28 @@ static int t6040_cio4_start(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 	if (ret)
 		return ret;
 	apple_tunable_apply(atcphy->regs.core, atcphy->tunables.cio4_analog);
-	if (mode == APPLE_ATCPHY_MODE_USB3)
-		ret = t6040_dp_apply(atcphy, t6040_usb3_start_steps,
-				     ARRAY_SIZE(t6040_usb3_start_steps));
-	else
+	if (mode == APPLE_ATCPHY_MODE_USB3) {
+		const struct t6040_dp_step *orient = atcphy->swap_lanes ?
+			t6040_usb3_start_reverse_steps : t6040_usb3_start_normal_steps;
+		size_t orient_len = atcphy->swap_lanes ?
+			ARRAY_SIZE(t6040_usb3_start_reverse_steps) :
+			ARRAY_SIZE(t6040_usb3_start_normal_steps);
+
+		ret = t6040_dp_apply(atcphy, t6040_usb3_start_common_steps,
+				     ARRAY_SIZE(t6040_usb3_start_common_steps));
+		if (!ret)
+			ret = t6040_dp_apply(atcphy, orient, orient_len);
+	} else {
 		ret = t6040_dp_apply(atcphy, t6040_cio4_start_steps,
 				     ARRAY_SIZE(t6040_cio4_start_steps));
+	}
 	if (ret)
 		goto err_power;
-	/* Native capture: core+0x78 bit0 changes with plug orientation. */
+	/* Native capture: core+0x78 bit0 and power+0x8 bit1 track orientation. */
 	core_mask32(atcphy, 0x78, BIT(0), atcphy->swap_lanes ? BIT(0) : 0);
+	if (mode == APPLE_ATCPHY_MODE_USB3)
+		mask32(atcphy->regs.cio4_power + 0x08, BIT(1),
+		       atcphy->swap_lanes ? BIT(1) : 0);
 	atcphy->cio4_rtk = apple_rtkit_init(atcphy->dev, atcphy, NULL, 0,
 		&t6040_cio4_rtkit_ops);
 	if (IS_ERR(atcphy->cio4_rtk)) {
