@@ -834,6 +834,7 @@ unsafe extern "C" fn apple_aop_audio_power(
 unsafe extern "C" fn apple_aop_audio_configure_prop701(
     context: *const core::ffi::c_void,
     channels: u32,
+    enable_rx: bool,
 ) -> i32 {
     // M4 spkr property 701 is a packed 109-byte clock/serializer graph.
     const TEMPLATE: [u8; 109] = [
@@ -856,6 +857,10 @@ unsafe extern "C" fn apple_aop_audio_configure_prop701(
         cfg[61..69].copy_from_slice(&tx_mask.to_le_bytes());
         if channels == 1 {
             cfg[29] = 0x01;
+        }
+        if enable_rx {
+            let rx_mask = (1u64 << (2 * channels)) - 1;
+            cfg[90..98].copy_from_slice(&rx_mask.to_le_bytes());
         }
     }
     match data.audio_property_raw(from_fourcc(b"spkr"), 701, &cfg) {
