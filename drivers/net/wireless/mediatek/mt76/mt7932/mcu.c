@@ -446,11 +446,14 @@ int mt7932_mcu_set_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif)
 		struct mu_edca edca[IEEE80211_NUM_ACS];
 		u8 pad3[32];
 	} __packed req_mu = {
+		.ver = 2,
+		.len = cpu_to_le16(sizeof(req_mu)),
 		.bss_idx = mvif->bss_conf.mt76.idx,
 		.qos = vif->bss_conf.qos,
 		.wmm_idx = mvif->bss_conf.mt76.wmm_idx,
 	};
 	static const int to_aci[] = { 1, 0, 2, 3 };
+	bool has_mu_edca = false;
 	int ac, ret;
 
 	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
@@ -485,8 +488,9 @@ int mt7932_mcu_set_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif)
 		struct mu_edca *e;
 
 		if (!mvif->bss_conf.queue_params[ac].mu_edca)
-			break;
+			continue;
 
+		has_mu_edca = true;
 		q = &mvif->bss_conf.queue_params[ac].mu_edca_param_rec;
 		e = &(req_mu.edca[to_aci[ac]]);
 
@@ -495,6 +499,8 @@ int mt7932_mcu_set_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif)
 		e->aifsn = q->aifsn;
 		e->timer = q->mu_edca_timer;
 	}
+	if (!has_mu_edca)
+		return 0;
 
 	return mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_MU_EDCA_PARMS),
 				 &req_mu, sizeof(req_mu), false);

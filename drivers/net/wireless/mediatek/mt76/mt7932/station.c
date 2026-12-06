@@ -179,13 +179,26 @@ bool mt7932_host_ready(struct mt792x_dev *dev)
 
 void mt7932_host_update_ps(struct mt792x_dev *dev, struct ieee80211_vif *vif)
 {
+	struct mt792x_vif *mvif = (void *)vif->drv_priv;
+	struct {
+		u8 bss_idx;
+		u8 mode;
+		u8 reserved[2];
+	} req = {
+		.bss_idx = mvif->bss_conf.mt76.idx,
+		.mode = !!(mt76_hw(dev)->conf.flags & IEEE80211_CONF_PS) ? 2 : 0,
+	};
 	int ret;
 
 	if (!vif->cfg.assoc || !mt7932_host_ready(dev))
 		return;
 
 	lockdep_assert_held(&dev->mt76.mutex);
-	ret = mt76_connac_mcu_set_vif_ps(&dev->mt76, vif);
+	/* mac80211 temporarily disables hardware PS while off channel even
+	 * when vif->cfg.ps (the user's policy) remains enabled.
+	 */
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_PS_PROFILE), &req,
+				sizeof(req), false);
 	if (ret)
 		dev_warn(dev->mt76.dev,
 			 "station power-save update failed: %d\n", ret);
@@ -356,6 +369,49 @@ bool mt7932_host_calibration_pending(struct mt792x_dev *dev, unsigned int epoch)
 	       !READ_ONCE(host->removing);
 }
 
+/* Queue the format update behind firmware channel/monitor programming.
+ * A host MMIO write can be overwritten while those commands are pending.
+ */
+static int
+mt7932_host_set_monitor(struct mt792x_dev *dev,
+			const struct mt7932_host_monitor *monitor)
+{
+	struct {
+		__le32 address;
+		__le32 value;
+	} req = { .address = cpu_to_le32(MT_MDP_DCR0) };
+	int ret, value;
+
+	ret = mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_SET_MONITOR, monitor,
+				sizeof(*monitor), false);
+	if (ret)
+		return ret;
+
+	/* SET_MONITOR has no completion event. A register query on the same
+	 * command queue waits for the preceding programming to finish.
+	 */
+	value = mt76_mcu_send_msg(&dev->mt76, MCU_CE_QUERY(REG_READ), &req,
+				  sizeof(req), true);
+	if (value < 0)
+		return value;
+	value &= ~MT_MDP_DCR0_RX_HDR_TRANS_EN;
+	value |= MT_MDP_DCR0_DAMSDU_EN;
+	req.value = cpu_to_le32(value);
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(REG_WRITE), &req,
+				sizeof(req), false);
+	if (ret)
+		return ret;
+
+	/* Finish before TX resumes or the AP is told to release buffered data. */
+	value = mt76_mcu_send_msg(&dev->mt76, MCU_CE_QUERY(REG_READ), &req,
+				  sizeof(req), true);
+	if (value < 0)
+		return value;
+	return (value & (MT_MDP_DCR0_RX_HDR_TRANS_EN |
+			 MT_MDP_DCR0_DAMSDU_EN)) == MT_MDP_DCR0_DAMSDU_EN ?
+		0 : -EIO;
+}
+
 /* Keep the current channel when changing receive mode. */
 static int mt7932_host_receive_mode(struct mt792x_dev *dev)
 {
@@ -367,8 +423,7 @@ static int mt7932_host_receive_mode(struct mt792x_dev *dev)
 		.band = MT7932_BAND_UNSPECIFIED,
 	};
 
-	return mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_SET_MONITOR, &receive,
-				 sizeof(receive), false);
+	return mt7932_host_set_monitor(dev, &receive);
 }
 
 int mt7932_host_set_authorized(struct mt792x_dev *dev, u16 aid)
@@ -404,8 +459,7 @@ mt7932_host_program_channel(struct mt792x_dev *dev,
 		return ret;
 	if (!mt7932_host_calibration_pending(dev, epoch))
 		return -ESHUTDOWN;
-	ret = mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_SET_MONITOR, monitor,
-				sizeof(*monitor), false);
+	ret = mt7932_host_set_monitor(dev, monitor);
 	if (ret)
 		return ret;
 	ret = mt7932_mcu_set_rxfilter(dev, 0, 0, 0);
@@ -517,13 +571,13 @@ int mt7932_host_tune(struct mt792x_phy *phy)
 	unsigned int epoch = READ_ONCE(host->epoch);
 	u32 old_geometry = READ_ONCE(host->calibrated_geometry);
 	u32 geometry = mt7932_host_geometry(&dev->mphy.chandef);
-	/* SCANNING remains set during the final retune to the operating
-	 * channel. That return needs the full operating program, not just
-	 * the preload used for temporary off-channel visits.
+	/* A connected scan must retain the operating RF/peer context. Its
+	 * off-channel visits and return use the native channel manager; only
+	 * an unassociated final return needs a new manual operating program.
 	 */
-	bool scanning = host->scan_vif && !host->scan_vif->cfg.assoc &&
-			dev->mphy.offchannel &&
-			test_bit(MT76_SCANNING, &dev->mphy.state);
+	bool scanning = host->scan_vif &&
+			test_bit(MT76_SCANNING, &dev->mphy.state) &&
+			(host->scan_vif->cfg.assoc || dev->mphy.offchannel);
 	int ret;
 
 	lockdep_assert_held(&dev->mt76.mutex);
@@ -1193,7 +1247,7 @@ int mt7932_host_scan_prepare(struct mt792x_dev *dev)
 	int ret;
 
 	lockdep_assert_wiphy(mt76_hw(dev)->wiphy);
-	if (!vif || vif->cfg.assoc)
+	if (!vif)
 		return 0;
 	/* The previous channel must be released before calibration/retuning,
 	 * especially across bands. This synchronizes the ROC timer/worker
@@ -1223,7 +1277,7 @@ int mt7932_host_scan_switch(struct mt792x_dev *dev)
 				     !dev->mphy.offchannel && vif->cfg.assoc ?
 					     MT7932_ROC_REQ_JOIN :
 					     MT7932_ROC_REQ_ROC);
-	if (!ret && !vif->cfg.assoc) {
+	if (!ret) {
 		mt792x_mutex_acquire(dev);
 		ret = mt7932_host_receive_mode(dev);
 		mt792x_mutex_release(dev);

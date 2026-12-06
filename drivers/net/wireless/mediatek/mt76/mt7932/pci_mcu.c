@@ -4,13 +4,17 @@
 
 #include "mt7932.h"
 #include "mcu.h"
+#include "regs.h"
 
 int mt7932e_driver_own(struct mt792x_dev *dev)
 {
 	u32 reg = mt7932_reg_map_l1(dev, MT_TOP_LPCR_HOST_BAND0);
+	bool ready;
 
 	mt76_wr(dev, reg, MT_TOP_LPCR_HOST_DRV_OWN);
-	if (!mt76_poll_msec(dev, reg, MT_TOP_LPCR_HOST_FW_OWN, 0, 500)) {
+	ready = mt76_poll_msec(dev, reg, MT_TOP_LPCR_HOST_FW_OWN, 0, 500);
+	mt76_wr(dev, MT7932_PCIE_REMAP(0), MT7932_PCIE_REMAP_RUNTIME);
+	if (!ready) {
 		dev_err(dev->mt76.dev, "Timeout for driver own\n");
 		return -EIO;
 	}
