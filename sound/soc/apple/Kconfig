@@ -15,24 +15,18 @@ config SND_SOC_APPLE_SPEAKER_SAFETY
 	help
 	  Internal helper implementing the fail-closed 50 ms hard-IRQ speaker
 	  watchdog, panic/reboot mute notifier, short-ring PCM bounds, and
-	  PID-owned ALSA unlock lease shared across Apple MCA and AOP audio.
+	  PID-owned ALSA unlock lease for Apple AOP audio.
 
 config SND_SOC_APPLE_MACAUDIO
 	tristate "Sound support for Apple Silicon Macs"
 	depends on ARCH_APPLE || COMPILE_TEST
-	select SND_SOC_APPLE_MCA
 	select SND_SOC_APPLE_SPEAKER_SAFETY
-	select SND_SIMPLE_CARD_UTILS
 	select APPLE_ADMAC if DMADEVICES
-	select COMMON_CLK_APPLE_NCO if COMMON_CLK
 	select SND_SOC_TAS2764 if I2C
-	select SND_SOC_TAS2770 if I2C
-	select SND_SOC_CS42L83 if I2C
-	select SND_SOC_CS42L84 if I2C
 	select REGULATOR_FIXED_VOLTAGE if REGULATOR
 	help
-	  This option enables an ASoC machine-level driver for Apple Silicon Macs
-	  and it also enables the required SoC and codec drivers for overall
-	  sound support on these machines.
+	  This option enables the ASoC machine-level driver for Apple Silicon
+	  Macs with AOP audio and selects the required speaker amp and safety
+	  drivers.
 
 endmenu
