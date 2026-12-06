@@ -354,7 +354,9 @@ static void dwc3_apple_setup_suspend_scale(struct dwc3_apple *appledwc)
 	void __iomem *gctl;
 	u32 reg;
 
-	if (!of_machine_is_compatible("apple,j700") || appledwc->dwc.susp_clk)
+	if ((!of_machine_is_compatible("apple,j700") &&
+	     !of_device_is_compatible(appledwc->dev->of_node, "apple,t6040-dwc3")) ||
+	    appledwc->dwc.susp_clk)
 		return;
 
 	/* The core mapping starts at the global registers, not the xHCI area. */
