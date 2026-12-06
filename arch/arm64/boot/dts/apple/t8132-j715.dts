@@ -47,37 +47,13 @@
 	brcm,board-type = "apple,kos";
 };
 
-/* Microphone transport matches J713; use this chassis' own AOP identity. */
+/* Microphone and headphone jack transport match J713; speakers stay disabled. */
 &aop_audio {
 	apple,chassis-name = "J715";
 	apple,machine-kind = "MacBook Air";
-};
-
-&mca {
-	/* ADT /arm-io/iop-audio-controller/audio-codec-output: cluster 2. */
-	dmas = <&admac 4>;
-	dma-names = "tx2a";
-};
-
-/ {
-	sound {
-		/* Generic macaudio fallback is jack-only; no speaker config. */
-		compatible = "apple,macaudio";
-		model = "MacBook Air J715 Headphones";
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		dai-link@0 {
-			reg = <0>;
-			link-name = "Headphone Jack";
-			cpu {
-				sound-dai = <&mca 2>;
-			};
-			codec {
-				sound-dai = <&jack_codec>;
-			};
-		};
-	};
+	apple,headphone-codec = <&jack_codec>;
+	dmas = <&aop_admac 1>, <&admac 4>;
+	dma-names = "dma", "headphone-tx";
 };
 
 /*
