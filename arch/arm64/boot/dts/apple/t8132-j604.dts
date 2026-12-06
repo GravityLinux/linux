@@ -59,32 +59,18 @@
 		compatible = "apple,j604-macaudio", "apple,macaudio";
 		model = "MacBook Pro J604";
 		speaker-enable-gpios = <&pinctrl_ap 15 GPIO_ACTIVE_HIGH>;
+		apple,shared-aop-enable-gpio;
 
 		dai-link@0 {
 			link-name = "Speakers";
-			dai-tdm-idle-mode-0 = "zero";
-			dai-tdm-idle-mode-2 = "zero";
-			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
-			dai-tdm-slot-tx-idle-mask-2 = <0xff0f0f0f>;
 
 			cpu {
-				sound-dai = <&mca 0>, <&mca 1>;
+				sound-dai = <&aop_audio>;
 			};
 			codec {
 				sound-dai = <&amp_left_woofer1>, <&amp_right_woofer1>,
 					    <&amp_left_woofer2>, <&amp_right_woofer2>,
 					    <&amp_left_tweeter>, <&amp_right_tweeter>;
-			};
-		};
-
-		dai-link@1 {
-			link-name = "Headphone Jack";
-
-			cpu {
-				sound-dai = <&mca 2>;
-			};
-			codec {
-				sound-dai = <&jack_codec>;
 			};
 		};
 	};
@@ -397,6 +383,11 @@
 &aop_audio {
 	apple,chassis-name = "J604";
 	apple,machine-kind = "MacBook Pro";
+	#sound-dai-cells = <0>;
+	apple,speaker-channels = <6>;
+	apple,headphone-codec = <&jack_codec>;
+	dmas = <&aop_admac 1>, <&admac 0>, <&admac 4>;
+	dma-names = "dma", "speaker-tx", "headphone-tx";
 };
 
 &dart_audio {
@@ -407,9 +398,15 @@
 	status = "okay";
 };
 
-&mca {
-	dmas = <&admac 0>, <&admac 1>, <&admac 4>;
-	dma-names = "tx0a", "rx0b", "tx2a";
+&aop_mbox {
+	status = "okay";
+};
+
+&aop_admac {
+	status = "okay";
+};
+
+&aop {
 	status = "okay";
 };
 

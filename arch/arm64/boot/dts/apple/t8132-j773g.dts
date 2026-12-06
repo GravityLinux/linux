@@ -12,34 +12,32 @@
 #include "t8132.dtsi"
 #include "t8132-jxxx.dtsi"
 #include "t8132-gpu.dtsi"
+#include "t8132-aop.dtsi"
 
 / {
 	compatible = "apple,j773g", "apple,t8132", "apple,arm-platform";
 	model = "Apple Mac mini (M4, 2024)";
 
+	speaker_sdz_supply: regulator-speaker-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "Speaker SDZ reference";
+		/* Shared SDZ (AP GPIO 15) is owned by macaudio lease safety. */
+	};
+
 	sound {
 		compatible = "apple,j773g-macaudio", "apple,macaudio";
 		model = "Mac mini J773g";
+		speaker-enable-gpios = <&pinctrl_ap 15 GPIO_ACTIVE_HIGH>;
+		apple,shared-aop-enable-gpio;
 
 		dai-link@0 {
 			link-name = "Speaker";
 
 			cpu {
-				sound-dai = <&mca 0>;
+				sound-dai = <&aop_audio>;
 			};
 			codec {
 				sound-dai = <&speaker_amp>;
-			};
-		};
-
-		dai-link@1 {
-			link-name = "Headphone Jack";
-
-			cpu {
-				sound-dai = <&mca 2>;
-			};
-			codec {
-				sound-dai = <&jack_codec>;
 			};
 		};
 	};
@@ -308,10 +306,27 @@
 	status = "okay";
 };
 
-&mca {
-	dmas = <&admac 0>, <&admac 1>, <&admac 4>;
-	dma-names = "tx0a", "rx0b", "tx2a";
+&aop_mbox {
 	status = "okay";
+};
+
+&aop {
+	status = "okay";
+};
+
+&aop_las {
+	status = "disabled";
+};
+
+&aop_audio {
+	apple,chassis-name = "J773g";
+	apple,machine-kind = "Mac mini";
+	apple,no-mic;
+	#sound-dai-cells = <0>;
+	apple,speaker-channels = <1>;
+	apple,headphone-codec = <&jack_codec>;
+	dmas = <&admac 0>, <&admac 4>;
+	dma-names = "speaker-tx", "headphone-tx";
 };
 
 &i2c3 {
@@ -319,7 +334,7 @@
 		compatible = "ti,sn012776";
 		reg = <0x38>;
 		#sound-dai-cells = <0>;
-		shutdown-gpios = <&pinctrl_ap 15 GPIO_ACTIVE_HIGH>;
+		SDZ-supply = <&speaker_sdz_supply>;
 	};
 };
 
