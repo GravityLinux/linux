@@ -203,6 +203,12 @@ int mt7932_set_channel(struct mt76_phy *mphy)
 	return mt7932_host_tune(mphy->priv);
 }
 
+static void mt7932_update_ps_iter(void *priv, u8 *mac,
+				  struct ieee80211_vif *vif)
+{
+	mt7932_host_update_ps(priv, vif);
+}
+
 static int mt7932_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 {
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
@@ -227,6 +233,11 @@ static int mt7932_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 	}
 
 	mt792x_mutex_acquire(dev);
+
+	if (changed & IEEE80211_CONF_CHANGE_PS)
+		ieee80211_iterate_active_interfaces(hw,
+						    IEEE80211_IFACE_ITER_RESUME_ALL,
+						    mt7932_update_ps_iter, dev);
 
 	if (changed & IEEE80211_CONF_CHANGE_POWER)
 		ret = mt7932_set_tx_sar_pwr(hw, NULL);
@@ -275,7 +286,14 @@ static void mt7932_bss_info_changed(struct ieee80211_hw *hw,
 
 	mt792x_mutex_acquire(dev);
 	/* Emulated contexts keep the operating chandef on the PHY. */
-	ret = mt7932_bss_update(dev, vif, vif->cfg.assoc);
+	ret = 0;
+
+	/* A power-save policy change does not replace the BSS/RLM. */
+	if (changed & ~BSS_CHANGED_PS)
+		ret = mt7932_bss_update(dev, vif, vif->cfg.assoc);
+
+	if (!ret && (changed & BSS_CHANGED_QOS))
+		ret = mt7932_mcu_set_tx(dev, vif);
 
 	if (!ret && ((changed & BSS_CHANGED_ASSOC) ||
 		     (vif->cfg.assoc && changed & (BSS_CHANGED_BEACON_INFO |
