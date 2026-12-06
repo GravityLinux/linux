@@ -41,6 +41,7 @@ static inline int apple_aop_dai_set_muted(struct snd_soc_dai *cpu_dai, bool mute
 
 #define DRIVER_NAME		"snd-soc-macaudio"
 #define MACAUDIO_SLOTWIDTH	32
+#define MACAUDIO_BCLK_RATIO	250 /* AOP prop701: 12 MHz / 48 kHz = 250 BCLKs */
 #define SPEAKER_MAGIC_STRICT	((s32)0xdec1be16)
 
 enum macaudio_amp_type {
@@ -61,15 +62,23 @@ struct macaudio_platform_cfg {
 	int amp_gain;
 };
 
+struct ma_codec_idle {
+	int idle_mode;
+	u32 idle_mask;
+};
+
 struct macaudio_link_props {
 	bool is_speakers;
+	bool is_sense;
 	unsigned int tdm_mask;
+	struct ma_codec_idle *codecs;
 };
 
 struct macaudio_snd_data {
 	struct snd_soc_card card;
 	const struct macaudio_platform_cfg *cfg;
 	bool has_speakers;
+	bool has_sense;
 
 	/* Internal hard-IRQ speaker safety watchdog (zero UAPI changes) */
 	struct apple_speaker_safety *lease;
@@ -96,7 +105,7 @@ static void macaudio_sdz_cut_atomic(struct macaudio_snd_data *ma)
 	if (ma->sdz_pin) {
 		/*
 		 * Force the physical pin low even if AOP mutated the cached
-		 * pinctrl output register (e.g. T6041 J616).
+		 * pinctrl output register (e.g. T6041 J616 / T8132).
 		 */
 		writel((readl(ma->sdz_pin) & ~0x6f) | 2, ma->sdz_pin);
 		readl(ma->sdz_pin);
@@ -400,6 +409,20 @@ static int macaudio_parse_of_component(struct device_node *node, int index,
 	return snd_soc_get_dai_name(&args, &comp->dai_name);
 }
 
+static void macaudio_get_codec_idle_props(struct device_node *np,
+					  struct ma_codec_idle *idle, int idx)
+{
+	char propname[32];
+
+	snprintf(propname, sizeof(propname), "dai-tdm-idle-mode-%d", idx);
+	if (of_property_match_string(np, propname, "zero"))
+		return;
+
+	idle->idle_mode = SND_SOC_DAI_TDM_IDLE_ZERO;
+	snprintf(propname, sizeof(propname), "dai-tdm-slot-tx-idle-mask-%d", idx);
+	of_property_read_u32(np, propname, &idle->idle_mask);
+}
+
 static int macaudio_parse_of(struct macaudio_snd_data *ma)
 {
 	struct snd_soc_card *card = &ma->card;
@@ -434,7 +457,7 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 
 	for_each_available_child_of_node(dev->of_node, np) {
 		const char *link_name;
-		bool speakers;
+		bool speakers, sense;
 		int num_codecs = 0;
 
 		ret = of_property_read_string(np, "link-name", &link_name);
@@ -444,7 +467,8 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 		}
 		speakers = !strcmp(link_name, "Speaker") ||
 			   !strcmp(link_name, "Speakers");
-		if (!speakers) {
+		sense = !strcmp(link_name, "Speaker Sense");
+		if (!speakers && !sense) {
 			ret = dev_err_probe(dev, -EINVAL,
 					    "unsupported link '%s'\n", link_name);
 			goto err_free;
@@ -462,7 +486,8 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 		link->stream_name = link_name;
 		link->nonatomic = 1;
 		link->ignore_pmdown_time = 1;
-		link->playback_only = 1;
+		link->playback_only = speakers ? 1 : 0;
+		link->capture_only = sense ? 1 : 0;
 		link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_IF |
 				SND_SOC_DAIFMT_CBC_CFC;
 
@@ -476,6 +501,7 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 		}
 
 		{
+			const char *target_dai = sense ? "aop-speaker-rx" : "aop-speaker-tx";
 			struct snd_soc_dai_link_component query = {};
 			struct snd_soc_dai *cpu_dai;
 			struct of_phandle_args args;
@@ -488,12 +514,12 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 				goto err_free;
 			}
 			query.of_node = args.np;
-			query.dai_name = "aop-speaker-tx";
+			query.dai_name = target_dai;
 			cpu_dai = snd_soc_find_dai_with_mutex(&query);
 			of_node_put(args.np);
 			if (!cpu_dai) {
 				ret = dev_err_probe(dev, -EPROBE_DEFER,
-						    "waiting for aop-speaker-tx DAI\n");
+						    "waiting for %s DAI\n", target_dai);
 				goto err_free;
 			}
 			link->cpus[0].name = devm_kstrdup(dev, cpu_dai->component->name,
@@ -502,7 +528,7 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 				ret = -ENOMEM;
 				goto err_free;
 			}
-			link->cpus[0].dai_name = "aop-speaker-tx";
+			link->cpus[0].dai_name = target_dai;
 			link->platforms[0].name = link->cpus[0].name;
 		}
 
@@ -517,7 +543,10 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 			link->num_codecs = num_codecs;
 			link->codecs = devm_kcalloc(dev, num_codecs,
 						    sizeof(*link->codecs), GFP_KERNEL);
-			if (!link->codecs) {
+			link_props->codecs = devm_kcalloc(dev, num_codecs,
+							  sizeof(*link_props->codecs),
+							  GFP_KERNEL);
+			if (!link->codecs || !link_props->codecs) {
 				ret = -ENOMEM;
 				goto err_free;
 			}
@@ -529,9 +558,10 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 						      i, link_name);
 					goto err_free;
 				}
+				macaudio_get_codec_idle_props(np, &link_props->codecs[i], i);
 			}
 		} else {
-			/* AOP-internal amp (T8140 Neo): dummy ASoC codec. */
+			/* AOP-internal amp (T8140 Neo) or Speaker Sense: dummy ASoC codec. */
 			link->num_codecs = 1;
 			link->codecs = devm_kzalloc(dev, sizeof(*link->codecs), GFP_KERNEL);
 			if (!link->codecs) {
@@ -542,10 +572,15 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 			link->codecs[0].dai_name = "snd-soc-dummy-dai";
 		}
 
-		link_props->is_speakers = true;
-		ma->has_speakers = true;
-		if (num_codecs > 0)
-			link_props->tdm_mask = GENMASK(num_codecs - 1, 0);
+		link_props->is_speakers = speakers;
+		link_props->is_sense = sense;
+		if (speakers) {
+			ma->has_speakers = true;
+			if (num_codecs > 0)
+				link_props->tdm_mask = GENMASK(num_codecs - 1, 0);
+		} else if (sense) {
+			ma->has_sense = true;
+		}
 
 		of_node_put(codec);
 		of_node_put(cpu);
@@ -609,6 +644,10 @@ static int macaudio_assign_tdm(struct snd_soc_pcm_runtime *rtd)
 		if (props->is_speakers && slot < ARRAY_SIZE(ma->speaker_slot_names))
 			ma->speaker_slot_names[slot] =
 				dai->component->name_prefix ?: "Speaker";
+
+		if (props->codecs[i].idle_mode)
+			snd_soc_dai_set_tdm_idle(dai, props->codecs[i].idle_mask,
+						 0, props->codecs[i].idle_mode, 0);
 	}
 
 	return 0;
@@ -622,6 +661,9 @@ static int macaudio_link_init(struct snd_soc_pcm_runtime *rtd)
 	struct snd_soc_dai *dai;
 	int i, ret;
 
+	if (props->is_sense)
+		return 0;
+
 	if (props->is_speakers)
 		WRITE_ONCE(ma->aop_cpu_dai, snd_soc_rtd_to_cpu(rtd, 0));
 
@@ -631,6 +673,15 @@ static int macaudio_link_init(struct snd_soc_pcm_runtime *rtd)
 
 	if (props->is_speakers && ma->cfg->amp == AMP_SN012776) {
 		for_each_rtd_codec_dais(rtd, i, dai) {
+			/*
+			 * Call set_bclk_ratio() AFTER macaudio_assign_tdm() so
+			 * tas2764 crops and programs SDOUT_HIZ_1..4 + FORCE_0_EN
+			 * for V/I sense zero-drive slots across the 250-BCLK frame.
+			 */
+			ret = snd_soc_dai_set_bclk_ratio(dai, MACAUDIO_BCLK_RATIO);
+			if (ret < 0 && ret != -ENOTSUPP)
+				return ret;
+
 			ret = snd_soc_component_update_bits(
 				dai->component, TAS2764_TDM_CFG0,
 				TAS2764_TDM_CFG0_CLASSD_SYNC,
@@ -749,6 +800,27 @@ static int macaudio_late_probe(struct snd_soc_card *card)
 		CHECK(call, buf, value, 1);                                    \
 	}
 
+static int macaudio_set_int_kctl(struct snd_soc_card *card, const char *pattern,
+				 long val)
+{
+	struct snd_card *snd_card = card->snd_card;
+	struct snd_kcontrol *kctl;
+	int hits = 0, ret;
+
+	list_for_each_entry(kctl, &snd_card->controls, list) {
+		struct snd_ctl_elem_value uval = {};
+
+		if (!snd_soc_control_matches(kctl, pattern) || !kctl->put)
+			continue;
+		uval.value.integer.value[0] = val;
+		ret = kctl->put(kctl, &uval);
+		if (ret < 0)
+			return ret;
+		hits++;
+	}
+	return hits;
+}
+
 static int macaudio_set_speaker(struct snd_soc_card *card, const char *prefix,
 				bool tweeter)
 {
@@ -761,7 +833,12 @@ static int macaudio_set_speaker(struct snd_soc_card *card, const char *prefix,
 	CHECK_CONCAT(snd_soc_set_enum_kctl, "ASI1 Sel", "Left");
 	CHECK_CONCAT(snd_soc_deactivate_kctl, "ASI1 Sel", 0);
 
-	CHECK_CONCAT(snd_soc_limit_volume, "Amp Gain Volume", ma->cfg->amp_gain);
+	if (ma->cfg->amp_gain > 0) {
+		CHECK_CONCAT(snd_soc_limit_volume, "Amp Gain Volume", ma->cfg->amp_gain);
+	} else {
+		CHECK_CONCAT(macaudio_set_int_kctl, "Amp Gain Volume", 0);
+		CHECK_CONCAT(snd_soc_deactivate_kctl, "Amp Gain Volume", 0);
+	}
 
 	CHECK_CONCAT(snd_soc_set_enum_kctl, "HPF Corner Frequency",
 		     tweeter ? "800 Hz" : "2 Hz");
@@ -769,6 +846,12 @@ static int macaudio_set_speaker(struct snd_soc_card *card, const char *prefix,
 
 	CHECK_CONCAT(snd_soc_set_enum_kctl, "OCE Handling", "Retry");
 	CHECK_CONCAT(snd_soc_deactivate_kctl, "OCE Handling", 0);
+
+	/* Enable ISENSE/VSENSE before locking speaker kcontrols. */
+	if (ma->has_sense) {
+		CHECK_CONCAT(macaudio_set_int_kctl, "ISENSE Switch", 1);
+		CHECK_CONCAT(macaudio_set_int_kctl, "VSENSE Switch", 1);
+	}
 
 	return 0;
 }
@@ -953,6 +1036,13 @@ static const struct snd_kcontrol_new macaudio_controls[] = {
 	},
 };
 
+static const struct macaudio_platform_cfg macaudio_j604_cfg = {
+	.amp = AMP_SN012776,
+	.speakers = SPKR_2W1T,
+	.stereo = true,
+	.amp_gain = 8,
+};
+
 static const struct macaudio_platform_cfg macaudio_j616_cfg = {
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -964,6 +1054,20 @@ static const struct macaudio_platform_cfg macaudio_j700_cfg = {
 	.amp = AMP_NONE,
 	.speakers = SPKR_1W,
 	.stereo = true,
+	.amp_gain = 0,
+};
+
+static const struct macaudio_platform_cfg macaudio_j713_cfg = {
+	.amp = AMP_SN012776,
+	.speakers = SPKR_1W1T,
+	.stereo = true,
+	.amp_gain = 15,
+};
+
+static const struct macaudio_platform_cfg macaudio_j773g_cfg = {
+	.amp = AMP_SN012776,
+	.speakers = SPKR_1W,
+	.stereo = false,
 	.amp_gain = 0,
 };
 
@@ -1009,9 +1113,10 @@ static int macaudio_setup_enable_gpio(struct macaudio_snd_data *ma,
 	ma->sdz_cut = true;
 
 	/*
-	 * When AOP firmware also touches the shared SDZ line (e.g. T6041 J616),
-	 * map the 4-byte apple,t8103-pinctrl pin register directly so atomic
-	 * cutoffs force the physical pin low regardless of cached GPIO state.
+	 * When AOP firmware also touches the shared SDZ line (e.g. T6041 J616
+	 * and T8132), map the 4-byte apple,t8103-pinctrl pin register directly
+	 * so atomic cutoffs force the physical pin low regardless of cached
+	 * GPIO state.
 	 */
 	if (of_property_present(np, "apple,shared-aop-enable-gpio") &&
 	    !of_parse_phandle_with_args(np, prop, "#gpio-cells", 0, &gpio)) {
@@ -1037,12 +1142,18 @@ static int macaudio_setup_enable_gpio(struct macaudio_snd_data *ma,
 
 static const struct of_device_id macaudio_snd_device_id[] = {
 	/* Model   ID      Amp         Gain    Speakers */
+	/* j604    AID30   sn012776    8       2x 2W+1T (T8132 AOP speakers) */
+	{ .compatible = "apple,j604-macaudio", .data = &macaudio_j604_cfg },
 	/* j614    AID34   sn012776    8       2x 2W+1T (T6040/T6041 AOP speakers) */
 	{ .compatible = "apple,j614-macaudio", .data = &macaudio_j616_cfg },
 	/* j616    AID35   sn012776    8       2x 2W+1T (T6040/T6041 AOP speakers) */
 	{ .compatible = "apple,j616-macaudio", .data = &macaudio_j616_cfg },
 	/* j700    AID44   AOP-int     0       2x 1W    (T8140 Neo AOP speakers) */
 	{ .compatible = "apple,j700-macaudio", .data = &macaudio_j700_cfg },
+	/* j713    AID37   sn012776    15      2x 1W+1T (T8132 AOP speakers) */
+	{ .compatible = "apple,j713-macaudio", .data = &macaudio_j713_cfg },
+	/* j773g   AID36   sn012776    0       1x 1W    (T8132 AOP speakers) */
+	{ .compatible = "apple,j773g-macaudio", .data = &macaudio_j773g_cfg },
 	/* t8142   M5      sn012776    15      2x 1W+1T (T8142 AOP speakers) */
 	{ .compatible = "apple,t8142-macaudio", .data = &macaudio_t8142_cfg },
 	{ }
