@@ -619,13 +619,27 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 		ret = dcp_hdmi_phy_set(dcp, true);
 		if (ret)
 			goto out_unlock;
-	} else if (managed && dcp->xbar && !dcp->xbar_selected) {
-		ret = mux_control_select(dcp->xbar, dcp->xbar_mux_index);
-		if (ret) {
-			dev_warn(dcp->dev, "mux_control_select failed: %d\n", ret);
+	} else if (managed) {
+		union phy_configure_opts limits = {};
+
+		/*
+		 * Never touch a Type-C display crossbar unless the lane PHY
+		 * has actually powered up in DP mode (typec_mux_set ignores
+		 * -EOPNOTSUPP from the lane PHY and still delivers HPD).
+		 */
+		ret = phy_validate(dcp->phy, PHY_MODE_DP, 0, &limits);
+		if (ret || !limits.dp.lanes) {
+			ret = ret ?: -ENOLINK;
 			goto out_unlock;
 		}
-		dcp->xbar_selected = true;
+		if (dcp->xbar && !dcp->xbar_selected) {
+			ret = mux_control_select(dcp->xbar, dcp->xbar_mux_index);
+			if (ret) {
+				dev_warn(dcp->dev, "mux_control_select failed: %d\n", ret);
+				goto out_unlock;
+			}
+			dcp->xbar_selected = true;
+		}
 	}
 
 	reinit_completion(&dcp->dptxport[port].linkcfg_completion);

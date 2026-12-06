@@ -78,7 +78,7 @@ struct dcp_retirement {
 	unsigned int rpc_count;
 	bool rpc_blocked, ever_used, stopping, pm_held, piodma_held, av_was_open;
 	bool primary, logical_off, manual_disable, resume_retired, hpd_parked;
-	bool retained_client, expects_port, core_stopped;
+	bool retained_client, expects_port, core_stopped, recovery_failed;
 	enum dcp_idle_state state;
 	const char *stage;
 	int error;
@@ -667,11 +667,16 @@ static int idle_force_power_down(struct dcp_retirement *idle)
 		idle->core_stopped = true;
 	}
 	idle_stage(idle, "recover-DART-streams-off");
-	ret = apple_dart_retained_streams(dcp->dev, false);
-	if (!ret)
+	if (idle->pm_held) {
+		ret = apple_dart_retained_streams(dcp->dev, false);
+		if (ret)
+			return ret;
+	}
+	if (idle->piodma_held) {
 		ret = apple_dart_retained_streams(&dcp->piodma->dev, false);
-	if (ret)
-		return ret;
+		if (ret)
+			return ret;
+	}
 	if (dcp->cpu_pm_held) {
 		ret = idle_cpu_off(idle);
 		if (ret)
@@ -704,12 +709,15 @@ static int idle_restart_locked(struct apple_dcp *dcp, bool system_resume)
 		return 0;
 	if (!system_resume && dcp_lifecycle_sleeping())
 		return -EBUSY;
-	if (idle->state == DCP_IDLE_FAILED && !dcp->crashed) {
+	if (idle->state == DCP_IDLE_FAILED && !dcp->crashed &&
+	    !idle->recovery_failed) {
 		dev_info(dcp->dev, "retirement: recovering engine that failed at %s (%d)\n",
 			 idle->stage, idle->error);
 		ret = idle_force_power_down(idle);
-		if (ret)
+		if (ret) {
+			idle->recovery_failed = true;
 			return idle_failure(idle, ret);
+		}
 	}
 	if (idle->state != DCP_IDLE_RETIRED)
 		return -EHOSTDOWN;
@@ -1111,8 +1119,7 @@ int dcp_retirement_init(struct apple_dcp *dcp)
 	int ret;
 
 	if (!dcp_retirement_policy_enabled() || !dcp->cpu_pm_dev ||
-	    (dcp->fw_compat != DCP_FIRMWARE_V_26_6 &&
-	     dcp->fw_compat != DCP_FIRMWARE_V_26_6_T8140) ||
+	    dcp->fw_compat != DCP_FIRMWARE_V_26_6 ||
 	    (!of_device_is_compatible(dcp->dev->of_node, "apple,dcpext") &&
 	     !of_device_is_compatible(dcp->dev->of_node, "apple,dcp")))
 		return 0;
