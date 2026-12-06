@@ -389,9 +389,6 @@
  * reset and AP GPIO 98 IRQ. Audio-hp mic selectors/data-sources/reg and
  * /arm-io/admac-leap-ns agree, including LEAP RX 1 and 48 kHz.
  */
-&mca {
-	status = "okay";
-};
 
 /*
  * ADT /arm-io/acio0/1, acio-cpu0/1, apciec0/1 and their DARTs have

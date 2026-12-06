@@ -20,37 +20,37 @@
 	sound {
 		compatible = "apple,j713-macaudio", "apple,macaudio";
 		model = "MacBook Air J713";
+		speaker-enable-gpios = <&pinctrl_ap 15 GPIO_ACTIVE_HIGH>;
+		apple,shared-aop-enable-gpio;
 
 		dai-link@0 {
 			link-name = "Speakers";
 			/*
-			 * The MCA receives sense data from both ports at once, and
-			 * a port's line keeps its last level after its amps' slots.
-			 * As in the ADT amp-tx-zd-config, the first amp on each
-			 * port drives zeros in the other port's slots.
+			 * AOP receives V/I sense from both I2S buses at once,
+			 * and a bus's SDOUT line keeps its last level after
+			 * its amps' slots. As in the ADT amp-tx-zd-config,
+			 * the first amp on each bus (indices 0 and 1 in TDM
+			 * slot order) drives zeros in the other bus's slots.
 			 */
 			dai-tdm-idle-mode-0 = "zero";
-			dai-tdm-idle-mode-2 = "zero";
+			dai-tdm-idle-mode-1 = "zero";
 			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
-			dai-tdm-slot-tx-idle-mask-2 = <0xff0f0f0f>;
+			dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
 
 			cpu {
-				sound-dai = <&mca 0>, <&mca 1>;
+				sound-dai = <&aop_audio>;
 			};
 			codec {
-				sound-dai = <&amp_left_woofer>, <&amp_left_tweeter>,
-					    <&amp_right_woofer>, <&amp_right_tweeter>;
+				sound-dai = <&amp_left_woofer>, <&amp_right_woofer>,
+					    <&amp_left_tweeter>, <&amp_right_tweeter>;
 			};
 		};
 
 		dai-link@1 {
-			link-name = "Headphone Jack";
+			link-name = "Speaker Sense";
 
 			cpu {
-				sound-dai = <&mca 2>;
-			};
-			codec {
-				sound-dai = <&jack_codec>;
+				sound-dai = <&aop_audio>;
 			};
 		};
 	};
@@ -86,29 +86,25 @@
 &aop_audio {
 	apple,chassis-name = "J713";
 	apple,machine-kind = "MacBook Air";
-};
-
-&mca {
-	/* Speakers and their sense on cluster 0, the jack on cluster 2 */
-	dmas = <&admac 0>, <&admac 1>, <&admac 4>;
-	dma-names = "tx0a", "rx0b", "tx2a";
+	#sound-dai-cells = <0>;
+	apple,speaker-channels = <4>;
+	apple,headphone-codec = <&jack_codec>;
+	dmas = <&aop_admac 1>, <&admac 0>, <&admac 1>, <&admac 4>;
+	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx";
 };
 
 /*
  * Speakers: four SN012776 amplifiers on i2c3 (ADT audio-speaker*) with one
  * shared SDZ line (AP GPIO 15). The sound card's codec order gives the ADT
  * rx_slot TX slots (0x38 0, 0x3b 1, 0x39 2, 0x3c 3); V/I sense slots are the
- * ADT speaker-config ones. The left pair is on MCA port 0 and the right pair on
- * port 1, both fed from cluster 0. Output stays at the macaudio safe limit
- * until speakersafetyd runs.
+ * ADT speaker-config ones. Output stays muted with SDZ low until
+ * beatdropd acquires the safety lease.
  */
 / {
 	speaker_sdz_supply: regulator-speaker-sdz {
 		compatible = "regulator-fixed";
-		regulator-name = "speaker-sdz";
-		gpio = <&pinctrl_ap 15 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-		startup-delay-us = <2000>;
+		regulator-name = "Speaker SDZ reference";
+		/* Shared SDZ (AP GPIO 15) is owned by macaudio lease safety. */
 	};
 };
 
