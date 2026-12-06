@@ -656,6 +656,7 @@ static int idle_force_power_down(struct dcp_retirement *idle)
 	int ret;
 
 	/* idle_failure() already blocked new RPCs. */
+	idle->state = DCP_IDLE_RETIRING;
 	if (!idle->core_stopped) {
 		idle_stage(idle, "recover-park");
 		apple_rtkit_park(dcp->rtk);
