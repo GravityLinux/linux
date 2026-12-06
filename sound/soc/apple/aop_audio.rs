@@ -679,7 +679,7 @@ impl SndSocAopData {
     fn audio_attach_device(&self, dev_id: u32) -> Result<()> {
         let msg = AudioAttachDevice::new(dev_id);
         let ret = self.epic_wrapped_call(&msg)?;
-        if ret != 0 {
+        if ret != 0 && ret != 0xe00002d5 {
             dev_err!(
                 self.dev,
                 "Unable to attach device {:?}, return code {}",
@@ -736,6 +736,39 @@ impl SndSocAopData {
             EPIC_SUBTYPE_WRAPPED_CALL,
             &wire[..52 + payload.len()],
         )
+    }
+    fn register_children(self: &Arc<Self>) -> Result<()> {
+        if self.hwdata.dai_flags != 0
+            || self.fwnode.property_present(c_str!("#sound-dai-cells"))
+            || self.fwnode.property_present(c_str!("apple,protected-speakers"))
+        {
+            if (self.hwdata.dai_flags & DAI_F_PROP701) != 0
+                && self.fwnode.property_present(c_str!("#sound-dai-cells"))
+            {
+                self.audio_attach_device(from_fourcc(b"spkr"))?;
+            }
+            let context = self.clone().into_foreign();
+            // SAFETY: C consumes the Arc on every return path and owns the DAI/mic child.
+            let ret = unsafe {
+                apple_aop_dai_register(self.dev.as_raw().cast(), context, self.hwdata.dai_flags)
+            };
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
+            }
+        }
+        if self.fwnode.property_present(c_str!("apple,headphone-codec")) {
+            if self.hwdata.headphone_config.is_none() {
+                return Err(ENODEV);
+            }
+            self.audio_attach_device(from_fourcc(b"cout"))?;
+            let context = self.clone().into_foreign();
+            // SAFETY: C consumes this Arc on every return path.
+            let ret = unsafe { apple_aop_headphone_new(self.dev.as_raw().cast(), context) };
+            if ret < 0 {
+                return Err(Error::from_errno(ret));
+            }
+        }
+        Ok(())
     }
     fn request_dma_channel(&self) -> Result<*mut bindings::dma_chan> {
         let res = unsafe {
@@ -798,8 +831,11 @@ unsafe extern "C" fn apple_aop_audio_power(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn apple_aop_audio_configure_prop701(context: *const core::ffi::c_void) -> i32 {
-    // Native Max property701 is a packed 109-byte clock/serializer graph.
+unsafe extern "C" fn apple_aop_audio_configure_prop701(
+    context: *const core::ffi::c_void,
+    channels: u32,
+) -> i32 {
+    // M4 spkr property 701 is a packed 109-byte clock/serializer graph.
     const TEMPLATE: [u8; 109] = [
         0x20, 0x53, 0x70, 0x73, 0x30, 0x6b, 0x63, 0x6d, 0x20, 0x30, 0x69, 0x78,
         0x00, 0x1b, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x67, 0x6b, 0x63,
@@ -814,7 +850,15 @@ unsafe extern "C" fn apple_aop_audio_configure_prop701(context: *const core::ffi
     ];
     // SAFETY: context remains owned by the C DAI driver throughout this call.
     let data = unsafe { Arc::<SndSocAopData>::borrow(context.cast_mut()) };
-    match data.audio_property_raw(from_fourcc(b"spkr"), 701, &TEMPLATE) {
+    let mut cfg = TEMPLATE;
+    if (1..=16).contains(&channels) {
+        let tx_mask = (1u64 << channels) - 1;
+        cfg[61..69].copy_from_slice(&tx_mask.to_le_bytes());
+        if channels == 1 {
+            cfg[29] = 0x01;
+        }
+    }
+    match data.audio_property_raw(from_fourcc(b"spkr"), 701, &cfg) {
         Ok(0) => 0,
         Ok(AOP_RET_UNSUPPORTED) => EOPNOTSUPP.to_errno(),
         Ok(AOP_RET_NOT_FOUND) => ENOENT.to_errno(),
@@ -1087,32 +1131,7 @@ impl SndSocAopDriver {
             copy_str(&mut (*pcm).name, c"aop_audio".to_bytes_with_nul());
         }
 
-        let register_dai = data.hwdata.dai_flags != 0
-            || data.fwnode.property_present(c_str!("#sound-dai-cells"))
-            || data.fwnode.property_present(c_str!("apple,protected-speakers"));
-        if register_dai {
-            let context = data.clone().into_foreign();
-            // SAFETY: C consumes the Arc on every return path and owns the DAI child.
-            let ret = unsafe {
-                apple_aop_dai_register(data.dev.as_raw().cast(), context, data.hwdata.dai_flags)
-            };
-            if ret < 0 {
-                return Err(Error::from_errno(ret));
-            }
-        }
-
-        if data.fwnode.property_present(c_str!("apple,headphone-codec")) {
-            if data.hwdata.headphone_config.is_none() {
-                return Err(ENODEV);
-            }
-            data.audio_attach_device(from_fourcc(b"cout"))?;
-            let context = data.clone().into_foreign();
-            // SAFETY: C consumes this Arc on every return path.
-            let ret = unsafe { apple_aop_headphone_new(data.dev.as_raw().cast(), context) };
-            if ret < 0 {
-                return Err(Error::from_errno(ret));
-            }
-        }
+        data.register_children()?;
 
         let ret = unsafe { bindings::snd_card_register(this.0) };
         if ret < 0 {
@@ -1177,11 +1196,6 @@ const HW_CFG_T6041: SndSocAopHwConfig = SndSocAopHwConfig {
     ..HW_CFG_T6030
 };
 
-const HW_CFG_T8132: SndSocAopHwConfig = SndSocAopHwConfig {
-    lpai_channel_map: Some([7, 7, 7]),
-    ..HW_CFG_T6030
-};
-
 const HW_CFG_T8140: SndSocAopHwConfig = SndSocAopHwConfig {
     bytes_per_sample: 4,
     hf_decimator: false,
@@ -1218,10 +1232,10 @@ kernel::of_device_table!(
             of::DeviceId::new(c_str!("apple,t6041-aop-audio")),
             &HW_CFG_T6041
         ),
-        // T8132 runs the same M4 generation AOP audio interface (three mics).
+        // T8132 shares the M4 generation AOP audio configuration with T6041.
         (
             of::DeviceId::new(c_str!("apple,t8132-aop-audio")),
-            &HW_CFG_T8132
+            &HW_CFG_T6041
         ),
         (
             of::DeviceId::new(c_str!("apple,t8140-aop-audio")),
@@ -1261,16 +1275,11 @@ impl platform::Driver for SndSocAopDriver {
             return Err(ENODEV);
         }
         let data = SndSocAopData::new(dev, adata, svc, fwnode, info)?;
-        if info.skip_pdm_decim {
-            data.set_lpai_channel_cfg()?;
-            let context = data.clone().into_foreign();
-            // SAFETY: C consumes the Arc on every return path and owns the DAI/mic child.
-            let ret = unsafe {
-                apple_aop_dai_register(data.dev.as_raw().cast(), context, info.dai_flags)
-            };
-            if ret < 0 {
-                return Err(Error::from_errno(ret));
+        if info.skip_pdm_decim || data.fwnode.property_present(c_str!("apple,no-mic")) {
+            if info.skip_pdm_decim {
+                data.set_lpai_channel_cfg()?;
             }
+            data.register_children()?;
             return Ok(SndSocAopDriver(ptr::null_mut()));
         }
         for dev in [AUDIO_DEV_PDM0, AUDIO_DEV_HPAI, AUDIO_DEV_LPAI] {

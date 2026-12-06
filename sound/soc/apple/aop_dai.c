@@ -591,7 +591,7 @@ static int aop_spkr_pcm_open(struct snd_soc_component *comp,
 	d->powered = true;
 
 	if (d->flags & APPLE_AOP_DAI_F_PROP701) {
-		ret = apple_aop_audio_configure_prop701(d->context);
+		ret = apple_aop_audio_configure_prop701(d->context, d->channels);
 		if (ret)
 			goto err_power_off;
 	}
@@ -1033,7 +1033,7 @@ static struct snd_soc_dai_driver aop_spkr_dai_driver = {
 	.ops = &aop_spkr_dai_ops,
 	.playback = {
 		.stream_name = "AOP Speaker TX",
-		.channels_min = 2,
+		.channels_min = 1,
 		.channels_max = AOP_SPKR_MAX_CHANNELS,
 		.rates = SNDRV_PCM_RATE_48000,
 		.formats = SNDRV_PCM_FMTBIT_S32_LE,
@@ -1684,7 +1684,7 @@ int apple_aop_dai_register(struct device *parent, const void *context, u32 flags
 
 	d->channels = (flags & APPLE_AOP_DAI_F_PROP701) ? 6U : 2U;
 	of_property_read_u32(np, "apple,speaker-channels", &d->channels);
-	if (d->channels < 2 || d->channels > AOP_SPKR_MAX_CHANNELS)
+	if (d->channels < 1 || d->channels > AOP_SPKR_MAX_CHANNELS)
 		return -EINVAL;
 	d->frame_bytes = d->channels * sizeof(u32);
 
