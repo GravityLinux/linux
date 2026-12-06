@@ -136,6 +136,7 @@ enum mt7932_rxq_id {
 extern const struct ieee80211_ops mt7932_ops;
 
 int mt7932_register_device(struct mt792x_dev *dev);
+void mt7932_set_stream_he_caps(struct mt792x_phy *phy);
 
 int mt7932_run_firmware(struct mt792x_dev *dev);
 int mt7932_set_channel(struct mt76_phy *mphy);
