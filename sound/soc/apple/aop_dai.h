@@ -32,7 +32,7 @@ struct apple_speaker_safety;
 /* Exported by aop_audio.rs (Rust) for aop_dai.c (C) */
 void apple_aop_audio_context_put(const void *context);
 int apple_aop_audio_power(const void *context, u32 dev_id, u32 state, u32 active);
-int apple_aop_audio_configure_prop701(const void *context);
+int apple_aop_audio_configure_prop701(const void *context, u32 channels, bool enable_rx);
 int apple_aop_headphone_configure(const void *context);
 int apple_aop_audio_set_mute_prop700(const void *context, bool muted);
 bool apple_aop_audio_is_healthy(const void *context);

@@ -143,6 +143,8 @@ struct aop_dai_priv {
 	struct snd_pcm_substream *stream;
 	struct hrtimer poll_timer;
 	struct delayed_work notify_work;
+	unsigned int pwr_users;
+	u32 active_dmask;
 	bool powered;
 	bool spkr_pwrd;
 	bool running;
@@ -161,6 +163,13 @@ struct aop_dai_priv {
 	u64 notified;
 	u64 last_appl;
 	u64 progress_ns;
+
+	/* Optional V/I sense capture transport ("speaker-rx" -> aop-speaker-rx) */
+	bool has_sense_rx;
+	bool rx_armed;
+	bool rx_xrun_pending;
+	struct dma_chan *rx_dma;
+	struct snd_pcm_substream *rx_stream;
 
 	/* Optional raw LEAP RX0 mic capture (T8140/T8142) */
 	struct aop_raw_mic *raw_mic;
@@ -195,10 +204,81 @@ static int aop_spkr_set_prop700(struct aop_dai_priv *d, bool muted)
 	return ret;
 }
 
+/* d->lock held. */
+static int aop_spkr_stop_pwrd_locked(struct aop_dai_priv *d)
+{
+	int ret, pwr_ret;
+
+	if (!d->powered || !d->spkr_pwrd)
+		return 0;
+	ret = aop_spkr_set_prop700(d, true);
+	pwr_ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0,
+					d->active_dmask ?: 2U);
+	d->spkr_pwrd = false;
+	d->active_dmask = 0;
+	return ret ?: pwr_ret;
+}
+
+/* d->lock held. */
+static int aop_spkr_pwr_get_locked(struct aop_dai_priv *d)
+{
+	int ret;
+
+	if (d->pwr_users > 0) {
+		d->pwr_users++;
+		return 0;
+	}
+
+	ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 0);
+	if (ret)
+		return ret;
+	d->powered = true;
+
+	if (d->flags & APPLE_AOP_DAI_F_PROP701) {
+		ret = apple_aop_audio_configure_prop701(d->context, d->channels,
+							d->has_sense_rx);
+		if (ret) {
+			aop_spkr_power_locked(d, APPLE_AOP_PWR_IDLE, 0);
+			d->powered = false;
+			return ret;
+		}
+	}
+
+	d->pwr_users = 1;
+	return 0;
+}
+
+/* d->lock held. */
+static int aop_spkr_pwr_put_locked(struct aop_dai_priv *d)
+{
+	int ret = 0, off_ret;
+
+	if (!d->pwr_users || --d->pwr_users > 0)
+		return 0;
+
+	if (d->powered) {
+		ret = aop_spkr_stop_pwrd_locked(d);
+		off_ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_IDLE, 0);
+		if (!ret)
+			ret = off_ret;
+		d->powered = false;
+	}
+	return ret;
+}
+
 /* dma_lock held (or atomic panic/hrtimer context). */
 static void aop_spkr_dma_stop_atomic(struct aop_dai_priv *d)
 {
 	d->running = false;
+	if (d->rx_armed) {
+		d->rx_armed = false;
+		if (d->rx_dma)
+			dmaengine_terminate_async(d->rx_dma);
+		if (d->rx_stream) {
+			d->rx_xrun_pending = true;
+			mod_delayed_work(system_highpri_wq, &d->notify_work, 0);
+		}
+	}
 	if (!d->powered)
 		return;
 	if (d->dma) {
@@ -303,30 +383,45 @@ static void aop_spkr_notify_work(struct work_struct *work)
 	struct aop_dai_priv *d =
 		container_of(to_delayed_work(work), struct aop_dai_priv, notify_work);
 	struct snd_pcm_substream *stream = READ_ONCE(d->stream);
+	struct snd_pcm_substream *rx = READ_ONCE(d->rx_stream);
 	unsigned long flags;
-	bool fault, notify;
+	bool fault, notify, rx_xrun;
 
-	if (!stream)
-		return;
-	if (!mutex_trylock(&stream->self_group.mutex)) {
-		mod_delayed_work(system_highpri_wq, &d->notify_work, msecs_to_jiffies(1));
-		return;
+	if (stream) {
+		if (!mutex_trylock(&stream->self_group.mutex)) {
+			mod_delayed_work(system_highpri_wq, &d->notify_work, msecs_to_jiffies(1));
+			return;
+		}
+		spin_lock_irqsave(&d->dma_lock, flags);
+		fault = d->fault_pending;
+		notify = d->notify_pending;
+		d->fault_pending = false;
+		d->notify_pending = false;
+		spin_unlock_irqrestore(&d->dma_lock, flags);
+
+		if (stream->runtime) {
+			if (fault && snd_pcm_running(stream))
+				snd_pcm_stop(stream, SNDRV_PCM_STATE_XRUN);
+			else if (notify)
+				snd_pcm_period_elapsed_under_stream_lock(stream);
+		}
+		mutex_unlock(&stream->self_group.mutex);
 	}
 
-	spin_lock_irqsave(&d->dma_lock, flags);
-	fault = d->fault_pending;
-	notify = d->notify_pending;
-	d->fault_pending = false;
-	d->notify_pending = false;
-	spin_unlock_irqrestore(&d->dma_lock, flags);
+	if (rx && READ_ONCE(d->rx_xrun_pending)) {
+		if (!mutex_trylock(&rx->self_group.mutex)) {
+			mod_delayed_work(system_highpri_wq, &d->notify_work, msecs_to_jiffies(1));
+			return;
+		}
+		spin_lock_irqsave(&d->dma_lock, flags);
+		rx_xrun = d->rx_xrun_pending && d->rx_stream == rx;
+		d->rx_xrun_pending = false;
+		spin_unlock_irqrestore(&d->dma_lock, flags);
 
-	if (stream->runtime) {
-		if (fault && snd_pcm_running(stream))
-			snd_pcm_stop(stream, SNDRV_PCM_STATE_XRUN);
-		else if (notify)
-			snd_pcm_period_elapsed_under_stream_lock(stream);
+		if (rx_xrun && rx->runtime && snd_pcm_running(rx))
+			snd_pcm_stop(rx, SNDRV_PCM_STATE_XRUN);
+		mutex_unlock(&rx->self_group.mutex);
 	}
-	mutex_unlock(&stream->self_group.mutex);
 }
 
 /* dma_lock held. Returns true on fatal/starved stop. */
@@ -534,6 +629,113 @@ static struct aop_dai_priv *aop_dai_from_comp(struct snd_soc_component *comp)
 	return snd_soc_component_get_drvdata(comp);
 }
 
+static int aop_spkr_rx_open(struct aop_dai_priv *d,
+			    struct snd_pcm_substream *substream)
+{
+	struct snd_pcm_hardware hw = {
+		.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		.rates = SNDRV_PCM_RATE_48000,
+		.rate_min = 48000,
+		.rate_max = 48000,
+		.channels_min = d->channels * 2,
+		.channels_max = d->channels * 2,
+		.buffer_bytes_max = 131040,
+		.period_bytes_min = 384,
+		.period_bytes_max = 16384,
+		.periods_min = 2,
+		.periods_max = 32,
+	};
+	struct dma_chan *chan;
+	unsigned long flags;
+	int ret;
+
+	mutex_lock(&d->lock);
+	if (!d->has_sense_rx || d->rx_stream ||
+	    !d->safety || !apple_speaker_safety_check_owner(d->safety)) {
+		ret = !d->has_sense_rx ? -ENODEV : d->rx_stream ? -EBUSY : -EPERM;
+		mutex_unlock(&d->lock);
+		return ret;
+	}
+	if (!apple_aop_audio_is_healthy(d->context)) {
+		mutex_unlock(&d->lock);
+		return -EIO;
+	}
+
+	ret = aop_spkr_pwr_get_locked(d);
+	if (ret) {
+		mutex_unlock(&d->lock);
+		return ret;
+	}
+
+	chan = dma_request_chan(d->dev, "speaker-rx");
+	if (IS_ERR(chan)) {
+		ret = PTR_ERR(chan);
+		goto err_pwr_put;
+	}
+	if (substream->dma_buffer.dev.type == SNDRV_DMA_TYPE_UNKNOWN) {
+		ret = snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_DEV,
+						 dmaengine_get_dma_device(chan),
+						 64 * 1024, 131040);
+		if (ret < 0)
+			goto err_release_dma;
+	}
+	substream->runtime->hw = hw;
+	/* Sense capture waits until playback starts; never time out while idle. */
+	substream->wait_time = MAX_SCHEDULE_TIMEOUT;
+	ret = snd_dmaengine_pcm_open(substream, chan);
+	if (ret)
+		goto err_release_dma;
+
+	spin_lock_irqsave(&d->dma_lock, flags);
+	d->rx_dma = chan;
+	d->rx_xrun_pending = false;
+	d->rx_stream = substream;
+	spin_unlock_irqrestore(&d->dma_lock, flags);
+	mutex_unlock(&d->lock);
+	return 0;
+
+err_release_dma:
+	dma_release_channel(chan);
+err_pwr_put:
+	aop_spkr_pwr_put_locked(d);
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static int aop_spkr_rx_trigger(struct aop_dai_priv *d,
+			       struct snd_pcm_substream *substream, int cmd)
+{
+	unsigned long flags;
+	int ret;
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+		mutex_lock(&d->lock);
+		ret = snd_dmaengine_pcm_trigger(substream, cmd);
+		if (!ret) {
+			spin_lock_irqsave(&d->dma_lock, flags);
+			d->rx_armed = true;
+			spin_unlock_irqrestore(&d->dma_lock, flags);
+			if (d->running && d->spkr_pwrd && d->active_dmask == 2U) {
+				ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PWRD, 1);
+				if (!ret)
+					d->active_dmask = 3U;
+			}
+		}
+		mutex_unlock(&d->lock);
+		return ret;
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+		spin_lock_irqsave(&d->dma_lock, flags);
+		d->rx_armed = false;
+		spin_unlock_irqrestore(&d->dma_lock, flags);
+		return snd_dmaengine_pcm_trigger(substream, cmd);
+	default:
+		return -EINVAL;
+	}
+}
+
 static int aop_spkr_pcm_open(struct snd_soc_component *comp,
 			     struct snd_pcm_substream *substream)
 {
@@ -553,6 +755,9 @@ static int aop_spkr_pcm_open(struct snd_soc_component *comp,
 		.periods_max = 32,
 	};
 	int ret;
+
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		return aop_spkr_rx_open(d, substream);
 
 	mutex_lock(&d->lock);
 	if (!apple_aop_audio_is_healthy(d->context)) {
@@ -583,17 +788,10 @@ static int aop_spkr_pcm_open(struct snd_soc_component *comp,
 		}
 	}
 
-	ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 0);
+	ret = aop_spkr_pwr_get_locked(d);
 	if (ret) {
 		mutex_unlock(&d->lock);
 		return ret;
-	}
-	d->powered = true;
-
-	if (d->flags & APPLE_AOP_DAI_F_PROP701) {
-		ret = apple_aop_audio_configure_prop701(d->context);
-		if (ret)
-			goto err_power_off;
 	}
 
 	if (d->use_dmaengine) {
@@ -621,8 +819,7 @@ err_release_dma:
 	dma_release_channel(d->dma);
 	d->dma = NULL;
 err_power_off:
-	aop_spkr_power_locked(d, APPLE_AOP_PWR_IDLE, 0);
-	d->powered = false;
+	aop_spkr_pwr_put_locked(d);
 	mutex_unlock(&d->lock);
 	return ret;
 }
@@ -639,6 +836,15 @@ static int aop_spkr_pcm_hw_params(struct snd_soc_component *comp,
 		return -EINVAL;
 	if (!d->safety || !apple_speaker_safety_check_owner(d->safety))
 		return -EPERM;
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+		struct dma_slave_config cfg = {};
+		int ret = snd_hwparams_to_dma_slave_config(substream, params, &cfg);
+
+		if (ret)
+			return ret;
+		cfg.src_port_window_size = 1;
+		return dmaengine_slave_config(snd_dmaengine_pcm_get_chan(substream), &cfg);
+	}
 	return 0;
 }
 
@@ -649,6 +855,17 @@ static int aop_spkr_pcm_prepare(struct snd_soc_component *comp,
 	struct snd_pcm_runtime *rt = substream->runtime;
 	unsigned long flags;
 	int ret = 0;
+
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+		dmaengine_terminate_sync(snd_dmaengine_pcm_get_chan(substream));
+		spin_lock_irqsave(&d->dma_lock, flags);
+		d->rx_armed = false;
+		d->rx_xrun_pending = false;
+		spin_unlock_irqrestore(&d->dma_lock, flags);
+		if (rt->dma_area && rt->dma_bytes)
+			memset(rt->dma_area, 0, rt->dma_bytes);
+		return 0;
+	}
 
 	if (READ_ONCE(d->safety_muted) ||
 	    (d->safety && !apple_speaker_safety_is_active(d->safety)))
@@ -734,6 +951,9 @@ static int aop_spkr_pcm_trigger(struct snd_soc_component *comp,
 	unsigned long flags;
 	int ret = 0;
 
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		return aop_spkr_rx_trigger(d, substream, cmd);
+
 	mutex_lock(&d->lock);
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -751,39 +971,55 @@ static int aop_spkr_pcm_trigger(struct snd_soc_component *comp,
 			apple_speaker_safety_enforce_sw_params(substream->runtime);
 
 		if (d->dma) {
-			u32 pwrd_arg = (d->flags & APPLE_AOP_DAI_F_PROP701) ? 3U : 2U;
+			u32 pwrd_arg;
 
 			/*
-			 * Re-check safety_muted AFTER sleeping AOP RPCs and
-			 * inside dma_lock right before starting DMA (closes
-			 * TOCTOU against concurrent watchdog/release mute).
+			 * Arm ADMAC TX before AOP fires ALIGNED_ENABLE_TRIGGER
+			 * (PWRD); RX DMA is already armed if rx_armed is set.
 			 */
-			ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PWRD, pwrd_arg);
-			if (ret)
-				break;
-			d->spkr_pwrd = true;
-			ret = aop_spkr_set_prop700(d, false);
-			if (ret) {
-				aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 1);
-				d->spkr_pwrd = false;
-				break;
-			}
-
 			spin_lock_irqsave(&d->dma_lock, flags);
 			if (READ_ONCE(d->safety_muted) ||
 			    (d->safety && !apple_speaker_safety_is_active(d->safety))) {
 				spin_unlock_irqrestore(&d->dma_lock, flags);
-				aop_spkr_set_prop700(d, true);
-				aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 1);
-				d->spkr_pwrd = false;
 				ret = -EPIPE;
 				break;
 			}
+			pwrd_arg = d->rx_armed ? 3U : 2U;
 			d->last_appl = READ_ONCE(substream->runtime->control->appl_ptr);
 			d->submitted = d->last_appl * d->frame_bytes;
 			d->progress_ns = ktime_get_ns();
 			d->running = true;
 			dma_async_issue_pending(d->dma);
+			spin_unlock_irqrestore(&d->dma_lock, flags);
+
+			ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PWRD, pwrd_arg);
+			if (ret) {
+				spin_lock_irqsave(&d->dma_lock, flags);
+				aop_spkr_dma_stop_atomic(d);
+				spin_unlock_irqrestore(&d->dma_lock, flags);
+				break;
+			}
+			d->spkr_pwrd = true;
+			d->active_dmask = pwrd_arg;
+			ret = aop_spkr_set_prop700(d, false);
+			if (ret) {
+				spin_lock_irqsave(&d->dma_lock, flags);
+				aop_spkr_dma_stop_atomic(d);
+				spin_unlock_irqrestore(&d->dma_lock, flags);
+				aop_spkr_stop_pwrd_locked(d);
+				break;
+			}
+
+			/* Re-check safety_muted AFTER sleeping AOP RPCs (TOCTOU guard). */
+			spin_lock_irqsave(&d->dma_lock, flags);
+			if (READ_ONCE(d->safety_muted) ||
+			    (d->safety && !apple_speaker_safety_is_active(d->safety))) {
+				aop_spkr_dma_stop_atomic(d);
+				spin_unlock_irqrestore(&d->dma_lock, flags);
+				aop_spkr_stop_pwrd_locked(d);
+				ret = -EPIPE;
+				break;
+			}
 			spin_unlock_irqrestore(&d->dma_lock, flags);
 		} else if (d->tx_regs) {
 			/* Raw LEAP TX0 (T8140 Neo) */
@@ -805,13 +1041,13 @@ static int aop_spkr_pcm_trigger(struct snd_soc_component *comp,
 				break;
 			}
 			d->spkr_pwrd = true;
+			d->active_dmask = 2;
 			ret = aop_spkr_set_prop700(d, false);
 			if (ret) {
 				spin_lock_irqsave(&d->dma_lock, flags);
 				aop_spkr_dma_stop_atomic(d);
 				spin_unlock_irqrestore(&d->dma_lock, flags);
-				aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 2);
-				d->spkr_pwrd = false;
+				aop_spkr_stop_pwrd_locked(d);
 				break;
 			}
 
@@ -820,9 +1056,7 @@ static int aop_spkr_pcm_trigger(struct snd_soc_component *comp,
 			    (d->safety && !apple_speaker_safety_is_active(d->safety))) {
 				aop_spkr_dma_stop_atomic(d);
 				spin_unlock_irqrestore(&d->dma_lock, flags);
-				aop_spkr_set_prop700(d, true);
-				aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 2);
-				d->spkr_pwrd = false;
+				aop_spkr_stop_pwrd_locked(d);
 				ret = -EPIPE;
 				break;
 			}
@@ -846,6 +1080,7 @@ static int aop_spkr_pcm_trigger(struct snd_soc_component *comp,
 		aop_spkr_dma_stop_atomic(d);
 		spin_unlock_irqrestore(&d->dma_lock, flags);
 		hrtimer_try_to_cancel(&d->poll_timer);
+		aop_spkr_stop_pwrd_locked(d);
 		break;
 
 	default:
@@ -861,6 +1096,9 @@ static int aop_spkr_pcm_sync_stop(struct snd_soc_component *comp,
 {
 	struct aop_dai_priv *d = aop_dai_from_comp(comp);
 
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		return snd_dmaengine_pcm_sync_stop(substream);
+
 	hrtimer_cancel(&d->poll_timer);
 	cancel_delayed_work_sync(&d->notify_work);
 	if (d->dma)
@@ -873,7 +1111,24 @@ static int aop_spkr_pcm_close(struct snd_soc_component *comp,
 {
 	struct aop_dai_priv *d = aop_dai_from_comp(comp);
 	unsigned long flags;
-	int ret = 0, off_ret;
+	int ret = 0, put_ret;
+
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+		mutex_lock(&substream->self_group.mutex);
+		spin_lock_irqsave(&d->dma_lock, flags);
+		d->rx_armed = false;
+		d->rx_xrun_pending = false;
+		d->rx_dma = NULL;
+		d->rx_stream = NULL;
+		spin_unlock_irqrestore(&d->dma_lock, flags);
+		mutex_unlock(&substream->self_group.mutex);
+
+		snd_dmaengine_pcm_close_release_chan(substream);
+		mutex_lock(&d->lock);
+		ret = aop_spkr_pwr_put_locked(d);
+		mutex_unlock(&d->lock);
+		return ret;
+	}
 
 	mutex_lock(&d->lock);
 	spin_lock_irqsave(&d->dma_lock, flags);
@@ -896,17 +1151,10 @@ static int aop_spkr_pcm_close(struct snd_soc_component *comp,
 		spin_unlock_irqrestore(&d->dma_lock, flags);
 		dma_release_channel(chan);
 	}
-	if (d->powered) {
-		if (d->spkr_pwrd) {
-			aop_spkr_set_prop700(d, true);
-			ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 1);
-			d->spkr_pwrd = false;
-		}
-		off_ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_IDLE, 0);
-		if (!ret)
-			ret = off_ret;
-		d->powered = false;
-	}
+	ret = aop_spkr_stop_pwrd_locked(d);
+	put_ret = aop_spkr_pwr_put_locked(d);
+	if (!ret)
+		ret = put_ret;
 	WRITE_ONCE(d->stream, NULL);
 	mutex_unlock(&d->lock);
 	return ret;
@@ -918,6 +1166,9 @@ static snd_pcm_uframes_t aop_spkr_pcm_pointer(struct snd_soc_component *comp,
 	struct aop_dai_priv *d = aop_dai_from_comp(comp);
 	unsigned long flags;
 	u64 hw;
+
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		return snd_dmaengine_pcm_pointer(substream);
 
 	if (d->safety)
 		apple_speaker_safety_enforce_sw_params(substream->runtime);
@@ -938,6 +1189,11 @@ static int aop_spkr_pcm_copy(struct snd_soc_component *comp,
 	u32 *buf;
 	unsigned int i, nwords;
 	int ret = 0;
+
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+		dma_rmb();
+		return copy_to_iter(rt->dma_area + pos, bytes, src) == bytes ? 0 : -EFAULT;
+	}
 
 	if (channel != 0 || (pos % d->frame_bytes) || (bytes % d->frame_bytes) ||
 	    pos > rt->dma_bytes || bytes > rt->dma_bytes - pos)
@@ -1028,15 +1284,28 @@ static const struct snd_soc_dai_ops aop_spkr_dai_ops = {
 	.set_fmt = aop_spkr_dai_set_fmt,
 };
 
-static struct snd_soc_dai_driver aop_spkr_dai_driver = {
-	.name = "aop-speaker-tx",
-	.ops = &aop_spkr_dai_ops,
-	.playback = {
-		.stream_name = "AOP Speaker TX",
-		.channels_min = 2,
-		.channels_max = AOP_SPKR_MAX_CHANNELS,
-		.rates = SNDRV_PCM_RATE_48000,
-		.formats = SNDRV_PCM_FMTBIT_S32_LE,
+static struct snd_soc_dai_driver aop_spkr_dai_drivers[] = {
+	{
+		.name = "aop-speaker-tx",
+		.ops = &aop_spkr_dai_ops,
+		.playback = {
+			.stream_name = "AOP Speaker TX",
+			.channels_min = 1,
+			.channels_max = AOP_SPKR_MAX_CHANNELS,
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S32_LE,
+		},
+	},
+	{
+		.name = "aop-speaker-rx",
+		.ops = &aop_spkr_dai_ops,
+		.capture = {
+			.stream_name = "AOP Speaker Sense RX",
+			.channels_min = 2,
+			.channels_max = AOP_SPKR_MAX_CHANNELS * 2,
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
 	},
 };
 
@@ -1104,15 +1373,7 @@ int apple_aop_dai_set_muted(struct snd_soc_dai *cpu_dai, bool muted)
 	stream = d->stream;
 	spin_unlock_irqrestore(&d->dma_lock, flags);
 	hrtimer_cancel(&d->poll_timer);
-	if (d->powered && d->spkr_pwrd) {
-		int pwr_ret;
-
-		ret = aop_spkr_set_prop700(d, true);
-		pwr_ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 1);
-		if (!ret)
-			ret = pwr_ret;
-		d->spkr_pwrd = false;
-	}
+	ret = aop_spkr_stop_pwrd_locked(d);
 	mutex_unlock(&d->lock);
 
 	if (stream)
@@ -1684,7 +1945,7 @@ int apple_aop_dai_register(struct device *parent, const void *context, u32 flags
 
 	d->channels = (flags & APPLE_AOP_DAI_F_PROP701) ? 6U : 2U;
 	of_property_read_u32(np, "apple,speaker-channels", &d->channels);
-	if (d->channels < 2 || d->channels > AOP_SPKR_MAX_CHANNELS)
+	if (d->channels < 1 || d->channels > AOP_SPKR_MAX_CHANNELS)
 		return -EINVAL;
 	d->frame_bytes = d->channels * sizeof(u32);
 
@@ -1716,6 +1977,8 @@ int apple_aop_dai_register(struct device *parent, const void *context, u32 flags
 	d->dma_dev = d->dev;
 	if (of_property_match_string(np, "dma-names", "speaker-tx") >= 0) {
 		d->use_dmaengine = true;
+		if (of_property_match_string(np, "dma-names", "speaker-rx") >= 0)
+			d->has_sense_rx = true;
 	} else {
 		tx_idx = of_property_match_string(np, "reg-names", "tx");
 		if (tx_idx >= 0) {
@@ -1733,7 +1996,8 @@ int apple_aop_dai_register(struct device *parent, const void *context, u32 flags
 	if (d->use_dmaengine || d->tx_regs) {
 		platform_set_drvdata(child, d);
 		ret = devm_snd_soc_register_component(d->dev, &aop_spkr_component,
-						      &aop_spkr_dai_driver, 1);
+						      aop_spkr_dai_drivers,
+						      d->has_sense_rx ? 2 : 1);
 		if (ret)
 			return ret;
 	}
