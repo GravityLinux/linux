@@ -12,13 +12,25 @@ int mt7932e_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
 			   struct mt76_tx_info *tx_info)
 {
 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+	struct ieee80211_hdr *hdr = (void *)tx_info->skb->data;
+	bool nullfunc = ieee80211_is_nullfunc(hdr->frame_control) ||
+			ieee80211_is_qos_nullfunc(hdr->frame_control);
+	__le32 *txwi = txwi_ptr;
+	int ret;
 
 	if (!mt7932_host_tx_allowed(dev, tx_info->skb) &&
 	    !mt7932_host_data_allowed(dev, tx_info->skb, wcid))
 		return -EACCES;
 
-	return mt792x_connac2_tx_prepare_skb(mdev, txwi_ptr, qid, wcid, sta,
-					     tx_info);
+	ret = mt792x_connac2_tx_prepare_skb(mdev, txwi_ptr, qid, wcid, sta,
+					    tx_info);
+	/* mac80211 brackets a software scan with nullfunc PM=1/0 frames.
+	 * These must retain the supplied PM bit instead of the firmware's
+	 * automatic power-save state used for ordinary data frames.
+	 */
+	if (!ret && nullfunc)
+		txwi[3] |= cpu_to_le32(MT_TXD3_SW_POWER_MGMT);
+	return ret;
 }
 
 int mt7932e_mac_reset(struct mt792x_dev *dev)

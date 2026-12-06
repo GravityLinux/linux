@@ -602,7 +602,8 @@ int mt7932_sta_update(struct mt792x_dev *dev, struct ieee80211_sta *sta,
 		 * it after firmware peer activation, before data can be queued.
 		 * Ethernet header translation remains disabled.
 		 */
-		mt76_set(dev, MT_MDP_DCR0, MT_MDP_DCR0_DAMSDU_EN);
+		mt76_rmw(dev, MT_MDP_DCR0, MT_MDP_DCR0_RX_HDR_TRANS_EN,
+			 MT_MDP_DCR0_DAMSDU_EN);
 	}
 	return ret;
 }
@@ -1125,11 +1126,15 @@ static int mt7932_secure_command(struct mt792x_dev *dev, u8 cid,
 			cid, dev->mt76.mcu.msg_seq, ret);
 		goto restore;
 	}
+	mt76_wr(dev, MT7932_PCIE_REMAP(0), MT7932_PCIE_REMAP_RUNTIME);
+	udelay(MT7932_PCIE_REMAP_SETTLE_US);
 	ret = mt76_mcu_send_msg(&dev->mt76, cid, data, len, true);
 	if (ret)
 		dev_err(dev->mt76.dev,
 			"MT7932 boot stage=secure-command cid=%#x current_seq=%u error=%d\n",
 			cid, dev->mt76.mcu.msg_seq, ret);
+	mt76_wr(dev, MT7932_PCIE_REMAP(0), MT7932_PCIE_REMAP_BOOT);
+	udelay(MT7932_PCIE_REMAP_SETTLE_US);
 	mt76_wr(dev, MT7932_SECURE_COMPLETE, MT7932_SECURE_COMPLETE_BIT);
 restore:
 	mt76_wr(dev, MT7932_PCIE_REMAP(0), MT7932_PCIE_REMAP_RUNTIME);

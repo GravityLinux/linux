@@ -23,8 +23,7 @@ int mt7932_mac_init(struct mt792x_dev *dev)
 	for (i = 0; i < MT792x_WTBL_SIZE; i++)
 		mt792x_connac2_mac_wtbl_update(dev, i,
 					       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
-	for (i = 0; i < 2; i++)
-		mt792x_mac_init_band(dev, i);
+	mt792x_mac_init_band(dev, 0);
 
 	return mt76_connac_mcu_set_rts_thresh(&dev->mt76, 0x92b, 0);
 }
@@ -33,10 +32,6 @@ static int __mt7932_init_hardware(struct mt792x_dev *dev)
 {
 	int ret;
 
-	/* force firmware operation mode into normal state,
-	 * which should be set before firmware download stage.
-	 */
-	mt76_wr(dev, MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
 	ret = mt792x_mcu_init(dev);
 	if (ret) {
 		dev_err(dev->mt76.dev, "MCU initialization failed: %d\n", ret);
@@ -163,6 +158,11 @@ int mt7932_register_device(struct mt792x_dev *dev)
 	ret = mt792x_init_wiphy(hw);
 	if (ret)
 		return ret;
+
+	/* Use the working flat-firmware RX BA window for all PHY modes.
+	 * Larger HE windows need separate firmware-path qualification.
+	 */
+	hw->max_rx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF_HT;
 
 	dev->mphy.sband_2g.sband.ht_cap.cap |= IEEE80211_HT_CAP_LDPC_CODING |
 					       IEEE80211_HT_CAP_MAX_AMSDU;
