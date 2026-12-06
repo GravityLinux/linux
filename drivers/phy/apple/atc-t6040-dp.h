@@ -363,42 +363,66 @@ static int t6040_dp_apply_typec_hbr2(struct apple_atcphy *atcphy)
 {
 	unsigned int bank = atcphy->swap_lanes ? 0 : 1;
 	u32 off = bank * 0x10000;
-	const struct t6040_dp_step bank_pre[] = {
-		{ 0x0c03c + off, 0x00010000, 0x00010000, false },
+	const struct t6040_dp_step bank0_pre[] = {
+		{ 0x0c03c, 0x00010000, 0x00010000, false },
 		{ 0x07000, 0x0000000c, 0x0000000c, false },
-		{ 0x00120, 0x00000010U << bank, 0x00000010U << bank, false },
+		{ 0x00120, 0x00000010, 0x00000010, false },
 		{ 0x00120, 0x00010000, 0x00010000, true },
-		{ 0x00120, 0x00000001U << bank, 0x00000001U << bank, false },
+		{ 0x00120, 0x00000001, 0x00000001, false },
 		{ 0x00120, 0x00030000, 0x00030000, true },
-		{ 0x00120, 0x00000100U << bank, 0x00000000, false },
+		{ 0x00120, 0x00000100, 0x00000000, false },
 		{ 0x00120, 0x00030000, 0x00030000, true },
 	};
-	const struct t6040_dp_step bank_mid[] = {
-		{ 0x00010, 0x00000010U << bank, 0x00000010U << bank, false },
-		{ 0x00010, 0x00000040U << bank, 0x00000040U << bank, false },
-		{ 0x00010, 0x00000001U << bank, 0x00000001U << bank, false },
-		{ 0x00010, 0x00000004U << bank, 0x00000004U << bank, false },
-		{ 0x0000c, 0x00000400U << bank, 0x00000400U << bank, false },
+	/*
+	 * 0x00120[17:16] and 0x0000c[24:23] reflect bank 0 only (matching
+	 * four-lane HDMI's unpolled bank 1 steps).
+	 */
+	const struct t6040_dp_step bank1_pre[] = {
+		{ 0x1c03c, 0x00010000, 0x00010000, false },
+		{ 0x07000, 0x0000000c, 0x0000000c, false },
+		{ 0x00120, 0x00000020, 0x00000020, false },
+		{ 0x00120, 0x00000002, 0x00000002, false },
+		{ 0x00120, 0x00000200, 0x00000000, false },
+	};
+	const struct t6040_dp_step bank0_mid[] = {
+		{ 0x00010, 0x00000010, 0x00000010, false },
+		{ 0x00010, 0x00000040, 0x00000040, false },
+		{ 0x00010, 0x00000001, 0x00000001, false },
+		{ 0x00010, 0x00000004, 0x00000004, false },
+		{ 0x0000c, 0x00000400, 0x00000400, false },
 		{ 0x0000c, 0x00800000, 0x00800000, true },
-		{ 0x0000c, 0x00000040U << bank, 0x00000040U << bank, false },
+		{ 0x0000c, 0x00000040, 0x00000040, false },
 		{ 0x0000c, 0x01800000, 0x01800000, true },
-		{ 0x0000c, 0x00004000U << bank, 0x00000000, false },
+		{ 0x0000c, 0x00004000, 0x00000000, false },
 		{ 0x0000c, 0x01800000, 0x01800000, true },
+	};
+	const struct t6040_dp_step bank1_mid[] = {
+		{ 0x00010, 0x00000020, 0x00000020, false },
+		{ 0x00010, 0x00000080, 0x00000080, false },
+		{ 0x00010, 0x00000002, 0x00000002, false },
+		{ 0x00010, 0x00000008, 0x00000008, false },
+		{ 0x0000c, 0x00000800, 0x00000800, false },
+		{ 0x0000c, 0x00000080, 0x00000080, false },
+		{ 0x0000c, 0x00008000, 0x00000000, false },
 	};
 	const struct t6040_dp_step finish[] = {
 		{ 0x07000, 0x00000001, 0x00000000, false },
 	};
+	const struct t6040_dp_step *pre = bank ? bank1_pre : bank0_pre;
+	size_t pre_len = bank ? ARRAY_SIZE(bank1_pre) : ARRAY_SIZE(bank0_pre);
+	const struct t6040_dp_step *mid = bank ? bank1_mid : bank0_mid;
+	size_t mid_len = bank ? ARRAY_SIZE(bank1_mid) : ARRAY_SIZE(bank0_mid);
 	int ret;
 
 	ret = t6040_dp_apply(atcphy, t6040_dp_typec_hbr2_pll,
 			     ARRAY_SIZE(t6040_dp_typec_hbr2_pll));
 	if (!ret)
-		ret = t6040_dp_apply(atcphy, bank_pre, ARRAY_SIZE(bank_pre));
+		ret = t6040_dp_apply(atcphy, pre, pre_len);
 	if (!ret)
 		ret = t6040_dp_apply_offset(atcphy, t6040_dp_typec_hbr2_tx,
 					    ARRAY_SIZE(t6040_dp_typec_hbr2_tx), off);
 	if (!ret)
-		ret = t6040_dp_apply(atcphy, bank_mid, ARRAY_SIZE(bank_mid));
+		ret = t6040_dp_apply(atcphy, mid, mid_len);
 	if (!ret)
 		ret = t6040_dp_apply_offset(atcphy, t6040_dp_typec_hbr2_post,
 					    ARRAY_SIZE(t6040_dp_typec_hbr2_post), off);
