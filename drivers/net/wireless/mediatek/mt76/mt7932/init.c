@@ -86,6 +86,42 @@ static int mt7932_init_hardware(struct mt792x_dev *dev)
 	return 0;
 }
 
+void mt7932_set_stream_he_caps(struct mt792x_phy *phy)
+{
+	static const enum nl80211_band bands[] = {
+		NL80211_BAND_2GHZ,
+		NL80211_BAND_5GHZ,
+		NL80211_BAND_6GHZ,
+	};
+	unsigned int b, i;
+
+	mt792x_connac2_set_stream_he_caps(phy, true);
+
+	/* MT7932 does not configure PFMU / explicit HE TxBF state on peers
+	 * (pfmu_id = 0xffff). Do not advertise HE beamformee or sounding
+	 * feedback capabilities that invite AP HE NDPA sounding loops.
+	 */
+	for (b = 0; b < ARRAY_SIZE(bands); b++) {
+		struct ieee80211_sband_iftype_data *data = phy->iftype[bands[b]];
+
+		for (i = 0; i < NUM_NL80211_IFTYPES; i++) {
+			u8 *phy_cap = data[i].he_cap.he_cap_elem.phy_cap_info;
+
+			phy_cap[4] &= ~(IEEE80211_HE_PHY_CAP4_SU_BEAMFORMEE |
+					IEEE80211_HE_PHY_CAP4_BEAMFORMEE_MAX_STS_UNDER_80MHZ_MASK |
+					IEEE80211_HE_PHY_CAP4_BEAMFORMEE_MAX_STS_ABOVE_80MHZ_MASK);
+			phy_cap[5] &= ~(IEEE80211_HE_PHY_CAP5_NG16_SU_FEEDBACK |
+					IEEE80211_HE_PHY_CAP5_NG16_MU_FEEDBACK);
+			phy_cap[6] &= ~(IEEE80211_HE_PHY_CAP6_CODEBOOK_SIZE_42_SU |
+					IEEE80211_HE_PHY_CAP6_CODEBOOK_SIZE_75_MU |
+					IEEE80211_HE_PHY_CAP6_TRIG_SU_BEAMFORMING_FB |
+					IEEE80211_HE_PHY_CAP6_TRIG_MU_BEAMFORMING_PARTIAL_BW_FB |
+					IEEE80211_HE_PHY_CAP6_TRIG_CQI_FB);
+			phy_cap[9] &= ~IEEE80211_HE_PHY_CAP9_NON_TRIGGERED_CQI_FEEDBACK;
+		}
+	}
+}
+
 static void mt7932_init_work(struct work_struct *work)
 {
 	struct mt792x_dev *dev =
@@ -97,7 +133,7 @@ static void mt7932_init_work(struct work_struct *work)
 		return;
 
 	mt76_set_stream_caps(&dev->mphy, true);
-	mt792x_connac2_set_stream_he_caps(&dev->phy, true);
+	mt7932_set_stream_he_caps(&dev->phy);
 	mt792x_config_mac_addr_list(dev);
 
 	ret = mt76_register_device(&dev->mt76, true, mt76_rates,

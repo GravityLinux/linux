@@ -541,7 +541,7 @@ static int mt7932_set_antenna(struct ieee80211_hw *hw, int radio_idx,
 	phy->mt76->chainmask = tx_ant;
 
 	mt76_set_stream_caps(phy->mt76, true);
-	mt792x_connac2_set_stream_he_caps(phy, true);
+	mt7932_set_stream_he_caps(phy);
 
 	mt792x_mutex_release(dev);
 

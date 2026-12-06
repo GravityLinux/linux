@@ -22,6 +22,18 @@ int mt7932e_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
 	    !mt7932_host_data_allowed(dev, tx_info->skb, wcid))
 		return -EACCES;
 
+	/* Pairwise keys set IEEE80211_KEY_FLAG_SW_MGMT_TX, so mac80211
+	 * software-encrypts robust management frames and clears control.hw_key.
+	 * Submitting them on the encrypted peer WCID causes the LMAC to drop
+	 * or corrupt them; transmit them via the plaintext global WCID.
+	 */
+	if (ieee80211_is_mgmt(hdr->frame_control) &&
+	    ieee80211_has_protected(hdr->frame_control) &&
+	    !IEEE80211_SKB_CB(tx_info->skb)->control.hw_key) {
+		wcid = &mdev->global_wcid;
+		sta = NULL;
+	}
+
 	ret = mt792x_connac2_tx_prepare_skb(mdev, txwi_ptr, qid, wcid, sta,
 					    tx_info);
 	/* mac80211 brackets a software scan with nullfunc PM=1/0 frames.
