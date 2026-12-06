@@ -409,6 +409,9 @@ static int apple_dpxbar_resume(struct device *dev)
 	struct apple_dpxbar *dpxbar = dev_get_drvdata(dev);
 	int ret;
 
+	if (pm_runtime_status_suspended(dev))
+		return 0;
+
 	ret = apple_dpxbar_runtime_resume(dev);
 	if (ret)
 		return ret;
