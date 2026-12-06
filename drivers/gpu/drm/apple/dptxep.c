@@ -378,8 +378,16 @@ static int dptxport_call_set_active_lane_count(struct apple_epic_service *servic
 	if (dptx->phy_ops.dp.set_lanes) {
 		if (dptx->atcphy && !dptx_bypass_phy) {
 			ret = phy_configure(dptx->atcphy, &dptx->phy_ops);
-			if (ret)
-				return ret;
+			if (ret) {
+				dev_warn(service->ep->dcp->dev,
+					 "DPTXPort: PHY lane count %llu failed: %d\n",
+					 lane_count, ret);
+				dptx->phy_ops.dp.set_lanes = 0;
+				retcode = 1;
+				lane_count = 0;
+				ret = 0;
+				goto reply;
+			}
 		}
 		dptx->phy_ops.dp.set_lanes = 0;
 		dptx->lane_count = lane_count;
@@ -487,8 +495,16 @@ static int dptxport_call_set_link_rate(struct apple_epic_service *service,
 
 		if (dptx->atcphy && !dptx_bypass_phy) {
 			ret = phy_configure(dptx->atcphy, &dptx->phy_ops);
-			if (ret)
-				return ret;
+			if (ret) {
+				dev_warn(service->ep->dcp->dev,
+					 "DPTXPort: PHY link rate %u failed: %d\n",
+					 phy_link_rate, ret);
+				reply->retcode = cpu_to_le32(link_rate ? 1 : 0);
+				reply->link_rate = cpu_to_le32(0);
+				if (!link_rate)
+					dptx->link_rate = dptx->pending_link_rate = 0;
+				return 0;
+			}
 		}
 
 		//if (dptx->phy_ops.dp.set_rate)
