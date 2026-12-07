@@ -27,6 +27,8 @@ bool mt7932_rx_check(struct mt76_dev *mdev, void *data, int len)
 	case PKT_TYPE_TXRX_NOTIFY:
 
 		mt792x_connac2_mac_tx_free(dev, data, len);
+		if (!READ_ONCE(mdev->token_count))
+			wake_up(&mdev->tx_wait);
 		return false;
 	case PKT_TYPE_TXS:
 
@@ -66,6 +68,8 @@ void mt7932_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 	case PKT_TYPE_TXRX_NOTIFY:
 
 		mt792x_connac2_mac_tx_free(dev, skb->data, skb->len);
+		if (!READ_ONCE(mdev->token_count))
+			wake_up(&mdev->tx_wait);
 		napi_consume_skb(skb, 1);
 		break;
 	case PKT_TYPE_RX_EVENT:

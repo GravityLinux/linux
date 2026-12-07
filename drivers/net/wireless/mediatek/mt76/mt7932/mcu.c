@@ -170,6 +170,7 @@ static void mt7932_mcu_rx_unsolicited_event(struct mt792x_dev *dev,
 		if (!dev->fw_assert)
 			mt76_wr(dev, 0x11484, 0x800);
 		dev->fw_assert = true;
+		wake_up(&dev->mt76.tx_wait);
 		mt76_connac_mcu_coredump_event(&dev->mt76, skb, &dev->coredump);
 		return;
 	case MCU_EVENT_LP_INFO:
