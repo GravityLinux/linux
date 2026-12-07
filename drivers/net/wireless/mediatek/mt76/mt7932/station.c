@@ -372,6 +372,57 @@ bool mt7932_host_calibration_pending(struct mt792x_dev *dev, unsigned int epoch)
 	       !READ_ONCE(host->removing);
 }
 
+#define MT7932_MDP_BNRCFR0 MT_MDP(0x090)
+
+#define MT7932_RFCR_SCAN_CLEAR \
+	(MT_WF_RFCR_DROP_A3_MAC | MT_WF_RFCR_DROP_A3_BSSID | \
+	 MT_WF_RFCR_DROP_A2_BSSID | MT_WF_RFCR_DROP_OTHER_BEACON | \
+	 MT_WF_RFCR_DROP_OTHER_BSS | MT_WF_RFCR_DROP_OTHER_TIM)
+
+static int mt7932_host_reg_read(struct mt792x_dev *dev, u32 addr)
+{
+	struct {
+		__le32 address;
+		__le32 value;
+	} req = { .address = cpu_to_le32(addr) };
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_CE_QUERY(REG_READ), &req,
+				 sizeof(req), true);
+}
+
+static int mt7932_host_reg_write(struct mt792x_dev *dev, u32 addr, u32 val)
+{
+	struct {
+		__le32 address;
+		__le32 value;
+	} req = {
+		.address = cpu_to_le32(addr),
+		.value = cpu_to_le32(val),
+	};
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(REG_WRITE), &req,
+				 sizeof(req), false);
+}
+
+static int mt7932_host_set_scan_rxfilter(struct mt792x_dev *dev)
+{
+	int ret, value;
+
+	value = mt7932_host_reg_read(dev, MT_WF_RFCR(0));
+	if (value < 0)
+		return value;
+	ret = mt7932_host_reg_write(dev, MT_WF_RFCR(0),
+				    value & ~MT7932_RFCR_SCAN_CLEAR);
+	if (ret)
+		return ret;
+	/* Route off-channel beacons and probe responses to HIF instead of WM. */
+	ret = mt7932_host_reg_write(dev, MT7932_MDP_BNRCFR0, 0);
+	if (ret)
+		return ret;
+	value = mt7932_host_reg_read(dev, MT_WF_RFCR(0));
+	return value < 0 ? value : 0;
+}
+
 /* Queue the format update behind firmware channel/monitor programming.
  * A host MMIO write can be overwritten while those commands are pending.
  */
@@ -379,10 +430,6 @@ static int
 mt7932_host_set_monitor(struct mt792x_dev *dev,
 			const struct mt7932_host_monitor *monitor)
 {
-	struct {
-		__le32 address;
-		__le32 value;
-	} req = { .address = cpu_to_le32(MT_MDP_DCR0) };
 	int ret, value;
 
 	ret = mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_SET_MONITOR, monitor,
@@ -393,21 +440,21 @@ mt7932_host_set_monitor(struct mt792x_dev *dev,
 	/* SET_MONITOR has no completion event. A register query on the same
 	 * command queue waits for the preceding programming to finish.
 	 */
-	value = mt76_mcu_send_msg(&dev->mt76, MCU_CE_QUERY(REG_READ), &req,
-				  sizeof(req), true);
+	value = mt7932_host_reg_read(dev, MT_MDP_DCR0);
 	if (value < 0)
 		return value;
+	if ((value & (MT_MDP_DCR0_RX_HDR_TRANS_EN |
+		      MT_MDP_DCR0_DAMSDU_EN)) == MT_MDP_DCR0_DAMSDU_EN)
+		return 0;
+
 	value &= ~MT_MDP_DCR0_RX_HDR_TRANS_EN;
 	value |= MT_MDP_DCR0_DAMSDU_EN;
-	req.value = cpu_to_le32(value);
-	ret = mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(REG_WRITE), &req,
-				sizeof(req), false);
+	ret = mt7932_host_reg_write(dev, MT_MDP_DCR0, value);
 	if (ret)
 		return ret;
 
 	/* Finish before TX resumes or the AP is told to release buffered data. */
-	value = mt76_mcu_send_msg(&dev->mt76, MCU_CE_QUERY(REG_READ), &req,
-				  sizeof(req), true);
+	value = mt7932_host_reg_read(dev, MT_MDP_DCR0);
 	if (value < 0)
 		return value;
 	return (value & (MT_MDP_DCR0_RX_HDR_TRANS_EN |
@@ -415,11 +462,15 @@ mt7932_host_set_monitor(struct mt792x_dev *dev,
 		0 : -EIO;
 }
 
-/* Keep the current channel when changing receive mode. */
+/* Keep the current channel when changing receive mode. Never toggle raw
+ * monitor mode (enable=1) while associated: firmware clears
+ * MT_MDP_DCR0_DAMSDU_EN inside SET_MONITOR(enable=1), which deadlocks MDP_RXQ
+ * (PSE bit 18) if an A-MSDU is in flight on the operating channel.
+ */
 static int mt7932_host_receive_mode(struct mt792x_dev *dev)
 {
 	struct mt7932_host *host = mt7932_priv(dev)->host_auth;
-	u16 aid = dev->mphy.offchannel ? 0 : READ_ONCE(host->authorized_aid);
+	u16 aid = READ_ONCE(host->authorized_aid);
 	struct mt7932_host_monitor receive = {
 		.enable = !aid,
 		.aid = cpu_to_le16(aid),
@@ -468,10 +519,16 @@ mt7932_host_program_channel(struct mt792x_dev *dev,
 	ret = mt7932_mcu_set_rxfilter(dev, 0, 0, 0);
 	if (ret)
 		return ret;
-	/* Restore the authorized receive mode without retuning again. */
-	ret = mt7932_host_receive_mode(dev);
-	if (ret)
-		return ret;
+	/* Restore the authorized receive mode without retuning again.
+	 * Off-channel hops while associated stay in authorized mode and open
+	 * only the RMAC beacon/probe-response filter after SET_RLM.
+	 */
+	if (!(dev->mphy.offchannel &&
+	      READ_ONCE(mt7932_priv(dev)->host_auth->authorized_aid))) {
+		ret = mt7932_host_receive_mode(dev);
+		if (ret)
+			return ret;
+	}
 
 	return mt7932_cal_ack_error(dev);
 }
@@ -566,6 +623,27 @@ int mt7932_host_start(struct mt792x_dev *dev)
 	return host->result;
 }
 
+static void mt7932_host_drain_tx(struct mt792x_dev *dev, unsigned long timeout)
+{
+	/* Wait until firmware releases all in-flight PLE TX tokens (TX_FREE),
+	 * not just host DMA ring descriptors, so Nullfunc(PM=1) and queued
+	 * data frames finish transmitting before off-channel retuning or RF
+	 * calibration runs.
+	 */
+	wait_event_timeout(dev->mt76.tx_wait,
+			   (!mt76_has_tx_pending(&dev->mphy) &&
+			    !READ_ONCE(dev->mt76.token_count)) ||
+			   dev->fw_assert ||
+			   test_bit(MT76_REMOVED, &dev->mphy.state),
+			   timeout);
+}
+
+void mt7932_host_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+		       u32 queues, bool drop)
+{
+	mt7932_host_drain_tx(mt792x_hw_dev(hw), HZ / 2);
+}
+
 int mt7932_host_tune(struct mt792x_phy *phy)
 {
 	struct mt792x_dev *dev = phy->dev;
@@ -593,16 +671,19 @@ int mt7932_host_tune(struct mt792x_phy *phy)
 			return 0;
 		ret = mt7932_mcu_set_channel(phy, MT7932_HOST_BSS);
 		if (!ret)
-			ret = mt7932_host_receive_mode(dev);
+			ret = (dev->mphy.offchannel &&
+			       READ_ONCE(host->authorized_aid)) ?
+			      mt7932_host_set_scan_rxfilter(dev) :
+			      mt7932_host_receive_mode(dev);
 		return ret;
 	}
 
-	/* Retuning an initialized raw receiver must not cycle its mode, except
-	 * to enable raw receive while off-channel during a connected scan.
+	/* Retuning an initialized receiver must preserve its authorized mode;
+	 * off-channel connected scans open the RMAC filter instead of cycling
+	 * raw monitor mode.
 	 */
 	if (READ_ONCE(host->ready)) {
-		u16 aid = dev->mphy.offchannel ? 0 :
-			  READ_ONCE(host->authorized_aid);
+		u16 aid = READ_ONCE(host->authorized_aid);
 
 		monitor.enable = !aid;
 		monitor.aid = cpu_to_le16(aid);
@@ -616,6 +697,9 @@ int mt7932_host_tune(struct mt792x_phy *phy)
 	WRITE_ONCE(host->ready, false);
 	spin_unlock_bh(&host->lock);
 
+	if (!scanning)
+		mt7932_host_drain_tx(dev, HZ / 5);
+
 	/* Discovery uses the firmware's channel manager and only preloads
 	 * calibration groups. Keep the established-BSS scan sequence intact:
 	 * it programs the operating state before transferring its grant.
@@ -623,8 +707,19 @@ int mt7932_host_tune(struct mt792x_phy *phy)
 	ret = scanning ? mt7932_factory_preload_scan(dev, &dev->mphy.chandef,
 						     epoch) :
 			 mt7932_host_program_channel(dev, &monitor, epoch);
-	if (!ret && !scanning)
+	if (!ret && !scanning) {
 		ret = mt7932_mcu_set_channel(phy, MT7932_HOST_BSS);
+		if (!ret) {
+			if (dev->mphy.offchannel &&
+			    READ_ONCE(host->authorized_aid)) {
+				ret = mt7932_host_set_scan_rxfilter(dev);
+			} else {
+				ret = mt7932_host_reg_read(dev, MT_MDP_DCR0);
+				if (ret >= 0)
+					ret = 0;
+			}
+		}
+	}
 	spin_lock_bh(&host->lock);
 	if (!ret && mt7932_host_calibration_pending(dev, epoch)) {
 		WRITE_ONCE(host->calibrated_geometry, geometry);
