@@ -1645,7 +1645,12 @@ static int centauri_radio_probe(struct pci_dev *pdev,
 	if (error)
 		return error;
 	pci_clear_master(pdev);
-	error = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(36));
+	/* Both the radio resource and IPC arena share a single 32-bit
+	 * WIFI_WINDOW_LENGTH span, and the resource requires 32-bit DMA.
+	 * Keeping all PF1 allocations under the resource mask guarantees
+	 * their combined window cannot overflow u32.
+	 */
+	error = dma_set_mask_and_coherent(&pdev->dev, centauri_wifi_resource_dma_mask());
 	if (error)
 		return error;
 	radio = devm_kzalloc(&pdev->dev, sizeof(*radio), GFP_KERNEL);
@@ -1665,20 +1670,11 @@ static int centauri_radio_probe(struct pci_dev *pdev,
 	radio->bar = pcim_iomap_region(pdev, 0, KBUILD_MODNAME);
 	if (IS_ERR(radio->bar))
 		return PTR_ERR(radio->bar);
-	/* Only the firmware resource has this narrower address contract. Probe
-	 * owns all allocations, so no concurrent allocator observes the change.
-	 */
-	error = dma_set_coherent_mask(&pdev->dev, centauri_wifi_resource_dma_mask());
-	if (error)
-		return error;
 	error = centauri_control_copy_radio(pdev, &radio->resource,
 					    &radio->resource_dma,
 					    &radio->resource_bytes);
 	if (error)
 		return dev_err_probe(&pdev->dev, error, "radio firmware resource\n");
-	error = dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(36));
-	if (error)
-		goto free;
 	radio->arena_bytes = CENTAURI_WIFI_DMA_BYTES + centauri_wifi_data_bytes();
 	radio->arena = dma_alloc_coherent(&pdev->dev, radio->arena_bytes,
 					  &radio->arena_dma, GFP_KERNEL);
