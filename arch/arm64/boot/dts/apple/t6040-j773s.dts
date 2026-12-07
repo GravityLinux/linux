@@ -392,6 +392,9 @@
 	pcie2_pins: pcie2-pins {
 		pinmux = <APPLE_PINMUX(2, 2)>;
 	};
+	i2c1_pins: i2c1-pins {
+		pinmux = <APPLE_PINMUX(58, 1)>, <APPLE_PINMUX(59, 1)>;
+	};
 	i2c2_pins: i2c2-pins {
 		pinmux = <APPLE_PINMUX(60, 1)>, <APPLE_PINMUX(61, 1)>;
 	};
@@ -498,6 +501,14 @@
 		power-domains = <&ps_fab3_soc>;
 		apple,always-on;
 	};
+	ps_i2c1: power-controller@158 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x158 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "i2c1";
+		power-domains = <&ps_sio>;
+	};
 	ps_i2c2: power-controller@160 {
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x160 4>;
@@ -528,6 +539,29 @@
 			     <AIC_IRQ 825 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
+	i2c1: i2c@429014000 {
+		compatible = "apple,t6041-i2c", "apple,t8103-i2c";
+		reg = <4 0x29014000 0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1576 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkref>;
+		clock-frequency = <100000>;
+		power-domains = <&ps_i2c1>;
+		resets = <&ps_i2c1>;
+		pinctrl-0 = <&i2c1_pins>;
+		pinctrl-names = "default";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		speaker_amp: amplifier@38 {
+			compatible = "ti,sn012776", "ti,tas2764";
+			reg = <0x38>;
+			interrupts-extended = <&pinctrl_ap 55 IRQ_TYPE_LEVEL_LOW>;
+			#sound-dai-cells = <0>;
+			SDZ-supply = <&speaker_sdz_supply>;
+		};
+	};
+
 	i2c2: i2c@429018000 {
 		compatible = "apple,t6041-i2c", "apple,t8103-i2c";
 		reg = <4 0x29018000 0 0x4000>;
@@ -553,10 +587,38 @@
 	};
 };
 
+/ {
+	speaker_sdz_supply: regulator-speaker-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "Speaker SDZ reference";
+		/* Shared SDZ (AP GPIO 54) is owned by macaudio lease safety. */
+	};
+
+	sound {
+		compatible = "apple,j773s-macaudio", "apple,macaudio";
+		model = "Mac mini J773s";
+		speaker-enable-gpios = <&pinctrl_ap 54 GPIO_ACTIVE_HIGH>;
+		apple,shared-aop-enable-gpio;
+
+		dai-link@0 {
+			link-name = "Speaker";
+
+			cpu {
+				sound-dai = <&aop_audio>;
+			};
+			codec {
+				sound-dai = <&speaker_amp>;
+			};
+		};
+	};
+};
+
 &aop_audio {
 	apple,chassis-name = "J773s";
 	apple,machine-kind = "Mac mini";
+	apple,no-mic;
+	apple,speaker-channels = <1>;
 	apple,headphone-codec = <&jack_codec>;
-	dmas = <&aop_admac 1>, <&speaker_admac 0>, <&speaker_admac 4>;
-	dma-names = "dma", "speaker-tx", "headphone-tx";
+	dmas = <&speaker_admac 0>, <&speaker_admac 4>;
+	dma-names = "speaker-tx", "headphone-tx";
 };
