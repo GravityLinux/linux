@@ -1710,6 +1710,7 @@ static int centauri_radio_probe(struct pci_dev *pdev,
 	pci_d3cold_disable(pdev);
 	pm_runtime_set_autosuspend_delay(&pdev->dev, 1000);
 	pm_runtime_use_autosuspend(&pdev->dev);
+	/* Publish initialized radio state before IRQs or cfg80211 callbacks run. */
 	smp_store_release(&radio->service_running, true);
 	queue_work(system_dfl_wq, &radio->service_work);
 	error = centauri_wireless_register(radio, address);
