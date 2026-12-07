@@ -427,7 +427,8 @@ static int centauri_cfg_scan(struct wiphy *wiphy,
 
 	/* Extra probe-request IEs and firmware timing overrides are unsupported. */
 	if (request->n_ssids > CENTAURI_MAX_SCAN_SSIDS || request->ie_len ||
-	    (request->flags & ~NL80211_SCAN_FLAG_COLOCATED_6GHZ) ||
+	    (request->flags & ~(NL80211_SCAN_FLAG_COLOCATED_6GHZ |
+				NL80211_SCAN_FLAG_FLUSH)) ||
 	    request->duration_mandatory ||
 	    !request->n_channels || request->n_channels > CENTAURI_SCAN_CHANNELS)
 		return -EOPNOTSUPP;
@@ -716,7 +717,8 @@ static int centauri_cfg_connect(struct wiphy *wiphy, struct net_device *netdev,
 		 * neither forced policy has a qualified firmware control yet.
 		 */
 		if (sme->crypto.sae_pwe != NL80211_SAE_PWE_UNSPECIFIED &&
-		    sme->crypto.sae_pwe != NL80211_SAE_PWE_BOTH)
+		    sme->crypto.sae_pwe != NL80211_SAE_PWE_BOTH &&
+		    sme->crypto.sae_pwe != NL80211_SAE_PWE_HASH_TO_ELEMENT)
 			return -EOPNOTSUPP;
 	} else if (sme->crypto.akm_suites[0] != WLAN_AKM_SUITE_PSK ||
 		   sme->crypto.wpa_versions != NL80211_WPA_VERSION_2 ||
@@ -1199,10 +1201,8 @@ static int centauri_wireless_register(struct centauri_radio *radio, const u8 *ad
 		channel->band = index;
 		channel->hw_value = word;
 		channel->center_freq = ieee80211_channel_to_frequency(word & 0xff, index);
-		/* Preserve passive operation until the firmware regulatory policy
-		 * and host TX-power controls are integrated.
-		 */
-		channel->flags = IEEE80211_CHAN_NO_IR;
+		/* Let cfg80211 regulatory rules control NO_IR/DFS per country. */
+		channel->flags = 0;
 	}
 	for (int index = 0; index < 2; index++) {
 		struct ieee80211_supported_band *band = &radio->bands[index];
