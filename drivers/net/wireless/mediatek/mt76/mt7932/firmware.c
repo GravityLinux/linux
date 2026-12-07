@@ -439,10 +439,28 @@ int mt7932_bss_update(struct mt792x_dev *dev, struct ieee80211_vif *vif,
 		return ret;
 	bss.wmm_idx = mvif->bss_conf.mt76.wmm_idx;
 	bss.nss = hweight8(dev->mphy.antenna_mask);
-	memcpy(bss.he_oper_params, &info->he_oper.params,
-	       sizeof(bss.he_oper_params));
-	bss.bss_color = info->he_bss_color.color;
+	put_unaligned_le24(info->he_oper.params, bss.he_oper_params);
+	/* ucBssColorInfo uses the wire-format HE Operation BSS Color byte.
+	 * Leaving bit 7 clear when BSS color is disabled arms RMAC color
+	 * filtering against color 0 and drops downlink HE PPDUs.
+	 */
+	bss.bss_color =
+		FIELD_PREP(IEEE80211_HE_OPERATION_BSS_COLOR_MASK >>
+				   IEEE80211_HE_OPERATION_BSS_COLOR_OFFSET,
+			   info->he_bss_color.color) |
+		(info->he_bss_color.partial ?
+			 IEEE80211_HE_OPERATION_PARTIAL_BSS_COLOR >>
+				 IEEE80211_HE_OPERATION_BSS_COLOR_OFFSET :
+			 0) |
+		(!info->he_bss_color.enabled ?
+			 IEEE80211_HE_OPERATION_BSS_COLOR_DISABLED >>
+				 IEEE80211_HE_OPERATION_BSS_COLOR_OFFSET :
+			 0);
 	bss.he_basic_mcs = cpu_to_le16(info->he_oper.nss_set);
+	if (associated && info->nontransmitted && info->bssid_indicator) {
+		bss.max_bssid_indicator = info->bssid_indicator;
+		bss.mbssid_index = info->bssid_index;
+	}
 	/* RLM is admitted only after the firmware BSS is connected. Set its
 	 * state first so a band change is applied before peer activation.
 	 */
