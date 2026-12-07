@@ -9,9 +9,6 @@
 #include "../mt76_connac2_mac.h"
 #include "../mt792x_trace.h"
 
-#define MT_STA_BFER BIT(0)
-#define MT_STA_BFEE BIT(1)
-
 static int mt7932_mcu_read_eeprom(struct mt792x_dev *dev, u32 offset, u8 *val)
 {
 	struct mt7932_mcu_eeprom_info *res, req = {
@@ -93,41 +90,6 @@ static void mt7932_mcu_tx_done_event(struct mt792x_dev *dev,
 	mt792x_connac2_mac_add_txs(dev, event->txs, MT792x_WTBL_SIZE);
 }
 
-static void mt7932_mcu_rssi_monitor_iter(void *priv, u8 *mac,
-					 struct ieee80211_vif *vif)
-{
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	struct mt76_connac_rssi_notify_event *event = priv;
-	enum nl80211_cqm_rssi_threshold_event nl_event;
-	s32 rssi = le32_to_cpu(event->rssi[mvif->bss_conf.mt76.idx]);
-
-	if (!rssi)
-		return;
-
-	if (!(vif->driver_flags & IEEE80211_VIF_SUPPORTS_CQM_RSSI))
-		return;
-
-	if (rssi > vif->bss_conf.cqm_rssi_thold)
-		nl_event = NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH;
-	else
-		nl_event = NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW;
-
-	ieee80211_cqm_rssi_notify(vif, nl_event, rssi, GFP_KERNEL);
-}
-
-static void mt7932_mcu_rssi_monitor_event(struct mt792x_dev *dev,
-					  struct sk_buff *skb)
-{
-	struct mt76_connac_rssi_notify_event *event;
-
-	skb_pull(skb, sizeof(struct mt76_connac2_mcu_rxd));
-	event = (struct mt76_connac_rssi_notify_event *)skb->data;
-
-	ieee80211_iterate_active_interfaces_atomic(
-		mt76_hw(dev), IEEE80211_IFACE_ITER_RESUME_ALL,
-		mt7932_mcu_rssi_monitor_iter, event);
-}
-
 static void mt7932_mcu_rx_unsolicited_event(struct mt792x_dev *dev,
 					    struct sk_buff *skb)
 {
@@ -160,9 +122,6 @@ static void mt7932_mcu_rx_unsolicited_event(struct mt792x_dev *dev,
 	case MCU_EVENT_BSS_BEACON_LOSS:
 		mt7932_mcu_connection_loss_event(dev, skb);
 		break;
-	case MCU_EVENT_SCHED_SCAN_DONE:
-	case MCU_EVENT_SCAN_DONE:
-		break; /* mac80211 owns scanning. */
 	case MCU_EVENT_DBG_MSG:
 		/* Compressed firmware index records have no host-side decoder. */
 		break;
@@ -178,9 +137,6 @@ static void mt7932_mcu_rx_unsolicited_event(struct mt792x_dev *dev,
 		break;
 	case MCU_EVENT_TX_DONE:
 		mt7932_mcu_tx_done_event(dev, skb);
-		break;
-	case MCU_EVENT_RSSI_NOTIFY:
-		mt7932_mcu_rssi_monitor_event(dev, skb);
 		break;
 	default:
 		break;
@@ -240,9 +196,7 @@ void mt7932_mcu_rx_event(struct mt792x_dev *dev, struct sk_buff *skb)
 
 	if (rxd->eid == 0x10 || rxd->ext_eid == MCU_EXT_EVENT_RATE_REPORT ||
 	    rxd->eid == MCU_EVENT_BSS_BEACON_LOSS ||
-	    rxd->eid == MCU_EVENT_SCHED_SCAN_DONE ||
-	    rxd->eid == MCU_EVENT_RSSI_NOTIFY ||
-	    rxd->eid == MCU_EVENT_SCAN_DONE || rxd->eid == MCU_EVENT_TX_DONE ||
+	    rxd->eid == MCU_EVENT_TX_DONE ||
 	    rxd->eid == MCU_EVENT_DBG_MSG || rxd->eid == MCU_EVENT_COREDUMP ||
 	    rxd->eid == MCU_EVENT_LP_INFO || !rxd->seq)
 		mt7932_mcu_rx_unsolicited_event(dev, skb);
@@ -378,17 +332,6 @@ out:
 	return ret;
 }
 
-int mt7932_mcu_fw_log_2_host(struct mt792x_dev *dev, u8 ctrl)
-{
-	struct {
-		u8 ctrl_val;
-		u8 pad[3];
-	} data = { .ctrl_val = ctrl };
-
-	return mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(FWLOG_2_HOST), &data,
-				 sizeof(data), false);
-}
-
 int mt7932_run_firmware(struct mt792x_dev *dev)
 {
 	int err;
@@ -403,7 +346,7 @@ int mt7932_run_firmware(struct mt792x_dev *dev)
 
 	set_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state);
 
-	return mt7932_mcu_fw_log_2_host(dev, 1);
+	return 0;
 }
 
 int mt7932_mcu_set_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif)

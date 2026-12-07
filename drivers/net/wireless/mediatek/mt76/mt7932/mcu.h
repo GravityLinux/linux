@@ -107,20 +107,6 @@ enum mt7932_network_type {
 	MT7932_NETWORK_P2P = 1,
 };
 
-#define MT7932_STA_BSS_COUNT 4
-#define MT7932_STA_WLAN_HI_MASK GENMASK(1, 0)
-
-/* Legacy extended station header, followed by ordinary station TLVs.
- * Unlike sta_req_hdr, byte4 carries WLAN index bits rather than append flags.
- */
-struct mt7932_sta_req_hdr {
-	u8 bss_idx;
-	u8 wlan_idx_lo;
-	__le16 tlv_num;
-	u8 wlan_idx_hi;
-	u8 reserved[3];
-} __packed;
-
 /* Public station-type bitmasks for an AP peer in the selected BSS role. */
 enum mt7932_station_type {
 	MT7932_STA_TYPE_INFRA_AP = 0x41,
@@ -591,7 +577,6 @@ enum mt7932_event {
 	MT7932_EVENT_PRECAL_DONE = 0xd9,
 	MT7932_EVENT_MLME = 0xea,
 	MT7932_EVENT_MLME_ALT = 0xee,
-	MT7932_EVENT_EXT_COMMAND_RESULT = 0xed,
 	MT7932_EVENT_HIF_CTRL = 0xf6,
 	MT7932_EVENT_COMMAND_RESULT = 0xfd,
 };
@@ -651,12 +636,6 @@ struct mt7932_sta_activation {
 	u8 peer[ETH_ALEN];
 	u8 record_id;
 	u8 bss_idx;
-} __packed;
-
-struct mt7932_ext_command_result {
-	u8 ext_cid;
-	u8 reserved[3];
-	__le32 status;
 } __packed;
 
 /* Public legacy CMD_802_11_KEY layout. The private host-key experiment
@@ -805,7 +784,6 @@ static_assert(offsetof(struct mt76_connac2_mcu_rxd, eid) == 28);
 static_assert(sizeof(struct mt7932_command_result) == 4);
 static_assert(sizeof(struct mt7932_sta_activation) == 8);
 static_assert(offsetof(struct mt7932_sta_activation, record_id) == 6);
-static_assert(sizeof(struct mt7932_ext_command_result) == 8);
 static_assert(sizeof(struct mt7932_register_result) == 8);
 static_assert(sizeof(struct mt7932_channel_domain_input) == 12);
 static_assert(sizeof(struct mt7932_channel_domain) == 12);

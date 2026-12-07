@@ -23,9 +23,8 @@ int mt7932_mac_init(struct mt792x_dev *dev)
 	for (i = 0; i < MT792x_WTBL_SIZE; i++)
 		mt792x_connac2_mac_wtbl_update(dev, i,
 					       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
-	mt792x_mac_init_band(dev, 0);
 
-	return mt76_connac_mcu_set_rts_thresh(&dev->mt76, 0x92b, 0);
+	return 0;
 }
 
 static int __mt7932_init_hardware(struct mt792x_dev *dev)
@@ -179,8 +178,6 @@ int mt7932_register_device(struct mt792x_dev *dev)
 	dev->pm.idle_timeout = MT792x_PM_TIMEOUT;
 	dev->pm.stats.last_wake_event = jiffies;
 	dev->pm.stats.last_doze_event = jiffies;
-
-	mt792x_init_acpi_sar(dev);
 
 	dev->mt76.wcid_mask[MT7932_MGMT_WCID / 32] |=
 		BIT(MT7932_MGMT_WCID % 32);
