@@ -24,48 +24,78 @@ struct ReceiveFilter {
 }
 
 /// # Safety
-/// C retains registration and an active positive-budget NAPI poll, and holds
-/// its datapath lock through this synchronous call.
-/// The frame range and filter snapshot are valid and immutable until return.
-/// Returns zero on delivery, one on a filter miss, or a negative errno.
+/// C retains registration and holds its datapath lock through this call.
+/// The frame range, filter snapshot, and out_skb slot are valid until return.
+/// Returns zero with a live sk_buff in `*out_skb`, one on a filter miss, or a
+/// negative errno.
 #[no_mangle]
-unsafe extern "C" fn centauri_linux_receive(
-    device: *mut bindings::net_device,
-    napi: *mut bindings::napi_struct,
+unsafe extern "C" fn centauri_linux_build_rx(
     frame: *const u8,
     bytes: usize,
     filter: *const ReceiveFilter,
+    out_skb: *mut *mut bindings::sk_buff,
 ) -> i32 {
-    let receive = || -> Result<bool> {
-        if device.is_null()
-            || frame.is_null()
+    let build = || -> Result<Option<SkBuff>> {
+        if frame.is_null()
             || filter.is_null()
+            || out_skb.is_null()
             || !(14..=2048).contains(&bytes)
         {
             return Err(EINVAL);
         }
-        // SAFETY: The C caller owns registration and this bounded frame range.
-        let device = unsafe { netdevice::Device::from_raw(device) };
+        // SAFETY: The C caller owns this bounded frame range for the call.
         let frame = unsafe { slice::from_raw_parts(frame, bytes) };
-        // SAFETY: C pins this snapshot under the same datapath lock.
+        // SAFETY: C pins this snapshot under the datapath lock.
         let filter = unsafe { &*filter };
-        let addresses = filter.addresses.get(..filter.count as usize).ok_or(EINVAL)?;
+        let addresses = filter
+            .addresses
+            .get(..filter.count as usize)
+            .ok_or(EINVAL)?;
         if frame[0] & 1 != 0
             && frame[..6] != [0xff; 6]
             && !filter.all
             && !addresses.iter().any(|address| address[..] == frame[..6])
         {
-            return Ok(false);
+            return Ok(None);
         }
         // Two-byte headroom aligns the IP payload following the Ethernet header.
-        let packet = SkBuff::from_bytes(frame, 2, GFP_ATOMIC)?;
-        // SAFETY: C invokes this only within its positive-budget poll while
-        // holding its datapath lock, before completing the NAPI instance.
-        let mut poll = unsafe { napi::Poll::from_raw(napi) };
-        poll.receive_ethernet(device, packet)?;
-        Ok(true)
+        Ok(Some(SkBuff::from_bytes(frame, 2, GFP_ATOMIC)?))
     };
-    receive().map_or_else(|error| error.to_errno(), |delivered| i32::from(!delivered))
+    match build() {
+        Ok(Some(packet)) => {
+            // SAFETY: `out_skb` was validated non-null and is writable by C.
+            unsafe { ptr::write(out_skb, packet.into_raw()) };
+            0
+        }
+        Ok(None) => 1,
+        Err(error) => error.to_errno(),
+    }
+}
+
+/// # Safety
+/// C retains registration and an active positive-budget NAPI poll (without
+/// holding any driver spinlock). Ownership of `skb` is transferred into GRO.
+#[no_mangle]
+unsafe extern "C" fn centauri_linux_gro_deliver(
+    device: *mut bindings::net_device,
+    napi: *mut bindings::napi_struct,
+    skb: *mut bindings::sk_buff,
+) -> i32 {
+    if skb.is_null() {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: Ownership of `skb` is transferred to this call; on validation
+    // error, dropping `packet` frees it cleanly.
+    let packet = unsafe { SkBuff::from_raw(skb) };
+    if device.is_null() || napi.is_null() {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: The C caller owns registration through the active NAPI poll.
+    let device = unsafe { netdevice::Device::from_raw(device) };
+    // SAFETY: C invokes this only within its positive-budget NAPI poll.
+    let mut poll = unsafe { napi::Poll::from_raw(napi) };
+    poll.receive_ethernet(device, packet)
+        .map_or_else(|error| error.to_errno(), |()| 0)
 }
 
 /// # Safety
@@ -111,9 +141,13 @@ unsafe extern "C" fn centauri_linux_connect_result(
     } else {
         Some(unsafe { &*bssid.cast::<[u8; 6]>() })
     };
+    if device.is_null() || wiphy.is_null() || (request_bytes != 0 && request_ie.is_null()) {
+        return EINVAL.to_errno();
+    }
     let request_ie = if request_bytes == 0 {
         &[]
     } else {
+        // SAFETY: `request_ie` is non-null and valid for `request_bytes` bytes.
         unsafe { slice::from_raw_parts(request_ie, request_bytes) }
     };
     cfg80211::Interface::from_device(device)
@@ -168,7 +202,7 @@ unsafe extern "C" fn centauri_linux_config(
     write: bool,
 ) -> i32 {
     let access = || -> Result {
-        if value.is_null() || offset & 3 != 0 {
+        if device.is_null() || value.is_null() || offset & 3 != 0 {
             return Err(EINVAL);
         }
         // SAFETY: C owns this function's bound scope through the call.

@@ -74,9 +74,11 @@ struct centauri_rx_filter {
 	bool all;
 };
 
-int centauri_linux_receive(struct net_device *dev, struct napi_struct *napi,
-			   const u8 *frame, size_t bytes,
-			   const struct centauri_rx_filter *filter);
+int centauri_linux_build_rx(const u8 *frame, size_t bytes,
+			    const struct centauri_rx_filter *filter,
+			    struct sk_buff **out_skb);
+int centauri_linux_gro_deliver(struct net_device *dev, struct napi_struct *napi,
+			       struct sk_buff *skb);
 void centauri_linux_scan_done(struct wiphy *wiphy, struct cfg80211_scan_request *request,
 			      bool aborted);
 int centauri_linux_connect_result(struct net_device *dev, struct wiphy *wiphy,
@@ -183,8 +185,8 @@ size_t centauri_wifi_data_bytes(void);
 int centauri_wifi_data_create(void *basic, void *owner, void *bar,
 			      u8 *context, u64 context_dma, u8 *data, u64 dma,
 			      size_t bytes, void **output);
-int centauri_wifi_data_xmit(void *state, const u8 *frame, size_t bytes);
 int centauri_wifi_data_poll(void *state, u32 budget, bool *tx_done);
+u32 centauri_wifi_data_pending_tx(void *state);
 void centauri_wifi_data_destroy(void *state);
 void centauri_radio_receive(void *owner, const u8 *frame, size_t bytes);
 #endif
