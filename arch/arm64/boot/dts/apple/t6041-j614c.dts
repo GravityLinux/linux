@@ -26,6 +26,7 @@
 #include "t6041-display.dtsi"
 /* Unverified on J614c without a live ADT; m1n1 disables dcpext0 if absent. */
 #include "t6041-hdmi.dtsi"
+#include "t6041-pmu.dtsi"
 #include "t6041-usb4.dtsi"
 #include "t6041-usb4-right.dtsi"
 #include "t6041-usb.dtsi"
@@ -91,10 +92,6 @@
 };
 
 &smc {
-	reboot {
-		compatible = "apple,smc-reboot";
-	};
-
 	hwmon {
 		compatible = "apple,smc-hwmon";
 
