@@ -85,9 +85,11 @@ impl Owned {
         })
     }
     pub(super) fn read_register(&self, offset: usize) -> u32 {
+        // SAFETY: `self.bar` is a live mapped PF2 BAR0 and `offset` is a validated register.
         unsafe { centauri_boot_read(self.bar, offset) }
     }
     pub(super) fn write_register(&self, offset: usize, value: u32) {
+        // SAFETY: `self.bar` is a live mapped PF2 BAR0 and `offset` is a validated register.
         unsafe { centauri_boot_write(self.bar, offset, value) };
     }
     pub(super) fn ready(&self) -> Result {
@@ -117,9 +119,11 @@ impl Owned {
     pub(super) fn copy(&self, address: u64, bytes: &mut [u8], write: bool) -> Result {
         let offset = self.offset(address, bytes.len())?;
         if !write {
+            // SAFETY: Acquire DMA writes published by firmware before reading buffer bytes.
             unsafe { centauri_control_dma_rmb() };
         }
         for (i, byte) in bytes.iter_mut().enumerate() {
+            // SAFETY: `offset + bytes.len()` was bounds-checked against the coherent DMA page.
             unsafe {
                 if write {
                     ptr::write_volatile(self.cpu.add(offset + i), *byte);
@@ -133,6 +137,7 @@ impl Owned {
     pub(super) fn write(&self, address: u64, bytes: &[u8]) -> Result {
         let offset = self.offset(address, bytes.len())?;
         for (i, byte) in bytes.iter().enumerate() {
+            // SAFETY: `offset + bytes.len()` was bounds-checked against the coherent DMA page.
             unsafe { ptr::write_volatile(self.cpu.add(offset + i), *byte) };
         }
         Ok(())
@@ -148,8 +153,10 @@ impl Owned {
         if offset & 1 != 0 {
             return Err(EINVAL);
         }
+        // SAFETY: `offset` is 2-byte aligned and bounds-checked inside the coherent page.
         let result =
             unsafe { u16::from_le(ptr::read_volatile(self.cpu.add(offset).cast::<u16>())) };
+        // SAFETY: Order subsequent reads of descriptor payloads after the firmware index load.
         unsafe { centauri_control_dma_rmb() };
         Ok(result)
     }
@@ -164,6 +171,7 @@ impl Owned {
         if offset & 1 != 0 {
             return Err(EINVAL);
         }
+        // SAFETY: `offset` is 2-byte aligned and bounds-checked inside the coherent page.
         unsafe {
             centauri_control_dma_wmb();
             ptr::write_volatile(self.cpu.add(offset).cast::<u16>(), value.to_le());
@@ -176,6 +184,7 @@ impl Owned {
             if self.read_register(offset) == wanted {
                 return Ok(());
             }
+            // SAFETY: Wait runs in sleepable probe context with PF2 resources live.
             unsafe { centauri_boot_sleep() };
         }
         Err(ETIMEDOUT)
@@ -202,6 +211,7 @@ impl Owned {
         let window = resource_dma.min(self.dma);
         let window_bytes = u32::try_from(end.max(page_end) - window).map_err(|_| EINVAL)?;
         let mut prior = 0;
+        // SAFETY: `owner` is the live PF2 PCI glue handle and `prior` is a valid stack slot.
         let error = unsafe { centauri_bt_config_read(owner, PCI_RESOURCE_BYTES, &mut prior) };
         if error < 0 {
             return Err(Error::from_errno(error));
@@ -210,6 +220,7 @@ impl Owned {
             return Err(EBUSY);
         }
         self.wait(FIRMWARE, 2)?;
+        // SAFETY: Coherent page is exclusively host-owned before DMA publication.
         unsafe { ptr::write_bytes(self.cpu, 0, PAGE_BYTES) };
         let mut header = [0; ADMIN_SQ];
         header[..8]
@@ -235,6 +246,7 @@ impl Owned {
             header[offset..offset + 4].copy_from_slice(&2u32.to_le_bytes());
         }
         self.write(self.dma, &header)?;
+        // SAFETY: Coherent header is initialized and `owner` is the live PF2 handle.
         unsafe { centauri_bt_enable_dma(owner) };
         self.write_register(HANDSHAKE, 1);
         self.wait(IPC, 1)?;
@@ -251,6 +263,7 @@ impl Owned {
         self.wait(IPC, 2)
     }
     pub(super) fn publish_resource(&self, owner: *mut c_void, dma: u64, bytes: usize) -> Result {
+        // SAFETY: Helper reads monotonic kernel time with no pointer preconditions.
         let time = unsafe { centauri_boot_time_us() };
         for (offset, value) in [
             (PCI_TIME_LOW, time as u32),
@@ -259,6 +272,7 @@ impl Owned {
             (PCI_RESOURCE_HIGH, (dma >> 32) as u32),
             (PCI_RESOURCE_BYTES, bytes as u32),
         ] {
+            // SAFETY: `owner` is the live PF2 PCI handle and `offset` is a validated config field.
             let error = unsafe { centauri_bt_config_write(owner, offset, value) };
             if error < 0 {
                 return Err(Error::from_errno(error));
@@ -344,6 +358,7 @@ impl Owned {
                 self.admin = next;
                 return Ok(());
             }
+            // SAFETY: Admin registration runs in sleepable probe context.
             unsafe { centauri_boot_sleep() };
         }
         Err(ETIMEDOUT)

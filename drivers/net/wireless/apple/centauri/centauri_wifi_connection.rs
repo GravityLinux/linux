@@ -88,10 +88,7 @@ impl Request {
             SECURITY_PSK if password_bytes == 0 && input.h2e_only == 0 => (),
             SECURITY_SAE
                 if (1..=PASSWORD_BYTES).contains(&password_bytes)
-                    && input.pmk.iter().all(|byte| *byte == 0) =>
-            {
-                ()
-            }
+                    && input.pmk.iter().all(|byte| *byte == 0) => {}
             _ => return Err(EINVAL),
         }
         let mut request = Self {

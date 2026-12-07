@@ -175,19 +175,22 @@ impl DataQueues {
             recycled: 0,
         };
         state.ready()?;
-        let window = unsafe {
-            u64::from(centauri_boot_read(bar, 0x18))
-                | u64::from(centauri_boot_read(bar, 0x1c)) << 32
+        // SAFETY: `bar` is the live mapped PF1 BAR0 and offsets 0x18..=0x20 are in bounds.
+        let (window, window_len) = unsafe {
+            (
+                u64::from(centauri_boot_read(bar, 0x18))
+                    | u64::from(centauri_boot_read(bar, 0x1c)) << 32,
+                u64::from(centauri_boot_read(bar, 0x20)),
+            )
         };
-        let end = window
-            .checked_add(unsafe { u64::from(centauri_boot_read(bar, 0x20)) })
-            .ok_or(EINVAL)?;
+        let end = window.checked_add(window_len).ok_or(EINVAL)?;
         if window > context_dma || dma + bytes as u64 > end {
             return Err(EINVAL);
         }
         Ok(state)
     }
     fn ready(&self) -> Result {
+        // SAFETY: `self.bar` is the live mapped PF1 BAR0 and status offsets are in bounds.
         unsafe {
             if centauri_boot_read(self.bar, 8) != 2
                 || centauri_boot_read(self.bar, 12) != 2
@@ -253,6 +256,7 @@ impl DataQueues {
         {
             return Err(EINVAL);
         }
+        // SAFETY: `offset + bytes.len()` was bounds-checked against the coherent data pool.
         unsafe {
             for (i, byte) in bytes.iter().enumerate() {
                 ptr::write_volatile(self.data.add(offset + i), *byte);
@@ -379,6 +383,7 @@ impl DataQueues {
     }
     fn poll_tx(&mut self) -> Result<bool> {
         let device = self.index(DEVICE_COMPLETIONS, TX_CURSOR, TX_ENTRIES)?;
+        // SAFETY: Acquire firmware TX completion descriptors after reading the device cursor.
         unsafe { centauri_control_dma_rmb() };
         let mut cursor = self.tx_cursor;
         let mut done = false;
@@ -470,6 +475,7 @@ impl DataQueues {
         self.ready()?;
         let tx_done = self.poll_tx()?;
         let device = self.index(DEVICE_COMPLETIONS, RX_CURSOR, RX_ENTRIES)?;
+        // SAFETY: Acquire firmware RX completion descriptors and frame bytes after cursor load.
         unsafe { centauri_control_dma_rmb() };
         let mut done = 0;
         while self.rx_cursor != device && done < budget {
@@ -489,12 +495,15 @@ impl DataQueues {
             if length >= RX_PADDING + 14 {
                 let bytes = length - RX_PADDING;
                 let buffer = RX_POOL + usize::from(cookie) * CAPACITY + RX_PADDING;
+                // SAFETY: `cookie < RX_ENTRIES` and `bytes <= CAPACITY - RX_PADDING`, so the
+                // source range stays within the coherent RX pool and `self.frame`.
                 unsafe {
                     for i in 0..bytes {
                         self.frame[i] = ptr::read_volatile(self.data.add(buffer + i));
                     }
                 }
-                // C immediately copies into an skb; no retained DMA reference.
+                // SAFETY: C immediately copies `bytes` from `self.frame` into an skb;
+                // `self.owner` is live while `DataQueues` exists.
                 unsafe { centauri_radio_receive(self.owner, self.frame.as_ptr(), bytes) };
                 self.received += 1;
             }
@@ -537,16 +546,21 @@ pub(crate) unsafe extern "C" fn centauri_wifi_data_create(
     if output.is_null() || basic.is_null() {
         return EINVAL.to_errno();
     }
+    // SAFETY: Caller supplies a valid writable output slot.
     unsafe { output.write(ptr::null_mut()) };
     let create = || -> Result<KBox<DataQueues>> {
+        // SAFETY: C retains all live BAR, context, and coherent data pool allocations.
         let initial =
             unsafe { DataQueues::new(owner, bar, context, context_dma, data, dma, bytes) }?;
         let mut state = KBox::new(initial, GFP_KERNEL)?;
-        state.configure(unsafe { &mut *basic.cast::<WifiQueues>() })?;
+        // SAFETY: C holds `state_lock`, giving exclusive mutable access to `basic`.
+        let queues = unsafe { &mut *basic.cast::<WifiQueues>() };
+        state.configure(queues)?;
         Ok(state)
     };
     match create() {
         Ok(state) => {
+            // SAFETY: Caller owns the output slot and will pass it to destroy on teardown.
             unsafe { output.write(KBox::into_raw(state).cast()) };
             0
         }
@@ -595,10 +609,13 @@ pub(crate) unsafe extern "C" fn centauri_wifi_data_poll(
     if tx_done.is_null() {
         return EINVAL.to_errno();
     }
+    // SAFETY: Caller supplies a valid writable `tx_done` slot.
     unsafe { tx_done.write(false) };
+    // SAFETY: C holds `data_lock` and retains the live `DataQueues` instance.
     let state = unsafe { &mut *state.cast::<DataQueues>() };
     match state.poll(budget as usize) {
         Ok((count, done)) => {
+            // SAFETY: `tx_done` remains valid for this call.
             unsafe { tx_done.write(done) };
             count as i32
         }
@@ -609,6 +626,7 @@ pub(crate) unsafe extern "C" fn centauri_wifi_data_poll(
 /// Unique create result, returned after IRQ/work users and DMA have stopped.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn centauri_wifi_data_destroy(state: *mut c_void) {
+    // SAFETY: Caller transfers the unique `KBox` returned by `centauri_wifi_data_create`.
     let state = unsafe { KBox::<DataQueues>::from_raw(state.cast()) };
     kernel::pr_info!(
         "Wi-Fi Ethernet completions: TX={} RX={} recycled={}\n",

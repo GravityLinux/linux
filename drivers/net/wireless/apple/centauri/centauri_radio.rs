@@ -164,7 +164,9 @@ pub(crate) unsafe extern "C" fn centauri_wifi_start(
         if error < 0 {
             return Err(Error::from_errno(error));
         }
-        if prior_resource != 0 || unsafe { centauri_boot_read(bar, WIFI_IPC_STATE) } != 0 {
+        // SAFETY: `bar` is the live mapped PF1 BAR0 and `WIFI_IPC_STATE` is in bounds.
+        let ipc_state = unsafe { centauri_boot_read(bar, WIFI_IPC_STATE) };
+        if prior_resource != 0 || ipc_state != 0 {
             return Err(EBUSY);
         }
         // Direct237 isolates MSI Enable: disabling it at the endpoint changes
@@ -179,14 +181,14 @@ pub(crate) unsafe extern "C" fn centauri_wifi_start(
         }
         // SAFETY: The new coherent allocation is not visible to firmware yet.
         unsafe { ptr::write_bytes(arena, 0, arena_bytes) };
-        make_wifi_context(
-            unsafe { slice::from_raw_parts_mut(arena, METADATA_BYTES) },
-            arena_dma,
-        )?;
+        // SAFETY: `arena` is exclusively host-owned and larger than `METADATA_BYTES`.
+        let metadata = unsafe { slice::from_raw_parts_mut(arena, METADATA_BYTES) };
+        make_wifi_context(metadata, arena_dma)?;
         stage = "radio resource publication";
         // SAFETY: The adapter orders our initialized buffers before enabling
         // mastering; no resource pointer has been published before this point.
         unsafe { centauri_radio_enable_dma(owner) };
+        // SAFETY: Helper reads monotonic kernel time with no pointer preconditions.
         let timestamp = unsafe { centauri_boot_time_us() };
         for (offset, value) in [
             (PCI_TIME_LOW, timestamp as u32),
