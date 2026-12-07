@@ -588,12 +588,14 @@ static void mt7932_mgd_prepare_tx(struct ieee80211_hw *hw,
 					  &mvif->phy->mt76->chandef;
 	u16 duration = info->duration ? info->duration : jiffies_to_msecs(HZ);
 
+	mt792x_mutex_acquire(dev);
+	ch = mvif->bss_conf.mt76.ctx ? &mvif->bss_conf.mt76.ctx->def :
+				       &mvif->phy->mt76->chandef;
 	if (!mt7932_host_ready(dev) || !mt7932_host_channel(ch) ||
 	    !mt7932_host_mgmt_subtype(info->subtype)) {
-		mt7932_host_fail(dev);
+		mt792x_mutex_release(dev);
 		return;
 	}
-	mt792x_mutex_acquire(dev);
 	mt7932_set_roc(mvif->phy, mvif, ch->chan, duration,
 		       MT7932_ROC_REQ_JOIN);
 	mt792x_mutex_release(dev);
