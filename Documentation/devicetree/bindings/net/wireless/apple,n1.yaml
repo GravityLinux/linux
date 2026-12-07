@@ -43,3 +43,17 @@ required:
   - apple,host-platform-id
 
 unevaluatedProperties: false
+
+examples:
+  - |
+    pcie {
+        #address-cells = <3>;
+        #size-cells = <2>;
+
+        wifi-control@0,0 {
+            compatible = "pci106b,1900", "pci106b,1901";
+            reg = <0x0 0x0 0x0 0x0 0x0>;
+            firmware-name = "apple/n1-firmware.ftab";
+            apple,host-platform-id = <0x208142>;
+        };
+    };
