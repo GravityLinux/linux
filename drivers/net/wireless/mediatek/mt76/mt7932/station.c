@@ -40,6 +40,7 @@ struct mt7932_host {
 	bool removing, failed, ready;
 	u8 loaded_firmware;
 	u16 authorized_aid;
+	bool raw_mode_deferred;
 	u8 alpha2[2];
 	enum nl80211_dfs_regions region;
 	enum environment_cap environment;
@@ -286,6 +287,7 @@ void mt7932_host_invalidate(struct mt792x_dev *dev)
 		spin_lock_bh(&host->lock);
 		WRITE_ONCE(host->ready, false);
 		WRITE_ONCE(host->authorized_aid, 0);
+		WRITE_ONCE(host->raw_mode_deferred, false);
 		mt7932_host_key_cancel_locked(host);
 		host->roc_duration = 0;
 		host->epoch++;
@@ -373,6 +375,10 @@ bool mt7932_host_calibration_pending(struct mt792x_dev *dev, unsigned int epoch)
 }
 
 #define MT7932_MDP_BNRCFR0 MT_MDP(0x090)
+#define MT7932_PSE_FL_Q_EMPTY (MT_PSE_BASE + 0x0b0)
+#define MT7932_PSE_Q_MDP_RX_EMPTY BIT(18)
+
+static void mt7932_host_drain_tx(struct mt792x_dev *dev, unsigned long timeout);
 
 #define MT7932_RFCR_SCAN_CLEAR \
 	(MT_WF_RFCR_DROP_A3_MAC | MT_WF_RFCR_DROP_A3_BSSID | \
@@ -462,10 +468,24 @@ mt7932_host_set_monitor(struct mt792x_dev *dev,
 		0 : -EIO;
 }
 
+static void mt7932_host_wait_mdp_idle(struct mt792x_dev *dev)
+{
+	int i;
+
+	for (i = 0; i < 25; i++) {
+		u32 pse = (u32)mt7932_host_reg_read(dev, MT7932_PSE_FL_Q_EMPTY);
+
+		if (pse & MT7932_PSE_Q_MDP_RX_EMPTY)
+			return;
+		usleep_range(200, 400);
+	}
+}
+
 /* Keep the current channel when changing receive mode. Never toggle raw
- * monitor mode (enable=1) while associated: firmware clears
- * MT_MDP_DCR0_DAMSDU_EN inside SET_MONITOR(enable=1), which deadlocks MDP_RXQ
- * (PSE bit 18) if an A-MSDU is in flight on the operating channel.
+ * monitor mode (enable=1) while associated or while still tuned to a busy
+ * departing AP: firmware clears MT_MDP_DCR0_DAMSDU_EN inside
+ * SET_MONITOR(enable=1), which deadlocks MDP_RXQ (PSE bit 18) if an A-MSDU
+ * is in flight.
  */
 static int mt7932_host_receive_mode(struct mt792x_dev *dev)
 {
@@ -476,8 +496,26 @@ static int mt7932_host_receive_mode(struct mt792x_dev *dev)
 		.aid = cpu_to_le16(aid),
 		.band = MT7932_BAND_UNSPECIFIED,
 	};
+	int ret;
 
-	return mt7932_host_set_monitor(dev, &receive);
+	if (!aid)
+		mt7932_host_wait_mdp_idle(dev);
+	ret = mt7932_host_set_monitor(dev, &receive);
+	if (!ret && !aid)
+		WRITE_ONCE(host->raw_mode_deferred, false);
+	return ret;
+}
+
+void mt7932_host_prepare_auth(struct mt792x_dev *dev)
+{
+	struct mt7932_host *host = mt7932_priv(dev)->host_auth;
+
+	lockdep_assert_held(&dev->mt76.mutex);
+	if (!READ_ONCE(host->raw_mode_deferred) ||
+	    READ_ONCE(host->authorized_aid))
+		return;
+	if (mt7932_host_receive_mode(dev))
+		mt7932_host_fail(dev);
 }
 
 int mt7932_host_set_authorized(struct mt792x_dev *dev, u16 aid)
@@ -492,7 +530,18 @@ int mt7932_host_set_authorized(struct mt792x_dev *dev, u16 aid)
 		return 0;
 
 	WRITE_ONCE(host->authorized_aid, aid);
-	ret = mt7932_host_receive_mode(dev);
+	if (!aid) {
+		/* Wait for deauth TX to drain and defer SET_MONITOR(enable=1)
+		 * until after retuning off the departing AP's channel (or
+		 * starting the next auth after peer teardown).
+		 */
+		mt7932_host_drain_tx(dev, HZ / 5);
+		WRITE_ONCE(host->raw_mode_deferred, true);
+		ret = mt7932_host_set_scan_rxfilter(dev);
+	} else {
+		WRITE_ONCE(host->raw_mode_deferred, false);
+		ret = mt7932_host_receive_mode(dev);
+	}
 	if (ret)
 		mt7932_host_fail(dev);
 
@@ -678,15 +727,13 @@ int mt7932_host_tune(struct mt792x_phy *phy)
 		return ret;
 	}
 
-	/* Retuning an initialized receiver must preserve its authorized mode;
-	 * off-channel connected scans open the RMAC filter instead of cycling
-	 * raw monitor mode.
+	/* Always retune off the previous channel with enable=0 so firmware
+	 * never clears MT_MDP_DCR0_DAMSDU_EN while still on a busy operating
+	 * channel; program_channel() then switches to raw mode if unassociated.
 	 */
 	if (READ_ONCE(host->ready)) {
-		u16 aid = READ_ONCE(host->authorized_aid);
-
-		monitor.enable = !aid;
-		monitor.aid = cpu_to_le16(aid);
+		monitor.enable = 0;
+		monitor.aid = cpu_to_le16(READ_ONCE(host->authorized_aid));
 	}
 
 	/* The shared mt76 channel setter has stopped its TX worker and
