@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * NUB SPMI0 primary PMU ("chapel", USID 0xb) and SMC reboot/RTC NVMEM cells
+ * for Apple T6041 (M4 Max).
+ *
+ * Register offsets verified from live macOS 26.6.2 J616c ADT:
+ *   /arm-io/nub-spmi0: reg[0] = 0x309014000 (+ 0x200000000 = 0x509014000)
+ *   PMGR NUB_SPMI0: group 3 (pmgr3), offset 0x60, critical/on
+ *   spmi-chapelL1-b: USID 0xb, info-pm_setting = 0x2001,
+ *     info-rtc_scrpad = 0x2100 (6 bytes), info-leg_scrpad = 0xf800
+ */
+#include <dt-bindings/spmi/spmi.h>
+
+&pmgr3 {
+	ps_nub_spmi0: power-controller@60 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x60 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "nub_spmi0";
+		apple,always-on;
+	};
+};
+
+&{/soc} {
+	nub_spmi0: spmi@509014000 {
+		compatible = "apple,t6041-spmi", "apple,t8103-spmi";
+		reg = <5 0x09014000 0 0x4000>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		power-domains = <&ps_nub_spmi0>;
+
+		pmic1: pmic@b {
+			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				pm_setting: pm-setting@2001 {
+					reg = <0x2001 0x1>;
+				};
+
+				rtc_offset: rtc-offset@2100 {
+					reg = <0x2100 0x6>;
+				};
+
+				boot_stage: boot-stage@f801 {
+					reg = <0xf801 0x1>;
+				};
+
+				boot_error_count: boot-error-count@f802,0 {
+					reg = <0xf802 0x1>;
+					bits = <0 4>;
+				};
+
+				panic_count: panic-count@f802,4 {
+					reg = <0xf802 0x1>;
+					bits = <4 4>;
+				};
+
+				shutdown_flag: shutdown-flag@f80f,3 {
+					reg = <0xf80f 0x1>;
+					bits = <3 1>;
+				};
+			};
+		};
+	};
+};
+
+&smc {
+	smc_rtc: rtc {
+		compatible = "apple,smc-rtc";
+		nvmem-cells = <&rtc_offset>;
+		nvmem-cell-names = "rtc_offset";
+	};
+
+	smc_reboot: reboot {
+		compatible = "apple,smc-reboot";
+		nvmem-cells = <&shutdown_flag>, <&boot_stage>,
+			<&boot_error_count>, <&panic_count>;
+		nvmem-cell-names = "shutdown_flag", "boot_stage",
+			"boot_error_count", "panic_count";
+	};
+};
