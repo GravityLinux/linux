@@ -601,6 +601,7 @@ static int centauri_boot_suspend(struct device *dev)
 		return 0;
 	if (!READ_ONCE(boot->service_running))
 		return -ENODEV;
+	/* Publish stopped state before disabling IRQs and draining work. */
 	smp_store_release(&boot->service_running, false);
 	for (int i = 0; i < boot->requested_irqs; i++)
 		disable_irq(pci_irq_vector(pdev, i));
@@ -608,6 +609,7 @@ static int centauri_boot_suspend(struct device *dev)
 	pci_clear_master(pdev);
 	if (!pci_wait_for_pending_transaction(pdev)) {
 		pci_set_master(pdev);
+		/* Publish resumed bus-master state to IRQ/work acquire loads. */
 		smp_store_release(&boot->service_running, true);
 		for (int i = 0; i < boot->requested_irqs; i++)
 			enable_irq(pci_irq_vector(pdev, i));
@@ -627,6 +629,7 @@ static int centauri_boot_resume(struct device *dev)
 		return 0;
 	boot->pm_suspended = false;
 	pci_set_master(pdev);
+	/* Publish resumed bus-master state to IRQ/work acquire loads. */
 	smp_store_release(&boot->service_running, true);
 	for (int i = 0; i < boot->requested_irqs; i++)
 		enable_irq(pci_irq_vector(pdev, i));
