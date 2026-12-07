@@ -112,15 +112,41 @@ pub(crate) struct CachedCompactTvb {
 }
 
 impl CachedCompactTvb {
+    /// Flush ASC's private D-cache (on `G16G`) and reclaim all cached firmware
+    /// DMA pages and `fw_arena` VAs.
+    pub(crate) fn release_fw(
+        &self,
+        slots: &MmuSlots,
+        fw: &mut FirmwareSession,
+        sgx_io: Option<&crate::driver::SgxIoMem<'_>>,
+    ) {
+        release_fw_allocs(slots, fw, sgx_io, &self.fw_allocs, true);
+    }
+
     /// Unmap and reclaim all cached firmware DMA pages and `fw_arena` VAs
-    /// during driver unbind.
-    pub(crate) fn release_fw(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
-        release_fw_allocs(slots, fw, &self.fw_allocs);
+    /// after the caller has already performed a batched ASC cache flush.
+    pub(crate) fn release_fw_after_flush(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+        release_fw_allocs(slots, fw, None, &self.fw_allocs, false);
     }
 }
 
-fn release_fw_allocs(slots: &MmuSlots, fw: &mut FirmwareSession, fw_allocs: &[(u64, usize)]) {
+fn release_fw_allocs(
+    slots: &MmuSlots,
+    fw: &mut FirmwareSession,
+    sgx_io: Option<&crate::driver::SgxIoMem<'_>>,
+    fw_allocs: &[(u64, usize)],
+    flush_asc: bool,
+) {
     if fw_allocs.is_empty() {
+        return;
+    }
+    if flush_asc
+        && fw.chip().abi == crate::hw::ChipAbi::G16G
+        && fw.flush_fw_cache_with_sgx(sgx_io).is_err()
+    {
+        // Do not unmap or return `PTE_FW_PRIVATE_RW` pages to the allocator
+        // while ASC may still hold dirty cache lines for them; `FirmwareSession::drop`
+        // reclaims all `FirmwareMemory` after RTKit stops.
         return;
     }
     let mut batch = crate::boot::FwUnmapBatch::new();
@@ -231,14 +257,14 @@ impl TvbPool {
                                 }
                                 Err((cached, err)) => {
                                     if let Some(evicted) = slots.put_cached_tvb(cached) {
-                                        evicted.release_fw(slots, fw);
+                                        evicted.release_fw(slots, fw, Some(vm.sgx()));
                                     }
                                     return Err(err);
                                 }
                             }
                         } else {
                             if let Some(evicted) = slots.put_cached_tvb(cached) {
-                                evicted.release_fw(slots, fw);
+                                evicted.release_fw(slots, fw, Some(vm.sgx()));
                             }
                             return Err(EBUSY);
                         }
@@ -262,7 +288,7 @@ impl TvbPool {
                                 Ok(pool) => return Ok(pool),
                                 Err((cached, err)) => {
                                     if let Some(evicted) = slots.put_cached_tvb(cached) {
-                                        evicted.release_fw(slots, fw);
+                                        evicted.release_fw(slots, fw, Some(vm.sgx()));
                                     }
                                     let _ = slots.pb_slots().lock().free(primary_slot);
                                     if err != ENOSPC && err != EBUSY {
@@ -272,7 +298,7 @@ impl TvbPool {
                             }
                         } else {
                             if let Some(evicted) = slots.put_cached_tvb(cached) {
-                                evicted.release_fw(slots, fw);
+                                evicted.release_fw(slots, fw, Some(vm.sgx()));
                             }
                             let _ = slots.pb_slots().lock().free(primary_slot);
                         }
@@ -306,7 +332,7 @@ impl TvbPool {
                     if let Some(cached) = slots.take_cached_tvb(pb_slot) {
                         if cached.bound_asid != asid {
                             if let Some(evicted) = slots.put_cached_tvb(cached) {
-                                evicted.release_fw(slots, fw);
+                                evicted.release_fw(slots, fw, Some(vm.sgx()));
                             }
                             let _ = slots.pb_slots().lock().free(pb_slot);
                             if pb_slot + 1 < MAX_ACTIVE_PB_SLOTS {
@@ -319,7 +345,7 @@ impl TvbPool {
                             Ok(pool) => return Ok(pool),
                             Err((cached, err)) => {
                                 if let Some(evicted) = slots.put_cached_tvb(cached) {
-                                    evicted.release_fw(slots, fw);
+                                    evicted.release_fw(slots, fw, Some(vm.sgx()));
                                 }
                                 let _ = slots.pb_slots().lock().free(pb_slot);
                                 if (err == ENOSPC || err == EBUSY)
@@ -646,7 +672,8 @@ impl TvbPool {
             &mut fw_allocs,
         );
         if res.is_err() {
-            release_fw_allocs(slots, fw, &fw_allocs);
+            // Never handed to ASC firmware; no ASC cache flush required.
+            release_fw_allocs(slots, fw, None, &fw_allocs, false);
         }
         res
     }
@@ -666,12 +693,18 @@ impl TvbPool {
         let page = uat::PAGE_SIZE;
         let init_blocks = c.init_blocks;
 
+        let asc_priv_flags = if fw.chip().abi == crate::hw::ChipAbi::G16G {
+            uat::PTE_FW_PRIVATE_RW
+        } else {
+            uat::PTE_FW_SHARED_RW
+        };
         let alloc_fw_region = |fw: &mut FirmwareSession,
                                fw_allocs: &mut KVec<(u64, usize)>,
-                               sz: usize|
+                               sz: usize,
+                               flags: u64|
          -> Result<u64> {
             let va = slots.alloc_fw_va(sz as u64, page as u64)?;
-            if let Err(e) = fw.alloc_and_map_fw(dev, va, sz, uat::PTE_FW_SHARED_RW) {
+            if let Err(e) = fw.alloc_and_map_fw(dev, va, sz, flags) {
                 let _ = slots.free_fw_va(va, sz as u64);
                 return Err(e);
             }
@@ -683,14 +716,21 @@ impl TvbPool {
             Ok(va)
         };
 
-        let manager_va = alloc_fw_region(fw, fw_allocs, page)?;
-        let page_list_va = alloc_fw_region(fw, fw_allocs, c.page_list_size)?;
-        let block_list_va = alloc_fw_region(fw, fw_allocs, c.block_list_size)?;
-        let block_control_va = alloc_fw_region(fw, fw_allocs, page)?;
-        let counter_va = alloc_fw_region(fw, fw_allocs, page)?;
-        let scenes_va = alloc_fw_region(fw, fw_allocs, page)?;
+        // On G16G (`wait_manager_convergence == false`, microsequence render),
+        // `manager_va` and `scenes_va` are written once here and mutated solely
+        // by ASC firmware across TA/FR ops (`CachedCompactTvb::release_fw`
+        // flushes the ASC data cache before unmapping). Keep `page_list_va` /
+        // `scene_list_va` (written by GPU unit `0xe0`) and `block_list_va` /
+        // `block_control_va` / `counter_va` (updated by host) uncached.
+        let manager_va = alloc_fw_region(fw, fw_allocs, page, asc_priv_flags)?;
+        let page_list_va = alloc_fw_region(fw, fw_allocs, c.page_list_size, uat::PTE_FW_SHARED_RW)?;
+        let block_list_va =
+            alloc_fw_region(fw, fw_allocs, c.block_list_size, uat::PTE_FW_SHARED_RW)?;
+        let block_control_va = alloc_fw_region(fw, fw_allocs, page, uat::PTE_FW_SHARED_RW)?;
+        let counter_va = alloc_fw_region(fw, fw_allocs, page, uat::PTE_FW_SHARED_RW)?;
+        let scenes_va = alloc_fw_region(fw, fw_allocs, page, asc_priv_flags)?;
         let empty_scene_va = scenes_va + 0x2800;
-        let scene_list_va = alloc_fw_region(fw, fw_allocs, page)?;
+        let scene_list_va = alloc_fw_region(fw, fw_allocs, page, uat::PTE_FW_SHARED_RW)?;
 
         // Hardware TVB Parameter Manager (UAT unit 0xe0) writes `gpu_page_list_va`
         // through the VM UAT context during tiling/fragment execution, so it must
@@ -862,10 +902,10 @@ impl TvbPool {
 
         let (pool_a_va, pool_a_slots_va, ta_status_fw_va, fr_status_fw_va) =
             if c.pool_a_entries > 0 {
-                let pa_va = alloc_fw_region(fw, fw_allocs, page)?;
-                let pa_slots_va = alloc_fw_region(fw, fw_allocs, page)?;
-                let ta_st_va = alloc_fw_region(fw, fw_allocs, page)?;
-                let fr_st_va = alloc_fw_region(fw, fw_allocs, page)?;
+                let pa_va = alloc_fw_region(fw, fw_allocs, page, uat::PTE_FW_SHARED_RW)?;
+                let pa_slots_va = alloc_fw_region(fw, fw_allocs, page, uat::PTE_FW_SHARED_RW)?;
+                let ta_st_va = alloc_fw_region(fw, fw_allocs, page, uat::PTE_FW_SHARED_RW)?;
+                let fr_st_va = alloc_fw_region(fw, fw_allocs, page, uat::PTE_FW_SHARED_RW)?;
 
                 use crate::fw::{render::PoolADirectoryEntry, WireStruct};
                 let mut pa_buf = KVVec::new();
@@ -896,7 +936,7 @@ impl TvbPool {
                     }
                 }
                 for &va in c.extra_status_low_vas {
-                    let st = alloc_fw_region(fw, fw_allocs, page)?;
+                    let st = alloc_fw_region(fw, fw_allocs, page, uat::PTE_FW_SHARED_RW)?;
                     let pa = fw.translate_fw(st)?;
                     vm.map_existing_render_pages(va, &[pa], true)?;
                     if c.status_in_primary_root {
@@ -1017,7 +1057,12 @@ impl TvbPool {
 
     /// Release PB slot and either cache compact firmware `PBState` metadata for
     /// future VM reuse or reclaim all `BufferManager` firmware DMA pages + VAs.
-    pub(crate) fn release(&mut self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+    pub(crate) fn release(
+        &mut self,
+        slots: &MmuSlots,
+        fw: &mut FirmwareSession,
+        sgx_io: Option<&crate::driver::SgxIoMem<'_>>,
+    ) {
         if matches!(self.spec, TvbSpec::Compact(_)) && !self.fw_allocs.is_empty() {
             let cached = CachedCompactTvb {
                 pb_slot: self.pb_slot,
@@ -1044,7 +1089,7 @@ impl TvbPool {
                 next_ordinal: self.next_ordinal,
             };
             if let Some(evicted) = slots.put_cached_tvb(cached) {
-                evicted.release_fw(slots, fw);
+                evicted.release_fw(slots, fw, sgx_io);
             }
             if self.owns_pb_slot {
                 self.owns_pb_slot = false;
@@ -1052,7 +1097,7 @@ impl TvbPool {
             }
             return;
         }
-        release_fw_allocs(slots, fw, &self.fw_allocs);
+        release_fw_allocs(slots, fw, sgx_io, &self.fw_allocs, true);
         self.fw_allocs.clear();
         if self.owns_pb_slot {
             self.owns_pb_slot = false;

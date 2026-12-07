@@ -309,6 +309,19 @@ impl CloseContextMsg {
         })
     }
 
+    /// Construct a contextless `CloseContext` (`0x14`, `ctx_0 = 0xff, ctx_1 = 0xff`,
+    /// `context_va = 0`) message that flushes the ASC data cache without retiring
+    /// any live GPU context.
+    pub(crate) const fn cache_flush() -> Self {
+        Self {
+            opcode: (ControlOpcode::CloseContext as u32).to_le_bytes(),
+            reserved_04: [0; 4],
+            indices_flags: [0, u8::MAX, u8::MAX, 0],
+            context_va: [0; 8],
+            reserved_14: [0; 0x2c],
+        }
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8; layout::CONTROL_ENTRY_SIZE] {
         // SAFETY: All fields are initialized byte arrays (`align == 1`).
         unsafe { &*core::ptr::from_ref(self).cast() }
