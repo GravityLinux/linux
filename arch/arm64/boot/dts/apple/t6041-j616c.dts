@@ -16,6 +16,7 @@
 #include "t6041-audio.dtsi"
 #include "t6041-display.dtsi"
 #include "t6041-hdmi.dtsi"
+#include "t6041-pmu.dtsi"
 #include "t6041-usb4.dtsi"
 #include "t6041-usb4-right.dtsi"
 #include "t6041-usb.dtsi"
@@ -66,10 +67,6 @@
 };
 
 &smc {
-	reboot {
-		compatible = "apple,smc-reboot";
-	};
-
 	hwmon {
 		compatible = "apple,smc-hwmon";
 
