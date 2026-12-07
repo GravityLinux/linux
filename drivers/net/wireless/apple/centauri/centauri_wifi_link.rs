@@ -69,11 +69,7 @@ pub(crate) fn station(reply: &[u8], peer: &[u8; 6]) -> Result<Information> {
     Ok(info)
 }
 
-pub(crate) fn operating_channel(
-    reply: &[u8],
-    peer: &[u8; 6],
-    info: &mut Information,
-) -> Result {
+pub(crate) fn operating_channel(reply: &[u8], peer: &[u8; 6], info: &mut Information) -> Result {
     if reply.len() < 8 || reply[1] != 2 {
         return Err(ENODATA);
     }
@@ -120,9 +116,7 @@ pub(crate) fn operating_channel(
         (Some(ds), None) => ds,
         _ => return Err(ENODATA),
     };
-    if !super::centauri_wifi_caps::plain_channel(
-        u32::from(primary) | (u32::from(info.band) << 8),
-    ) {
+    if !super::centauri_wifi_caps::plain_channel(u32::from(primary) | (u32::from(info.band) << 8)) {
         return Err(ENODATA);
     }
     let mut center = primary;
@@ -210,7 +204,10 @@ mod tests {
             center: 155,
             ..Default::default()
         };
-        assert_eq!(operating_channel(&reply[..201], &PEER, &mut info), Err(ENODATA));
+        assert_eq!(
+            operating_channel(&reply[..201], &PEER, &mut info),
+            Err(ENODATA)
+        );
         reply[199] = 42;
         assert_eq!(operating_channel(&reply, &PEER, &mut info), Err(ENODATA));
         assert_eq!(info.valid & CHANNEL, 0);
@@ -235,7 +232,10 @@ mod tests {
             center: 42,
             ..Default::default()
         };
-        assert_eq!(operating_channel(&beacon_reply(), &PEER, &mut info), Err(ENODATA));
+        assert_eq!(
+            operating_channel(&beacon_reply(), &PEER, &mut info),
+            Err(ENODATA)
+        );
         assert_eq!(info.valid & CHANNEL, 0);
     }
 

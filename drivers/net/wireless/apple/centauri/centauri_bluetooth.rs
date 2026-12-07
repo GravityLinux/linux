@@ -90,6 +90,8 @@ struct Bluetooth {
     skipped_vendor: u64,
 }
 impl Bluetooth {
+    /// # Safety
+    /// Caller owns live BAR, coherent DMA page, and PCI glue handles for PF2.
     unsafe fn create(
         glue: *mut c_void,
         bar: *mut c_void,
@@ -99,6 +101,7 @@ impl Bluetooth {
         resource_dma: u64,
         resource_bytes: usize,
     ) -> Result<Self> {
+        // SAFETY: Caller guarantees `bar` and `(cpu, dma, bytes)` are valid PF2 mappings.
         let memory = unsafe { Owned::new(bar, cpu, dma, bytes) }?;
         memory.start(glue, resource_dma, resource_bytes)?;
         let mut queues = KVec::with_capacity(4, GFP_KERNEL)?;
@@ -148,6 +151,7 @@ impl Bluetooth {
             if state.bootstrap_mtu.is_some() {
                 break;
             }
+            // SAFETY: Called from sleepable probe context during PF2 bootstrap.
             unsafe { centauri_boot_sleep() };
         }
         let mtu = usize::from(state.bootstrap_mtu.ok_or(ETIMEDOUT)?);
@@ -215,7 +219,7 @@ impl Bluetooth {
     fn post_rx(&self, queue: &InlineQueue, slot: u16) -> Result {
         self.memory.write(
             queue.slot(slot),
-            &mut Buffer {
+            &Buffer {
                 flags: (queue.capacity as u32) << 8,
                 address: INLINE_ADDRESS,
                 tag: u32::from(slot),
@@ -239,7 +243,7 @@ impl Bluetooth {
         }
         self.memory.write(
             queue.slot(posted),
-            &mut Buffer {
+            &Buffer {
                 flags: (frame.len() as u32) << 8 | INLINE_TX,
                 address: INLINE_ADDRESS,
                 tag: u32::from(posted),
@@ -468,12 +472,15 @@ pub(crate) unsafe extern "C" fn centauri_bt_rust_create(
     if output.is_null() {
         return EINVAL.to_errno();
     }
+    // SAFETY: Caller provided a valid writable output pointer.
     unsafe { output.write(ptr::null_mut()) };
+    // SAFETY: C retains all PF2 BAR, DMA, and glue resources for the created instance.
     let result =
         unsafe { Bluetooth::create(glue, bar, cpu, dma, bytes, resource_dma, resource_bytes) }
             .and_then(|state| KBox::new(state, GFP_KERNEL).map_err(Error::from));
     match result {
         Ok(state) => {
+            // SAFETY: Caller owns the output slot and will pass it to destroy on teardown.
             unsafe { output.write(KBox::into_raw(state).cast()) };
             0
         }
@@ -518,7 +525,7 @@ pub(crate) unsafe extern "C" fn centauri_bt_rust_send(
     let frame = unsafe { slice::from_raw_parts(frame, length) };
     state
         .send(packet_type, frame, setup)
-        .map_or_else(|e| e.to_errno(), |_| 0)
+        .map_or_else(|e| e.to_errno(), |()| 0)
 }
 /// # Safety
 /// State is live and exclusively locked throughout this callback.

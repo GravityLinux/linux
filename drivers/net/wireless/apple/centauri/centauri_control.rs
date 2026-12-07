@@ -455,6 +455,7 @@ impl SharedEvents {
             // MMIO. No exclusive slice of live device memory is constructed.
             unsafe { centauri_control_dma_wmb() };
             self.control.write16(host_offset, next);
+            // SAFETY: Coherent ring update precedes BAR0 doorbell on the live PF0 mapping.
             unsafe {
                 centauri_control_dma_wmb();
                 centauri_boot_write(
@@ -555,17 +556,19 @@ pub(crate) unsafe extern "C" fn centauri_control_start(
             return Err(EINVAL);
         }
         // SAFETY: Both checked register offsets are in the live mapped BAR.
-        if unsafe { centauri_boot_read(bar, IMAGE_STATE) } != 2
-            || unsafe { centauri_boot_read(bar, IPC_STATE) } != 0
-        {
+        let (image_state, ipc_state) = unsafe {
+            (
+                centauri_boot_read(bar, IMAGE_STATE),
+                centauri_boot_read(bar, IPC_STATE),
+            )
+        };
+        if image_state != 2 || ipc_state != 0 {
             return Err(EBUSY);
         }
         // SAFETY: No device pointer has been published. End the exclusive
-        // slice borrow before firmware can write the context via DMA.
-        make_context(
-            unsafe { slice::from_raw_parts_mut(context, context_bytes) },
-            context_dma,
-        )?;
+        // SAFETY: Coherent context buffer is exclusively host-owned before DMA publication.
+        let context_slice = unsafe { slice::from_raw_parts_mut(context, context_bytes) };
+        make_context(context_slice, context_dma)?;
         // SAFETY: Arena is exclusive until we register/post its queue buffers.
         unsafe { ptr::write_bytes(arena, 0, arena_bytes) };
         // SAFETY: This probe exclusively owns the checked live resources.

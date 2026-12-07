@@ -41,7 +41,9 @@ pub(crate) fn request(
     // words contain additional unassigned metadata and are not a scan list.
     if cookie & 0x80 != 0
         || ssids.len() > MAX_SSIDS
-        || ssids.iter().any(|ssid| usize::from(ssid.len) > ssid.bytes.len())
+        || ssids
+            .iter()
+            .any(|ssid| usize::from(ssid.len) > ssid.bytes.len())
         || channels.is_empty()
         || channels.len() > MAX_CHANNELS
         || channels

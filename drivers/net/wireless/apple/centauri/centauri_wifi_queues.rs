@@ -362,9 +362,13 @@ impl WifiQueues {
 
     fn ready(&self) -> Result {
         // SAFETY: The enabled BAR outlives the serialized protocol state.
-        if unsafe { centauri_boot_read(self.bar, FIRMWARE_STATE) } != 2
-            || unsafe { centauri_boot_read(self.bar, IPC_STATE) } != 2
-        {
+        let (fw, ipc) = unsafe {
+            (
+                centauri_boot_read(self.bar, FIRMWARE_STATE),
+                centauri_boot_read(self.bar, IPC_STATE),
+            )
+        };
+        if fw != 2 || ipc != 2 {
             return Err(EIO);
         }
         Ok(())
@@ -384,15 +388,21 @@ impl WifiQueues {
             // SAFETY: Resume runs in sleepable context with all DMA owners live.
             unsafe { centauri_boot_sleep() };
         }
-        let fw = unsafe { centauri_boot_read(self.bar, FIRMWARE_STATE) };
-        let ipc = unsafe { centauri_boot_read(self.bar, IPC_STATE) };
-        let ctx = unsafe {
-            u64::from(centauri_boot_read(self.bar, CONTEXT_LOW))
-                | u64::from(centauri_boot_read(self.bar, CONTEXT_HIGH)) << 32
+        // SAFETY: The enabled BAR outlives the serialized protocol state.
+        let (fw, ipc, ctx) = unsafe {
+            (
+                centauri_boot_read(self.bar, FIRMWARE_STATE),
+                centauri_boot_read(self.bar, IPC_STATE),
+                u64::from(centauri_boot_read(self.bar, CONTEXT_LOW))
+                    | u64::from(centauri_boot_read(self.bar, CONTEXT_HIGH)) << 32,
+            )
         };
         kernel::pr_warn!(
             "Wi-Fi queues resume timed out: fw={:#x} ipc={:#x} ctx={:#x} expected={:#x}\n",
-            fw, ipc, ctx, self.dma
+            fw,
+            ipc,
+            ctx,
+            self.dma
         );
         Err(ETIMEDOUT)
     }
@@ -489,7 +499,7 @@ impl WifiQueues {
             ADMIN_SUBMISSION + usize::from(producer) * DESCRIPTOR_BYTES,
             &descriptor,
         )?;
-        // Defer notification until both admin cursors are ready together.
+        // SAFETY: Order descriptor writes before updating host admin completion/submission cursors.
         unsafe { centauri_control_dma_wmb() };
         self.write(HOST_COMPLETIONS, &device_cq.to_le_bytes())?;
         let next = (producer + 1) % ADMIN_ENTRIES;
@@ -510,6 +520,7 @@ impl WifiQueues {
                 }
                 return Ok(());
             }
+            // SAFETY: Admin submission runs in sleepable management context.
             unsafe { centauri_boot_sleep() };
         }
         Err(ETIMEDOUT)
@@ -788,15 +799,19 @@ impl WifiQueues {
             }
         }
         match scan::frame(&self.scan_buffer[..bytes]) {
-            Ok(frame) if !pending.owner.is_null() => unsafe {
-                centauri_radio_scan_frame(
-                    pending.owner,
-                    frame.frequency,
-                    frame.signal_dbm,
-                    frame.bytes.as_ptr(),
-                    frame.bytes.len(),
-                );
-            },
+            Ok(frame) if !pending.owner.is_null() => {
+                // SAFETY: C retains `pending.owner` while a scan is attached, and `frame.bytes`
+                // is valid for the duration of this call.
+                unsafe {
+                    centauri_radio_scan_frame(
+                        pending.owner,
+                        frame.frequency,
+                        frame.signal_dbm,
+                        frame.bytes.as_ptr(),
+                        frame.bytes.len(),
+                    );
+                }
+            }
             Ok(_) => (),
             Err(_) => pending.invalid = pending.invalid.saturating_add(1),
         }
@@ -875,8 +890,8 @@ impl WifiQueues {
             pending.invalid,
             complete.elapsed_ms
         );
-        // SAFETY: C retains the owner and cfg80211 request through completion.
         if !pending.owner.is_null() {
+            // SAFETY: C retains the owner and cfg80211 request through completion.
             unsafe { centauri_radio_scan_done(pending.owner, aborted) };
         }
     }
@@ -1026,6 +1041,8 @@ impl WifiQueues {
             (status == 0)
         );
         if !pending.owner.is_null() {
+            // SAFETY: C retains `pending.owner` while a connection attempt is attached, and
+            // `pending.bssid` is a 6-byte array valid for this call.
             unsafe { centauri_radio_connect_done(pending.owner, pending.bssid.as_ptr(), status) };
         }
     }
@@ -1256,6 +1273,7 @@ impl WifiQueues {
                 kernel::pr_info!("Wi-Fi disconnection completion verified\n");
                 return Ok(());
             }
+            // SAFETY: Disconnect runs in sleepable management context.
             unsafe { centauri_boot_sleep() };
         }
         Err(ETIMEDOUT)
@@ -1308,6 +1326,7 @@ pub(crate) unsafe extern "C" fn centauri_wifi_queues_create(
     };
     match create() {
         Ok(state) => {
+            // SAFETY: Caller supplies a valid writable output slot and owns the returned state.
             unsafe { output.write(KBox::into_raw(state).cast()) };
             0
         }
@@ -1325,6 +1344,7 @@ pub(crate) unsafe extern "C" fn centauri_wifi_queues_create(
 /// State is the live create result; C serializes service and management calls.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn centauri_wifi_queues_poll(state: *mut c_void, budget: u32) -> i32 {
+    // SAFETY: C retains the live exclusively locked `WifiQueues` instance.
     let state = unsafe { &mut *state.cast::<WifiQueues>() };
     state
         .poll((budget as usize).min(128))
@@ -1336,9 +1356,10 @@ pub(crate) unsafe extern "C" fn centauri_wifi_queues_poll(state: *mut c_void, bu
 /// disables IRQ/NAPI service and holds the state lock throughout this call.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn centauri_wifi_queues_resume(state: *mut c_void) -> i32 {
+    // SAFETY: C retains the live exclusively locked `WifiQueues` instance.
     unsafe { &mut *state.cast::<WifiQueues>() }
         .resume()
-        .map_or_else(|error| error.to_errno(), |_| 0)
+        .map_or_else(|error| error.to_errno(), |()| 0)
 }
 
 /// # Safety
@@ -1352,12 +1373,13 @@ pub(crate) unsafe extern "C" fn centauri_wifi_interface_start(
     if address.is_null() {
         return EINVAL.to_errno();
     }
-    // SAFETY: C retains and exclusively locks this state and the six bytes.
+    // SAFETY: C retains and exclusively locks `state` for this call.
     let state = unsafe { &mut *state.cast::<WifiQueues>() };
+    // SAFETY: Non-null `address` points to 6 initialized MAC address bytes.
     let address = unsafe { &*address.cast::<[u8; 6]>() };
     state
         .start_interface(address)
-        .map_or_else(|e| e.to_errno(), |_| 0)
+        .map_or_else(|e| e.to_errno(), |()| 0)
 }
 
 /// # Safety
@@ -1370,7 +1392,9 @@ pub(crate) unsafe extern "C" fn centauri_wifi_set_power_save(
 ) -> i32 {
     // SAFETY: C retains the exclusively locked state for this call.
     let state = unsafe { &mut *state.cast::<WifiQueues>() };
-    state.set_power_save(enabled).map_or_else(|e| e.to_errno(), |_| 0)
+    state
+        .set_power_save(enabled)
+        .map_or_else(|e| e.to_errno(), |()| 0)
 }
 
 /// # Safety
@@ -1380,13 +1404,14 @@ pub(crate) unsafe extern "C" fn centauri_wifi_set_power_save(
 pub(crate) unsafe extern "C" fn centauri_wifi_interface_stop(state: *mut c_void) -> i32 {
     // SAFETY: The caller retains the live exclusively locked create result.
     let state = unsafe { &mut *state.cast::<WifiQueues>() };
-    state.stop_interface().map_or_else(|e| e.to_errno(), |_| 0)
+    state.stop_interface().map_or_else(|e| e.to_errno(), |()| 0)
 }
 
 /// # Safety
 /// The unique create result is returned once after IRQ/work users are drained.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn centauri_wifi_queues_destroy(state: *mut c_void) {
+    // SAFETY: Caller transfers the unique `KBox` created by `centauri_wifi_queues_create`.
     let state = unsafe { KBox::<WifiQueues>::from_raw(state.cast()) };
     kernel::pr_info!(
         "Wi-Fi basic completions: TX={} RX={}\n",
@@ -1418,23 +1443,26 @@ pub(crate) unsafe extern "C" fn centauri_wifi_scan_start(
     if channels.is_null() || count == 0 || count > scan::MAX_CHANNELS || owner.is_null() {
         return EINVAL.to_errno();
     }
+    // SAFETY: C retains and exclusively locks `state` for this call.
     let state = unsafe { &mut *state.cast::<WifiQueues>() };
+    // SAFETY: `count > 0` and non-null `channels` points to `count` initialized elements.
     let channels = unsafe { core::slice::from_raw_parts(channels, count) };
-    // SAFETY: C retains the bounded SSID array until this call returns.
     let ssids = if ssid_count == 0 {
         &[]
     } else {
+        // SAFETY: C retains the bounded SSID array of `ssid_count` elements until return.
         unsafe { core::slice::from_raw_parts(ssids, ssid_count) }
     };
     state
         .start_scan(owner, cookie, channels, ssids)
-        .map_or_else(|e| e.to_errno(), |_| 0)
+        .map_or_else(|e| e.to_errno(), |()| 0)
 }
 
 /// # Safety
 /// C holds the live state lock before reporting an aborted cfg80211 request.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn centauri_wifi_scan_detach(state: *mut c_void) {
+    // SAFETY: C retains and exclusively locks `state` for this call.
     unsafe { &mut *state.cast::<WifiQueues>() }.detach_scan();
 }
 
@@ -1442,9 +1470,10 @@ pub(crate) unsafe extern "C" fn centauri_wifi_scan_detach(state: *mut c_void) {
 /// C retains live transport resources and holds the sleepable state lock.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn centauri_wifi_scan_cancel(state: *mut c_void) -> i32 {
+    // SAFETY: C retains and exclusively locks `state` for this call.
     unsafe { &mut *state.cast::<WifiQueues>() }
         .cancel_scan()
-        .map_or_else(|error| error.to_errno(), |_| 0)
+        .map_or_else(|error| error.to_errno(), |()| 0)
 }
 
 /// # Safety
@@ -1454,6 +1483,7 @@ pub(crate) unsafe extern "C" fn centauri_wifi_capabilities(
     state: *mut c_void,
     output: *mut caps::Capabilities,
 ) -> i32 {
+    // SAFETY: C retains and exclusively locks `state` for this call.
     let state = unsafe { &mut *state.cast::<WifiQueues>() };
     let mut read = || -> Result {
         let mut capabilities = caps::Capabilities::new();
@@ -1463,12 +1493,13 @@ pub(crate) unsafe extern "C" fn centauri_wifi_capabilities(
             QUERY_INITIAL_PARAMETERS,
         )?)?;
         capabilities.channels(state.query(QUERY_CHANNELS, &[1], QUERY_CHANNELS)?)?;
+        // SAFETY: Caller supplies a valid writable `Capabilities` output slot.
         unsafe {
             output.write(capabilities);
         }
         Ok(())
     };
-    read().map_or_else(|error| error.to_errno(), |_| 0)
+    read().map_or_else(|error| error.to_errno(), |()| 0)
 }
 
 /// # Safety
@@ -1483,8 +1514,9 @@ pub(crate) unsafe extern "C" fn centauri_wifi_link_info(
     if peer.is_null() || output.is_null() {
         return EINVAL.to_errno();
     }
-    // SAFETY: C pins the peer address and uniquely owns output for this call.
+    // SAFETY: Non-null `peer` points to 6 initialized MAC address bytes.
     let peer = unsafe { ptr::read(peer.cast::<[u8; 6]>()) };
+    // SAFETY: C retains and exclusively locks `state` for this call.
     let state = unsafe { &mut *state.cast::<WifiQueues>() };
     let mut read = || -> Result<link::Information> {
         let mut info = link::station(state.query(link::QUERY, &[], link::QUERY)?, &peer)?;
@@ -1517,11 +1549,13 @@ pub(crate) unsafe extern "C" fn centauri_wifi_set_country(
     if country.is_null() {
         return EINVAL.to_errno();
     }
+    // SAFETY: Non-null `country` points to 2 initialized ASCII alpha2 bytes.
     let country = unsafe { &*country.cast::<[u8; 2]>() };
     let world = country == b"00";
     if !world && country.iter().any(|byte| !byte.is_ascii_uppercase()) {
         return EINVAL.to_errno();
     }
+    // SAFETY: C retains and exclusively locks `state` for this call.
     let state = unsafe { &mut *state.cast::<WifiQueues>() };
     // XZ/0 is the firmware's cold world profile, also verified by setting
     // and reading it back. Country-specific requests use the observed
@@ -1569,16 +1603,19 @@ pub(crate) unsafe extern "C" fn centauri_wifi_connect_start(
     if owner.is_null() || input.is_null() {
         return EINVAL.to_errno();
     }
+    // SAFETY: C retains and exclusively locks `state` for this call.
     let state = unsafe { &mut *state.cast::<WifiQueues>() };
+    // SAFETY: Non-null `input` is a valid initialized `ConnectInput` for this call.
     let input = unsafe { &*input };
     state
         .start_connection(owner, input)
-        .map_or_else(|e| e.to_errno(), |_| 0)
+        .map_or_else(|e| e.to_errno(), |()| 0)
 }
 
 /// # Safety
 /// C holds the live state lock before retiring a cfg80211 connection request.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn centauri_wifi_connect_detach(state: *mut c_void) {
+    // SAFETY: C retains and exclusively locks `state` for this call.
     unsafe { &mut *state.cast::<WifiQueues>() }.detach_connection();
 }

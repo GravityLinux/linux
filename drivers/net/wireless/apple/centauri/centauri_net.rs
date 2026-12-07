@@ -36,10 +36,7 @@ unsafe extern "C" fn centauri_linux_build_rx(
     out_skb: *mut *mut bindings::sk_buff,
 ) -> i32 {
     let build = || -> Result<Option<SkBuff>> {
-        if frame.is_null()
-            || filter.is_null()
-            || out_skb.is_null()
-            || !(14..=2048).contains(&bytes)
+        if frame.is_null() || filter.is_null() || out_skb.is_null() || !(14..=2048).contains(&bytes)
         {
             return Err(EINVAL);
         }
@@ -108,8 +105,9 @@ unsafe extern "C" fn centauri_linux_scan_done(
     request: *mut bindings::cfg80211_scan_request,
     aborted: bool,
 ) {
-    // SAFETY: Registration is live and C no longer owns the request slot.
+    // SAFETY: Registration is live for the duration of this completion callback.
     let wiphy = unsafe { cfg80211::Wiphy::from_raw(wiphy) };
+    // SAFETY: C transfers exclusive ownership of the completed scan request.
     let request = unsafe { cfg80211::ScanRequest::from_raw(wiphy, request) };
     request.complete(aborted);
 }
@@ -131,17 +129,20 @@ unsafe extern "C" fn centauri_linux_connect_result(
     if device.is_null() || wiphy.is_null() || (request_bytes != 0 && request_ie.is_null()) {
         return EINVAL.to_errno();
     }
-    // SAFETY: C retains the registration and transfers the optional BSS reference.
+    // SAFETY: C retains the live registered netdevice throughout this callback.
     let device = unsafe { netdevice::Device::from_raw(device) };
+    // SAFETY: C retains the live registered wiphy throughout this callback.
     let wiphy = unsafe { cfg80211::Wiphy::from_raw(wiphy) };
     let bss = if bss.is_null() {
         None
     } else {
+        // SAFETY: C transfers one owned cfg80211_bss reference belonging to `wiphy`.
         Some(unsafe { cfg80211::Bss::from_raw(wiphy, bss) })
     };
     let bssid = if bssid.is_null() {
         None
     } else {
+        // SAFETY: Non-null `bssid` points to 6 initialized MAC address bytes.
         Some(unsafe { &*bssid.cast::<[u8; 6]>() })
     };
     let request_ie = if request_bytes == 0 {
@@ -154,7 +155,7 @@ unsafe extern "C" fn centauri_linux_connect_result(
         .and_then(|interface| {
             interface.connect_result(bssid, bss, request_ie, &[], status, GFP_KERNEL)
         })
-        .map_or_else(|error| error.to_errno(), |_| 0)
+        .map_or_else(|error| error.to_errno(), |()| 0)
 }
 
 /// # Safety
@@ -184,7 +185,9 @@ unsafe extern "C" fn centauri_linux_link_ready(
     // SAFETY: The registration and fixed address are held by C for this call.
     let device = unsafe { netdevice::Device::from_raw(device) };
     if let Ok(interface) = cfg80211::Interface::from_device(device) {
-        interface.port_authorized(unsafe { &*bssid.cast::<[u8; 6]>() }, GFP_KERNEL);
+        // SAFETY: Non-null `bssid` points to 6 initialized MAC address bytes.
+        let bssid = unsafe { &*bssid.cast::<[u8; 6]>() };
+        interface.port_authorized(bssid, GFP_KERNEL);
         device.carrier_on();
         device.wake_queue();
     }
@@ -210,7 +213,8 @@ unsafe extern "C" fn centauri_linux_config(
         let device: &pci::Device<device::Bound> = device.try_into()?;
         let view = device.config_space_extended()?;
         let words: pci::ConfigSpace<'_, [u32; 1024]> = view.try_cast()?;
-        let register: pci::ConfigSpace<'_, u32> = io_project!(words, [try: usize::from(offset >> 2)]);
+        let register: pci::ConfigSpace<'_, u32> =
+            io_project!(words, [try: usize::from(offset >> 2)]);
         if write {
             // SAFETY: C supplied a live initialized value slot.
             register.write_config(unsafe { ptr::read(value) })
@@ -220,5 +224,5 @@ unsafe extern "C" fn centauri_linux_config(
             Ok(())
         }
     };
-    access().map_or_else(|error| error.to_errno(), |_| 0)
+    access().map_or_else(|error| error.to_errno(), |()| 0)
 }
