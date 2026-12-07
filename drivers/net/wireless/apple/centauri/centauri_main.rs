@@ -30,6 +30,7 @@ module! {
 }
 
 unsafe extern "C" {
+    fn centauri_reset_init() -> i32;
     fn centauri_bootstrap_register() -> i32;
     fn centauri_bootstrap_unregister();
     fn centauri_reset_quiesce();
@@ -45,21 +46,39 @@ unsafe extern "C" {
 struct CentauriModule;
 impl kernel::Module for CentauriModule {
     fn init(_: &'static ThisModule) -> Result<Self> {
-        // SAFETY: Init owns registration, and consumers precede the supplier
-        // whose firmware completion may rescan their PCI functions.
-        kernel::error::to_result(unsafe { centauri_radio_register() })?;
-        #[cfg(CONFIG_CENTAURI_BT)]
-        if let Err(error) = kernel::error::to_result(unsafe { centauri_bt_register() }) {
-            // SAFETY: Roll back the successful Wi-Fi registration.
-            unsafe { centauri_radio_unregister() };
+        // SAFETY: Module init creates the shared reset workqueue before any PCI
+        // driver can probe and queue recovery work.
+        kernel::error::to_result(unsafe { centauri_reset_init() })?;
+        // SAFETY: Consumers precede the supplier whose firmware completion may
+        // rescan their PCI functions.
+        if let Err(error) = kernel::error::to_result(unsafe { centauri_radio_register() }) {
+            // SAFETY: No drivers are registered; tear down the reset coordinator.
+            unsafe {
+                centauri_reset_quiesce();
+                centauri_reset_exit();
+            }
             return Err(error);
         }
+        #[cfg(CONFIG_CENTAURI_BT)]
+        // SAFETY: Wi-Fi registration succeeded; register optional Bluetooth HCI.
+        if let Err(error) = kernel::error::to_result(unsafe { centauri_bt_register() }) {
+            // SAFETY: Roll back the successful Wi-Fi registration and reset coordinator.
+            unsafe {
+                centauri_radio_unregister();
+                centauri_reset_quiesce();
+                centauri_reset_exit();
+            }
+            return Err(error);
+        }
+        // SAFETY: Consumers are registered; register the PF0 bootstrap/control driver.
         if let Err(error) = kernel::error::to_result(unsafe { centauri_bootstrap_register() }) {
-            // SAFETY: Roll back successful consumers before returning failure.
+            // SAFETY: Roll back successful consumers and reset coordinator.
             unsafe {
                 #[cfg(CONFIG_CENTAURI_BT)]
                 centauri_bt_unregister();
                 centauri_radio_unregister();
+                centauri_reset_quiesce();
+                centauri_reset_exit();
             }
             return Err(error);
         }

@@ -59,15 +59,7 @@ int centauri_bootstrap_image(void *owner, void *bar, const u8 *image,
 			     size_t bytes, u64 image_dma, u8 *record,
 			     u64 record_dma, u32 platform, bool runtime,
 			     u64 companion_dma, size_t companion_bytes);
-void *centauri_map_ram(u64 physical, size_t length);
-void centauri_unmap_ram(void *address);
-void *centauri_map_io(u64 physical, size_t length);
-void centauri_unmap_io(void *address);
-void centauri_barrier(void);
 struct device;
-struct pci_dev;
-struct work_struct;
-void centauri_queue_transition(struct work_struct *work);
 struct net_device;
 struct wiphy;
 struct cfg80211_bss;
@@ -98,29 +90,6 @@ int centauri_control_copy_radio(struct pci_dev *consumer, void **data,
 				dma_addr_t *dma, size_t *bytes);
 
 /* Physical resources supplied by PCI enumeration and the function's DT node. */
-struct centauri_resources {
-	u64 bar;
-	u64 bar_length;
-	u64 dart;
-	u64 dart_length;
-};
-
-struct centauri_handoff {
-	const u8 *data;
-	size_t size;
-};
-
-int centauri_pci_prepare(struct pci_dev *pdev, struct centauri_resources *resources);
-int centauri_load_handoff(struct device *dev, struct centauri_handoff *handoff);
-void centauri_release_handoff(struct centauri_handoff *handoff);
-void centauri_queue_rx(void *glue, const u8 *frame, size_t length);
-u32 centauri_tx_metadata(void);
-
-int centauri_rust_create(void *glue, const u8 *metadata, size_t length,
-			 void **state, u8 *mac, const struct centauri_resources *resources);
-void centauri_rust_destroy(void *state);
-int centauri_rust_xmit(void *state, const u8 *frame, size_t length);
-int centauri_rust_poll(void *state, int budget, u32 *tx_done);
 int centauri_bt_register(void);
 void centauri_bt_unregister(void);
 u64 centauri_bt_now_ms(void);

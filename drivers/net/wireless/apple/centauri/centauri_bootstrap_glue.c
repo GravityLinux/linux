@@ -42,6 +42,8 @@ struct centauri_boot {
 	struct work_struct service_work;
 	bool service_running;
 	bool dma_published;
+	bool d3cold_was_disabled;
+	bool pm_suspended;
 	u64 serviced_events;
 	int vectors;
 	int requested_irqs;
@@ -563,6 +565,8 @@ release:
 	}
 	pci_set_drvdata(pdev, boot);
 	if (runtime) {
+		boot->d3cold_was_disabled = pdev->no_d3cold;
+		pci_d3cold_disable(pdev);
 		/* Publish the initialized owner to IRQ/work consumers. */
 		smp_store_release(&boot->service_running, true);
 		/* Startup completions may predate the service owner. Drain once even
@@ -575,6 +579,8 @@ release:
 		if (error) {
 			pci_set_drvdata(pdev, NULL);
 			centauri_boot_free(boot);
+			if (boot->dma_published)
+				centauri_reset_request(pdev);
 			return error;
 		}
 	}
@@ -586,9 +592,66 @@ release:
 	return 0;
 }
 
+static int centauri_boot_suspend(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct centauri_boot *boot = pci_get_drvdata(pdev);
+
+	if (!boot || pdev->device != 0x1901 || boot->pm_suspended)
+		return 0;
+	if (!READ_ONCE(boot->service_running))
+		return -ENODEV;
+	smp_store_release(&boot->service_running, false);
+	for (int i = 0; i < boot->requested_irqs; i++)
+		disable_irq(pci_irq_vector(pdev, i));
+	cancel_work_sync(&boot->service_work);
+	pci_clear_master(pdev);
+	if (!pci_wait_for_pending_transaction(pdev)) {
+		pci_set_master(pdev);
+		smp_store_release(&boot->service_running, true);
+		for (int i = 0; i < boot->requested_irqs; i++)
+			enable_irq(pci_irq_vector(pdev, i));
+		queue_work(system_dfl_wq, &boot->service_work);
+		return -EBUSY;
+	}
+	boot->pm_suspended = true;
+	return 0;
+}
+
+static int centauri_boot_resume(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct centauri_boot *boot = pci_get_drvdata(pdev);
+
+	if (!boot || !boot->pm_suspended)
+		return 0;
+	boot->pm_suspended = false;
+	pci_set_master(pdev);
+	smp_store_release(&boot->service_running, true);
+	for (int i = 0; i < boot->requested_irqs; i++)
+		enable_irq(pci_irq_vector(pdev, i));
+	queue_work(system_dfl_wq, &boot->service_work);
+	return 0;
+}
+
+static int centauri_boot_freeze(struct device *dev)
+{
+	return -EOPNOTSUPP;
+}
+
+static const struct dev_pm_ops centauri_boot_pm_ops = {
+	.suspend = pm_sleep_ptr(centauri_boot_suspend),
+	.resume = pm_sleep_ptr(centauri_boot_resume),
+	.freeze = pm_sleep_ptr(centauri_boot_freeze),
+};
+
 static void centauri_boot_remove(struct pci_dev *pdev)
 {
-	centauri_boot_free(pci_get_drvdata(pdev));
+	struct centauri_boot *boot = pci_get_drvdata(pdev);
+
+	if (boot && pdev->device == 0x1901 && !boot->d3cold_was_disabled)
+		pci_d3cold_enable(pdev);
+	centauri_boot_free(boot);
 	if (pdev->device == 0x1901)
 		centauri_reset_request(pdev);
 }
@@ -605,20 +668,14 @@ static struct pci_driver centauri_boot_driver = {
 	.id_table = centauri_boot_ids,
 	.probe = centauri_boot_probe,
 	.remove = centauri_boot_remove,
+	.driver = {
+		.pm = &centauri_boot_pm_ops,
+	},
 };
 
 int centauri_bootstrap_register(void)
 {
-	int error = centauri_reset_init();
-
-	if (error)
-		return error;
-	error = pci_register_driver(&centauri_boot_driver);
-	if (error) {
-		centauri_reset_quiesce();
-		centauri_reset_exit();
-	}
-	return error;
+	return pci_register_driver(&centauri_boot_driver);
 }
 
 void centauri_bootstrap_unregister(void)
