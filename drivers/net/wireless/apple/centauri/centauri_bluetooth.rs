@@ -82,6 +82,7 @@ struct Bluetooth {
     host_indices: u64,
     queues: KVec<InlineQueue>,
     reset_setup: Option<ResetSetup>,
+    rx_scratch: KVec<u8>,
     commands: u64,
     acl_tx: u64,
     events: u64,
@@ -124,6 +125,7 @@ impl Bluetooth {
             host_indices: dma + 0xa8,
             queues,
             reset_setup: None,
+            rx_scratch: KVec::from_elem(0, COMMAND_CAPACITY, GFP_KERNEL)?,
             commands: 0,
             acl_tx: 0,
             events: 0,
@@ -149,10 +151,23 @@ impl Bluetooth {
             unsafe { centauri_boot_sleep() };
         }
         let mtu = usize::from(state.bootstrap_mtu.ok_or(ETIMEDOUT)?);
-        if !(1..=4092).contains(&mtu) {
+        if !(1..=2752).contains(&mtu) {
             return Err(EIO);
         }
-        let capacity = (mtu + 4 + 3) & !3;
+        // Round capacity up to a value representable by Owned::register() (4 << exp, count <= 255).
+        let raw_cap = (mtu + 4 + 3) & !3;
+        let mut capacity = raw_cap;
+        for exponent in 0..5u32 {
+            let unit = 4usize << exponent;
+            let aligned = (raw_cap + unit - 1) & !(unit - 1);
+            if aligned / unit <= 255 {
+                capacity = aligned;
+                break;
+            }
+        }
+        if capacity > state.rx_scratch.len() {
+            state.rx_scratch = KVec::from_elem(0, capacity, GFP_KERNEL)?;
+        }
         let rx_offset = (ACL_TX_RING_OFFSET as usize + 2 * (16 + capacity) + 63) & !63;
         for (number, offset) in [
             (ACL_TX_QUEUE, ACL_TX_RING_OFFSET as usize),
@@ -397,7 +412,6 @@ impl Bluetooth {
                     // standard two-byte event header was needed to identify it.
                     self.skipped_vendor += 1;
                 } else {
-                    let mut packet = KVec::from_elem(0, queue.capacity, GFP_KERNEL)?;
                     if kind == HCI_EVENT {
                         if usize::from(prefix[1]) + 2 != length {
                             return Err(EIO);
@@ -413,8 +427,14 @@ impl Bluetooth {
                         }
                         self.acl_rx += 1;
                     }
-                    self.memory.copy(address, &mut packet[..length], false)?;
-                    self.receive(kind, &mut packet[..length])?;
+                    let mut scratch = core::mem::take(&mut self.rx_scratch);
+                    let copy_res = self.memory.copy(address, &mut scratch[..length], false);
+                    let recv_res = match copy_res {
+                        Ok(()) => self.receive(kind, &mut scratch[..length]),
+                        Err(e) => Err(e),
+                    };
+                    self.rx_scratch = scratch;
+                    recv_res?;
                 }
                 if queue.next(posted) == consumer {
                     return Err(EIO);
@@ -422,12 +442,10 @@ impl Bluetooth {
                 self.post_rx(&queue, posted)?;
                 posted = queue.next(posted);
                 cursor = queue.next(cursor);
+                self.queues[index].cursor = cursor;
+                self.publish(&queue, posted)?;
                 done += 1;
             }
-            if cursor != queue.cursor {
-                self.publish(&queue, posted)?;
-            }
-            self.queues[index].cursor = cursor;
         }
         self.setup_submit()?;
         Ok(done)
@@ -511,4 +529,15 @@ pub(crate) unsafe extern "C" fn centauri_bt_rust_poll(state: *mut c_void, budget
     state
         .poll(budget.max(0) as usize)
         .map_or_else(|e| e.to_errno(), |n| n as i32)
+}
+
+/// # Safety
+/// State is live and exclusively locked throughout this callback.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn centauri_bt_rust_clear_setup(state: *mut c_void) {
+    if state.is_null() {
+        return;
+    }
+    // SAFETY: C holds the protocol lock and `state` is a valid Bluetooth instance.
+    unsafe { &mut *state.cast::<Bluetooth>() }.reset_setup = None;
 }

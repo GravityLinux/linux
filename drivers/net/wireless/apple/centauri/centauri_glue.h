@@ -105,6 +105,7 @@ void centauri_bt_rust_destroy(void *state);
 int centauri_bt_rust_send(void *state, u8 packet_type, const u8 *frame,
 			  size_t length, bool setup);
 int centauri_bt_rust_poll(void *state, int budget);
+void centauri_bt_rust_clear_setup(void *state);
 void centauri_bt_queue_rx(void *glue, u8 type, const u8 *frame, size_t length);
 
 /* Cold cfg80211 scan transport; all state calls are serialized by C. */
