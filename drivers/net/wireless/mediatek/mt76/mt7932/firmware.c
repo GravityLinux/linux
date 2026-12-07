@@ -706,30 +706,6 @@ static bool mt7932_pcie_hif_request(struct mt76_dev *mdev, int cmd,
 			   sizeof(*req) - parameters);
 }
 
-/* HOST_STA_HEADER_BEGIN: bounded header adapter; TLV bytes stay unchanged. */
-static int mt7932_sta_header(void *data, size_t len, unsigned int max_wcid)
-{
-	struct sta_req_hdr input;
-	struct mt7932_sta_req_hdr output = {};
-	unsigned int wcid;
-
-	static_assert(sizeof(input) == sizeof(output));
-	if (len < sizeof(input))
-		return -EINVAL;
-	memcpy(&input, data, sizeof(input));
-	wcid = input.wlan_idx_lo | input.wlan_idx_hi << 8;
-	if (input.bss_idx >= MT7932_STA_BSS_COUNT || input.is_tlv_append != 1 ||
-	    input.wlan_idx_hi & ~MT7932_STA_WLAN_HI_MASK || wcid > max_wcid)
-		return -EINVAL;
-	output.bss_idx = input.bss_idx;
-	output.wlan_idx_lo = input.wlan_idx_lo;
-	output.tlv_num = input.tlv_num;
-	output.wlan_idx_hi = input.wlan_idx_hi;
-	memcpy(data, &output, sizeof(output));
-	return 0;
-}
-/* HOST_STA_HEADER_END */
-
 int mt7932_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb, int cmd,
 			    int *wait_seq)
 {
@@ -759,14 +735,6 @@ int mt7932_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb, int cmd,
 		ret = skb_put_padto(skb, 4);
 		if (ret)
 			return ret;
-	}
-	if (running && cmd == MCU_EXT_CMD(STA_REC_UPDATE)) {
-		ret = mt7932_sta_header(skb->data, skb->len,
-					mdev->global_wcid.idx);
-		if (ret) {
-			dev_kfree_skb(skb);
-			return ret;
-		}
 	}
 	if (running && cmd == MCU_CE_CMD(SET_CHAN_DOMAIN)) {
 		struct mt7932_channel_domain_input *input = (void *)skb->data;
@@ -956,28 +924,6 @@ int mt7932_mcu_parse_response(struct mt76_dev *mdev, int cmd,
 		    le16_to_cpu(rxd->len) !=
 			    skb->len - offsetof(typeof(*rxd), len))
 			return -EINVAL;
-	}
-	/* Legacy STA_REC replies carry the extension ID and a 32-bit status,
-	 * unlike the flat command result. Do not publish a rejected peer.
-	 */
-	if (cmd == MCU_EXT_CMD(STA_REC_UPDATE)) {
-		const struct mt7932_ext_command_result *result =
-			(const void *)rxd->tlv;
-
-		if (rxd->eid != MT7932_EVENT_EXT_COMMAND_RESULT || rxd->ext_eid)
-			return -EAGAIN;
-		if (skb->len != sizeof(*rxd) + sizeof(*result) ||
-		    le16_to_cpu(rxd->len) !=
-			    skb->len - offsetof(typeof(*rxd), len))
-			return -EINVAL;
-		if (result->ext_cid != FIELD_GET(__MCU_CMD_FIELD_EXT_ID, cmd))
-			return -EAGAIN;
-		if (le32_to_cpu(result->status)) {
-			dev_err(mdev->dev,
-				"MT7932 station update rejected: status %#x\n",
-				le32_to_cpu(result->status));
-			return -EIO;
-		}
 	}
 	if (cmd == MCU_CE_QUERY(REG_READ)) {
 		const struct mt7932_register_result *result =
