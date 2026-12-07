@@ -331,6 +331,9 @@ void mt7932_host_fail(struct mt792x_dev *dev)
 
 	spin_lock_bh(&host->lock);
 	if (!host->removing) {
+		if (!host->failed)
+			dev_err(dev->mt76.dev, "MT7932 host failed (%ps)\n",
+				__builtin_return_address(0));
 		WRITE_ONCE(host->failed, true);
 		WRITE_ONCE(host->ready, false);
 		WRITE_ONCE(host->authorized_aid, 0);
@@ -950,6 +953,7 @@ static int mt7932_host_refresh_regulatory(struct mt792x_dev *dev,
 {
 	struct mt7932_host *host = mt7932_priv(dev)->host_auth;
 	struct cfg80211_chan_def *ch = &dev->mphy.chandef;
+	bool was_ready = false;
 	int ret;
 
 	ret = mt76_connac_pm_wake(&dev->mphy, &dev->pm);
@@ -967,6 +971,7 @@ static int mt7932_host_refresh_regulatory(struct mt792x_dev *dev,
 		 * completion. Do not invalidate readiness or its epoch before
 		 * acquiring it: a country IE may arrive during the handshake.
 		 */
+		was_ready = host->ready;
 		WRITE_ONCE(host->ready, false);
 		memcpy(dev->mt76.alpha2, host->alpha2, 2);
 		dev->mt76.alpha2[2] = 0;
@@ -974,8 +979,13 @@ static int mt7932_host_refresh_regulatory(struct mt792x_dev *dev,
 		dev->country_ie_env = host->environment;
 	}
 	spin_unlock_bh(&host->lock);
-	if (!ret && (!mt7932_host_channel(ch) ||
-		     ch->chan->flags & IEEE80211_CHAN_DISABLED))
+	/* A direct band roam (e.g. 5 GHz -> 6 GHz) passes through a transient
+	 * WORLD (00) regulatory callback where 6 GHz channels are momentarily
+	 * IEEE80211_CHAN_DISABLED right before USER regdom re-enables them.
+	 * Keep pushing the domain/power update instead of failing the radio;
+	 * TX admission already gates frames on IEEE80211_CHAN_DISABLED.
+	 */
+	if (!ret && ch->chan && !mt7932_host_channel(ch))
 		ret = -EOPNOTSUPP;
 	if (!ret)
 		ret = mt76_connac_mcu_set_channel_domain(&dev->mphy);
@@ -983,11 +993,13 @@ static int mt7932_host_refresh_regulatory(struct mt792x_dev *dev,
 		ret = mt7932_set_tx_sar_pwr(mt76_hw(dev), NULL);
 	spin_lock_bh(&host->lock);
 	if (!ret && epoch == host->epoch && !host->failed && !host->removing &&
-	    !dev->fw_assert && !test_bit(MT76_RESET, &dev->mphy.state))
+	    !dev->fw_assert && !test_bit(MT76_RESET, &dev->mphy.state)) {
 		/* Publish programmed channel/calibration state before allowing TX. */
-		smp_store_release(&host->ready, true);
-	else if (!ret)
+		if (was_ready)
+			smp_store_release(&host->ready, true);
+	} else if (!ret) {
 		ret = -ESHUTDOWN;
+	}
 	spin_unlock_bh(&host->lock);
 
 	mutex_unlock(&dev->mt76.mutex);
@@ -1013,7 +1025,11 @@ static void mt7932_host_regulatory(struct wiphy *wiphy,
 					IEEE80211_CHAN_DISABLED;
 	}
 	spin_lock_bh(&host->lock);
-	live = host->ready;
+	if (host->failed || host->removing) {
+		spin_unlock_bh(&host->lock);
+		return;
+	}
+	live = host->ready || test_bit(MT76_STATE_RUNNING, &dev->mphy.state);
 	memcpy(host->alpha2, request->alpha2, 2);
 	host->region = request->dfs_region;
 	host->environment = request->country_ie_env;
@@ -1039,7 +1055,8 @@ static void mt7932_host_regulatory(struct wiphy *wiphy,
 	 * intervening host failure cannot have its queue stop undone here.
 	 */
 	spin_lock_bh(&host->lock);
-	live = epoch == host->epoch && mt7932_host_ready(dev);
+	live = epoch == host->epoch && !host->failed && !host->removing &&
+	       !dev->fw_assert && !test_bit(MT76_RESET, &dev->mphy.state);
 	if (live)
 		ieee80211_wake_queues(mt76_hw(dev));
 	spin_unlock_bh(&host->lock);
