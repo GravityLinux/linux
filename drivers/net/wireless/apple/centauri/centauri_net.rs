@@ -8,7 +8,7 @@
 use core::{ptr, slice};
 use kernel::{
     bindings, device,
-    io::io_project,
+    io::{io_project, Io},
     net::{cfg80211, napi, netdevice, skbuff::SkBuff},
     pci,
     prelude::*,
@@ -175,7 +175,8 @@ unsafe extern "C" fn centauri_linux_config(
         let device = unsafe { device::Device::<device::Normal>::from_raw(device).as_bound() };
         let device: &pci::Device<device::Bound> = device.try_into()?;
         let view = device.config_space_extended()?;
-        let register: pci::ConfigSpace<'_, u32> = io_project!(view, try: usize::from(offset));
+        let words: pci::ConfigSpace<'_, [u32; 1024]> = view.try_cast()?;
+        let register: pci::ConfigSpace<'_, u32> = io_project!(words, [try: usize::from(offset >> 2)]);
         if write {
             // SAFETY: C supplied a live initialized value slot.
             register.write_config(unsafe { ptr::read(value) })
