@@ -517,12 +517,24 @@ impl WifiQueues {
         let profile = queue.profile;
         let consumed = self.index(DEVICE_SUBMISSIONS, profile.number, profile.submissions)?;
         let mut producer = queue.producer;
-        let mut added = 0;
+        let mut added = 0u16;
+        let mut cookies = [0u16; 64];
+        let mut owner_bits = queue.owned;
         while queue.active + added < profile.receive_target {
-            if (producer + 1) % profile.submissions == consumed || queue.owned_by_firmware(producer)
+            if (producer + 1) % profile.submissions == consumed
+                || usize::from(added) >= cookies.len()
             {
                 break;
             }
+            let mut chosen = None;
+            for step in 0..profile.submissions {
+                let candidate = (producer + step) % profile.submissions;
+                if owner_bits & (1u64 << candidate) == 0 {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            let Some(cookie) = chosen else { break };
             let mut descriptor = [0; DESCRIPTOR_BYTES];
             put32(
                 &mut descriptor,
@@ -532,13 +544,15 @@ impl WifiQueues {
             put64(
                 &mut descriptor,
                 4,
-                self.dma + (queue.pool + usize::from(producer) * profile.capacity) as u64,
+                self.dma + (queue.pool + usize::from(cookie) * profile.capacity) as u64,
             );
-            put32(&mut descriptor, 12, u32::from(producer));
+            put32(&mut descriptor, 12, u32::from(cookie));
             self.write(
                 queue.submission + usize::from(producer) * DESCRIPTOR_BYTES,
                 &descriptor,
             )?;
+            owner_bits |= 1u64 << cookie;
+            cookies[usize::from(added)] = cookie;
             producer = (producer + 1) % profile.submissions;
             added += 1;
         }
@@ -546,8 +560,8 @@ impl WifiQueues {
             return Ok(());
         }
         let queue = &mut self.queues[index];
-        for step in 0..added {
-            queue.set_owner((queue.producer + step) % profile.submissions, true);
+        for cookie in &cookies[..usize::from(added)] {
+            queue.set_owner(*cookie, true);
         }
         queue.active += added;
         queue.producer = producer;
@@ -724,6 +738,8 @@ impl WifiQueues {
                 self.queues[index].set_owner(cookie, false);
                 self.queues[index].active -= 1;
                 cursor = (cursor + 1) % profile.completions;
+                self.queues[index].cursor = cursor;
+                self.publish(HOST_COMPLETIONS, number, cursor)?;
                 done += 1;
                 if number == 1 {
                     if self.secret_tx_cookie == Some(cookie) {
@@ -734,10 +750,6 @@ impl WifiQueues {
                 } else {
                     self.received += 1;
                 }
-            }
-            if cursor != self.queues[index].cursor {
-                self.queues[index].cursor = cursor;
-                self.publish(HOST_COMPLETIONS, number, cursor)?;
             }
             self.replenish(index)?;
         }
@@ -833,13 +845,16 @@ impl WifiQueues {
     }
 
     fn finish_scan(&mut self) {
+        if self.awaiting.is_some() {
+            return;
+        }
         let Some(pending) = &self.scan else { return };
         let Some(complete) = pending.complete else {
             return;
         };
         // Queue2's completion can precede queue4 service. Do not discard the
-        // final batch just because the control event was drained first.
-        if complete.status == 0 && pending.reports < complete.frames {
+        // final batch on normal scans, but never livelock an aborted scan.
+        if !pending.aborting && complete.status == 0 && pending.reports < complete.frames {
             return;
         }
         let pending = self.scan.take().unwrap();
@@ -1182,12 +1197,12 @@ impl WifiQueues {
         self.interface_active = false;
         self.query(SET_ADDRESS_TEMPLATE, address, SET_ADDRESS_TEMPLATE)?;
         self.query(ACTIVATE_INTERFACE, &INTERFACE_OPERATION, ACTIVATE_INTERFACE)?;
-        self.interface_active = true;
-        self.interface_address = *address;
         let info = self.query(QUERY_INTERFACE_INFO, &[], QUERY_INTERFACE_INFO)?;
         if info.len() < 8 || info[1] != INTERFACE_ACTIVE || info[2..8] != address[..] {
             return Err(EIO);
         }
+        self.interface_active = true;
+        self.interface_address = *address;
         self.apply_power_save(self.power_save)?;
         kernel::pr_info!("Wi-Fi firmware interface active; address readback verified\n");
         Ok(())
@@ -1198,6 +1213,14 @@ impl WifiQueues {
             return Ok(());
         }
         self.detach_connection();
+        if self.disconnecting.is_none() {
+            // Drain any already-queued unsolicited AP deauth before entering
+            // the local disconnecting state so it is not swallowed.
+            self.poll(128)?;
+            if !self.associated && self.connection.is_none() && self.disconnecting.is_none() {
+                return Ok(());
+            }
+        }
         if self.disconnecting.is_none() {
             self.disconnecting = Some((self.next_transaction, false));
             if let Err(error) = self.query(
