@@ -367,15 +367,9 @@ static int centauri_bt_suspend(struct device *dev)
 	priv->pm_was_running = READ_ONCE(priv->running);
 	WRITE_ONCE(priv->running, false);
 	cancel_delayed_work_sync(&priv->work);
-	pci_clear_master(pdev);
-	if (!pci_wait_for_pending_transaction(pdev)) {
-		pci_set_master(pdev);
-		if (priv->pm_was_running) {
-			WRITE_ONCE(priv->running, true);
-			queue_delayed_work(system_percpu_wq, &priv->work, 0);
-		}
-		return -EBUSY;
-	}
+	/* Keep Bus Master enabled while PF2 remains in D0 until the PCI core
+	 * transitions the function to D3hot.
+	 */
 	priv->pm_suspended = true;
 	return 0;
 }

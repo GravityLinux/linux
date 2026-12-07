@@ -1528,13 +1528,11 @@ static int centauri_pm_suspend(struct device *dev, bool system_sleep)
 	cancel_delayed_work_sync(&radio->connect_timeout);
 	cancel_work_sync(&radio->link_work);
 	cancel_work_sync(&radio->service_work);
-	pci_clear_master(pdev);
-	if (pci_wait_for_pending_transaction(pdev))
-		return 0;
-
-	/* A failed suspend must leave a usable D0 device. */
-	error = centauri_pm_resume(dev);
-	return error ? error : -EBUSY;
+	/* Keep Bus Master enabled while PF1 remains in D0; clearing BME before
+	 * the PCI core transitions the function to D3hot causes post-teardown
+	 * N1 firmware DMA aborts (FIRMWARE_STATE=3).
+	 */
+	return 0;
 }
 
 static int centauri_pm_resume(struct device *dev)
@@ -1551,15 +1549,22 @@ static int centauri_pm_resume(struct device *dev)
 	/* The PCI core has restored D0, configuration space and MSI state. */
 	pci_set_master(pdev);
 	error = centauri_wifi_queues_resume(radio->state);
+	if (error)
+		dev_err(&pdev->dev, "PM resume: queues_resume failed: %d\n", error);
 	if (!error && radio->regulatory_pending) {
 		error = centauri_wifi_set_country(radio->state, radio->pending_country);
 		if (!error) {
 			radio->regulatory_pending = false;
 			radio->regulatory_failed = false;
+		} else {
+			dev_err(&pdev->dev, "PM resume: set_country failed: %d\n", error);
 		}
 	}
-	if (error >= 0 && radio->pm_was_up)
+	if (error >= 0 && radio->pm_was_up) {
 		error = centauri_wifi_interface_start(radio->state, radio->netdev->dev_addr);
+		if (error < 0)
+			dev_err(&pdev->dev, "PM resume: interface_start failed: %d\n", error);
+	}
 	if (error >= 0) {
 		error = 0;
 		if (radio->pm_was_up) {

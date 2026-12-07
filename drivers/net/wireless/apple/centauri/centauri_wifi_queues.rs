@@ -384,6 +384,16 @@ impl WifiQueues {
             // SAFETY: Resume runs in sleepable context with all DMA owners live.
             unsafe { centauri_boot_sleep() };
         }
+        let fw = unsafe { centauri_boot_read(self.bar, FIRMWARE_STATE) };
+        let ipc = unsafe { centauri_boot_read(self.bar, IPC_STATE) };
+        let ctx = unsafe {
+            u64::from(centauri_boot_read(self.bar, CONTEXT_LOW))
+                | u64::from(centauri_boot_read(self.bar, CONTEXT_HIGH)) << 32
+        };
+        kernel::pr_warn!(
+            "Wi-Fi queues resume timed out: fw={:#x} ipc={:#x} ctx={:#x} expected={:#x}\n",
+            fw, ipc, ctx, self.dma
+        );
         Err(ETIMEDOUT)
     }
 
@@ -1115,6 +1125,11 @@ impl WifiQueues {
         }
         // Retain the outstanding request on timeout. A caller must not reuse
         // its transaction/response storage until recovery or device teardown.
+        kernel::pr_warn!(
+            "Wi-Fi query command={:#x} reply={:#x} timed out\n",
+            command,
+            reply_command
+        );
         Err(ETIMEDOUT)
     }
 
