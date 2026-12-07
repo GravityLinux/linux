@@ -606,16 +606,10 @@ static int centauri_boot_suspend(struct device *dev)
 	for (int i = 0; i < boot->requested_irqs; i++)
 		disable_irq(pci_irq_vector(pdev, i));
 	cancel_work_sync(&boot->service_work);
-	pci_clear_master(pdev);
-	if (!pci_wait_for_pending_transaction(pdev)) {
-		pci_set_master(pdev);
-		/* Publish resumed bus-master state to IRQ/work acquire loads. */
-		smp_store_release(&boot->service_running, true);
-		for (int i = 0; i < boot->requested_irqs; i++)
-			enable_irq(pci_irq_vector(pdev, i));
-		queue_work(system_dfl_wq, &boot->service_work);
-		return -EBUSY;
-	}
+	/* Keep Bus Master enabled while PF0 remains in D0; clearing BME before
+	 * the PCI core transitions the function to D3hot causes N1 firmware DMA
+	 * aborts (FIRMWARE_STATE=3).
+	 */
 	boot->pm_suspended = true;
 	return 0;
 }
