@@ -128,6 +128,9 @@ unsafe extern "C" fn centauri_linux_connect_result(
     request_bytes: usize,
     status: u16,
 ) -> i32 {
+    if device.is_null() || wiphy.is_null() || (request_bytes != 0 && request_ie.is_null()) {
+        return EINVAL.to_errno();
+    }
     // SAFETY: C retains the registration and transfers the optional BSS reference.
     let device = unsafe { netdevice::Device::from_raw(device) };
     let wiphy = unsafe { cfg80211::Wiphy::from_raw(wiphy) };
@@ -141,9 +144,6 @@ unsafe extern "C" fn centauri_linux_connect_result(
     } else {
         Some(unsafe { &*bssid.cast::<[u8; 6]>() })
     };
-    if device.is_null() || wiphy.is_null() || (request_bytes != 0 && request_ie.is_null()) {
-        return EINVAL.to_errno();
-    }
     let request_ie = if request_bytes == 0 {
         &[]
     } else {
