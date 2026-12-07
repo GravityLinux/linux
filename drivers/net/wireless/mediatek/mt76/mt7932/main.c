@@ -586,6 +586,7 @@ static void mt7932_mgd_prepare_tx(struct ieee80211_hw *hw,
 		mt792x_mutex_release(dev);
 		return;
 	}
+	mt7932_host_prepare_auth(dev);
 	mt7932_set_roc(mvif->phy, mvif, ch->chan, duration,
 		       MT7932_ROC_REQ_JOIN);
 	mt792x_mutex_release(dev);
