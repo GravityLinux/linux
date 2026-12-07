@@ -518,18 +518,17 @@ impl WifiQueues {
         let consumed = self.index(DEVICE_SUBMISSIONS, profile.number, profile.submissions)?;
         let mut producer = queue.producer;
         let mut added = 0u16;
-        let mut cookies = [0u16; 64];
-        let mut owner_bits = queue.owned;
+        let mut outstanding = queue.outstanding;
         while queue.active + added < profile.receive_target {
-            if (producer + 1) % profile.submissions == consumed
-                || usize::from(added) >= cookies.len()
-            {
+            if (producer + 1) % profile.submissions == consumed {
                 break;
             }
             let mut chosen = None;
             for step in 0..profile.submissions {
                 let candidate = (producer + step) % profile.submissions;
-                if owner_bits & (1u64 << candidate) == 0 {
+                let word = usize::from(candidate) / 64;
+                let bit = 1u64 << (candidate % 64);
+                if outstanding[word] & bit == 0 {
                     chosen = Some(candidate);
                     break;
                 }
@@ -551,8 +550,7 @@ impl WifiQueues {
                 queue.submission + usize::from(producer) * DESCRIPTOR_BYTES,
                 &descriptor,
             )?;
-            owner_bits |= 1u64 << cookie;
-            cookies[usize::from(added)] = cookie;
+            outstanding[usize::from(cookie) / 64] |= 1u64 << (cookie % 64);
             producer = (producer + 1) % profile.submissions;
             added += 1;
         }
@@ -560,9 +558,7 @@ impl WifiQueues {
             return Ok(());
         }
         let queue = &mut self.queues[index];
-        for cookie in &cookies[..usize::from(added)] {
-            queue.set_owner(*cookie, true);
-        }
+        queue.outstanding = outstanding;
         queue.active += added;
         queue.producer = producer;
         self.publish(HOST_SUBMISSIONS, profile.number, producer)
