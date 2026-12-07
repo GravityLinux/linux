@@ -202,6 +202,7 @@
 
 &{/soc} {
 	pmgr_dcp: power-management@504800000 {
+		compatible = "syscon";
 		reg = <5 0x04800000 0 0xbc000>;
 		#apple,bw-scratch-cells = <3>;
 	};
@@ -431,6 +432,7 @@
 	      <4 0x12028000 0 0x8000>, <4 0x17028000 0 0x4000>;
 	reg-names = "config", "rc", "port0", "phy0", "port2", "phy2";
 	interrupts = <AIC_IRQ 1723 IRQ_TYPE_LEVEL_HIGH>,
+		     <AIC_IRQ 1732 IRQ_TYPE_LEVEL_HIGH>,
 		     <AIC_IRQ 1741 IRQ_TYPE_LEVEL_HIGH>;
 	iommu-map = <0x100 &pcie0_dart 0 1>, <0x101 &pcie0_dart 1 1>,
 		    <0x200 &pcie0_dart_2 0 1>;
