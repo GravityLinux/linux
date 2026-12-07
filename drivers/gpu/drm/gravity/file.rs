@@ -279,6 +279,8 @@ impl GravityFile {
         let vm = Vm::new(
             reg_data.pdev.as_ref(),
             reg_data.mmu.slots().clone(),
+            reg_data.sgx.clone(),
+            reg_data.power.clone(),
             reg_data.chip.uat,
             data.kernel_start,
             data.kernel_end,
@@ -302,8 +304,8 @@ impl GravityFile {
         reg_data.reap_closed_files(dev);
         let removed = reg_data.mmu.remove_vm(file.inner().file_id, data.vm_id)?;
         // Defer TTBAT clear, pool release, and page-table teardown to `Vm::drop`
-        // so teardown only executes atomically under `firmware.lock()` once the
-        // final `Arc<Vm>` reference drops.
+        // so teardown only executes atomically under `firmware.lock()` (with
+        // runtime PM held by `Vm::drop`) once the final `Arc<Vm>` reference drops.
         drop(removed);
         Ok(0)
     }

@@ -1280,10 +1280,16 @@ impl<'drm> GravityExecShared<'drm> {
             }
             if let QueueBackend::Microsequence(ref mut ms_q) = q_inner.backend {
                 if ms_q.work_slots.is_empty() {
-                    if let Ok((idx, _)) =
-                        ms_q.acquire_work_slot(dev, &self.slots, vm, &mut fw, false, false)
-                    {
-                        ms_q.release_work_slot(idx, false);
+                    if let Ok((idx, _)) = ms_q.acquire_work_slot(
+                        dev,
+                        &self.slots,
+                        vm,
+                        &mut fw,
+                        &self.sgx,
+                        false,
+                        false,
+                    ) {
+                        ms_q.release_work_slot_unused(idx, false);
                     }
                 }
             }
@@ -1800,14 +1806,21 @@ impl<'drm> GravityExecShared<'drm> {
                         }
                     }
                     QueueBackend::Microsequence(ms_q) => {
-                        let (work_slot_idx, work_slot) =
-                            match ms_q.acquire_work_slot(dev, &self.slots, vm, fw, false, false) {
-                                Ok(s) => s,
-                                Err(e) if e == EBUSY => {
-                                    return Ok(Some(ParsedCmd::Compute(parsed)));
-                                }
-                                Err(e) => return Err(e),
-                            };
+                        let (work_slot_idx, work_slot) = match ms_q.acquire_work_slot(
+                            dev,
+                            &self.slots,
+                            vm,
+                            fw,
+                            &self.sgx,
+                            false,
+                            false,
+                        ) {
+                            Ok(s) => s,
+                            Err(e) if e == EBUSY => {
+                                return Ok(Some(ParsedCmd::Compute(parsed)));
+                            }
+                            Err(e) => return Err(e),
+                        };
                         let mut dep_slice = [DepToken::Grid(GridDependency {
                             grid: 0,
                             milestone: 0,
@@ -1847,7 +1860,7 @@ impl<'drm> GravityExecShared<'drm> {
                                 Ok(None)
                             }
                             Err(e) => {
-                                ms_q.release_work_slot(work_slot_idx, false);
+                                ms_q.release_work_slot_unused(work_slot_idx, false);
                                 Err(e)
                             }
                         }
@@ -2123,6 +2136,7 @@ impl<'drm> GravityExecShared<'drm> {
                             &self.slots,
                             vm,
                             fw,
+                            &self.sgx,
                             true,
                             need_exclusive,
                         ) {
@@ -2174,7 +2188,7 @@ impl<'drm> GravityExecShared<'drm> {
                                 Ok(va) => Some(va),
                                 Err(e) => {
                                     drop(pools);
-                                    ms_q.release_work_slot(work_slot_idx, true);
+                                    ms_q.release_work_slot_unused(work_slot_idx, true);
                                     return Err(e);
                                 }
                             }
@@ -2210,12 +2224,12 @@ impl<'drm> GravityExecShared<'drm> {
                             Ok(r) => r,
                             Err(e) if e == EAGAIN || e == EBUSY => {
                                 drop(pools);
-                                ms_q.release_work_slot(work_slot_idx, true);
+                                ms_q.release_work_slot_unused(work_slot_idx, true);
                                 return Ok(Some(ParsedCmd::Render(parsed)));
                             }
                             Err(e) => {
                                 drop(pools);
-                                ms_q.release_work_slot(work_slot_idx, true);
+                                ms_q.release_work_slot_unused(work_slot_idx, true);
                                 return Err(e);
                             }
                         };

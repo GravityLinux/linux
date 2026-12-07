@@ -48,6 +48,7 @@ use crate::{
         MmuSlots,
         Vm, //
     },
+    power::PowerController,
     sched::{
         GravityExecShared,
         GravityJob,
@@ -308,6 +309,7 @@ pub(crate) struct Queue<'drm> {
     vm: Arc<Vm<'drm>>,
     slots: Arc<MmuSlots>,
     sgx: Arc<SgxIoMem<'drm>>,
+    power: Arc<PowerController>,
     priority: QueuePriority,
     channel_idx: usize,
     usc_exec_base: u64,
@@ -367,6 +369,7 @@ impl<'drm> Queue<'drm> {
         let driver_name = CString::try_from_fmt(fmt!("gravity"))?;
         let timeline_name = CString::try_from_fmt(fmt!("agx-q{}", id))?;
         let sgx = exec.sgx().clone();
+        let power = vm.power().clone();
         let pending = PendingJobTable::new()?;
         let jq = KBox::pin_init(
             JobQueue::new(
@@ -457,6 +460,7 @@ impl<'drm> Queue<'drm> {
                 vm,
                 slots,
                 sgx,
+                power,
                 priority,
                 channel_idx,
                 usc_exec_base,
@@ -661,6 +665,10 @@ impl<'drm> Deref for QueueJobRef<'drm> {
 #[pinned_drop]
 impl PinnedDrop for Queue<'_> {
     fn drop(self: Pin<&mut Self>) {
+        // Keep runtime PM active across firmware context close and ASC cache
+        // flush regardless of which concurrent ioctl drops the final
+        // `Arc<Queue>`.
+        let _pm = self.power.runtime_get().ok();
         self.closed.store(true, Ordering::Release);
         self.jq.kill();
         self.pending.drain_all();

@@ -66,7 +66,7 @@ impl VmRenderPools {
         let scratch = match RenderScratchCache::create(vm, fw.chip().scratch) {
             Ok(s) => s,
             Err(e) => {
-                tvb.release(slots, fw);
+                tvb.release(slots, fw, Some(vm.sgx()));
                 operand.release(slots, fw);
                 return Err(e);
             }
@@ -81,8 +81,13 @@ impl VmRenderPools {
 
     /// Release hardware PB slot, operand bank leases, and all firmware DMA +
     /// `fw_arena` allocations when the owning VM drops.
-    pub(crate) fn release(&mut self, slots: &MmuSlots, fw: &mut FirmwareSession) {
-        self.tvb.release(slots, fw);
+    pub(crate) fn release(
+        &mut self,
+        slots: &MmuSlots,
+        fw: &mut FirmwareSession,
+        sgx_io: Option<&crate::driver::SgxIoMem<'_>>,
+    ) {
+        self.tvb.release(slots, fw, sgx_io);
         self.operand.release(slots, fw);
     }
 
