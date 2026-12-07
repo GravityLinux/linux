@@ -119,6 +119,7 @@ pub(crate) struct DataQueues {
     pending_head: u16,
     pending_count: u16,
     frame: KVec<u8>,
+    tx_frame: KVec<u8>,
     transmitted: u64,
     received: u64,
     recycled: u64,
@@ -168,6 +169,7 @@ impl DataQueues {
             pending_head: 0,
             pending_count: 0,
             frame: KVec::from_elem(0, CAPACITY, GFP_KERNEL)?,
+            tx_frame: KVec::from_elem(0, CAPACITY, GFP_KERNEL)?,
             transmitted: 0,
             received: 0,
             recycled: 0,
@@ -412,16 +414,18 @@ impl DataQueues {
             self.transmitted += u64::from(packets);
             done = true;
             cursor = (cursor + 1) % TX_ENTRIES;
-        }
-        if cursor != self.tx_cursor {
             self.tx_cursor = cursor;
             self.publish(HOST_COMPLETIONS, TX_CURSOR, cursor, None);
         }
         Ok(done)
     }
-    pub(crate) fn xmit(&mut self, frame: &[u8]) -> Result {
+    pub(crate) fn pending_tx(&self) -> u32 {
+        self.tx_pending.iter().filter(|slot| slot.is_some()).count() as u32
+    }
+    pub(crate) fn xmit_skb(&mut self, packet: &kernel::net::skbuff::SkBuff) -> Result {
         self.ready()?;
-        if !(14..=CAPACITY).contains(&frame.len()) {
+        let len = packet.len();
+        if !(14..=CAPACITY).contains(&len) {
             return Err(EMSGSIZE);
         }
         let cookie = self.tx_producer;
@@ -434,10 +438,17 @@ impl DataQueues {
         if producer == consumed {
             return Err(EAGAIN);
         }
+        packet.copy_bits(0, &mut self.tx_frame[..len])?;
         let offset = TX_POOL + slot * TX_STRIDE;
-        self.write(offset, frame)?;
+        let ptr = self.data;
+        // SAFETY: `offset..offset + len` is within the live TX pool allocation.
+        unsafe {
+            for i in 0..len {
+                ptr::write_volatile(ptr.add(offset + i), self.tx_frame[i]);
+            }
+        }
         let mut descriptor = [0; 32];
-        put32(&mut descriptor, 0, (frame.len() as u32) << 8 | 3);
+        put32(&mut descriptor, 0, (len as u32) << 8 | 3);
         put64(&mut descriptor, 4, self.dma + offset as u64);
         put32(&mut descriptor, 12, u32::from(cookie));
         put32(&mut descriptor, 16, TX_PROFILE_BIT17);
@@ -543,46 +554,35 @@ pub(crate) unsafe extern "C" fn centauri_wifi_data_create(
     }
 }
 /// # Safety
-/// State is the live create result, exclusively locked, with an immutable frame.
-#[no_mangle]
-pub(crate) unsafe extern "C" fn centauri_wifi_data_xmit(
-    state: *mut c_void,
-    frame: *const u8,
-    bytes: usize,
-) -> i32 {
-    if frame.is_null() || !(14..=CAPACITY).contains(&bytes) {
-        return EINVAL.to_errno();
-    }
-    let state = unsafe { &mut *state.cast::<DataQueues>() };
-    state
-        .xmit(unsafe { core::slice::from_raw_parts(frame, bytes) })
-        .map_or_else(|e| e.to_errno(), |_| 0)
-}
-
-/// # Safety
-/// C dequeued the sole skb header reference and holds state_lock. Ownership is
+/// C dequeued the sole skb header reference and holds data_lock. Ownership is
 /// returned to C before every normal return, including retry and parse errors.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn centauri_wifi_data_xmit_skb(
     state: *mut c_void,
     skb: *mut kernel::bindings::sk_buff,
 ) -> i32 {
-    // SAFETY: C has dequeued and exclusively transferred this header for the call.
+    if state.is_null() || skb.is_null() {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: C has dequeued and exclusively transferred this non-null header.
     let packet = unsafe { kernel::net::skbuff::SkBuff::from_raw(skb) };
-    let transmit = || -> Result {
-        if state.is_null() || !(14..=CAPACITY).contains(&packet.len()) {
-            return Err(EMSGSIZE);
-        }
-        let mut frame = [0u8; CAPACITY];
-        packet.copy_bits(0, &mut frame[..packet.len()])?;
-        // SAFETY: C retains the uniquely locked protocol state.
-        unsafe { &mut *state.cast::<DataQueues>() }.xmit(&frame[..packet.len()])
-    };
-    let result = transmit();
+    // SAFETY: C retains the uniquely locked DataQueues state for this call.
+    let result = unsafe { &mut *state.cast::<DataQueues>() }.xmit_skb(&packet);
     // Return the original reference even for EAGAIN; C decides whether to
     // requeue it or consume/drop it. No linearization or payload exclusivity.
     let _ = packet.into_raw();
-    result.map_or_else(|error| error.to_errno(), |_| 0)
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+/// # Safety
+/// C holds data_lock and retains the DataQueues state through this call.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn centauri_wifi_data_pending_tx(state: *mut c_void) -> u32 {
+    if state.is_null() {
+        return 0;
+    }
+    // SAFETY: C holds data_lock and `state` is a valid DataQueues instance.
+    unsafe { &*state.cast::<DataQueues>() }.pending_tx()
 }
 /// # Safety
 /// C holds state_lock and retains the state plus writable tx_done slot.

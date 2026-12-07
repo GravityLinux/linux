@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Cold radio PCI/DMA lifetime adapter. Protocol and firmware metadata are Rust. */
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/unaligned.h>
 #include <linux/etherdevice.h>
@@ -22,6 +23,8 @@
 #define CENTAURI_RADIO_BAR_MIN_SIZE 0x1080
 #define CENTAURI_WIFI_DMA_BYTES (SZ_2M + SZ_8M)
 #define CENTAURI_WIFI_SERVICE_BUDGET 64
+#define CENTAURI_TX_QUEUE_HIGH 64
+#define CENTAURI_TX_QUEUE_LOW 32
 #define CENTAURI_SCAN_CHANNELS CENTAURI_MAX_CHANNELS
 #define CENTAURI_SCAN_TIMEOUT msecs_to_jiffies(10000)
 #define CENTAURI_CONNECT_TIMEOUT msecs_to_jiffies(75000)
@@ -44,6 +47,7 @@ struct centauri_radio {
 	int data_error;
 	struct work_struct link_work;
 	struct sk_buff_head tx_queue;
+	struct sk_buff_head rx_batch;
 	int vectors;
 	int requested_irqs;
 	void *state;
@@ -86,23 +90,48 @@ struct centauri_radio {
 	size_t association_ie_bytes;
 };
 
+static void centauri_connection_cancel(struct centauri_radio *radio, u16 reason);
+
 void centauri_radio_receive(void *owner, const u8 *frame, size_t bytes)
 {
 	struct centauri_radio *radio = owner;
+	struct sk_buff *skb = NULL;
 	int result;
 
 	if (!radio->netdev || !READ_ONCE(radio->associated) || !netif_running(radio->netdev))
 		return;
-	result = centauri_linux_receive(radio->netdev, &radio->napi, frame, bytes,
-					&radio->rx_filter);
+	result = centauri_linux_build_rx(frame, bytes, &radio->rx_filter, &skb);
 	if (result > 0)
 		return;
-	if (result < 0) {
+	if (result < 0 || !skb) {
 		DEV_STATS_INC(radio->netdev, rx_dropped);
 		return;
 	}
-	DEV_STATS_INC(radio->netdev, rx_packets);
-	DEV_STATS_ADD(radio->netdev, rx_bytes, bytes);
+	__skb_queue_tail(&radio->rx_batch, skb);
+}
+
+static void centauri_radio_drain_tx(struct centauri_radio *radio)
+{
+	bool tx_done = false;
+	u32 pending = 0;
+
+	for (int attempt = 0; attempt < 25; attempt++) {
+		int ret;
+
+		spin_lock_bh(&radio->data_lock);
+		if (!radio->data_state || !READ_ONCE(radio->service_running)) {
+			spin_unlock_bh(&radio->data_lock);
+			return;
+		}
+		ret = centauri_wifi_data_poll(radio->data_state, 0, &tx_done);
+		pending = centauri_wifi_data_pending_tx(radio->data_state);
+		spin_unlock_bh(&radio->data_lock);
+		if (ret < 0 || !pending)
+			return;
+		usleep_range(1000, 2000);
+	}
+	if (pending)
+		dev_warn(&radio->pdev->dev, "TX drain finished with %u pending slots\n", pending);
 }
 
 static void centauri_radio_link_work(struct work_struct *work)
@@ -128,6 +157,7 @@ static void centauri_radio_link_work(struct work_struct *work)
 		if (error) {
 			WRITE_ONCE(radio->service_running, false);
 			pci_clear_master(radio->pdev);
+			centauri_connection_cancel(radio, WLAN_REASON_UNSPECIFIED);
 			dev_err(&radio->pdev->dev, "Ethernet queue creation failed: %d\n", error);
 			goto unlock;
 		}
@@ -144,7 +174,7 @@ static void centauri_radio_link_work(struct work_struct *work)
 	dev_info(&radio->pdev->dev, "native Ethernet packet transport enabled\n");
 unlock:
 	mutex_unlock(&radio->state_lock);
-	if (error == -EIO || error == -ETIMEDOUT || error == -EPROTO)
+	if (error)
 		centauri_reset_request(radio->pdev);
 }
 
@@ -174,19 +204,20 @@ static int centauri_radio_send_queued(struct centauri_radio *radio)
 		dev_kfree_skb_any(skb);
 	else
 		dev_consume_skb_any(skb);
-	if (error == -EMSGSIZE || error == -EINVAL)
+	if (error == -EMSGSIZE || error == -EINVAL || error == -EFAULT)
 		error = 0;
-	if (!error && netif_running(radio->netdev))
-		netif_wake_queue(radio->netdev);
 	return error ? error : 1;
 }
 
 static int centauri_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct centauri_radio *radio = container_of(napi, struct centauri_radio, napi);
-	bool tx_done = false;
+	struct sk_buff_head rx_deliver;
+	struct sk_buff *skb;
+	bool tx_done = false, tx_stalled = false, wake_tx = false;
 	int done = 0, error = 0;
 
+	__skb_queue_head_init(&rx_deliver);
 	spin_lock(&radio->data_lock);
 	if (READ_ONCE(radio->service_running) && radio->data_state &&
 	    !READ_ONCE(radio->data_error)) {
@@ -195,23 +226,42 @@ static int centauri_napi_poll(struct napi_struct *napi, int budget)
 			error = done;
 			done = 0;
 		} else {
-			if (tx_done && READ_ONCE(radio->associated) && netif_running(radio->netdev))
-				netif_wake_queue(radio->netdev);
 			for (int i = 0; i < CENTAURI_WIFI_SERVICE_BUDGET; i++) {
 				int sent = centauri_radio_send_queued(radio);
 
 				if (sent <= 0) {
-					error = sent;
+					if (sent < 0)
+						error = sent;
+					else if (!skb_queue_empty(&radio->tx_queue))
+						tx_stalled = true;
 					break;
 				}
 			}
+			if (!error && !tx_stalled && READ_ONCE(radio->associated) &&
+			    netif_running(radio->netdev) &&
+			    skb_queue_len(&radio->tx_queue) <= CENTAURI_TX_QUEUE_LOW)
+				wake_tx = true;
 		}
 		if (error) {
 			WRITE_ONCE(radio->data_error, error);
 			queue_work(system_dfl_wq, &radio->service_work);
 		}
 	}
+	skb_queue_splice_tail_init(&radio->rx_batch, &rx_deliver);
 	spin_unlock(&radio->data_lock);
+	if (wake_tx)
+		netif_wake_queue(radio->netdev);
+	/* Deliver prepared RX frames into GRO without holding any driver spinlock. */
+	while ((skb = __skb_dequeue(&rx_deliver)) != NULL) {
+		unsigned int len = skb->len;
+
+		if (centauri_linux_gro_deliver(radio->netdev, napi, skb) < 0) {
+			DEV_STATS_INC(radio->netdev, rx_dropped);
+		} else {
+			DEV_STATS_INC(radio->netdev, rx_packets);
+			DEV_STATS_ADD(radio->netdev, rx_bytes, len);
+		}
+	}
 	/* budget zero permits TX work but neither GRO nor NAPI completion. */
 	if (budget && done < budget)
 		napi_complete_done(napi, done);
@@ -532,7 +582,9 @@ void centauri_radio_link_lost(void *owner)
 
 	if (!radio || !radio->associated)
 		return;
+	spin_lock_bh(&radio->data_lock);
 	WRITE_ONCE(radio->associated, false);
+	spin_unlock_bh(&radio->data_lock);
 	centauri_linux_disconnected(radio->netdev, WLAN_REASON_UNSPECIFIED, false);
 	netif_tx_disable(radio->netdev);
 	skb_queue_purge(&radio->tx_queue);
@@ -551,7 +603,9 @@ static void centauri_connection_cancel(struct centauri_radio *radio, u16 reason)
 					      bss, NULL, 0, WLAN_STATUS_UNSPECIFIED_FAILURE);
 	}
 	if (radio->associated) {
+		spin_lock_bh(&radio->data_lock);
 		WRITE_ONCE(radio->associated, false);
+		spin_unlock_bh(&radio->data_lock);
 		centauri_linux_disconnected(radio->netdev, reason, true);
 	}
 	if (radio->netdev) {
@@ -789,6 +843,7 @@ static int centauri_cfg_disconnect(struct wiphy *wiphy, struct net_device *netde
 	 */
 	error = centauri_wifi_interface_stop(radio->state);
 	if (!error) {
+		centauri_radio_drain_tx(radio);
 		centauri_connection_cancel(radio, reason);
 		error = centauri_wifi_interface_start(radio->state, netdev->dev_addr);
 	}
@@ -954,7 +1009,7 @@ static int centauri_cfg_set_power_mgmt(struct wiphy *wiphy,
 	if (enabled && timeout >= 0)
 		return -EOPNOTSUPP;
 	mutex_lock(&radio->state_lock);
-	if (radio->shutting_down)
+	if (radio->shutting_down || !READ_ONCE(radio->service_running))
 		error = -ENODEV;
 	else
 		error = centauri_wifi_set_power_save(radio->state, enabled);
@@ -998,8 +1053,11 @@ static int centauri_net_open(struct net_device *netdev)
 		napi_schedule(&radio->napi);
 	}
 	mutex_unlock(&radio->state_lock);
-	if (error)
+	if (error) {
 		pm_runtime_put_autosuspend(&radio->pdev->dev);
+		if (error == -EIO || error == -ETIMEDOUT || error == -EPROTO)
+			centauri_reset_request(radio->pdev);
+	}
 	return error;
 }
 
@@ -1017,9 +1075,17 @@ static int centauri_net_stop(struct net_device *netdev)
 	}
 	centauri_scan_cancel(radio);
 	centauri_connection_cancel(radio, WLAN_REASON_DEAUTH_LEAVING);
-	if (READ_ONCE(radio->service_running))
+	if (READ_ONCE(radio->service_running)) {
 		error = centauri_wifi_interface_stop(radio->state);
+		if (!error)
+			centauri_radio_drain_tx(radio);
+	}
 	mutex_unlock(&radio->state_lock);
+	flush_work(&radio->scan_work);
+	flush_work(&radio->connect_work);
+	cancel_work_sync(&radio->link_work);
+	cancel_delayed_work_sync(&radio->scan_timeout);
+	cancel_delayed_work_sync(&radio->connect_timeout);
 	if (error)
 		centauri_reset_request(radio->pdev);
 	pm_runtime_mark_last_busy(&radio->pdev->dev);
@@ -1037,8 +1103,9 @@ static netdev_tx_t centauri_net_xmit(struct sk_buff *skb, struct net_device *net
 		return NETDEV_TX_OK;
 	}
 	/* NAPI owns atomic packet queue service; management stays sleepable. */
-	netif_stop_queue(netdev);
 	skb_queue_tail(&radio->tx_queue, skb);
+	if (skb_queue_len(&radio->tx_queue) >= CENTAURI_TX_QUEUE_HIGH)
+		netif_stop_queue(netdev);
 	napi_schedule(&radio->napi);
 	return NETDEV_TX_OK;
 }
@@ -1419,7 +1486,11 @@ static int centauri_pm_suspend(struct device *dev, bool system_sleep)
 		mutex_unlock(&radio->state_lock);
 		return 0;
 	}
-	if (radio->shutting_down || (!system_sleep && netif_running(radio->netdev))) {
+	if (radio->shutting_down || !READ_ONCE(radio->service_running)) {
+		mutex_unlock(&radio->state_lock);
+		return -ENODEV;
+	}
+	if (!system_sleep && netif_running(radio->netdev)) {
 		mutex_unlock(&radio->state_lock);
 		return -EBUSY;
 	}
@@ -1433,6 +1504,7 @@ static int centauri_pm_suspend(struct device *dev, bool system_sleep)
 	centauri_connection_cancel(radio, WLAN_REASON_DEAUTH_LEAVING);
 	error = centauri_wifi_interface_stop(radio->state);
 	if (!error) {
+		centauri_radio_drain_tx(radio);
 		WRITE_ONCE(radio->service_running, false);
 		radio->pm_suspended = true;
 	} else if (radio->pm_was_up) {
@@ -1451,7 +1523,9 @@ static int centauri_pm_suspend(struct device *dev, bool system_sleep)
 	 * callback may access the BAR after the PCI core powers the function down.
 	 */
 	flush_work(&radio->scan_work);
+	cancel_delayed_work_sync(&radio->scan_timeout);
 	flush_work(&radio->connect_work);
+	cancel_delayed_work_sync(&radio->connect_timeout);
 	cancel_work_sync(&radio->link_work);
 	cancel_work_sync(&radio->service_work);
 	pci_clear_master(pdev);
@@ -1469,13 +1543,13 @@ static int centauri_pm_resume(struct device *dev)
 	struct centauri_radio *radio = pci_get_drvdata(pdev);
 	int error;
 
-	/* The PCI core has restored D0, configuration space and MSI state. */
-	pci_set_master(pdev);
 	mutex_lock(&radio->state_lock);
 	if (!radio->pm_suspended) {
 		mutex_unlock(&radio->state_lock);
 		return 0;
 	}
+	/* The PCI core has restored D0, configuration space and MSI state. */
+	pci_set_master(pdev);
 	error = centauri_wifi_queues_resume(radio->state);
 	if (!error && radio->regulatory_pending) {
 		error = centauri_wifi_set_country(radio->state, radio->pending_country);
@@ -1576,6 +1650,7 @@ static int centauri_radio_probe(struct pci_dev *pdev,
 	INIT_WORK(&radio->service_work, centauri_radio_work);
 	INIT_WORK(&radio->link_work, centauri_radio_link_work);
 	skb_queue_head_init(&radio->tx_queue);
+	skb_queue_head_init(&radio->rx_batch);
 	mutex_init(&radio->state_lock);
 	spin_lock_init(&radio->data_lock);
 	INIT_WORK(&radio->scan_work, centauri_scan_work);
@@ -1626,20 +1701,25 @@ static int centauri_radio_probe(struct pci_dev *pdev,
 	error = centauri_wifi_interface_start(radio->state, address);
 	if (error)
 		goto free;
-	error = centauri_wireless_register(radio, address);
-	if (error)
-		goto free;
 	pci_set_drvdata(pdev, radio);
-	/* Publish the initialized state before an IRQ can schedule its worker. */
-	smp_store_release(&radio->service_running, true);
-	queue_work(system_dfl_wq, &radio->service_work);
 	/* The shared controller must retain firmware while a runtime function
-	 * sleeps. Userspace controls autosuspend through power/control.
+	 * sleeps. Configure PM and publish service state before exposing the
+	 * wiphy/netdev so immediate open/regulatory callbacks never race probe.
 	 */
 	radio->d3cold_was_disabled = pdev->no_d3cold;
 	pci_d3cold_disable(pdev);
 	pm_runtime_set_autosuspend_delay(&pdev->dev, 1000);
 	pm_runtime_use_autosuspend(&pdev->dev);
+	smp_store_release(&radio->service_running, true);
+	queue_work(system_dfl_wq, &radio->service_work);
+	error = centauri_wireless_register(radio, address);
+	if (error) {
+		pm_runtime_dont_use_autosuspend(&pdev->dev);
+		if (!radio->d3cold_was_disabled)
+			pci_d3cold_enable(pdev);
+		pci_set_drvdata(pdev, NULL);
+		goto free;
+	}
 	pm_runtime_put_noidle(&pdev->dev);
 	dev_info(&pdev->dev, "Wi-Fi cfg80211 scan interface registered\n");
 	return 0;
