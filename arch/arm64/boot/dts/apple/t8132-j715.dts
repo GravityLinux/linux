@@ -16,6 +16,32 @@
 / {
 	compatible = "apple,j715", "apple,t8132", "apple,arm-platform";
 	model = "Apple MacBook Air (15-inch, M4, 2025)";
+
+	speaker_sdz_supply: regulator-speaker-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "Speaker SDZ reference";
+		/* Shared SDZ (AP GPIO 15) is owned by macaudio lease safety. */
+	};
+
+	sound {
+		compatible = "apple,j715-macaudio", "apple,macaudio";
+		model = "MacBook Air J715";
+		speaker-enable-gpios = <&pinctrl_ap 15 GPIO_ACTIVE_HIGH>;
+		apple,shared-aop-enable-gpio;
+
+		dai-link@0 {
+			link-name = "Speakers";
+
+			cpu {
+				sound-dai = <&aop_audio>;
+			};
+			codec {
+				sound-dai = <&amp_left_woofer1>, <&amp_right_woofer1>,
+					    <&amp_left_tweeter>, <&amp_right_tweeter>,
+					    <&amp_left_woofer2>, <&amp_right_woofer2>;
+			};
+		};
+	};
 };
 
 &dcp {
@@ -28,6 +54,11 @@
 		/* ADT /backlight LmaxProduct = 34406400, in 16.16 nits. */
 		apple,max-brightness = <525>;
 	};
+};
+
+/* This kernel adopts the MTP session U-Boot leaves running. */
+&mtp {
+	apple,live-handoff-capable;
 };
 
 &mtp_hid {
@@ -47,83 +78,90 @@
 	brcm,board-type = "apple,kos";
 };
 
-/* Microphone and headphone jack transport match J713; speakers stay disabled. */
+/*
+ * Speakers: six SN012776 amplifiers on i2c3 (ADT audio-speaker*, speaker1..5
+ * and speaker-config: 0x38=LW1 slot 0, 0x3b=RW1 slot 1, 0x39=LT slot 2,
+ * 0x3c=RT slot 3, 0x3a=LW2 slot 4, 0x3d=RW2 slot 5; shared IRQ AP GPIO 14;
+ * shared SDZ AP GPIO 15). Output stays muted with SDZ low until beatdropd
+ * acquires the safety lease.
+ */
 &aop_audio {
 	apple,chassis-name = "J715";
 	apple,machine-kind = "MacBook Air";
+	#sound-dai-cells = <0>;
+	apple,speaker-channels = <6>;
 	apple,headphone-codec = <&jack_codec>;
-	dmas = <&aop_admac 1>, <&admac 4>;
-	dma-names = "dma", "headphone-tx";
+	dmas = <&aop_admac 1>, <&admac 0>, <&admac 4>;
+	dma-names = "dma", "speaker-tx", "headphone-tx";
 };
 
-/*
- * Speakers MUST stay disabled: J715 has six SN012776 amps, not J713's four,
- * and no validated speaker protection data. Do not attach these to sound.
- * ADT /arm-io/i2c3/audio-speaker* compatible/reg, speaker1..5 phandles
- * and speaker-config supply the addresses and V/I slots below. The shared
- * SDZ is AP GPIO 15 (audio-speaker function-reset); it is not driven here.
- */
 &i2c3 {
-	status = "disabled";
+	status = "okay";
 
-	amplifier@38 {
-		compatible = "ti,sn012776";
+	amp_left_woofer1: amplifier@38 {
+		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x38>;
+		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Woofer 1";
+		SDZ-supply = <&speaker_sdz_supply>;
 		ti,vmon-slot-no = <0>;
 		ti,imon-slot-no = <2>;
-		status = "disabled";
 	};
 
-	amplifier@39 {
-		compatible = "ti,sn012776";
+	amp_left_tweeter: amplifier@39 {
+		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x39>;
+		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Tweeter";
+		SDZ-supply = <&speaker_sdz_supply>;
 		ti,vmon-slot-no = <8>;
 		ti,imon-slot-no = <10>;
-		status = "disabled";
 	};
 
-	amplifier@3a {
-		compatible = "ti,sn012776";
+	amp_left_woofer2: amplifier@3a {
+		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3a>;
+		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Woofer 2";
+		SDZ-supply = <&speaker_sdz_supply>;
 		ti,vmon-slot-no = <16>;
 		ti,imon-slot-no = <18>;
-		status = "disabled";
 	};
 
-	amplifier@3b {
-		compatible = "ti,sn012776";
+	amp_right_woofer1: amplifier@3b {
+		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3b>;
+		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Woofer 1";
+		SDZ-supply = <&speaker_sdz_supply>;
 		ti,vmon-slot-no = <4>;
 		ti,imon-slot-no = <6>;
-		status = "disabled";
 	};
 
-	amplifier@3c {
-		compatible = "ti,sn012776";
+	amp_right_tweeter: amplifier@3c {
+		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3c>;
+		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Tweeter";
+		SDZ-supply = <&speaker_sdz_supply>;
 		ti,vmon-slot-no = <12>;
 		ti,imon-slot-no = <14>;
-		status = "disabled";
 	};
 
-	amplifier@3d {
-		compatible = "ti,sn012776";
+	amp_right_woofer2: amplifier@3d {
+		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3d>;
+		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Woofer 2";
+		SDZ-supply = <&speaker_sdz_supply>;
 		ti,vmon-slot-no = <20>;
 		ti,imon-slot-no = <22>;
-		status = "disabled";
 	};
 };
 
