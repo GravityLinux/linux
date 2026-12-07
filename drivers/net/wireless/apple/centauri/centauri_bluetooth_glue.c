@@ -38,13 +38,17 @@ struct centauri_bluetooth {
 	bool shutting_down;
 	struct hci_dev *hdev;
 	struct delayed_work work;
-	struct sk_buff_head tx;
+	struct sk_buff_head tx_cmd;
+	struct sk_buff_head tx_acl;
 	struct sk_buff_head rx;
 	/* Serializes process-context HCI queue operations and reset setup. */
 	struct mutex lock;
 	void *rust;
 	bool running;
 	bool dma_published;
+	bool d3cold_was_disabled;
+	bool pm_suspended;
+	bool pm_was_running;
 };
 
 void centauri_bt_queue_rx(void *glue, u8 type, const u8 *frame, size_t length)
@@ -75,24 +79,33 @@ static void centauri_bt_work(struct work_struct *work)
 		mutex_unlock(&priv->lock);
 		return;
 	}
-	for (sent = 0; sent < 8; sent++) {
-		skb = skb_dequeue(&priv->tx);
-		if (!skb)
-			break;
-		error = centauri_bt_rust_send(priv->rust, hci_skb_pkt_type(skb),
-					      skb->data, skb->len,
-					      READ_ONCE(priv->setting_up));
-		if (error == -EAGAIN) {
-			skb_queue_head(&priv->tx, skb);
-			break;
+	for (int q = 0; q < 2; q++) {
+		struct sk_buff_head *queue = q == 0 ? &priv->tx_cmd : &priv->tx_acl;
+
+		for (sent = 0; sent < 8; sent++) {
+			skb = skb_dequeue(queue);
+			if (!skb)
+				break;
+			error = centauri_bt_rust_send(priv->rust, hci_skb_pkt_type(skb),
+						      skb->data, skb->len,
+						      READ_ONCE(priv->setting_up));
+			if (error == -EAGAIN) {
+				skb_queue_head(queue, skb);
+				break;
+			}
+			if (error)
+				priv->hdev->stat.err_tx++;
+			else
+				priv->hdev->stat.byte_tx += skb->len;
+			kfree_skb(skb);
 		}
-		if (error)
-			priv->hdev->stat.err_tx++;
-		else
-			priv->hdev->stat.byte_tx += skb->len;
-		kfree_skb(skb);
 	}
 	error = centauri_bt_rust_poll(priv->rust, 64);
+	if (error < 0) {
+		WRITE_ONCE(priv->running, false);
+		WRITE_ONCE(priv->shutting_down, true);
+		pci_clear_master(priv->pdev);
+	}
 	mutex_unlock(&priv->lock);
 	while ((skb = skb_dequeue(&priv->rx))) {
 		priv->hdev->stat.byte_rx += skb->len;
@@ -100,8 +113,6 @@ static void centauri_bt_work(struct work_struct *work)
 	}
 	if (error < 0) {
 		bt_dev_err(priv->hdev, "Rust transport error: %d", error);
-		WRITE_ONCE(priv->running, false);
-		pci_clear_master(priv->pdev);
 		centauri_reset_request(priv->pdev);
 		return;
 	}
@@ -126,7 +137,12 @@ static int centauri_bt_close(struct hci_dev *hdev)
 
 	WRITE_ONCE(priv->running, false);
 	cancel_delayed_work_sync(&priv->work);
-	skb_queue_purge(&priv->tx);
+	mutex_lock(&priv->lock);
+	if (priv->rust)
+		centauri_bt_rust_clear_setup(priv->rust);
+	mutex_unlock(&priv->lock);
+	skb_queue_purge(&priv->tx_cmd);
+	skb_queue_purge(&priv->tx_acl);
 	skb_queue_purge(&priv->rx);
 	return 0;
 }
@@ -135,7 +151,8 @@ static int centauri_bt_flush(struct hci_dev *hdev)
 {
 	struct centauri_bluetooth *priv = hci_get_drvdata(hdev);
 
-	skb_queue_purge(&priv->tx);
+	skb_queue_purge(&priv->tx_cmd);
+	skb_queue_purge(&priv->tx_acl);
 	return 0;
 }
 
@@ -157,7 +174,10 @@ static int centauri_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
 	default:
 		return -EOPNOTSUPP;
 	}
-	skb_queue_tail(&priv->tx, skb);
+	if (hci_skb_pkt_type(skb) == HCI_COMMAND_PKT)
+		skb_queue_tail(&priv->tx_cmd, skb);
+	else
+		skb_queue_tail(&priv->tx_acl, skb);
 	mod_delayed_work(system_percpu_wq, &priv->work, 0);
 	return 0;
 }
@@ -257,7 +277,8 @@ static int centauri_bt_probe(struct pci_dev *pdev, const struct pci_device_id *i
 	if (IS_ERR(priv->bar))
 		return PTR_ERR(priv->bar);
 	mutex_init(&priv->lock);
-	skb_queue_head_init(&priv->tx);
+	skb_queue_head_init(&priv->tx_cmd);
+	skb_queue_head_init(&priv->tx_acl);
 	skb_queue_head_init(&priv->rx);
 	INIT_DELAYED_WORK(&priv->work, centauri_bt_work);
 	error = centauri_control_copy_radio(pdev, &priv->resource,
@@ -291,12 +312,17 @@ static int centauri_bt_probe(struct pci_dev *pdev, const struct pci_device_id *i
 	hdev->setup = centauri_bt_setup;
 	hci_set_drvdata(hdev, priv);
 	SET_HCIDEV_DEV(hdev, &pdev->dev);
+	pci_set_drvdata(pdev, priv);
+	priv->d3cold_was_disabled = pdev->no_d3cold;
+	pci_d3cold_disable(pdev);
 	error = hci_register_dev(hdev);
 	if (error) {
+		if (!priv->d3cold_was_disabled)
+			pci_d3cold_enable(pdev);
+		pci_set_drvdata(pdev, NULL);
 		hci_free_dev(hdev);
 		goto free;
 	}
-	pci_set_drvdata(pdev, priv);
 	dev_info(&pdev->dev, "cold Rust Bluetooth HCI registered with generated DMA page\n");
 	return 0;
 free:
@@ -329,6 +355,59 @@ int centauri_bt_config_write(void *owner, u16 offset, u32 value)
 	return pcibios_err_to_errno(pci_write_config_dword(priv->pdev, offset, value));
 }
 
+static int centauri_bt_suspend(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct centauri_bluetooth *priv = pci_get_drvdata(pdev);
+
+	if (!priv || priv->pm_suspended)
+		return 0;
+	if (READ_ONCE(priv->shutting_down))
+		return -ENODEV;
+	priv->pm_was_running = READ_ONCE(priv->running);
+	WRITE_ONCE(priv->running, false);
+	cancel_delayed_work_sync(&priv->work);
+	pci_clear_master(pdev);
+	if (!pci_wait_for_pending_transaction(pdev)) {
+		pci_set_master(pdev);
+		if (priv->pm_was_running) {
+			WRITE_ONCE(priv->running, true);
+			queue_delayed_work(system_percpu_wq, &priv->work, 0);
+		}
+		return -EBUSY;
+	}
+	priv->pm_suspended = true;
+	return 0;
+}
+
+static int centauri_bt_resume(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct centauri_bluetooth *priv = pci_get_drvdata(pdev);
+
+	if (!priv || !priv->pm_suspended)
+		return 0;
+	priv->pm_suspended = false;
+	pci_set_master(pdev);
+	if (priv->pm_was_running && !READ_ONCE(priv->shutting_down)) {
+		WRITE_ONCE(priv->running, true);
+		queue_delayed_work(system_percpu_wq, &priv->work, 0);
+	}
+	priv->pm_was_running = false;
+	return 0;
+}
+
+static int centauri_bt_freeze(struct device *dev)
+{
+	return -EOPNOTSUPP;
+}
+
+static const struct dev_pm_ops centauri_bt_pm_ops = {
+	.suspend = pm_sleep_ptr(centauri_bt_suspend),
+	.resume = pm_sleep_ptr(centauri_bt_resume),
+	.freeze = pm_sleep_ptr(centauri_bt_freeze),
+};
+
 static void centauri_bt_remove(struct pci_dev *pdev)
 {
 	struct centauri_bluetooth *priv = pci_get_drvdata(pdev);
@@ -337,17 +416,13 @@ static void centauri_bt_remove(struct pci_dev *pdev)
 	hci_unregister_dev(priv->hdev);
 	centauri_bt_close(priv->hdev);
 	hci_free_dev(priv->hdev);
+	if (!priv->d3cold_was_disabled)
+		pci_d3cold_enable(pdev);
 	centauri_bt_free(priv);
 	pci_set_drvdata(pdev, NULL);
 	centauri_reset_request(pdev);
 }
 
-static const struct of_device_id centauri_bt_of_match[] = {
-	{ .compatible = "apple,t2026-centauri-bluetooth" },
-	{ }
-};
-
-MODULE_DEVICE_TABLE(of, centauri_bt_of_match);
 static const struct pci_device_id centauri_bt_pci_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_APPLE, 0x1903) },
 	{ }
@@ -359,7 +434,9 @@ static struct pci_driver centauri_bt_driver = {
 	.id_table = centauri_bt_pci_ids,
 	.probe = centauri_bt_probe,
 	.remove = centauri_bt_remove,
-	.driver = { .of_match_table = centauri_bt_of_match },
+	.driver = {
+		.pm = &centauri_bt_pm_ops,
+	},
 };
 
 int centauri_bt_register(void)
