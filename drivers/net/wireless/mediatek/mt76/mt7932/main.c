@@ -75,11 +75,6 @@ static int mt7932_add_interface(struct ieee80211_hw *hw,
 	}
 
 	vif->driver_flags |= IEEE80211_VIF_BEACON_FILTER;
-	if (phy->chip_cap & MT792x_CHIP_CAP_RSSI_NOTIFY_EVT_EN)
-		vif->driver_flags |= IEEE80211_VIF_SUPPORTS_CQM_RSSI;
-
-	INIT_WORK(&mvif->csa_work, mt7932_csa_work);
-	timer_setup(&mvif->csa_timer, mt792x_csa_timer, 0);
 out:
 	mt792x_mutex_release(dev);
 
@@ -455,14 +450,10 @@ void mt7932_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 static int mt7932_set_rts_threshold(struct ieee80211_hw *hw, int radio_idx,
 				    u32 val)
 {
-	struct mt792x_dev *dev = mt792x_hw_dev(hw);
-	int ret;
-
-	mt792x_mutex_acquire(dev);
-	ret = mt76_connac_mcu_set_rts_thresh(&dev->mt76, val, 0);
-	mt792x_mutex_release(dev);
-
-	return ret;
+	/* mac80211 requires .set_rts_threshold with HAS_RATE_CONTROL, but
+	 * MT7932 firmware ignores MT7921's MCU_EXT_CMD(PROTECT_CTRL).
+	 */
+	return -EOPNOTSUPP;
 }
 
 static int mt7932_ampdu_action(struct ieee80211_hw *hw,
@@ -559,7 +550,6 @@ int mt7932_set_tx_sar_pwr(struct ieee80211_hw *hw,
 		if (err)
 			return err;
 	}
-	mt792x_init_acpi_sar_power(mt792x_hw_phy(hw), !sar);
 
 	return mt76_connac_mcu_set_rate_txpower(mphy);
 }
@@ -596,6 +586,7 @@ static void mt7932_mgd_prepare_tx(struct ieee80211_hw *hw,
 		mt792x_mutex_release(dev);
 		return;
 	}
+	mt7932_host_prepare_auth(dev);
 	mt7932_set_roc(mvif->phy, mvif, ch->chan, duration,
 		       MT7932_ROC_REQ_JOIN);
 	mt792x_mutex_release(dev);
@@ -618,26 +609,6 @@ static void mt7932_mgd_complete_tx(struct ieee80211_hw *hw,
 	}
 
 	mt7932_abort_roc(mvif->phy, mvif);
-}
-
-void mt7932_csa_work(struct work_struct *work)
-{
-	struct mt792x_vif *mvif;
-	struct mt792x_dev *dev;
-	struct ieee80211_vif *vif;
-	int ret;
-
-	mvif = (struct mt792x_vif *)container_of(work, struct mt792x_vif,
-						 csa_work);
-	dev = mvif->phy->dev;
-	vif = container_of((void *)mvif, struct ieee80211_vif, drv_priv);
-
-	mt792x_mutex_acquire(dev);
-	ret = mt76_connac_mcu_uni_set_chctx(mvif->phy->mt76,
-					    &mvif->bss_conf.mt76, dev->new_ctx);
-	mt792x_mutex_release(dev);
-
-	ieee80211_chswitch_done(vif, !ret, 0);
 }
 
 static void mt7932_remove_interface(struct ieee80211_hw *hw,
@@ -694,7 +665,7 @@ const struct ieee80211_ops mt7932_ops = {
 	.set_antenna = mt7932_set_antenna,
 	.set_coverage_class = mt792x_set_coverage_class,
 	.sta_statistics = mt792x_sta_statistics,
-	.flush = mt792x_flush,
+	.flush = mt7932_host_flush,
 	.set_sar_specs = mt7932_set_sar_specs,
 	.add_chanctx = ieee80211_emulate_add_chanctx,
 	.remove_chanctx = ieee80211_emulate_remove_chanctx,

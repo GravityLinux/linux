@@ -49,6 +49,7 @@ void mt7932_host_abort_scan(struct mt792x_dev *dev);
 void mt7932_host_quiesce(struct mt792x_dev *dev);
 void mt7932_host_invalidate(struct mt792x_dev *dev);
 int mt7932_host_set_authorized(struct mt792x_dev *dev, u16 aid);
+void mt7932_host_prepare_auth(struct mt792x_dev *dev);
 void mt7932_host_reset_prepare(struct mt792x_dev *dev);
 void mt7932_host_fail(struct mt792x_dev *dev);
 bool mt7932_host_ready(struct mt792x_dev *dev);
@@ -72,6 +73,8 @@ int mt7932_host_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			struct ieee80211_vif *vif, struct ieee80211_sta *sta,
 			struct ieee80211_key_conf *key);
 
+void mt7932_host_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+		       u32 queues, bool drop);
 void mt7932_host_sw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			 const u8 *mac);
 

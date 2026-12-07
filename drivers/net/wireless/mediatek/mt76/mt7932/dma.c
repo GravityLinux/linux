@@ -79,8 +79,6 @@ int mt7932_dma_init(struct mt792x_dev *dev)
 	if (ret)
 		goto free_page_pools;
 
-	mt76_wr(dev, MT_WFDMA0_TX_RING0_EXT_CTRL, 0x4);
-
 	/* command to WM */
 	ret = mt76_init_mcu_queue(&dev->mt76, MT_MCUQ_WM, MT7932_TXQ_MCU_WM,
 				  MT7932_TX_MCU_RING_SIZE, MT_TX_RING_BASE);

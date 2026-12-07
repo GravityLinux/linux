@@ -149,7 +149,6 @@ int mt7932_mcu_sta_update(struct mt792x_dev *dev, struct ieee80211_sta *sta,
 int mt7932_mcu_set_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif);
 int mt7932_mcu_set_eeprom(struct mt792x_dev *dev);
 
-int mt7932_mcu_fw_log_2_host(struct mt792x_dev *dev, u8 ctrl);
 void mt7932_mcu_rx_event(struct mt792x_dev *dev, struct sk_buff *skb);
 int mt7932_mcu_set_rxfilter(struct mt792x_dev *dev, u32 fif, u8 bit_op,
 			    u32 bit_map);
@@ -206,7 +205,6 @@ void mt7932_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 			 struct sk_buff *skb, u32 *info);
 
 void mt7932_roc_work(struct work_struct *work);
-void mt7932_csa_work(struct work_struct *work);
 
 void mt7932_coredump_work(struct work_struct *work);
 
