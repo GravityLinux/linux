@@ -104,6 +104,9 @@ impl SkBuff {
         if offset > self.len() || destination.len() > self.len() - offset {
             return Err(EINVAL);
         }
+        if destination.is_empty() {
+            return Ok(());
+        }
         let offset = i32::try_from(offset)?;
         let length = i32::try_from(destination.len())?;
         // SAFETY: The source range is within this valid packet. The destination

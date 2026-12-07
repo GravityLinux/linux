@@ -42,6 +42,10 @@ impl Poll<'_> {
     /// The device must remain registered through this call. The networking core
     /// consumes the packet on success; parsing errors also consume the packet.
     pub fn receive_ethernet(&mut self, device: &Device, packet: SkBuff) -> Result {
+        // SAFETY: `self.raw` is a live NAPI instance for the duration of this borrow.
+        if unsafe { (*self.raw.as_ptr()).dev } != device.as_raw() {
+            return Err(EINVAL);
+        }
         let packet = device.prepare_ethernet(packet)?;
         // SAFETY: This borrow uniquely accesses active, positive-budget GRO.
         // The prepared packet has an Ethernet protocol and transfers ownership.

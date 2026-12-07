@@ -160,16 +160,26 @@ impl<'a> Interface<'a> {
         }
         let bss = bss.map_or(core::ptr::null_mut(), Bss::into_raw);
         let bssid = bssid.map_or(core::ptr::null(), |address| address.as_ptr());
+        let request_ie_ptr = if request_ie.is_empty() {
+            core::ptr::null()
+        } else {
+            request_ie.as_ptr()
+        };
+        let response_ie_ptr = if response_ie.is_empty() {
+            core::ptr::null()
+        } else {
+            response_ie.as_ptr()
+        };
         // SAFETY: The registered interface is live, byte slices are bounded,
-        // and the optional BSS reference is transferred exactly once.
+        // empty slices pass NULL, and the optional BSS reference is transferred once.
         unsafe {
             bindings::cfg80211_connect_bss(
                 self.device.as_raw(),
                 bssid,
                 bss,
-                request_ie.as_ptr(),
+                request_ie_ptr,
                 request_ie.len(),
-                response_ie.as_ptr(),
+                response_ie_ptr,
                 response_ie.len(),
                 status,
                 flags.as_raw(),
@@ -180,12 +190,17 @@ impl<'a> Interface<'a> {
 
     /// Reports disconnection, retaining neither the IE buffer nor its pointers.
     pub fn disconnected(&self, reason: u16, ie: &[u8], locally_generated: bool, flags: Flags) {
-        // SAFETY: The registered wireless interface and IE buffer are valid.
+        let ie_ptr = if ie.is_empty() {
+            core::ptr::null()
+        } else {
+            ie.as_ptr()
+        };
+        // SAFETY: The registered wireless interface and IE buffer (or NULL when empty) are valid.
         unsafe {
             bindings::cfg80211_disconnected(
                 self.device.as_raw(),
                 reason,
-                ie.as_ptr(),
+                ie_ptr,
                 ie.len(),
                 locally_generated,
                 flags.as_raw(),
