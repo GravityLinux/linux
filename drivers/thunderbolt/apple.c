@@ -1053,7 +1053,7 @@ static void apple_cio_remove(struct platform_device *pdev)
  */
 static bool apple_cio_can_keep_link(void)
 {
-	return (of_machine_is_compatible("apple,j713") ||
+	return (of_machine_is_compatible("apple,t8132") ||
 		of_machine_is_compatible("apple,t6040") ||
 		of_machine_is_compatible("apple,t6041")) &&
 	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
