@@ -1050,6 +1050,13 @@ static const struct macaudio_platform_cfg macaudio_j616_cfg = {
 	.amp_gain = 8,
 };
 
+static const struct macaudio_platform_cfg macaudio_j62x_cfg = {
+	.amp = AMP_SN012776,
+	.speakers = SPKR_1W1T,
+	.stereo = true,
+	.amp_gain = 8,
+};
+
 static const struct macaudio_platform_cfg macaudio_j700_cfg = {
 	.amp = AMP_NONE,
 	.speakers = SPKR_1W,
@@ -1155,6 +1162,10 @@ static const struct of_device_id macaudio_snd_device_id[] = {
 	{ .compatible = "apple,j614-macaudio", .data = &macaudio_j616_cfg },
 	/* j616    AID35   sn012776    8       2x 2W+1T (T6040/T6041 AOP speakers) */
 	{ .compatible = "apple,j616-macaudio", .data = &macaudio_j616_cfg },
+	/* j623    iMac    sn012776    8       2x 1W+1T (T8132 AOP speakers) */
+	{ .compatible = "apple,j623-macaudio", .data = &macaudio_j62x_cfg },
+	/* j624    iMac    sn012776    8       2x 1W+1T (T8132 AOP speakers) */
+	{ .compatible = "apple,j624-macaudio", .data = &macaudio_j62x_cfg },
 	/* j700    AID44   AOP-int     0       2x 1W    (T8140 Neo AOP speakers) */
 	{ .compatible = "apple,j700-macaudio", .data = &macaudio_j700_cfg },
 	/* j713    AID37   sn012776    15      2x 1W+1T (T8132 AOP speakers) */
