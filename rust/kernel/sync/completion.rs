@@ -100,6 +100,18 @@ impl Completion {
         unsafe { bindings::complete_all(self.as_raw()) };
     }
 
+    /// Complete one outstanding wait, or record it for a future waiter.
+    pub fn complete(&self) {
+        // SAFETY: The completion is initialized and can be signalled from IRQ context.
+        unsafe { bindings::complete(self.as_raw()) };
+    }
+
+    /// Wait at most `timeout` jiffies, returning whether an event arrived.
+    pub fn wait_timeout(&self, timeout: crate::time::Jiffies) -> bool {
+        // SAFETY: The completion stays initialized for the duration of the wait.
+        unsafe { bindings::wait_for_completion_timeout(self.as_raw(), timeout) != 0 }
+    }
+
     /// Wait for completion of a task.
     ///
     /// This method waits for the completion of a task; it is not interruptible and there is no

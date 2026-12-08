@@ -15,9 +15,15 @@ use crate::{
     },
     error::from_err_ptr,
     prelude::*,
-    sync::aref::{
-        ARef,
-        AlwaysRefCounted, //
+    sync::{
+        aref::{
+            ARef,
+            AlwaysRefCounted, //
+        },
+        atomic::{
+            Acquire,
+            Atomic, //
+        }, //
     },
     types::{
         NotThreadSafe,
@@ -158,6 +164,16 @@ impl<T: drm::Driver> UnregisteredDevice<T> {
         if T::FEAT_RENDER {
             features |= drm::driver::FEAT_RENDER;
         }
+        assert!(!(T::FEAT_RENDER && T::FEAT_ACCEL));
+        if T::FEAT_ACCEL {
+            features |= drm::driver::FEAT_ACCEL;
+        }
+        if T::FEAT_SYNCOBJ {
+            features |= drm::driver::FEAT_SYNCOBJ;
+        }
+        if T::FEAT_SYNCOBJ_TIMELINE {
+            features |= drm::driver::FEAT_SYNCOBJ_TIMELINE;
+        }
 
         features
     }
@@ -180,7 +196,11 @@ impl<T: drm::Driver> UnregisteredDevice<T> {
         dumb_create: T::Object::ALLOC_OPS.dumb_create,
         dumb_map_offset: T::Object::ALLOC_OPS.dumb_map_offset,
 
-        show_fdinfo: None,
+        show_fdinfo: if <T::File as drm::file::DriverFile>::HAS_SHOW_FDINFO {
+            Some(drm::File::<T::File>::show_fdinfo_callback)
+        } else {
+            None
+        },
         fbdev_probe: None,
 
         major: T::INFO.major,
@@ -195,8 +215,18 @@ impl<T: drm::Driver> UnregisteredDevice<T> {
         fops: &Self::GEM_FOPS,
     };
 
-    const GEM_FOPS: bindings::file_operations =
-        drm::gem::create_fops(crate::module::this_module::<T::OwnerModule>().as_ptr());
+    const GEM_FOPS: bindings::file_operations = {
+        let mut fops = drm::gem::create_fops(
+            crate::module::this_module::<T::OwnerModule>().as_ptr(),
+        );
+        if T::FEAT_ACCEL {
+            #[cfg(CONFIG_DRM_ACCEL)]
+            { fops.open = Some(bindings::accel_open); }
+            #[cfg(not(CONFIG_DRM_ACCEL))]
+            panic!("DRM accelerators require CONFIG_DRM_ACCEL");
+        }
+        fops
+    };
 
     /// Create a new `UnregisteredDevice` for a `drm::Driver`.
     ///
@@ -252,6 +282,9 @@ impl<T: drm::Driver> UnregisteredDevice<T> {
         // SAFETY: `raw_drm` is valid; no concurrent access before registration.
         unsafe { (*raw_drm.as_ptr()).registration_data = UnsafeCell::new(NonNull::dangling()) };
 
+        // SAFETY: `raw_drm` is valid. No concurrent access happens before registration.
+        unsafe { (*raw_drm.as_ptr()).registered = Atomic::new(false) };
+
         // SAFETY: The reference count is one, and now we take ownership of that reference as a
         // `drm::Device`.
         // INVARIANT: We just created the device above, but have yet to call `drm_dev_register`.
@@ -276,6 +309,8 @@ pub struct Device<T: drm::Driver, C: DeviceContext = Normal> {
     dev: Opaque<bindings::drm_device>,
     data: T::Data,
     pub(super) registration_data: UnsafeCell<NonNull<T::RegistrationData<'static>>>,
+    /// Set with release ordering after `drm_dev_register()` succeeds, and never cleared.
+    pub(super) registered: Atomic<bool>,
     _ctx: PhantomData<C>,
 }
 
@@ -344,6 +379,25 @@ impl<T: drm::Driver, C: DeviceContext> Device<T, C> {
     }
 }
 
+impl<T: drm::Driver> Device<T, Normal> {
+    /// Guard against the device being unregistered or the parent bus device being unbound.
+    ///
+    /// Returns a [`RegistrationGuard`] if the device is registered and has not been unplugged,
+    /// [`None`] otherwise. A [`Normal`] handle carries no proof that registration ever happened,
+    /// so [`None`] also covers a device that is still being probed.
+    #[must_use]
+    pub fn registration_guard(&self) -> Option<RegistrationGuard<'_, T>> {
+        if !self.registered.load(Acquire) {
+            return None;
+        }
+
+        // SAFETY: The load above pairs with the release store `Registration::new()` performs
+        // after a successful `drm_dev_register()`, so the device has been registered and its
+        // registration data is published. The `Ioctl` context invariant holds.
+        unsafe { self.assume_ctx::<Ioctl>() }.registration_guard()
+    }
+}
+
 impl<T: drm::Driver> Device<T, Ioctl> {
     /// Guard against the parent bus device being unbound.
     ///
@@ -352,6 +406,22 @@ impl<T: drm::Driver> Device<T, Ioctl> {
     /// While [`RegistrationGuard`] is held the parent device is guaranteed to be bound.
     #[must_use]
     pub fn registration_guard(&self) -> Option<RegistrationGuard<'_, T>> {
+        // SAFETY: The ioctl context guarantees prior registration.
+        unsafe { self.registration_guard_assuming_registered() }
+    }
+}
+
+impl<T: drm::Driver> Device<T> {
+    /// Enter an SRCU read section for a device that was registered with DRM.
+    ///
+    /// # Safety
+    ///
+    /// The device must have been registered with DRM. An unplugged device is
+    /// allowed and returns `None`.
+    #[must_use]
+    pub unsafe fn registration_guard_assuming_registered(
+        &self,
+    ) -> Option<RegistrationGuard<'_, T>> {
         let mut idx: i32 = 0;
         // SAFETY: `self.as_raw()` is a valid pointer to a `struct drm_device`.
         if unsafe { bindings::drm_dev_enter(self.as_raw(), &mut idx) } {

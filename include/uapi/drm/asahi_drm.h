@@ -213,6 +213,40 @@ enum drm_asahi_feature {
 	 * userspace can speculate memory accesses more aggressively.
 	 */
 	DRM_ASAHI_FEATURE_SOFT_FAULTS = (1UL) << 0,
+
+	/*
+	 * Downstream (G16) extensions. They are allocated from bit 30
+	 * downwards, clear of upstream's allocations from bit 0 upwards.
+	 * Upstream userspace must not use these values. Keep this header
+	 * byte-identical with Mesa's include/drm-uapi/asahi_drm.h.
+	 */
+
+	/**
+	 * @DRM_ASAHI_FEATURE_FEW_PRIMITIVES: Render commands accept
+	 * @DRM_ASAHI_RENDER_FEW_PRIMITIVES.
+	 */
+	DRM_ASAHI_FEATURE_FEW_PRIMITIVES = (1UL) << 30,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_FRAGMENT_BARRIER: Render commands accept
+	 * @DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT to defer render dependencies
+	 * until the fragment stage.
+	 */
+	DRM_ASAHI_FEATURE_FRAGMENT_BARRIER = (1UL) << 29,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_NATIVE_MESH: Render commands accept
+	 * @DRM_ASAHI_RENDER_NATIVE_MESH to submit opaque VDM control streams
+	 * containing native object/mesh shader dispatches, backed by a
+	 * kernel-owned object payload region.
+	 */
+	DRM_ASAHI_FEATURE_NATIVE_MESH = (1UL) << 28,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_FRAGMENT_STORES: Render commands accept
+	 * @DRM_ASAHI_RENDER_FRAGMENT_STORES.
+	 */
+	DRM_ASAHI_FEATURE_FRAGMENT_STORES = (1UL) << 26,
 };
 
 /**
@@ -802,6 +836,52 @@ enum drm_asahi_render_flags {
 	 * so we match that here for efficiency.
 	 */
 	DRM_ASAHI_RENDER_DBIAS_IS_INT = (1U << 18),
+
+	/*
+	 * Downstream (G16) extensions. They are allocated from bit 30
+	 * downwards, clear of upstream's allocations from bit 0 upwards.
+	 * Upstream userspace must not use these values. Keep this header
+	 * byte-identical with Mesa's include/drm-uapi/asahi_drm.h.
+	 */
+
+	/**
+	 * @DRM_ASAHI_RENDER_FEW_PRIMITIVES: The render's control streams submit
+	 * at most four primitives in total, counting every draw and instance,
+	 * all from draws whose primitive counts are known when the command is
+	 * built (no indirect draws, tessellation or geometry shaders).
+	 *
+	 * This selects a faster fragment-stage tile dispatch mode for such
+	 * passes. Setting it for a larger pass can hang the GPU. Requires
+	 * @DRM_ASAHI_FEATURE_FEW_PRIMITIVES.
+	 */
+	DRM_ASAHI_RENDER_FEW_PRIMITIVES = (1U << 30),
+
+	/**
+	 * @DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT: Apply the command header's
+	 * vdm_barrier before fragment execution instead of before tiling.
+	 * The cdm_barrier and submission input fences still precede tiling.
+	 * Tiling commands on the same queue execute in submission order.
+	 * Userspace must ensure that this command's tiling accesses do not
+	 * depend on earlier fragment execution, including write-after-read
+	 * hazards. Requires @DRM_ASAHI_FEATURE_FRAGMENT_BARRIER.
+	 */
+	DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT = (1U << 29),
+
+	/**
+	 * @DRM_ASAHI_RENDER_NATIVE_MESH: The render's VDM control stream
+	 * contains native object/mesh shader dispatches. The kernel programs
+	 * the native-mesh tiling state and object payload region without
+	 * parsing the stream. Requires @DRM_ASAHI_FEATURE_NATIVE_MESH.
+	 */
+	DRM_ASAHI_RENDER_NATIVE_MESH = (1U << 28),
+
+	/**
+	 * @DRM_ASAHI_RENDER_FRAGMENT_STORES: A fragment shader of the render
+	 * writes memory (buffer or image stores, atomics). The kernel tells the
+	 * firmware so it orders those writes with the render's completion.
+	 * Requires @DRM_ASAHI_FEATURE_FRAGMENT_STORES.
+	 */
+	DRM_ASAHI_RENDER_FRAGMENT_STORES = (1U << 27),
 };
 
 /**
@@ -1108,6 +1188,13 @@ struct drm_asahi_cmd_render {
 	/** @ts_frag: Timestamps for the fragment portion of the render */
 	struct drm_asahi_timestamps ts_frag;
 };
+
+/**
+ * DRM_ASAHI_COMPUTE_NEURAL - The command dispatches shaders that use the
+ * neural accelerator matrix instructions. The kernel enables the unit for
+ * each dispatch. Rejected on GPUs without the unit.
+ */
+#define DRM_ASAHI_COMPUTE_NEURAL (1 << 0)
 
 /**
  * struct drm_asahi_cmd_compute - Command to submit compute
