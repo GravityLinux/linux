@@ -22,6 +22,15 @@
 	compatible = "apple,panel-j623", "apple,panel";
 };
 
+/* ADT /arm-io/wlan module-instance is "paradise". */
+&wifi0 {
+	brcm,board-type = "apple,paradise";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,paradise";
+};
+
 /*
  * Provide labels for the USB type C ports.
  */
