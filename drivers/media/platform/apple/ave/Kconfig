@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+config VIDEO_APPLE_AVE
+	tristate "Apple Video Encoder"
+	depends on ARCH_APPLE && IOMMU_API && PM && VIDEO_DEV
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_VMALLOC
+	help
+	  Support the Apple Silicon (T8140, T6041, T8142) hardware video encoder through the V4L2
+	  memory-to-memory encoder interface.
