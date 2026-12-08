@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iMac (24-inch, M4, 2024) common board wiring (J623 / J624).
+ *
+ * UNTESTED best-effort bring-up derived from shared T8132 SoC topology
+ * (J713/J715 internal panel + USB4 + DP alt-mode, J773g Ethernet/PMP).
+ * Board-specific Wi-Fi/BT module name (brcm,board-type), speaker amps,
+ * headphone jack, and ISP camera remain omitted until a J623/J624 ADT
+ * is captured.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+#include "t8132-gpu.dtsi"
+#include "hwmon-common.dtsi"
+#include "hwmon-fan.dtsi"
+
+/ {
+	chassis-type = "all-in-one";
+
+	aliases {
+		ethernet0 = &ethernet0;
+	};
+};
+
+&nvme {
+	status = "okay";
+};
+
+/* Internal 23.5-inch 4.5K (4480x2520) panel driven via DCP / DPTX PHY. */
+&disp0_dart {
+	status = "okay";
+};
+
+&dcp_dart {
+	status = "okay";
+};
+
+&dcp_mbox {
+	status = "okay";
+};
+
+&dptxphy {
+	status = "okay";
+};
+
+&framebuffer0 {
+	power-domains = <&ps_disp_fe>, <&ps_dptx_phy>;
+	panel = <&panel>;
+	post-init-providers = <&panel>;
+};
+
+&dcp {
+	phys = <&dptxphy>;
+	phy-names = "dp-phy";
+	apple,dptx-phy = <4>;
+	status = "okay";
+
+	panel: panel {
+		compatible = "apple,panel";
+		/* 23.5" 16:9 (4480x2520) geometry; refine once J623/J624 ADT is captured. */
+		width-mm = <522>;
+		height-mm = <293>;
+		apple,max-brightness = <500>;
+	};
+};
+
+/* Optional/built-in Gigabit Ethernet in the power brick on PCIe port 2. */
+&port02 {
+	bus-range = <2 2>;
+	status = "okay";
+	ethernet0: ethernet@0,0 {
+		reg = <0x20000 0x0 0x0 0x0 0x0>;
+		/* To be filled by the loader */
+		local-mac-address = [00 10 18 00 00 00];
+	};
+};
+
+&pcie2_dart {
+	status = "okay";
+};
+
+&pcie0 {
+	iommu-map = <0x100 &pcie0_dart 1 1>,
+		    <0x200 &pcie2_dart 1 1>;
+};
+
+/*
+ * T8132 PMP steady-state votes (matching J713/J715/J604/J773g).
+ * GPU vote follows its genpd.
+ */
+&pmp_report_boot_f {
+	apple,always-on;
+};
+
+&pmp_report_boot_10 {
+	apple,always-on;
+};
+
+&pmp_report_atc0_common {
+	apple,always-on;
+};
+
+&pmp_report_atc1 {
+	apple,always-on;
+};
+
+&pmp_report_boot_18 {
+	apple,always-on;
+};
+
+&pmp_report_disp {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni0 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni1 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni3 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni4 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni5 {
+	apple,always-on;
+};
+
+&pmp_report_ans {
+	apple,always-on;
+};
+
+&pmp_report_pcie {
+	apple,always-on;
+};
+
+&pmp_dart {
+	status = "okay";
+};
+
+&pmp_report {
+	status = "okay";
+};
+
+&pmp_mbox {
+	status = "okay";
+};
+
+&pmp {
+	status = "okay";
+};
+
+/* All iMac HPMs sit on nub-spmi-a0; keep nub-spmi-a1 disabled. */
+&nub_spmi_a1 {
+	status = "disabled";
+};
+
+&ps_nub_spmi_a1 {
+	/delete-property/ apple,always-on;
+	status = "disabled";
+};
+
+/* USB4 / Thunderbolt 4 and external DP alt-mode on ATC0/1. */
+#include "t8132-usb4.dtsi"
+#include "t8132-air-dp-altmode.dtsi"

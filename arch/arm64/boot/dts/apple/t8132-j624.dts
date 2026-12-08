@@ -11,10 +11,15 @@
 
 #include "t8132.dtsi"
 #include "t8132-jxxx.dtsi"
+#include "t8132-j62x.dtsi"
 
 / {
 	compatible = "apple,j624", "apple,t8132", "apple,arm-platform";
 	model = "Apple iMac (24-inch, 4x USB-C, M4, 2024)";
+};
+
+&panel {
+	compatible = "apple,panel-j624", "apple,panel";
 };
 
 /*
@@ -30,7 +35,7 @@
 };
 
 /*
- * Add the additional two USB type C ports
+ * Add the additional two USB type C ports (ATC2, ATC3).
  */
 
 &nub_spmi_a0 {
@@ -184,3 +189,14 @@
 		};
 	};
 };
+
+&pmp_report_atc2 {
+	apple,always-on;
+};
+
+&pmp_report_atc3_common {
+	apple,always-on;
+};
+
+/* USB4 / Thunderbolt 4 on ATC3 (after typec3 is defined above). */
+#include "t8132-usb4-acio3.dtsi"
