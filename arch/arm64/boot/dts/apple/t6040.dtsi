@@ -16,6 +16,8 @@
 
 	aliases {
 		gpu = &gpu;
+		/* WD0 wake alarm; rtc0 stays reserved for the SMC RTC. */
+		rtc1 = &wdt;
 		serial0 = &serial0;
 	};
 
@@ -385,6 +387,14 @@
 				     <AIC_IRQ 1504 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "send-empty", "send-not-empty",
 					  "recv-empty", "recv-not-empty";
+		};
+
+		wdt: watchdog@50836c000 {
+			compatible = "apple,t6040-wdt", "apple,t8103-wdt";
+			reg = <5 0x0836c000 0 0x4000>;
+			clocks = <&clkref>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 827 IRQ_TYPE_LEVEL_HIGH>;
 		};
 	};
 };
