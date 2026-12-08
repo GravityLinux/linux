@@ -472,7 +472,7 @@ int dcp_get_modes(struct drm_connector *connector)
 		}
 	}
 	if (dcp->nr_modes && !apple_connector->drm_edid &&
-	    apple_color_hdr_supported(pdev)) {
+	    apple_color_panel_hdr_supported(pdev)) {
 		const struct drm_edid *edid = apple_color_panel_edid(dcp);
 
 		if (!IS_ERR(edid))
@@ -552,7 +552,7 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	struct apple_dcp *dcp = platform_get_drvdata(apple_crtc->dcp);
 	struct drm_crtc_state *crtc_state;
 	int ret = -EIO;
-	bool modeset;
+	bool modeset, hdr;
 
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 	if (!crtc_state)
@@ -567,24 +567,27 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	if (crtc_state->mode.hdisplay == 0 && crtc_state->mode.vdisplay == 0)
 		return 0;
 
+	hdr = apple_color_ext_hdr_supported(apple_crtc->dcp) &&
+	      apple_color_crtc_hdr_requested(crtc, commit);
+
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:
-		ret = iomfb_modeset_v12_3(dcp, crtc_state);
+		ret = iomfb_modeset_v12_3(dcp, crtc_state, false);
 		break;
 	case DCP_FIRMWARE_V_13_5:
-		ret = iomfb_modeset_v13_3(dcp, crtc_state);
+		ret = iomfb_modeset_v13_3(dcp, crtc_state, false);
 		break;
 	case DCP_FIRMWARE_V_14_7:
-		ret = iomfb_modeset_v14_7_0(dcp, crtc_state);
+		ret = iomfb_modeset_v14_7_0(dcp, crtc_state, false);
 		break;
 	case DCP_FIRMWARE_V_26_6:
-		ret = iomfb_modeset_v26_6_0(dcp, crtc_state);
+		ret = iomfb_modeset_v26_6_0(dcp, crtc_state, hdr);
 		break;
 	case DCP_FIRMWARE_V_26_6_T8140:
-		ret = iomfb_modeset_v26_6_t8140(dcp, crtc_state);
+		ret = iomfb_modeset_v26_6_t8140(dcp, crtc_state, hdr);
 		break;
 	case DCP_FIRMWARE_V_27_2_T8142:
-		ret = iomfb_modeset_v27_2_t8142(dcp, crtc_state);
+		ret = iomfb_modeset_v27_2_t8142(dcp, crtc_state, false);
 		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n",

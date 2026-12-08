@@ -92,11 +92,26 @@ struct dcp_display_mode {
 	struct dcp_color_mode sdr_rgb;
 	struct dcp_color_mode sdr_444;
 	struct dcp_color_mode sdr;
+	struct dcp_color_mode hdr_rgb;
+	struct dcp_color_mode hdr_444;
+	struct dcp_color_mode hdr;
 	struct dcp_color_mode best;
 	/* Virtual color element used to bootstrap the generic display pipe. */
 	struct dcp_color_mode bootstrap;
 	bool vrr;
 };
+
+static inline const struct dcp_color_mode *
+dcp_mode_hdr_color_mode(const struct dcp_display_mode *mode)
+{
+	if (mode->hdr_rgb.score >= 0)
+		return &mode->hdr_rgb;
+	if (mode->hdr_444.score >= 0)
+		return &mode->hdr_444;
+	if (mode->hdr.score >= 0)
+		return &mode->hdr;
+	return NULL;
+}
 
 struct dimension {
 	s64 total, front_porch, sync_width, active;

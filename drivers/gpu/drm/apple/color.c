@@ -14,21 +14,60 @@
 
 #include "color.h"
 #include "dcp.h"
+#include "dcp-internal.h"
+#include "iomfb_internal.h"
 #include "plane.h"
 
-/* Qualified internal-panel profile; retain an opt-out for bring-up tests. */
+/* Experimental HDR10 scanout (mini-LED panels + external links); opt-out via appledrm.hdr=0. */
 static bool hdr = true;
 module_param(hdr, bool, 0444);
-MODULE_PARM_DESC(hdr, "Experimental M4 Max internal-panel HDR scanout");
+MODULE_PARM_DESC(hdr, "Experimental M4-family internal mini-LED and external HDR10 scanout");
 
-bool apple_color_hdr_supported(struct platform_device *pdev)
+static bool apple_color_is_m4_dcp(struct device_node *np)
+{
+	return of_device_is_compatible(np, "apple,t6041-dcp") ||
+	       of_device_is_compatible(np, "apple,t6040-dcp") ||
+	       of_device_is_compatible(np, "apple,t8132-dcp");
+}
+
+static bool apple_color_is_m4_dcpext(struct device_node *np)
+{
+	return of_device_is_compatible(np, "apple,t6041-dcpext") ||
+	       of_device_is_compatible(np, "apple,t6040-dcpext") ||
+	       of_device_is_compatible(np, "apple,t8132-dcpext");
+}
+
+bool apple_color_panel_hdr_supported(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
-	/* External links also need AV-service HDR metadata transmission. */
-	return hdr && dcp->panel.has_mini_led &&
+	return hdr && dcp_has_panel(dcp) && dcp->panel.has_mini_led &&
 	       dcp->fw_compat == DCP_FIRMWARE_V_26_6 &&
-	       of_device_is_compatible(pdev->dev.of_node, "apple,t6041-dcp");
+	       apple_color_is_m4_dcp(pdev->dev.of_node);
+}
+
+bool apple_color_ext_hdr_supported(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+	struct device_node *np = pdev->dev.of_node;
+
+	if (!hdr || dcp_has_panel(dcp))
+		return false;
+
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6)
+		return apple_color_is_m4_dcp(np) ||
+		       apple_color_is_m4_dcpext(np);
+
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140)
+		return of_device_is_compatible(np, "apple,t8140-dcpext");
+
+	return false;
+}
+
+bool apple_color_hdr_supported(struct platform_device *pdev)
+{
+	return apple_color_panel_hdr_supported(pdev) ||
+	       apple_color_ext_hdr_supported(pdev);
 }
 
 int apple_color_connector_init(struct drm_connector *connector)
@@ -38,8 +77,12 @@ int apple_color_connector_init(struct drm_connector *connector)
 	if (!apple_color_hdr_supported(to_apple_connector(connector)->dcp))
 		return 0;
 
-	ret = drm_mode_create_dp_colorspace_property(connector,
-			BIT(DRM_MODE_COLORIMETRY_BT2020_RGB));
+	if (connector->connector_type == DRM_MODE_CONNECTOR_HDMIA)
+		ret = drm_mode_create_hdmi_colorspace_property(connector,
+				BIT(DRM_MODE_COLORIMETRY_BT2020_RGB));
+	else
+		ret = drm_mode_create_dp_colorspace_property(connector,
+				BIT(DRM_MODE_COLORIMETRY_BT2020_RGB));
 	if (ret)
 		return ret;
 	ret = drm_connector_attach_colorspace_property(connector);
@@ -47,6 +90,36 @@ int apple_color_connector_init(struct drm_connector *connector)
 		return ret;
 	drm_connector_attach_hdr_output_metadata_property(connector);
 	return 0;
+}
+
+static bool apple_color_state_is_hdr(const struct drm_connector_state *state)
+{
+	const struct hdr_output_metadata *metadata;
+
+	if (!state || !state->hdr_output_metadata ||
+	    state->hdr_output_metadata->length != sizeof(*metadata))
+		return false;
+	metadata = state->hdr_output_metadata->data;
+	return metadata->metadata_type == HDMI_STATIC_METADATA_TYPE1 &&
+	       metadata->hdmi_metadata_type1.metadata_type == HDMI_STATIC_METADATA_TYPE1 &&
+	       metadata->hdmi_metadata_type1.eotf == HDMI_EOTF_SMPTE_ST2084 &&
+	       state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB;
+}
+
+bool apple_color_crtc_hdr_requested(struct drm_crtc *crtc,
+				    struct drm_atomic_commit *commit)
+{
+	struct drm_connector *connector;
+	struct drm_connector_state *conn_state;
+	int i;
+
+	for_each_new_connector_in_state(commit, connector, conn_state, i) {
+		if (conn_state->crtc != crtc)
+			continue;
+		if (apple_color_state_is_hdr(conn_state))
+			return true;
+	}
+	return false;
 }
 
 static int apple_color_validate(const struct drm_connector_state *state)
@@ -74,8 +147,11 @@ static int apple_color_validate(const struct drm_connector_state *state)
 int apple_color_connector_check(struct drm_connector *connector,
 				struct drm_atomic_commit *commit)
 {
+	struct platform_device *pdev = to_apple_connector(connector)->dcp;
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 	struct drm_connector_state *old_state, *new_state;
 	struct drm_crtc_state *crtc_state;
+	bool old_hdr, new_hdr, ext_hdr;
 	int ret;
 
 	old_state = drm_atomic_get_old_connector_state(commit, connector);
@@ -89,14 +165,46 @@ int apple_color_connector_check(struct drm_connector *connector,
 		return ret;
 	}
 
-	if (!new_state->crtc ||
-	    (old_state->colorspace == new_state->colorspace &&
-	     drm_connector_atomic_hdr_metadata_equal(old_state, new_state)))
+	if (!new_state->crtc)
+		return 0;
+
+	old_hdr = apple_color_state_is_hdr(old_state);
+	new_hdr = apple_color_state_is_hdr(new_state);
+	ext_hdr = apple_color_ext_hdr_supported(pdev);
+
+	if (ext_hdr && new_hdr) {
+		const struct drm_crtc_state *check_crtc;
+		struct dcp_display_mode *mode;
+
+		check_crtc = drm_atomic_get_new_crtc_state(commit, new_state->crtc);
+		if (!check_crtc)
+			check_crtc = new_state->crtc->state;
+		if (check_crtc && check_crtc->active &&
+		    check_crtc->mode.hdisplay > 0) {
+			mode = lookup_mode(dcp, &check_crtc->mode);
+			if (!mode || !dcp_mode_hdr_color_mode(mode)) {
+				drm_dbg_atomic(connector->dev,
+					       "Reject external HDR: no PQ color mode for " DRM_MODE_FMT "\n",
+					       DRM_MODE_ARG(&check_crtc->mode));
+				return -EINVAL;
+			}
+		}
+	}
+
+	if (old_state->colorspace == new_state->colorspace &&
+	    drm_connector_atomic_hdr_metadata_equal(old_state, new_state))
 		return 0;
 
 	crtc_state = drm_atomic_get_crtc_state(commit, new_state->crtc);
 	if (IS_ERR(crtc_state))
 		return PTR_ERR(crtc_state);
+
+	/*
+	 * External links switch digital output color mode via iomfb_modeset
+	 * when transitioning between SDR and ST.2084 PQ.
+	 */
+	if (ext_hdr && old_hdr != new_hdr)
+		crtc_state->mode_changed = true;
 
 	/*
 	 * Metadata-only commits need the same surface rebuild as page flips.
