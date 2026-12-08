@@ -43,7 +43,7 @@ void arch_setup_dma_ops(struct device *dev, bool coherent)
 	int cls = cache_line_size_of_cpu();
 
 	if (!coherent && !CLIDR_LOC(read_sysreg(clidr_el1))) {
-		dev_warn(dev, "CLIDR_EL1.LoC == 0, treating as coherent\n");
+		dev_dbg(dev, "CLIDR_EL1.LoC == 0, treating as coherent\n");
 		coherent = true;
 	}
 
