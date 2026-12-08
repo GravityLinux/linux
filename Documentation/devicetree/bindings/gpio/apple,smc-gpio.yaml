@@ -14,7 +14,10 @@ description:
 
 properties:
   compatible:
-    const: apple,smc-gpio
+    enum:
+      - apple,smc-gpio
+      - apple,smc-low-gpio
+      - apple,smc-pcio-gpio
 
   gpio-controller: true
 
