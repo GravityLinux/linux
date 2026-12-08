@@ -22,6 +22,24 @@
 	compatible = "apple,panel-j624", "apple,panel";
 };
 
+&sound {
+	compatible = "apple,j624-macaudio", "apple,macaudio";
+	model = "iMac J624";
+};
+
+&aop_audio {
+	apple,chassis-name = "J624";
+};
+
+/* ADT /arm-io/wlan module-instance is "prospero". */
+&wifi0 {
+	brcm,board-type = "apple,prospero";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,prospero";
+};
+
 /*
  * Provide labels for the USB type C ports.
  */
