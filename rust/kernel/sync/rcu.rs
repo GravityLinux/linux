@@ -86,3 +86,26 @@ pub fn synchronize_rcu() {
     // SAFETY: `synchronize_rcu()` is always safe to be called from process context.
     unsafe { bindings::synchronize_rcu() };
 }
+
+/// Obtain a cookie identifying a grace period.
+///
+/// Returns an identifier that can be used by other functions to check whether
+/// a specific grace period has passed already.
+#[inline]
+pub fn get_state_synchronize_rcu() -> usize {
+    // SAFETY: `get_state_synchronize_rcu()` is always safe to be called.
+    unsafe { bindings::get_state_synchronize_rcu() }
+}
+
+/// Do a [`synchronize_rcu()`] if necessary.
+///
+/// # Safety
+///
+/// The `cookie` you provide must be one you obtained through
+/// [`get_state_synchronize_rcu()`].
+/// It must match the specific grace period you need to wait for.
+#[inline]
+pub unsafe fn cond_synchronize_rcu(cookie: usize) {
+    // SAFETY: Safe by the function's safety requirements.
+    unsafe { bindings::cond_synchronize_rcu(cookie) };
+}
