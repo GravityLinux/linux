@@ -101,7 +101,6 @@
 	amp_left_woofer1: amplifier@38 {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x38>;
-		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Woofer 1";
 		SDZ-supply = <&speaker_sdz_supply>;
@@ -112,7 +111,6 @@
 	amp_left_tweeter: amplifier@39 {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x39>;
-		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Tweeter";
 		SDZ-supply = <&speaker_sdz_supply>;
@@ -123,7 +121,6 @@
 	amp_left_woofer2: amplifier@3a {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3a>;
-		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Woofer 2";
 		SDZ-supply = <&speaker_sdz_supply>;
@@ -134,7 +131,6 @@
 	amp_right_woofer1: amplifier@3b {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3b>;
-		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Woofer 1";
 		SDZ-supply = <&speaker_sdz_supply>;
@@ -145,7 +141,6 @@
 	amp_right_tweeter: amplifier@3c {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3c>;
-		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Tweeter";
 		SDZ-supply = <&speaker_sdz_supply>;
@@ -156,7 +151,6 @@
 	amp_right_woofer2: amplifier@3d {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x3d>;
-		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Woofer 2";
 		SDZ-supply = <&speaker_sdz_supply>;
@@ -173,6 +167,14 @@
 	 */
 	apple,platform-id = <24>;
 };
+
+/* Camera stays disabled on J715; drop unused ISP alias and heap from isp-common. */
+/ {
+	aliases {
+		/delete-property/ isp;
+	};
+};
+/delete-node/ &isp_heap;
 
 /* External DP wiring is build-tested; physical ports remain unqualified. */
 #include "t8132-air-dp-altmode.dtsi"
