@@ -392,6 +392,7 @@
 			apple,pmgr-events = <&pmgr_dcp 0xac000>;
 			apple,pmgr-perf-vote = <&pmgr_dcp 0x4000>;
 			apple,cpm-clusters = <&cpm_cluster0>, <&cpm_cluster1>;
+			apple,pmp = <&pmp>;
 			power-domains = <&ps_pms_sram>;
 			#address-cells = <1>;
 			#size-cells = <0>;
