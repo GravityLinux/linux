@@ -5,6 +5,12 @@
 #[cfg(CONFIG_RUST_APPLE_RTKIT = "y")]
 pub mod rtkit;
 
+#[cfg(any(CONFIG_APPLE_AOP = "y", CONFIG_APPLE_AOP = "m"))]
+pub mod aop;
+
+#[cfg(CONFIG_RUST_APPLE_MAILBOX = "y")]
+pub mod mailbox;
+
 #[cfg(CONFIG_RUST_APPLE_AFK = "y")]
 pub mod afk;
 
