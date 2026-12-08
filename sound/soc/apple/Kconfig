@@ -1,6 +1,23 @@
 # SPDX-License-Identifier: GPL-2.0-only
 menu "Apple"
 
+config SND_SOC_APPLE_AOP_AUDIO
+	tristate "AOP audio driver"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on RUST
+	select APPLE_AOP
+	select SND_DMAENGINE_PCM
+	select SND_SOC_APPLE_SPEAKER_SAFETY
+	select SND_SOC_CS42L84 if I2C
+	select SND_SOC_TAS2764 if I2C
+	select I2C_APPLE if ARCH_APPLE && I2C
+	select REGULATOR_FIXED_VOLTAGE if REGULATOR
+	help
+	  This option enables the unified ASoC driver for sound devices connected
+	  to the AOP co-processor on Apple Silicon Macs, including built-in
+	  microphones and the AOP speaker CPU DAI across T603x, T604x, T8132,
+	  T8140, and T8142.
+
 config SND_SOC_APPLE_MCA
 	tristate "Apple Silicon MCA driver"
 	depends on ARCH_APPLE || COMPILE_TEST
