@@ -160,9 +160,9 @@
 };
 
 &pmp_report {
-	pmp_report_atc1: report@1f {
+	pmp_report_atc1: report@1e {
 		compatible = "apple,t6000-pmp-v2-report-entry";
-		reg = <31>;
+		reg = <30>;
 		label = "pmp-atc1-common";
 		apple,boot-on;
 		#power-domain-cells = <0>;
