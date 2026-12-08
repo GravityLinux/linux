@@ -64,9 +64,9 @@
 };
 
 &pmp_report {
-	pmp_report_atc2: report@20 {
+	pmp_report_atc2: report@1f {
 		compatible = "apple,t6000-pmp-v2-report-entry";
-		reg = <32>;
+		reg = <31>;
 		label = "pmp-atc2-common";
 		/* The attached cable can leave PHYMXWRAP active in iBoot. */
 		apple,boot-on;
