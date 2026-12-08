@@ -2376,8 +2376,8 @@ impl<'drm> Vm<'drm> {
             }
             cur_va += page_u64;
         }
-        if let Some(a) = asid {
-            crate::mem::tlbi_va_range(a, va, total);
+        if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
+            crate::mem::tlbi_aside1os(a);
         }
         inner.upper_aliased_ranges.push((va, total), GFP_KERNEL)?;
         Ok(())
@@ -2492,8 +2492,8 @@ impl<'drm> Vm<'drm> {
                 let _ = inner.upper_aliased_ranges.push((rel_va, size as u64), GFP_KERNEL);
             }
         }
-        if let Some(a) = asid {
-            crate::mem::tlbi_va_range(a, va, size as u64);
+        if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
+            crate::mem::tlbi_aside1os(a);
         }
         let _ = inner.upper_regions.push(
             KernelRegion {
@@ -2579,13 +2579,10 @@ impl<'drm> Vm<'drm> {
                 inner
                     .upper_aliased_ranges
                     .push((rel_va, size as u64), GFP_KERNEL)?;
-                if let Some(a) = asid {
-                    crate::mem::tlbi_va_range(a, rel_va, size as u64);
-                }
             }
         }
-        if let Some(a) = asid {
-            crate::mem::tlbi_va_range(a, va, size as u64);
+        if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
+            crate::mem::tlbi_aside1os(a);
         }
         inner.upper_regions.push(
             KernelRegion {
@@ -2812,9 +2809,6 @@ impl<'drm> Vm<'drm> {
             let _ = upper.unmap_range(va, size as u64)?;
             if let Some(rel_va) = va.checked_sub(TVB_CONTEXT_BASE) {
                 let _ = upper.unmap_range(rel_va, size as u64);
-                if let Some(a) = asid {
-                    crate::mem::tlbi_va_range(a, rel_va, size as u64);
-                }
                 if let Some(pos) = inner
                     .upper_aliased_ranges
                     .iter()
@@ -2823,8 +2817,10 @@ impl<'drm> Vm<'drm> {
                     let _ = inner.upper_aliased_ranges.remove(pos);
                 }
             }
-            if let Some(a) = asid {
-                crate::mem::tlbi_va_range(a, va, size as u64);
+            if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
+                crate::mem::tlbi_aside1os(a);
+            } else {
+                crate::mem::tlbi_vmalle1os();
             }
         if let Some(pos) = inner
             .upper_regions
@@ -2838,8 +2834,10 @@ impl<'drm> Vm<'drm> {
         return Ok(());
         }
         let _ = inner.pgtable.unmap_range(va, size as u64)?;
-        if let Some(a) = asid {
+        if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
             crate::mem::tlbi_va_range(a, va, size as u64);
+        } else {
+            crate::mem::tlbi_vmalle1os();
         }
         if let Some(pos) = inner
             .kernel_regions
@@ -2940,9 +2938,6 @@ impl<'drm> Vm<'drm> {
                     }
                     cur_rel += page_u64;
                 }
-                if let Some(a) = asid {
-                    crate::mem::tlbi_va_range(a, rel_map_va, delta as u64);
-                }
                 if let Some(entry) = inner
                     .upper_aliased_ranges
                     .iter_mut()
@@ -2951,8 +2946,8 @@ impl<'drm> Vm<'drm> {
                     entry.1 = new_size as u64;
                 }
             }
-            if let Some(a) = asid {
-                crate::mem::tlbi_va_range(a, map_va, delta as u64);
+            if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
+                crate::mem::tlbi_aside1os(a);
             }
             let reg = &mut inner.upper_regions[reg_idx];
             for page in pages {
