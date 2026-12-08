@@ -506,7 +506,7 @@
 
 		dcpext0: dcp@506e00000 {
 			phandle = <&dcpext0>;
-			compatible = "apple,t8142-dcpext", "apple,dcp";
+			compatible = "apple,t8142-dcpext", "apple,dcpext";
 			mboxes = <&dcpext0_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcpext0_dart 23>;
@@ -570,7 +570,7 @@
 
 		dcpext1: dcp@3aae00000 {
 			phandle = <&dcpext1>;
-			compatible = "apple,t8142-dcpext", "apple,dcp";
+			compatible = "apple,t8142-dcpext", "apple,dcpext";
 			mboxes = <&dcpext1_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcpext1_dart 23>;
