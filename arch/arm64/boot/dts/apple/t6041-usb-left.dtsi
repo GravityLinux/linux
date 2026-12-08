@@ -1,0 +1,314 @@
+#ifndef _T6041_USB_LEFT_DTSI
+#define _T6041_USB_LEFT_DTSI
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* J616c left-hand Type-C USB hosts: left-back (ATC0) and left-front (ATC1). */
+#include <dt-bindings/phy/phy.h>
+#include <dt-bindings/spmi/spmi.h>
+
+/* --- Left-back port (ATC0): add USB host + full USB2/USB3 PHY regs --- */
+
+&pmgr3 {
+	ps_atc0_usb: power-controller@118 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x118 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc0_usb";
+		power-domains = <&ps_atc0_common>, <&ps_atc0_usb_aon>;
+	};
+};
+
+&atcphy0 {
+	reg = <3 0x83000000 0 0x30000>,
+	      <3 0x83200000 0 0x4000>,
+	      <3 0x83244000 0 0x4000>,
+	      <3 0x83250000 0 0x4000>,
+	      <3 0x83140000 0 0x4000>,
+	      <3 0x830c0000 0 0x10000>,
+	      <3 0x82a90000 0 0x4000>,
+	      <3 0x82a84000 0 0x4000>,
+	      <3 0x82080000 0 0x4000>;
+	reg-names = "core", "power", "fabric", "common", "coproc", "sram",
+		    "usb2phy", "pipehandler", "pipe-clocks";
+	#reset-cells = <0>;
+	power-domains = <&ps_atc0_usb_aon>, <&pmp_report_atc0>,
+			<&ps_atc0_phymxwrap>, <&ps_atc0_common_dp>, <&ps_atc0_usb>;
+	ports {
+		port@1 {
+			reg = <1>;
+			atcphy0_usb3: endpoint {
+				remote-endpoint = <&dwc3_0_ss>;
+			};
+		};
+	};
+};
+
+&typec0 {
+	ports {
+		port@0 {
+			reg = <0>;
+			typec0_connector_hs: endpoint {
+				remote-endpoint = <&dwc3_0_hs>;
+			};
+		};
+	};
+};
+
+&{/soc} {
+	dwc3_0: usb@382280000 {
+		compatible = "apple,t6040-dwc3", "apple,t8103-dwc3";
+		reg = <3 0x82280000 0 0xcd00>,
+		      <3 0x8228cd00 0 0x300>,
+		      <3 0x8228d000 0 0x4000>,
+		      <3 0x82200000 0 0x4000>,
+		      <3 0x82980000 0 0x4000>;
+		reg-names = "dwc3-core", "dwc3-apple", "dwc3-cfg", "link", "bulk";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1619 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&dwc3_0_dart_0 0>, <&dwc3_0_dart_1 1>;
+		power-domains = <&ps_atc0_usb>;
+		resets = <&atcphy0>;
+		phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
+		phy-names = "usb2-phy", "usb3-phy";
+		dr_mode = "otg";
+		usb-role-switch;
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			port@0 {
+				reg = <0>;
+				dwc3_0_hs: endpoint {
+					remote-endpoint = <&typec0_connector_hs>;
+				};
+			};
+			port@1 {
+				reg = <1>;
+				dwc3_0_ss: endpoint {
+					remote-endpoint = <&atcphy0_usb3>;
+				};
+			};
+		};
+	};
+
+	dwc3_0_dart_0: iommu@382f00000 {
+		compatible = "apple,t6040-dart", "apple,t8110-dart";
+		reg = <3 0x82f00000 0 0xc000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1623 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_atc0_usb>;
+	};
+
+	dwc3_0_dart_1: iommu@382f80000 {
+		compatible = "apple,t6040-dart", "apple,t8110-dart";
+		reg = <3 0x82f80000 0 0xc000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1623 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_atc0_usb>;
+	};
+};
+
+/* --- Left-front port (ATC1): HPM1 + ATCPHY1 + DWC3_1 --- */
+
+&nub_spmi_a0 {
+	hpm1: usb-pd@a {
+		compatible = "apple,sn201202x";
+		reg = <0xa SPMI_USID>;
+		interrupts = <37 IRQ_TYPE_EDGE_RISING>,
+			     <39 IRQ_TYPE_EDGE_RISING>,
+			     <43 IRQ_TYPE_EDGE_RISING>,
+			     <45 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "irq", "select", "sleep", "wake";
+
+		typec1: connector {
+			label = "USB-C Left-front";
+			compatible = "usb-c-connector";
+			power-role = "dual";
+			data-role = "dual";
+			try-power-role = "sink";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				port@0 {
+					reg = <0>;
+					typec1_connector_hs: endpoint {
+						remote-endpoint = <&dwc3_1_hs>;
+					};
+				};
+				port@1 {
+					reg = <1>;
+					typec1_connector_ss: endpoint {
+						remote-endpoint = <&atcphy1_typec_lanes>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&pmgr1 {
+	ps_atc1_common: power-controller@3b8 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3b8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc1_common";
+		power-domains = <&ps_fab2_soc>;
+	};
+};
+
+&pmp_report {
+	pmp_report_atc1: report@1e {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <30>;
+		label = "pmp-atc1-common";
+		apple,boot-on;
+		#power-domain-cells = <0>;
+		power-domains = <&ps_atc1_common>;
+	};
+};
+
+&pmgr3 {
+	ps_atc1_common_dp: power-controller@a8 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xa8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc1_common_dp";
+	};
+	ps_atc1_usb_aon: power-controller@d0 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xd0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc1_usb_aon";
+		apple,always-on;
+	};
+	ps_atc1_usb: power-controller@120 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x120 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc1_usb";
+		power-domains = <&ps_atc1_common>, <&ps_atc1_usb_aon>;
+	};
+	ps_atc1_phymxwrap: power-controller@158 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x158 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc1_phymxwrap";
+		power-domains = <&pmp_report_atc1>, <&ps_atc1_usb_aon>;
+	};
+};
+
+&{/soc} {
+	acio_phy1_mbox: mailbox@38b148000 {
+		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <3 0x8b148000 0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 948 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 949 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 950 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 951 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+	};
+
+	atcphy1: phy@38b000000 {
+		compatible = "apple,t6040-atcphy";
+		reg = <3 0x8b000000 0 0x30000>,
+		      <3 0x8b200000 0 0x4000>,
+		      <3 0x8b244000 0 0x4000>,
+		      <3 0x8b250000 0 0x4000>,
+		      <3 0x8b140000 0 0x4000>,
+		      <3 0x8b0c0000 0 0x10000>,
+		      <3 0x8aa90000 0 0x4000>,
+		      <3 0x8aa84000 0 0x4000>,
+		      <3 0x8a080000 0 0x4000>;
+		reg-names = "core", "power", "fabric", "common", "coproc", "sram",
+			    "usb2phy", "pipehandler", "pipe-clocks";
+		#phy-cells = <1>;
+		#reset-cells = <0>;
+		mode-switch;
+		orientation-switch;
+		mboxes = <&acio_phy1_mbox>;
+		power-domains = <&ps_atc1_usb_aon>, <&pmp_report_atc1>,
+				<&ps_atc1_phymxwrap>, <&ps_atc1_common_dp>, <&ps_atc1_usb>;
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			port@0 {
+				reg = <0>;
+				atcphy1_typec_lanes: endpoint {
+					remote-endpoint = <&typec1_connector_ss>;
+				};
+			};
+			port@1 {
+				reg = <1>;
+				atcphy1_usb3: endpoint {
+					remote-endpoint = <&dwc3_1_ss>;
+				};
+			};
+		};
+	};
+
+	dwc3_1: usb@38a280000 {
+		compatible = "apple,t6040-dwc3", "apple,t8103-dwc3";
+		reg = <3 0x8a280000 0 0xcd00>,
+		      <3 0x8a28cd00 0 0x300>,
+		      <3 0x8a28d000 0 0x4000>,
+		      <3 0x8a200000 0 0x4000>,
+		      <3 0x8a980000 0 0x4000>;
+		reg-names = "dwc3-core", "dwc3-apple", "dwc3-cfg", "link", "bulk";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1651 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 943 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "host", "peripheral";
+		iommus = <&dwc3_1_dart_0 0>, <&dwc3_1_dart_1 1>;
+		power-domains = <&ps_atc1_usb>;
+		resets = <&atcphy1>;
+		phys = <&atcphy1 PHY_TYPE_USB2>, <&atcphy1 PHY_TYPE_USB3>;
+		phy-names = "usb2-phy", "usb3-phy";
+		dr_mode = "otg";
+		usb-role-switch;
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			port@0 {
+				reg = <0>;
+				dwc3_1_hs: endpoint {
+					remote-endpoint = <&typec1_connector_hs>;
+				};
+			};
+			port@1 {
+				reg = <1>;
+				dwc3_1_ss: endpoint {
+					remote-endpoint = <&atcphy1_usb3>;
+				};
+			};
+		};
+	};
+
+	dwc3_1_dart_0: iommu@38af00000 {
+		compatible = "apple,t6040-dart", "apple,t8110-dart";
+		reg = <3 0x8af00000 0 0xc000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1655 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_atc1_usb>;
+	};
+
+	dwc3_1_dart_1: iommu@38af80000 {
+		compatible = "apple,t6040-dart", "apple,t8110-dart";
+		reg = <3 0x8af80000 0 0xc000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1655 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_atc1_usb>;
+	};
+};
+#endif

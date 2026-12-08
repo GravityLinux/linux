@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/interrupt-controller/apple-aic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	aliases {
+		ane = &ane;
+	};
+
+	reserved-memory {
+		ane_iova: ane-iova {
+			iommu-addresses = <&ane 0x100 0x0036c000 0 0x0fc94000>;
+		};
+	};
+};
+
+&{/soc} {
+	ane: neural-accelerator@484000000 {
+		compatible = "apple,t6041-ane";
+		reg = <0x4 0x84000000 0x0 0x2000000>;
+		reg-names = "engine";
+		memory-region = <&ane_iova>;
+		memory-region-names = "ipc-iova";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1054 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "ipc";
+		iommus = <&ane_dart0 0 0x100 0 0x300 0>,
+			 <&ane_dart1 0 0x100 0 0x300 0>,
+			 <&ane_dart2 0 0x100 0 0x300 0>;
+		power-domains = <&ps_ane_cpu>, <&ps_ane_base>,
+				<&ps_ane_mpm>, <&pmp_report_ane>;
+		power-domain-names = "cpu", "task", "memory", "system";
+		resets = <&ps_ane_cpu>, <&ps_ane_td>;
+		reset-names = "cpu", "task";
+	};
+
+	ane_dart0: iommu@485800000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <0x4 0x85800000 0x0 0xc000>;
+		#iommu-cells = <5>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1055 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ane_sys>;
+		apple,bypass-sids = <10>;
+	};
+
+	ane_dart1: iommu@485820000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <0x4 0x85820000 0x0 0xc000>;
+		#iommu-cells = <5>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1055 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ane_sys>;
+		apple,bypass-sids = <10>;
+	};
+
+	ane_dart2: iommu@485840000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <0x4 0x85840000 0x0 0xc000>;
+		#iommu-cells = <5>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1055 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ane_sys>;
+		apple,bypass-sids = <10>;
+	};
+};

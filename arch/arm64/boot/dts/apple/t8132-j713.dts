@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple MacBook Air (13-inch, M4, 2025)
+ *
+ * target-type: J713
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t8132.dtsi"
+#include "t8132-jxxx.dtsi"
+#include "t8132-j71x.dtsi"
+
+/ {
+	compatible = "apple,j713", "apple,t8132", "apple,arm-platform";
+	model = "Apple MacBook Air (13-inch, M4, 2025)";
+	chassis-type = "laptop";
+
+	sound {
+		compatible = "apple,j713-macaudio", "apple,macaudio";
+		model = "MacBook Air J713";
+		speaker-enable-gpios = <&pinctrl_ap 15 GPIO_ACTIVE_HIGH>;
+		apple,shared-aop-enable-gpio;
+
+		dai-link@0 {
+			link-name = "Speakers";
+			/*
+			 * AOP receives V/I sense from both I2S buses at once,
+			 * and a bus's SDOUT line keeps its last level after
+			 * its amps' slots. As in the ADT amp-tx-zd-config,
+			 * the first amp on each bus (indices 0 and 1 in TDM
+			 * slot order) drives zeros in the other bus's slots.
+			 */
+			dai-tdm-idle-mode-0 = "zero";
+			dai-tdm-idle-mode-1 = "zero";
+			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
+			dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
+
+			cpu {
+				sound-dai = <&aop_audio>;
+			};
+			codec {
+				sound-dai = <&amp_left_woofer>, <&amp_right_woofer>,
+					    <&amp_left_tweeter>, <&amp_right_tweeter>;
+			};
+		};
+
+		dai-link@1 {
+			link-name = "Speaker Sense";
+
+			cpu {
+				sound-dai = <&aop_audio>;
+			};
+		};
+	};
+};
+
+&dcp {
+	panel: panel {
+		compatible = "apple,panel-j713", "apple,panel";
+		/*
+		 * Unverified on J713: dimensions and brightness are taken from
+		 * the M2 MacBook Air 13" (J413), which uses a 13.6" panel of the
+		 * same size.
+		 */
+		width-mm = <290>;
+		height-mm = <189>;
+		adj-height-mm = <181>;
+		apple,max-brightness = <525>;
+	};
+};
+
+/*
+ * The J713 radio module is "garden" (ADT /arm-io/wlan module-instance).
+ * m1n1 adds the antenna SKU, MAC address and calibration from the ADT.
+ */
+&wifi0 {
+	brcm,board-type = "apple,garden";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,garden";
+};
+
+&aop_audio {
+	apple,chassis-name = "J713";
+	apple,machine-kind = "MacBook Air";
+	#sound-dai-cells = <0>;
+	apple,speaker-channels = <4>;
+	apple,headphone-codec = <&jack_codec>;
+	dmas = <&aop_admac 1>, <&admac 0>, <&admac 1>, <&admac 4>;
+	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx";
+};
+
+/*
+ * Speakers: four SN012776 amplifiers on i2c3 (ADT audio-speaker*) with one
+ * shared SDZ line (AP GPIO 15). The sound card's codec order gives the ADT
+ * rx_slot TX slots (0x38 0, 0x3b 1, 0x39 2, 0x3c 3); V/I sense slots are the
+ * ADT speaker-config ones. Output stays muted with SDZ low until
+ * beatdropd acquires the safety lease.
+ */
+/ {
+	speaker_sdz_supply: regulator-speaker-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "Speaker SDZ reference";
+		/* Shared SDZ (AP GPIO 15) is owned by macaudio lease safety. */
+	};
+};
+
+&i2c3 {
+	status = "okay";
+
+	amp_left_woofer: amplifier@38 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x38>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <0>;
+		ti,imon-slot-no = <2>;
+	};
+
+	amp_left_tweeter: amplifier@39 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x39>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Tweeter";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <8>;
+		ti,imon-slot-no = <10>;
+	};
+
+	amp_right_woofer: amplifier@3b {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3b>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <4>;
+		ti,imon-slot-no = <6>;
+	};
+
+	amp_right_tweeter: amplifier@3c {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3c>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Tweeter";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <12>;
+		ti,imon-slot-no = <14>;
+	};
+};
+
+&isp {
+	/* ADT /arm-io/isp sensor-type = 23. */
+	apple,platform-id = <23>;
+};
+
+/* This kernel adopts the MTP session U-Boot leaves running. */
+&mtp {
+	apple,live-handoff-capable;
+};
+
+&mtp_hid {
+	multi-touch {
+		/* Firmware packaging name is board-specific, not an ADT path. */
+		firmware-name = "apple/tpmtfw-j713.bin";
+	};
+};
+
+/* External DP wiring is build-tested; physical ports remain unqualified. */
+#include "t8132-air-dp-altmode.dtsi"
+
+&smc_hwmon {
+	/* Slow SMC temperature estimates; physical sensor locations are unknown. */
+	temperature-TVS0 {
+		label = "Chassis Estimate TVS0";
+		apple,key-id = "TVS0";
+	};
+
+	temperature-TVS1 {
+		label = "Chassis Estimate TVS1";
+		apple,key-id = "TVS1";
+	};
+};
+
+/* Experimental explicit ownership for primary-engine screen-off cycling. */
+&dcp {
+	power-domains = <&ps_disp_fe>, <&ps_disp_cpu>;
+	power-domain-names = "fe", "cpu";
+};
+&ps_disp_cpu {
+	status = "okay";
+};
+&ps_disp_fe {
+	/delete-property/ apple,always-on;
+};
+&ps_disp_sys {
+	/delete-property/ apple,always-on;
+};

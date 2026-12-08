@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple T8132 (M4) AVD hardware video decoder.
+ * Addresses, IRQs, DART, and PMP soc-device index (11 -> report@a) from the
+ * macOS 26.6.2 T8132 IPSW ADTs.
+ */
+
+&pmp_report {
+	/* PMP soc-device "AVD" is entry 11; report indices are entry - 1. */
+	pmp_report_avd: report@a {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <0xa>;
+		label = "pmp-avd";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_avd_sys>;
+	};
+};
+
+&soc {
+	avd_dart: iommu@3a1020000 {
+		compatible = "apple,t8132-dart", "apple,t8110-dart";
+		reg = <0x3 0xa1020000 0x0 0xc000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 955 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_avd_sys>;
+	};
+
+	avd: video-codec@3a1070000 {
+		compatible = "apple,t8132-avd";
+		reg = <0x3 0xa1070000 0x0 0x4000>,
+		      <0x3 0xa1080000 0x0 0x14000>,
+		      <0x3 0xa1094000 0x0 0x14000>,
+		      <0x3 0xa10a8000 0x0 0x4000>,
+		      <0x3 0xa1100000 0x0 0x10000>;
+		reg-names = "piodma", "code", "sram", "mbox", "ctrl";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 948 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 949 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "mbox0", "mbox1";
+		iommus = <&avd_dart 0>, <&avd_dart 1>;
+		power-domains = <&pmp_report_avd>;
+		resets = <&ps_avd_sys>;
+	};
+};

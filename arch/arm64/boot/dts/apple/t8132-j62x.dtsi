@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iMac (24-inch, M4, 2024) common board wiring (J623 / J624).
+ *
+ * UNTESTED bring-up verified against the macOS 26.6.2 J623 and J624 IPSW
+ * ADTs (4x SN012776 speakers on i2c3, CS42L84 headphone jack on i2c1,
+ * LEAP RX 1 mic, ISP sensor-type 47 enabled with shared 12MP preset,
+ * LmaxProduct 525 nits, power-brick Ethernet on port02, no nub-spmi-a1).
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+#include "t8132-gpu.dtsi"
+#include "t8132-aop.dtsi"
+#include "hwmon-common.dtsi"
+#include "hwmon-fan.dtsi"
+
+/ {
+	chassis-type = "all-in-one";
+
+	aliases {
+		ethernet0 = &ethernet0;
+	};
+
+	speaker_sdz_supply: regulator-speaker-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "Speaker SDZ reference";
+		/* Shared SDZ (AP GPIO 15) is owned by macaudio lease safety. */
+	};
+
+	sound: sound {
+		compatible = "apple,j623-macaudio", "apple,macaudio";
+		model = "iMac J623";
+		speaker-enable-gpios = <&pinctrl_ap 15 GPIO_ACTIVE_HIGH>;
+		apple,shared-aop-enable-gpio;
+
+		dai-link@0 {
+			link-name = "Speakers";
+
+			cpu {
+				sound-dai = <&aop_audio>;
+			};
+			codec {
+				sound-dai = <&amp_left_woofer>, <&amp_right_woofer>,
+					    <&amp_left_tweeter>, <&amp_right_tweeter>;
+			};
+		};
+
+		dai-link@1 {
+			link-name = "Speaker Sense";
+
+			cpu {
+				sound-dai = <&aop_audio>;
+			};
+		};
+	};
+};
+
+&nvme {
+	status = "okay";
+};
+
+/* Internal 23.5-inch 4.5K (4480x2520) panel driven via DCP / DPTX PHY. */
+&disp0_dart {
+	status = "okay";
+};
+
+&dcp_dart {
+	status = "okay";
+};
+
+&dcp_mbox {
+	status = "okay";
+};
+
+&dptxphy {
+	status = "okay";
+};
+
+&framebuffer0 {
+	power-domains = <&ps_disp_fe>, <&ps_dptx_phy>;
+	panel = <&panel>;
+	post-init-providers = <&panel>;
+};
+
+&dcp {
+	phys = <&dptxphy>;
+	phy-names = "dp-phy";
+	apple,dptx-phy = <4>;
+	power-domains = <&ps_disp_fe>, <&ps_disp_cpu>;
+	power-domain-names = "fe", "cpu";
+	status = "okay";
+
+	panel: panel {
+		compatible = "apple,panel";
+		/* 23.5" 16:9 (4480x2520); ADT /backlight LmaxProduct = 34406400 (16.16 nits). */
+		width-mm = <522>;
+		height-mm = <293>;
+		apple,max-brightness = <525>;
+	};
+};
+
+&ps_disp_cpu {
+	status = "okay";
+};
+
+&ps_disp_fe {
+	/delete-property/ apple,always-on;
+};
+
+&ps_disp_sys {
+	/delete-property/ apple,always-on;
+};
+
+/* Optional/built-in Gigabit Ethernet in the power brick on PCIe port 2. */
+&port02 {
+	bus-range = <2 2>;
+	status = "okay";
+	ethernet0: ethernet@0,0 {
+		reg = <0x20000 0x0 0x0 0x0 0x0>;
+		/* To be filled by the loader */
+		local-mac-address = [00 10 18 00 00 00];
+	};
+};
+
+&pcie2_dart {
+	status = "okay";
+};
+
+&pcie0 {
+	iommu-map = <0x100 &pcie0_dart 1 1>,
+		    <0x200 &pcie2_dart 1 1>;
+};
+
+/*
+ * T8132 PMP steady-state votes (matching J713/J715/J604/J773g).
+ * GPU vote follows its genpd.
+ */
+&pmp_report_boot_f {
+	apple,always-on;
+};
+
+&pmp_report_boot_10 {
+	apple,always-on;
+};
+
+&pmp_report_atc0_common {
+	apple,always-on;
+};
+
+&pmp_report_atc1 {
+	apple,always-on;
+};
+
+&pmp_report_boot_18 {
+	apple,always-on;
+};
+
+&pmp_report_disp {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni0 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni1 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni3 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni4 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni5 {
+	apple,always-on;
+};
+
+&pmp_report_ans {
+	apple,always-on;
+};
+
+&pmp_report_pcie {
+	apple,always-on;
+};
+
+&pmp_dart {
+	status = "okay";
+};
+
+&pmp_report {
+	status = "okay";
+};
+
+&pmp_mbox {
+	status = "okay";
+};
+
+&pmp {
+	status = "okay";
+};
+
+/* All iMac HPMs sit on nub-spmi-a0; keep nub-spmi-a1 disabled. */
+&nub_spmi_a1 {
+	status = "disabled";
+};
+
+&ps_nub_spmi_a1 {
+	/delete-property/ apple,always-on;
+	status = "disabled";
+};
+
+/* USB4 / Thunderbolt 4 and external DP alt-mode on ATC0/1. */
+#include "t8132-usb4.dtsi"
+#include "t8132-air-dp-altmode.dtsi"
+
+/*
+ * AOP audio: 4x SN012776 speakers on i2c3 (0x38=LW slot 0, 0x3b=RW slot 1,
+ * 0x39=LT slot 2, 0x3c=RT slot 3; shared SDZ AP GPIO 15), CS42L84 headphone
+ * jack on i2c1 (0x4b, NUB GPIO 17 reset, AP GPIO 98 IRQ), and LEAP RX 1 mic.
+ * Verified against macOS 26.6.2 J623 and J624 IPSW ADTs.
+ */
+&dart_audio {
+	status = "okay";
+};
+
+&admac {
+	status = "okay";
+};
+
+&aop_mbox {
+	status = "okay";
+};
+
+&aop_admac {
+	status = "okay";
+};
+
+&aop {
+	status = "okay";
+};
+
+&aop_audio {
+	apple,chassis-name = "J623";
+	apple,machine-kind = "iMac";
+	#sound-dai-cells = <0>;
+	apple,speaker-channels = <4>;
+	apple,headphone-codec = <&jack_codec>;
+	dmas = <&aop_admac 1>, <&admac 0>, <&admac 1>, <&admac 4>;
+	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx";
+};
+
+&i2c1 {
+	status = "okay";
+
+	jack_codec: codec@4b {
+		compatible = "cirrus,cs42l84";
+		reg = <0x4b>;
+		#sound-dai-cells = <0>;
+		reset-gpios = <&pinctrl_nub 17 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 98 IRQ_TYPE_LEVEL_LOW>;
+		sound-name-prefix = "Jack";
+	};
+};
+
+&i2c3 {
+	status = "okay";
+
+	amp_left_woofer: amplifier@38 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x38>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <0>;
+		ti,imon-slot-no = <2>;
+	};
+
+	amp_left_tweeter: amplifier@39 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x39>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Tweeter";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <8>;
+		ti,imon-slot-no = <10>;
+	};
+
+	amp_right_woofer: amplifier@3b {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3b>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <4>;
+		ti,imon-slot-no = <6>;
+	};
+
+	amp_right_tweeter: amplifier@3c {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3c>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Tweeter";
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <12>;
+		ti,imon-slot-no = <14>;
+	};
+};
+
+/* Camera ISP: ADT /arm-io/isp matches t8132-isp.dtsi with sensor-type = 47. */
+#include "t8132-isp.dtsi"
+#include "isp-common.dtsi"
+
+&isp {
+	apple,platform-id = <47>;
+};

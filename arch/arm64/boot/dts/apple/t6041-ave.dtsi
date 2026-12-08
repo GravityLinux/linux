@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/interrupt-controller/apple-aic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	aliases {
+		ave0 = &ave0;
+		ave1 = &ave1;
+	};
+};
+
+&{/soc} {
+	ave0: video-encoder@283050000 {
+		compatible = "apple,t6041-ave";
+		reg = <0x2 0x83050000 0x0 0x4000>,
+		      <0x2 0x83100000 0x0 0x45c000>,
+		      <0x2 0x83800000 0x0 0x800000>;
+		reg-names = "mbox", "codec", "coproc";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1464 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1458 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1457 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1460 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1459 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&ave0_dart0 0>, <&ave0_dart1 0>;
+		power-domains = <&pmp_report_ave0>, <&ps_venc0_pipe4>,
+				<&ps_venc0_pipe5>, <&ps_venc0_me1>;
+		power-domain-names = "pmp", "pipe4", "pipe5", "me";
+	};
+
+	ave0_dart0: iommu@2830a0000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <0x2 0x830a0000 0x0 0xc000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1461 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_venc0_dma>;
+		apple,dma-range = <0x100 0 0x300 0>;
+		apple,bypass-sids = <12>;
+	};
+
+	ave0_dart1: iommu@283080000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <0x2 0x83080000 0x0 0xc000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1461 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_venc0_dma>;
+		apple,dma-range = <0x100 0 0x300 0>;
+	};
+
+	ave1: video-encoder@285050000 {
+		compatible = "apple,t6041-ave";
+		reg = <0x2 0x85050000 0x0 0x4000>,
+		      <0x2 0x85100000 0x0 0x45c000>,
+		      <0x2 0x85800000 0x0 0x800000>;
+		reg-names = "mbox", "codec", "coproc";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1476 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1470 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1469 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1472 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1471 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&ave1_dart0 0>, <&ave1_dart1 0>;
+		power-domains = <&pmp_report_ave1>, <&ps_venc1_pipe4>,
+				<&ps_venc1_pipe5>, <&ps_venc1_me1>;
+		power-domain-names = "pmp", "pipe4", "pipe5", "me";
+	};
+
+	ave1_dart0: iommu@2850a0000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <0x2 0x850a0000 0x0 0xc000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1473 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_venc1_dma>;
+		apple,dma-range = <0x100 0 0x300 0>;
+		apple,bypass-sids = <12>;
+	};
+
+	ave1_dart1: iommu@285080000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <0x2 0x85080000 0x0 0xc000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1473 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_venc1_dma>;
+		apple,dma-range = <0x100 0 0x300 0>;
+	};
+};
