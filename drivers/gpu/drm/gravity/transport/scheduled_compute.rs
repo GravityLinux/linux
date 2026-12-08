@@ -973,6 +973,23 @@ pub(crate) fn stage_and_kick_compute(
             },
             pipeline_mode: COMPUTE_PIPELINE_MODE_INITIAL,
             neural_unit: (input.cmd.flags & crate::fw::compute::COMPUTE_FLAG_NEURAL) != 0,
+            rt: if (input.cmd.flags & crate::fw::compute::COMPUTE_FLAG_RT) != 0 {
+                Some(crate::fw::compute::ComputeRtParams {
+                    table_base: input.cmd.rt.table_base,
+                    table_lib_base: input.cmd.rt.table_lib_base,
+                    default_stub: input.cmd.rt.default_stub,
+                    table_prefix_ctrl: input.cmd.rt.table_prefix_ctrl,
+                    table_lib_ctrl: input.cmd.rt.table_lib_ctrl,
+                    default_attr: input.cmd.rt.default_attr,
+                    ray_record_param: input.cmd.rt.ray_record_param,
+                    rt_mem_bytes: input.cmd.rt.rt_mem_bytes,
+                    rt_mem_pages_ctrl: input.cmd.rt.rt_mem_pages_ctrl,
+                    rt_slots_param: input.cmd.rt.rt_slots_param,
+                    rt_mem_ctrl: input.cmd.rt.rt_mem_ctrl,
+                })
+            } else {
+                None
+            },
         },
     )
     .map_err(|_| EINVAL)?;

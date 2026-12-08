@@ -205,6 +205,12 @@ impl GravityFile {
         {
             params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_NATIVE_MESH);
         }
+        if chip
+            .scheduled_profile()
+            .is_some_and(|p| (p.compute_unit_flags & crate::fw::compute::COMPUTE_FLAG_RT) != 0)
+        {
+            params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_HW_RT);
+        }
         if chip.abi == crate::hw::ChipAbi::G16G {
             params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SOFT_FAULTS);
         }

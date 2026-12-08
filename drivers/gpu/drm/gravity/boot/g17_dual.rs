@@ -582,7 +582,7 @@ const G17G_TARGET_RECORDS: u64 = G17G_BASE + 0xc08b_8000;
 /// Device-wide boot compute operand directory/table VAs & page count (`11 × 512`).
 const G17G_BOOT_DIRECTORY: u64 = 0x72_0000_0000;
 const G17G_BOOT_TABLE: u64 = 0x72_0040_8000;
-const G17G_COMPUTE_OPERAND_PAGES: u64 = 8 * 512;
+const G17G_COMPUTE_OPERAND_PAGES: u64 = 64 * 512;
 const G17G_RENDER_OPERAND_PAGES: u64 = 16 * 512;
 
 #[rustfmt::skip]
@@ -947,8 +947,8 @@ fn post_control_g17g(
         G17G_BOOT_DIRECTORY | (1u64 << 42),
         G17G_BOOT_TABLE | (1u64 << 42),
         G17G_SCHEDULER_STATE,
-        0x1a,
-        0x68,
+        64 * 2,
+        64 * 8,
         1,
     )?;
     pt.write_fw_bytes(mem, G17G_BASE + 0xc08b_0000, &support)?;

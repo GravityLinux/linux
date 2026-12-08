@@ -510,7 +510,7 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
         payload_size: 0x8_0000,
         payload_align: 0x2_0000,
     }),
-    compute_unit_flags: crate::fw::compute::COMPUTE_FLAG_NEURAL,
+    compute_unit_flags: crate::fw::compute::COMPUTE_FLAG_NEURAL | crate::fw::compute::COMPUTE_FLAG_RT,
     kick_mode: ScheduledKickMode::PlainDoorbell,
     framing: ScheduledFraming::DirectWithEventSignal,
     completion_mode: ScheduledCompletionMode::DirectRingAndTimestampEcho,
@@ -531,7 +531,7 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
     save_slot_count: 256,
     robustness_extra_page: true,
     compute_state_span: 0x2_0000,
-    fixed_save_area_offset: Some(0x0400_0000),
+    fixed_save_area_offset: Some(0x1000_0000),
     compute_support_control: 0xb100_0001,
     compute_support_flags: 0x101,
     compute_support_kind: 0x66,
@@ -560,8 +560,8 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
 pub(crate) const OPERAND_SPEC_G17G: OperandPoolSpec =
     OperandPoolSpec::SharedComputeAndUpperRender {
         compute: OperandStageSpec {
-            alloc_buffers: 8,
-            initial_registered: 8,
+            alloc_buffers: 64,
+            initial_registered: 64,
             buffer_size: 0x20_0000,
             buffer_stride: 0x20_8000,
             directory_size: 0x40_0000,
@@ -668,7 +668,7 @@ pub(crate) const BOOT_PROFILE_G17G: BootProfile = BootProfile {
     operand_state_bytes: 0x2_0000,
     operand_buffer_size: 0x20_0000,
     operand_buffer_stride: 0x20_8000,
-    operand_initial_buffers: 8,
+    operand_initial_buffers: 64,
     default_max_power_mw: 0, // Must be supplied by board DT `apple,max-power-milliwatt`.
     fast_die0_limit_temp: 110,
     fast_die0_release_temp: 80,
@@ -844,29 +844,83 @@ fn build_compute_program_g17g(
         (gpu_reg::COMPUTE_PIPELINE_MODE, COMPUTE_PIPELINE_MODE_COMMIT),
     ];
     let mut out = [(0u32, 0u64); MAX_COMPUTE_PROGRAM_REGS];
-    if !p.neural_unit {
+    if !p.neural_unit && p.rt.is_none() {
         out[..registers.len()].copy_from_slice(&registers);
         return Ok(ComputeProgram::from_parts(out, registers.len()));
     }
     let mut n = 0;
-    out[n] = (NEURAL_UNIT_ENABLE_FRONT, 1);
-    n += 1;
-    for &(reg, value) in registers.iter() {
-        let value = if reg == gpu_reg::CDM_PREEMPT_WATERMARK {
-            value | NEURAL_UNIT_WATERMARK_BIT
-        } else {
-            value
-        };
+    if p.rt.is_some() {
+        out[n] = (RT_UNIT_ENABLE_FRONT, 1);
+        n += 1;
+    }
+    if p.neural_unit {
+        out[n] = (NEURAL_UNIT_ENABLE_FRONT, 1);
+        n += 1;
+    }
+    for &(reg, mut value) in registers.iter() {
+        if let Some(rt) = p.rt {
+            let slots_s = if rt.rt_slots_param != 0 {
+                u64::from(rt.rt_slots_param & 0xff)
+            } else {
+                0x60
+            };
+            match reg {
+                gpu_reg::CDM_TILE_CTRL => value |= RT_TILE_CTRL_BIT,
+                gpu_reg::CDM_MEM_CTRL => value = u64::from(rt.rt_mem_ctrl),
+                gpu_reg::CDM_THREADGROUP_CTRL => {
+                    value = if rt.ray_record_param != 0 {
+                        u64::from(rt.ray_record_param)
+                    } else {
+                        CDM_THREADGROUP_CTRL_DEFAULT
+                    };
+                }
+                gpu_reg::CDM_AUX_6 => value = u64::from(rt.rt_mem_bytes),
+                gpu_reg::CDM_CACHE_CTRL => value = u64::from(rt.rt_mem_pages_ctrl),
+                gpu_reg::CDM_AUX_2 => value = rt.table_base,
+                gpu_reg::CDM_AUX_3 => value = u64::from(rt.table_prefix_ctrl),
+                gpu_reg::CDM_AUX_0 => {
+                    value = if rt.table_lib_base != 0 {
+                        (8u64 << 48) | (rt.table_lib_base & 0x0000_ffff_ffff_ffff)
+                    } else {
+                        0
+                    };
+                }
+                gpu_reg::CDM_AUX_1 => value = u64::from(rt.table_lib_ctrl),
+                gpu_reg::CDM_AUX_4 => value = rt.default_stub,
+                gpu_reg::CDM_AUX_5 => value = u64::from(rt.default_attr) << 32,
+                gpu_reg::CDM_PREEMPT_WATERMARK => {
+                    value = RT_UNIT_WATERMARK_BIT | (slots_s << 16);
+                }
+                _ => {}
+            }
+        }
+        if p.neural_unit && reg == gpu_reg::CDM_PREEMPT_WATERMARK {
+            value |= NEURAL_UNIT_WATERMARK_BIT;
+        }
         out[n] = (reg, value);
         n += 1;
         if reg == gpu_reg::OPERAND_STATE_B {
-            out[n] = (NEURAL_UNIT_ENABLE_OPERAND, 1);
-            n += 1;
+            if p.rt.is_some() {
+                out[n] = (RT_UNIT_ENABLE_OPERAND, 1);
+                n += 1;
+            }
+            if p.neural_unit {
+                out[n] = (NEURAL_UNIT_ENABLE_OPERAND, 1);
+                n += 1;
+            }
         }
     }
     Ok(ComputeProgram::from_parts(out, n))
 }
 
+/// G17G ray-tracing unit enable written first in the compute register list.
+const RT_UNIT_ENABLE_FRONT: u32 = 0x17e1;
+/// G17G ray-tracing unit enable written right after `OPERAND_STATE_B`.
+const RT_UNIT_ENABLE_OPERAND: u32 = 0x17d9;
+/// G17G ray-tracing unit bit in `CDM_PREEMPT_WATERMARK`.
+const RT_UNIT_WATERMARK_BIT: u64 = 1 << 24;
+/// G17G ray-tracing unit enable bit in `CDM_TILE_CTRL` (`0x0d4a1`).
+const RT_TILE_CTRL_BIT: u64 = 1 << 18;
 /// G17G neural-accelerator unit enable written first in the compute register list.
 const NEURAL_UNIT_ENABLE_FRONT: u32 = 0x17f1;
 /// G17G neural-accelerator unit enable written right after `OPERAND_STATE_B`.
