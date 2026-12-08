@@ -61,10 +61,10 @@
 };
 
 /*
- * Keep the power-domains used for the HDMI port on.
+ * Keep the power-domains used for the HDMI port on (disp0 / dcp on T8132).
  */
 &framebuffer0 {
-	power-domains = <&ps_dispext0_fe>, <&ps_dptx_phy>;
+	power-domains = <&ps_disp_fe>, <&ps_dptx_phy>;
 };
 
 &sio_dart {
@@ -133,6 +133,7 @@
 	phys = <&dptxphy>;
 	phy-names = "dp-phy";
 	apple,dptx-phy = <4>;
+	hdmi-hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
 	hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
 	dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
 };
