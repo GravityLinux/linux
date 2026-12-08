@@ -1,0 +1,93 @@
+.. SPDX-License-Identifier: BSD-3-Clause-Clear
+.. Copyright (c) 2026 The Gravity Linux Contributors
+
+MediaTek MT7932
+==============
+
+The MT7932 PCIe driver uses mt76 and mac80211 for managed station operation.
+Authentication and association frames are transmitted by the host, received
+responses are delivered to mac80211, and userspace negotiates the connection
+and keys through the normal nl80211 interface. Firmware supplies radio control,
+rate selection, aggregation and pairwise-key offload. Group and management keys
+use mac80211 software crypto. Software scanning uses channel grants and the
+same calibrated retune path as a connection.
+
+Enable CONFIG_MT7932E to build mt7932e. The driver depends on the shared
+mt792x and Connac libraries, without depending on mt7921-common or mt7921e.
+The shared Connac2 descriptor, RX, TX completion, token and HE-capability
+implementations are also used by MT7921. The MT7932 flat MCU command ABI,
+secure bootstrap, DMA layout and calibration conversion remain chip-local.
+
+Firmware and per-radio data
+--------------------------
+
+The firmware loader requests these files below /lib/firmware/mediatek::
+
+  WIFI_MT7932_patch_mcu_1_2_hdr.bin
+  W7932_2.bin
+  PPR_MT7932.bin
+  EEPROM_MT7932_1.bin
+  mt7932/oca2-<permanent-MAC>.bin
+  mt7932/wcal-<permanent-MAC>.bin
+  mt7932/precal-<permanent-MAC>.bin
+
+The MAC suffix is twelve lowercase hexadecimal digits without separators.
+PPR or EEPROM is selected according to the radio's efuse revision and contents.
+OCA2 and WCAL contain factory calibration for this individual radio. Precal
+contains the matching initial calibration data. These objects must be extracted
+for the actual machine; another machine's RF data must not be substituted.
+No firmware, credentials or calibration blobs are included in the patchset.
+
+Factory containers, record lengths, selectors and supported calibration profile
+are checked before use. The driver selects operating groups and DPD records
+from the requested band, center frequency and bandwidth. A missing, malformed
+or unsupported calibration profile prevents transmit readiness. The obsolete
+arbitrary-command calibration replay format is not supported.
+
+The firmware distribution license and a supported extraction/provisioning route
+must be settled before submission. MODULE_FIRMWARE declarations describe fixed
+firmware names; per-radio names are constructed at runtime.
+
+Capabilities and limits
+-----------------------
+
+The initial interface is a single managed station. AP, P2P, mesh, monitor,
+firmware hardware/scheduled scanning and WoWLAN are not advertised. 2.4 GHz is
+limited to calibrated HT20 operation; 5 and 6 GHz permit the calibrated channel
+widths including HE160. Channel admission, NO_IR and DFS restrictions come from
+cfg80211/mac80211. Channel grants are matched to the current request and radio
+state. Firmware retains its required internal role for host-managed traffic;
+that does not expose a second userspace SME or a P2P interface.
+
+Power limits use the existing mt76 regulatory/SAR builders. The conservative
+firmware power conversion and per-radio calibration remain enabled. Undecoded
+firmware policies are labelled as such rather than assigned invented meanings.
+The implementation currently targets the firmware/calibration profile tested
+on the MacBook Neo; other MT7932 firmware profiles are not claimed supported.
+
+Station power save and PCI quiesce/reinitialize paths are present. Device-level
+PM tests do not establish whole-machine suspend or hibernation support. Do not
+infer those guarantees, RF certification, or broad AP/security interoperability
+from a successful connection test.
+
+Platform integration
+--------------------
+
+PCI enumeration identifies the chip and selects the driver. A device-tree
+node uses the existing "mediatek,mt76" compatible and can supply the standard
+local-mac-address property; no binding extension is needed. No new property
+carries firmware commands, key material or calibration blobs. On the Neo the
+platform must already provide powered PCIe, DMA/IOMMU mappings and its radio
+MAC address. Those board/bootloader prerequisites are separate from this
+Wi-Fi patchset; the native m1n1 Wi-Fi proxy is not a runtime dependency.
+
+Review organization
+-------------------
+
+Shared fixes and a mechanical Connac2 extraction precede the new driver.
+MT7932 MAC, MCU, DMA, factory provisioning and mac80211 operations are separated
+for review; Kconfig/PCI registration activates the completed implementation.
+This follows the accepted MT7921 v8 series organization while using today's
+mt792x/Connac libraries. Features are not added merely to imitate that series.
+There are no vendor ioctls, private connection APIs, raw firmware write knobs,
+or bring-up packet/firmware capture buffers in the production module.
