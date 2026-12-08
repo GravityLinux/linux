@@ -17,6 +17,7 @@
 / {
 	compatible = "apple,j773g", "apple,t8132", "apple,arm-platform";
 	model = "Apple Mac mini (M4, 2024)";
+	chassis-type = "desktop";
 
 	speaker_sdz_supply: regulator-speaker-sdz {
 		compatible = "regulator-fixed";
@@ -351,10 +352,6 @@
 };
 
 &pmp_report_boot_10 {
-	apple,always-on;
-};
-
-&pmp_report_dispext1 {
 	apple,always-on;
 };
 

@@ -216,5 +216,6 @@
 	apple,always-on;
 };
 
-/* USB4 / Thunderbolt 4 on ATC3 (after typec3 is defined above). */
+/* USB4 / Thunderbolt 4 on ATC2 and ATC3 (after typec2/typec3 are defined above). */
+#include "t8132-usb4-acio2.dtsi"
 #include "t8132-usb4-acio3.dtsi"

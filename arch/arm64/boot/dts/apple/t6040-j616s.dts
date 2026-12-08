@@ -29,6 +29,10 @@
 #include "t6041-usb4-right.dtsi"
 #include "t6041-usb.dtsi"
 #include "t6041-usb-left.dtsi"
+#include "t6041-usb4-atc1.dtsi"
+#include "t6040-usbc-dp-dcpext1.dtsi"
+#include "hwmon-common.dtsi"
+#include "hwmon-laptop.dtsi"
 
 / {
 	compatible = "apple,j616s", "apple,t6040", "apple,arm-platform";
@@ -63,12 +67,23 @@
 	apple,chassis-name = "J616";
 	apple,machine-kind = "MacBook Pro";
 	apple,headphone-codec = <&jack_codec>;
-	dmas = <&aop_admac 1>, <&speaker_admac 0>, <&speaker_admac 4>;
-	dma-names = "dma", "speaker-tx", "headphone-tx";
+	dmas = <&aop_admac 1>, <&speaker_admac 0>, <&speaker_admac 1>, <&speaker_admac 4>;
+	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx";
+};
+
+/* Adopt MTP session if U-Boot leaves it running; falls back to cold boot. */
+&mtp {
+	apple,live-handoff-capable;
 };
 
 &mtp_multitouch {
 	firmware-name = "apple/tpmtfw-j616s.bin";
+	/* J616s ADT function-afe-reset is SMC gp1c (T6041 J614c/J616c use gp19). */
+	reset-gpios = <&smc_gpio_low 0x1c GPIO_ACTIVE_LOW>;
+};
+
+&display {
+	iommus = <&disp0_dart 0>, <&dispext0_dart 0>, <&dispext1_dart 0>;
 };
 
 &dcp {
@@ -81,20 +96,16 @@
 	};
 };
 
-&smc {
-	hwmon {
-		compatible = "apple,smc-hwmon";
+&smc_hwmon {
+	/* Monitor the firmware-controlled fans without exposing overrides. */
+	fan-F0Ac {
+		apple,key-id = "F0Ac";
+		label = "Fan 1";
+	};
 
-		/* Monitor the firmware-controlled fans without exposing overrides. */
-		fan-F0Ac {
-			apple,key-id = "F0Ac";
-			label = "Fan 1";
-		};
-
-		fan-F1Ac {
-			apple,key-id = "F1Ac";
-			label = "Fan 2";
-		};
+	fan-F1Ac {
+		apple,key-id = "F1Ac";
+		label = "Fan 2";
 	};
 };
 

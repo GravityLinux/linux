@@ -16,6 +16,7 @@
 / {
 	compatible = "apple,j713", "apple,t8132", "apple,arm-platform";
 	model = "Apple MacBook Air (13-inch, M4, 2025)";
+	chassis-type = "laptop";
 
 	sound {
 		compatible = "apple,j713-macaudio", "apple,macaudio";

@@ -755,6 +755,10 @@
 				nvmem-cell-names = "shutdown_flag", "boot_stage",
 					"boot_error_count", "panic_count";
 			};
+
+			smc_hwmon: hwmon {
+				compatible = "apple,smc-hwmon";
+			};
 		};
 
 		dwc3_0: usb@40a280000 {

@@ -250,3 +250,5 @@
 		local-bd-address = [00 00 00 00 00 00];
 	};
 };
+
+#include "t8132-avd.dtsi"
