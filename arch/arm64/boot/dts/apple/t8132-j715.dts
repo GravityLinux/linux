@@ -160,21 +160,9 @@
 };
 
 &isp {
-	/*
-	 * ADT /arm-io/isp sensor-type = 24 (J713 is 23). Mapping that to
-	 * platform-id follows J713 and is unverified. No sensor presets
-	 * are guessed for this different platform. Camera stays disabled.
-	 */
+	/* ADT /arm-io/isp sensor-type = 24 (J713 is 23). */
 	apple,platform-id = <24>;
 };
-
-/* Camera stays disabled on J715; drop unused ISP alias and heap from isp-common. */
-/ {
-	aliases {
-		/delete-property/ isp;
-	};
-};
-/delete-node/ &isp_heap;
 
 /* External DP wiring is build-tested; physical ports remain unqualified. */
 #include "t8132-air-dp-altmode.dtsi"

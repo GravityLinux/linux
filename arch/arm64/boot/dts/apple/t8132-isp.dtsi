@@ -20,12 +20,8 @@
 		compatible = "apple,t6000-pmp-v2-report-entry";
 		reg = <0x6>;
 		label = "pmp-isp";
-		/*
-		 * The PMP acknowledges turning this report off but not turning it
-		 * back on (power-on times out), so keep it and ISP_SYS on. ISP_SYS
-		 * also holds dart-isp's DAPF and the ISP boot vector.
-		 */
-		apple,always-on;
+		/* ISP's firmware record is notification-only, not acknowledged. */
+		apple,boot-on;
 		#power-domain-cells = <0>;
 		power-domains = <&ps_isp_sys>;
 	};
@@ -39,7 +35,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "isp_sys";
-		apple,always-on;
 	};
 
 	/*
@@ -278,5 +273,24 @@
 		apple,dart-vm-size = <0x0 0xe0000000>;
 		apple,temporal-filter = <0>;
 		status = "disabled";
+
+		sensor-presets {
+			/*
+			 * Config 0 reads 3072 x 3024 on the 12MP Center Stage
+			 * sensor. The lens's image circle does not cover that
+			 * window: in J713 frames it has a radius of about 1570
+			 * pixels, centred about 58 pixels above the window's
+			 * centre. A full-width 16:9 crop puts all four corners
+			 * outside it; this 2560 x 1440 crop is centred on the
+			 * circle and stays about 100 pixels inside it, and
+			 * scales by exactly 2.
+			 */
+			preset0 {
+				apple,config-index = <0>;
+				apple,input-size = <3072 3024>;
+				apple,output-size = <1280 720>;
+				apple,crop = <256 736 2560 1440>;
+			};
+		};
 	};
 };

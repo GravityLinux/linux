@@ -567,3 +567,11 @@
 /* USB4/Thunderbolt on ATC0, ATC1, and ATC3 (acio0, acio1, acio3). */
 #include "t8132-usb4.dtsi"
 #include "t8132-usb4-acio3.dtsi"
+
+/* Camera ISP: ADT /arm-io/isp matches t8132-isp.dtsi with sensor-type = 46. */
+#include "t8132-isp.dtsi"
+#include "isp-common.dtsi"
+
+&isp {
+	apple,platform-id = <46>;
+};

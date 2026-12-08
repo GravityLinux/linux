@@ -289,95 +289,10 @@
 	};
 };
 
-/*
- * Camera ISP: ADT /arm-io/isp matches t8132-isp.dtsi regs/IRQs with
- * sensor-type = 47. Keep ISP and all ISP power domains disabled until
- * calibrated sensor-presets are qualified on hardware (omit isp-common.dtsi
- * so no unused isp alias or isp-heap reservation is emitted).
- */
+/* Camera ISP: ADT /arm-io/isp matches t8132-isp.dtsi with sensor-type = 47. */
 #include "t8132-isp.dtsi"
+#include "isp-common.dtsi"
 
 &isp {
 	apple,platform-id = <47>;
-	status = "disabled";
-};
-
-&isp_dart0 {
-	status = "disabled";
-};
-
-&isp_dart1 {
-	status = "disabled";
-};
-
-&isp_dart2 {
-	status = "disabled";
-};
-
-&pmp_report_isp {
-	status = "disabled";
-};
-
-&ps_isp_sys {
-	status = "disabled";
-};
-
-&ps_ispsens0 {
-	status = "disabled";
-};
-
-&ps_ispsens1 {
-	status = "disabled";
-};
-
-&ps_isp_cpu {
-	status = "disabled";
-};
-
-&ps_isp_cpu_core0 {
-	status = "disabled";
-};
-
-&ps_isp_cpu_core1 {
-	status = "disabled";
-};
-
-&ps_isp_fe {
-	status = "disabled";
-};
-
-&ps_isp_dprx {
-	status = "disabled";
-};
-
-&ps_isp_secure {
-	status = "disabled";
-};
-
-&ps_isp_sts0 {
-	status = "disabled";
-};
-
-&ps_isp_sts1 {
-	status = "disabled";
-};
-
-&ps_isp_pearl {
-	status = "disabled";
-};
-
-&ps_isp_be {
-	status = "disabled";
-};
-
-&ps_isp_clr {
-	status = "disabled";
-};
-
-&ps_isp_cvd {
-	status = "disabled";
-};
-
-&ps_isp_cvm {
-	status = "disabled";
 };
