@@ -60,13 +60,21 @@ MODULE_PARM_DESC(link_up_timeout, "PCIe link training timeout in milliseconds");
 #define   PHY_LANE_CFG_REFCLK1REQ	BIT(1)
 #define   PHY_LANE_CFG_REFCLK0ACK	BIT(2)
 #define   PHY_LANE_CFG_REFCLK1ACK	BIT(3)
+#define   PHY_LANE_CFG_RESET		BIT(4)
 #define   PHY_LANE_CFG_REFCLKEN		(BIT(9) | BIT(10))
 #define   PHY_LANE_CFG_REFCLKCGEN	(BIT(30) | BIT(31))
+/* Only bit31 of the legacy gate-control pair is qualified on T8142.
+ * Its individual gate function remains unqualified; preserve that limit.
+ */
+#define   PHY_LANE_CFG_T8142_CONTROL	BIT(31)
 #define PHY_LANE_CTL			0x00004
 #define   PHY_LANE_CTL_CFGACC		BIT(15)
 
 #define PORT_LTSSMCTL			0x00080
 #define   PORT_LTSSMCTL_START		BIT(0)
+#define PORT_QUIESCE			0x00088
+#define   PORT_QUIESCE_REQUEST		BIT(0)
+#define   PORT_QUIESCE_COMPLETE		BIT(4) /* W1C */
 #define PORT_INTSTAT			0x00100
 #define   PORT_INT_TUNNEL_ERR		31
 #define   PORT_INT_CPL_TIMEOUT		23
@@ -160,6 +168,10 @@ MODULE_PARM_DESC(link_up_timeout, "PCIe link training timeout in milliseconds");
 #define AXI_IDLE_CTRL		0x108
 #define AXI_IDLE_ENABLE		BIT(0)
 
+struct apple_pcie_port;
+static int apple_pcie_t8142_reset_port(struct apple_pcie_port *port,
+				      struct pci_dev *root);
+
 struct hw_info {
 	bool tunneled;
 	u32 phy_lane_ctl;
@@ -170,6 +182,8 @@ struct hw_info {
 	u32 port_rid2sid;
 	u32 port_msimap;
 	u32 max_rid2sid;
+	bool preserve_link;
+	int (*reset_port)(struct apple_pcie_port *port, struct pci_dev *root);
 };
 
 static const struct hw_info t8103_hw = {
@@ -206,6 +220,20 @@ static const struct hw_info t8132_tunnel_hw = {
 	.max_rid2sid = 256,
 };
 
+/* T8142 retains the T602x MSI and requester-routing register layout.
+ * Firmware prepares the initial link; Linux owns subsequent port resets,
+ * MSI allocation, interrupt handling and RID/SID routing.
+ */
+static const struct hw_info t8142_hw = {
+	.port_msiaddr		= PORT_T602X_MSIADDR,
+	.port_msiaddr_hi		= PORT_T602X_MSIADDR_HI,
+	.port_perst		= PORT_T602X_PERST,
+	.port_rid2sid		= PORT_T602X_RID2SID,
+	.port_msimap		= PORT_T602X_MSIMAP,
+	.max_rid2sid		= 512,
+	.reset_port		= apple_pcie_t8142_reset_port,
+};
+
 struct apple_pcie {
 	struct mutex		lock;
 	struct device		*dev;
@@ -232,6 +260,7 @@ struct apple_pcie_port {
 	struct device_node	*np;
 	void __iomem		*base;
 	void __iomem		*phy;
+	struct gpio_desc	*reset;
 	struct irq_domain	*domain;
 	struct list_head	entry;
 	unsigned long		*sid_map;
@@ -249,6 +278,121 @@ static void rmw_set(u32 set, void __iomem *addr)
 static void rmw_clear(u32 clr, void __iomem *addr)
 {
 	writel_relaxed(readl_relaxed(addr) & ~clr, addr);
+}
+
+static int apple_pcie_t8142_reset_port(struct apple_pcie_port *port,
+				      struct pci_dev *root)
+{
+	void __iomem *base = port->base, *phy = port->phy + PHY_LANE_CFG;
+	u32 stat, buses, mask;
+	int ret;
+
+	/* Firmware personality changes must remove the old endpoint first.
+	 * No live consumer may retain DMA or a requester mapping during reset.
+	 */
+	if (!port->reset)
+		return -EINVAL;
+	if (!bitmap_empty(port->sid_map, port->sid_map_sz))
+		return -EBUSY;
+
+	pci_read_config_dword(root, PCI_PRIMARY_BUS, &buses);
+	pci_write_config_word(root, PCI_COMMAND, 0);
+	pci_write_config_dword(root, PCI_PRIMARY_BUS, 0);
+	mask = readl(base + PORT_INTMSK);
+	writel(~0, base + PORT_INTMSK);
+	readl(base + PORT_INTMSK);
+	synchronize_irq(port->parent_irq);
+
+	rmw_set(PORT_APPCLK_CGDIS, base + PORT_APPCLK);
+	/* Request/status handshake isolated by direct211; no opaque preset.
+	 * Bit8 is unnecessary. Exact in-flight traffic gating is unqualified.
+	 */
+	writel(PORT_QUIESCE_COMPLETE, base + PORT_QUIESCE);
+	writel(PORT_QUIESCE_REQUEST, base + PORT_QUIESCE);
+	ret = readl_poll_timeout(base + PORT_QUIESCE, stat,
+				 stat & PORT_QUIESCE_COMPLETE, 100, 250000);
+	if (ret)
+		goto out;
+	ret = gpiod_direction_output(port->reset, 1);
+	if (ret)
+		goto out;
+	rmw_clear(PHY_LANE_CFG_T8142_CONTROL, phy);
+	rmw_clear(PORT_PERST_OFF, base + PORT_T602X_PERST);
+	rmw_clear(PHY_LANE_CFG_REFCLKEN, phy);
+	rmw_set(PHY_LANE_CFG_RESET, phy);
+	rmw_clear(PHY_LANE_CFG_REFCLK0REQ, phy);
+	ret = readl_poll_timeout(phy, stat, !(stat & PHY_LANE_CFG_REFCLK0ACK),
+				 100, 250000);
+	if (ret)
+		goto out;
+	rmw_clear(PHY_LANE_CFG_REFCLK1REQ, phy);
+	ret = readl_poll_timeout(phy, stat, !(stat & PHY_LANE_CFG_REFCLK1ACK),
+				 100, 250000);
+	if (ret)
+		goto out;
+	rmw_clear(PORT_APPCLK_EN, base + PORT_APPCLK);
+	ret = readl_poll_timeout(base + PORT_STATUS, stat,
+				 !(stat & PORT_STATUS_READY), 100, 250000);
+	if (ret)
+		goto out;
+	rmw_set(PORT_APPCLK_EN, base + PORT_APPCLK);
+	rmw_set(PORT_PERST_OFF, base + PORT_T602X_PERST);
+	ret = readl_poll_timeout(base + PORT_STATUS, stat,
+				 stat & PORT_STATUS_READY, 100, 250000);
+	if (ret)
+		goto out;
+	rmw_clear(PORT_APPCLK_CGDIS, base + PORT_APPCLK);
+	ret = readl_poll_timeout(base + PORT_LINKSTS, stat,
+				 !(stat & PORT_LINKSTS_BUSY), 100, 250000);
+	if (ret)
+		goto out;
+	writel(PORT_QUIESCE_COMPLETE, base + PORT_QUIESCE);
+	pci_write_config_dword(root, PCI_PRIMARY_BUS, buses);
+	msleep(100);
+	rmw_set(PHY_LANE_CFG_REFCLK0REQ, phy);
+	ret = readl_poll_timeout(phy, stat, stat & PHY_LANE_CFG_REFCLK0ACK,
+				 100, 250000);
+	if (ret)
+		goto out;
+	rmw_set(PHY_LANE_CFG_REFCLK1REQ, phy);
+	ret = readl_poll_timeout(phy, stat, stat & PHY_LANE_CFG_REFCLK1ACK,
+				 100, 250000);
+	if (ret)
+		goto out;
+	rmw_clear(PHY_LANE_CFG_RESET, phy);
+	rmw_set(PHY_LANE_CFG_REFCLKEN, phy);
+	gpiod_set_value_cansleep(port->reset, 0);
+	rmw_set(PORT_LTSSMCTL_START, base + PORT_LTSSMCTL);
+	rmw_set(PHY_LANE_CFG_T8142_CONTROL, phy);
+	/* UP remains latched in failed GPIO-only resets; BUSY must clear too. */
+	ret = readl_poll_timeout(base + PORT_LINKSTS, stat,
+				 (stat & (PORT_LINKSTS_UP | PORT_LINKSTS_BUSY)) ==
+				 PORT_LINKSTS_UP, 100, 3000000);
+	if (!ret)
+		msleep(100);
+out:
+	/* These resets preserve all MSI/RID register contents (Linux207/216).
+	 * Keep their software ownership and only clear transient port events.
+	 */
+	writel(~0, base + PORT_INTSTAT);
+	writel(mask, base + PORT_INTMSK);
+	if (ret)
+		dev_err(port->pcie->dev, "%pOF reset failed: %d\n", port->np, ret);
+	return ret;
+}
+
+static int apple_pcie_reset_root_port(struct pci_host_bridge *bridge,
+				      struct pci_dev *root)
+{
+	struct apple_pcie *pcie = pci_host_bridge_priv(bridge);
+	struct apple_pcie_port *port;
+
+	guard(mutex)(&pcie->lock);
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (port->idx == PCI_SLOT(root->devfn))
+			return pcie->hw->reset_port(port, root);
+	}
+	return -ENODEV;
 }
 
 static void apple_msi_compose_msg(struct irq_data *data, struct msi_msg *msg)
@@ -658,10 +802,17 @@ static int apple_pcie_setup_link(struct apple_pcie *pcie,
 	 * deasserting it without prior clock setup.
 	 * Observed on M1 Max/Ultra Mac Studios under m1n1's hypervisor.
 	 */
-	reset = devm_fwnode_gpiod_get(pcie->dev, of_fwnode_handle(np), "reset",
-				      GPIOD_OUT_HIGH, "PERST#");
-	if (IS_ERR(reset))
-		return PTR_ERR(reset);
+	if (port->reset) {
+		reset = port->reset;
+		ret = gpiod_direction_output(reset, 1);
+		if (ret)
+			return ret;
+	} else {
+		reset = devm_fwnode_gpiod_get(pcie->dev, of_fwnode_handle(np), "reset",
+					      GPIOD_OUT_HIGH, "PERST#");
+		if (IS_ERR(reset))
+			return PTR_ERR(reset);
+	}
 	// HACK: use additional "reset-gpios" until pci-pwrctrl gains PERST# support.
 	for (u32 idx = 0; idx < MAX_AUX_PERST; idx++) {
 		aux_reset[idx] = devm_fwnode_gpiod_get_index(pcie->dev,
@@ -834,6 +985,12 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 	port->idx = idx >> 11;
 	port->pcie = pcie;
 	port->np = np;
+	if (pcie->hw->preserve_link || pcie->hw->reset_port) {
+		port->reset = devm_fwnode_gpiod_get(pcie->dev, of_fwnode_handle(np),
+						  "reset", GPIOD_ASIS, "PERST#");
+		if (IS_ERR(port->reset))
+			return PTR_ERR(port->reset);
+	}
 
 	raw_spin_lock_init(&port->lock);
 
@@ -851,8 +1008,21 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 		res = platform_get_resource_byname(platform, IORESOURCE_MEM, name);
 		if (res)
 			port->phy = devm_ioremap_resource(&platform->dev, res);
-		else
+		else {
+			if (pcie->hw->preserve_link || pcie->hw->reset_port)
+				return dev_err_probe(pcie->dev, -EINVAL,
+						     "missing %s resource\n", name);
 			port->phy = pcie->base + CORE_PHY_DEFAULT_BASE(port->idx);
+		}
+		if (IS_ERR(port->phy))
+			return PTR_ERR(port->phy);
+	}
+	if (pcie->hw->preserve_link) {
+		link_stat = readl_relaxed(port->base + PORT_LINKSTS);
+		if ((link_stat & (PORT_LINKSTS_UP | PORT_LINKSTS_BUSY)) != PORT_LINKSTS_UP)
+			return dev_err_probe(pcie->dev, -ENOLINK,
+					     "%pOF requires a firmware-trained link\n", np);
+		goto setup_irq;
 	}
 
 	/* link might be already brought up by u-boot, skip setup then */
@@ -871,6 +1041,7 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 
 	rmw_clear(PORT_APPCLK_CGDIS, port->base + PORT_APPCLK);
 
+setup_irq:
 	ret = apple_pcie_port_setup_irq(port);
 	if (ret)
 		return ret;
@@ -1108,6 +1279,9 @@ static int apple_pcie_init(struct pci_config_window *cfg)
 
 	// Ensure all ports can be powered on before attempting initialization
 	for_each_available_child_of_node_scoped(dev->of_node, of_port) {
+		/* Preserve the trained T8142 link until its first owned reset. */
+		if (pcie->hw->preserve_link)
+			continue;
 		ret = pci_pwrctrl_create_device(of_port, pcie->dev);
 		if (ret) {
 			dev_err(pcie->dev, "Failed to create pwrctrl device: %pe\n", ERR_PTR(ret));
@@ -1175,12 +1349,13 @@ static int apple_pcie_probe_port(struct device_node *np)
 }
 
 /* The caller holds the PCI rescan/remove lock. */
-static void apple_pcie_remove_downstream(struct pci_bus *bus)
+static void apple_pcie_remove_downstream(struct pci_bus *bus, bool lost)
 {
 	struct pci_dev *dev, *tmp;
 
 	/* A lost tunnel cannot service the drivers' shutdown MMIO accesses. */
-	pci_walk_bus(bus, pci_dev_set_disconnected, NULL);
+	if (lost)
+		pci_walk_bus(bus, pci_dev_set_disconnected, NULL);
 	list_for_each_entry_safe_reverse(dev, tmp, &bus->devices, bus_list) {
 		pci_dev_get(dev);
 		pci_stop_and_remove_bus_device(dev);
@@ -1204,6 +1379,51 @@ static void apple_pcie_tunnel_widen_buses(struct pci_dev *root)
 	pci_write_config_byte(root, PCI_SUBORDINATE_BUS, max);
 }
 
+static int apple_pcie_count_dev(struct pci_dev *pdev, void *data)
+{
+	(*(unsigned int *)data)++;
+	return 0;
+}
+
+/*
+ * Enumerate what the tunnel brought. Devices behind the tunnel often appear
+ * in stages: a dock's switch can be scanned before the links on its own
+ * downstream ports are up. Bridge windows that are already assigned cannot
+ * grow in place, so a device found later behind a non-hotplug switch port
+ * would get no space (and its driver fails to probe). When the hierarchy
+ * changed, enumerate it afresh and size the root port's windows from the
+ * host bridge apertures, which this one root port owns.
+ */
+static void apple_pcie_tunnel_rescan(struct pci_dev *root)
+{
+	struct pci_bus *bus = root->subordinate;
+	unsigned int before = 0, after = 0;
+	int i;
+
+	pci_walk_bus(bus, apple_pcie_count_dev, &before);
+	apple_pcie_tunnel_widen_buses(root);
+	pci_scan_child_bus(bus);
+	pci_walk_bus(bus, apple_pcie_count_dev, &after);
+
+	if (after == before) {
+		pci_assign_unassigned_bus_resources(bus);
+		pci_bus_add_devices(bus);
+		return;
+	}
+
+	if (before) {
+		pci_info(root, "tunnel hierarchy grew, re-enumerating\n");
+		apple_pcie_remove_downstream(bus, false);
+		pci_scan_child_bus(bus);
+	}
+
+	for (i = PCI_BRIDGE_RESOURCES; i <= PCI_BRIDGE_RESOURCE_END; i++)
+		pci_release_resource(root, i);
+	/* Sizes the windows with room for the hotplug ports below, too. */
+	pci_assign_unassigned_bridge_resources(root);
+	pci_bus_add_devices(bus);
+}
+
 static void apple_pcie_rescan(struct work_struct *work)
 {
 	struct apple_pcie *pcie = container_of(to_delayed_work(work),
@@ -1224,7 +1444,7 @@ static void apple_pcie_rescan(struct work_struct *work)
 			continue;
 		if (events & BIT(PORT_INT_LINK_DOWN)) {
 			if (root->subordinate)
-				apple_pcie_remove_downstream(root->subordinate);
+				apple_pcie_remove_downstream(root->subordinate, true);
 			WRITE_ONCE(port->recovering, true);
 		}
 
@@ -1235,8 +1455,9 @@ static void apple_pcie_rescan(struct work_struct *work)
 			WRITE_ONCE(port->recovering, false);
 			if (root->subordinate) {
 				if (pcie->hw->tunneled)
-					apple_pcie_tunnel_widen_buses(root);
-				pci_rescan_bus(root->subordinate);
+					apple_pcie_tunnel_rescan(root);
+				else
+					pci_rescan_bus(root->subordinate);
 			}
 		}
 		pci_dev_put(root);
@@ -1336,6 +1557,8 @@ static int apple_pcie_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 	}
+	if (pcie->hw->reset_port)
+		bridge->reset_root_port = apple_pcie_reset_root_port;
 	pcie->base = devm_platform_ioremap_resource(pdev, 1);
 	if (IS_ERR(pcie->base))
 		return PTR_ERR(pcie->base);
@@ -1376,6 +1599,7 @@ static void apple_pcie_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id apple_pcie_of_match[] = {
+	{ .compatible = "apple,t8142-pcie",	.data = &t8142_hw },
 	{ .compatible = "apple,t8132-pcie-tunnel", .data = &t8132_tunnel_hw },
 	{ .compatible = "apple,t6020-pcie",	.data = &t602x_hw },
 	{ .compatible = "apple,pcie",		.data = &t8103_hw },
