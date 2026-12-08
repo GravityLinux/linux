@@ -367,11 +367,14 @@ static int __init apple_soc_cpufreq_module_init(void)
 		return -ENODEV;
 
 	/*
-	 * Allow T8132 governors to request turbo OPPs within hardware limits.
+	 * Allow M4-family governors to request turbo OPPs within hardware limits.
 	 * System suspend quiesces CPUs; runtime standby is not a reason to
 	 * exclude a board from the default boost policy.
 	 */
-	apple_soc_cpufreq_driver.boost_enabled = of_machine_is_compatible("apple,t8132");
+	apple_soc_cpufreq_driver.boost_enabled =
+		of_machine_is_compatible("apple,t8132") ||
+		of_machine_is_compatible("apple,t6040") ||
+		of_machine_is_compatible("apple,t6041");
 
 	return cpufreq_register_driver(&apple_soc_cpufreq_driver);
 }
