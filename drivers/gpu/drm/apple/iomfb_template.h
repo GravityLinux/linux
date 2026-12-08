@@ -62,14 +62,10 @@ struct DCP_FW_NAME(dcp_swap) {
 #if DCP_FW_VER >= DCP_FW_VERSION(26, 6, 0)
 	u8 bl_flags[6];
 	__le64 bl_nits; /* IEEE-754 binary64, unaligned at 0x35e */
-#if defined(DCP_FW_T8140) || defined(DCP_FW_T8142)
 	u8 unk_366[0x10];
 	__le64 bl_limit_nits;
 	__le64 bl_scale;
 	u8 unk_386[0xb];
-#else
-	u8 unk_2f3[0x2b];
-#endif
 #else
 #if DCP_FW_VER < DCP_FW_VERSION(13, 2, 0)
 	u16 unk_2e2;
@@ -91,7 +87,14 @@ struct DCP_FW_NAME(dcp_swap) {
 	__le64 bl_scale_inverse;
 	u8 unk_3ee[0xea];
 #else
+#if DCP_FW_VER >= DCP_FW_VERSION(26, 6, 0)
+	/* Same gain locations on T6041; preserve the full swap size. */
+	u8 unk_391[0x55];
+	__le64 bl_scale_inverse;
+	u8 unk_3ee[0xe2];
+#else
 	u8 unk_320[0x13f];
+#endif
 #endif
 #if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
 	u8 unk_14_7_2[0x30];
@@ -295,7 +298,8 @@ struct DCP_FW_NAME(dcp_map_reg_resp) {
 struct apple_dcp;
 
 int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
-			       struct drm_crtc_state *crtc_state);
+			       struct drm_crtc_state *crtc_state,
+			       bool hdr);
 void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, struct drm_atomic_commit *commit);
 void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp);
 void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp);

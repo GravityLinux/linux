@@ -4,6 +4,7 @@
  */
 
 #include "plane.h"
+#include "color.h"
 
 #include "iomfb_internal.h"
 
@@ -182,7 +183,7 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 		return -EINVAL;
 	}
 
-	return 0;
+	return apple_color_plane_check(new_plane_state, commit);
 }
 
 /*
@@ -332,8 +333,10 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 		.plane_cnt = fb->format->num_planes,
 		.plane_cnt2 = fb->format->num_planes,
 		.format = drm_format_to_dcp(fmt->format, base->color_range),
-		.xfer_func = get_xfer_func(fmt->is_yuv, base->color_encoding),
-		.colorspace = get_colorspace(fmt->is_yuv, base->color_encoding),
+		.xfer_func = new_state->hdr ? DCP_XFER_FUNC_HDR :
+			get_xfer_func(fmt->is_yuv, base->color_encoding),
+		.colorspace = new_state->bt2020 ? DCP_COLORSPACE_BG_BT2020 :
+			get_colorspace(fmt->is_yuv, base->color_encoding),
 		.stride = fb->pitches[0],
 		.width = fb->width,
 		.height = fb->height,

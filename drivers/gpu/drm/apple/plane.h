@@ -27,6 +27,8 @@ struct apple_plane_state {
 	struct dcp_rect src_rect;
 	struct dcp_rect dst_rect;
 	u64 iova;
+	bool hdr;
+	bool bt2020;
 };
 
 #define to_apple_plane_state(x) container_of(x, struct apple_plane_state, base)

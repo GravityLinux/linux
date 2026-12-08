@@ -33,6 +33,7 @@
 #include "afk.h"
 #include "iomfb.h"
 #include "iomfb_internal.h"
+#include "color.h"
 #include "parser.h"
 #include "trace.h"
 #include "version_utils.h"
@@ -134,6 +135,35 @@ static void dcp_swap_set_brightness(struct DCP_FW_NAME(dcp_swap) *swap, u32 nits
 #endif
 	put_unaligned_le64(dcp_nits_binary64(nits), &swap->bl_nits);
 }
+
+static void dcp_swap_set_hdr_brightness(struct DCP_FW_NAME(dcp_swap) *swap,
+				      u32 nits, u32 maximum, bool hdr)
+{
+	/* T6041/J616c reference: /backlight LmaxProduct=1600*65536,
+	 * EDRPotentialHeadroom=16*65536. The GUI reference ramps physical
+	 * nits together with reciprocal pixel gain at 0x37e and headroom at
+	 * 0x3e6. Always reset both gains on the return to SDR.
+	 */
+	u32 physical = hdr ? min_t(u64, (u64)nits * 16, 1600) : nits;
+	u64 scale = 1ULL << 32, headroom = 1ULL << 32;
+
+	if (nits && physical) {
+		scale = div_u64((u64)nits << 32, physical);
+		headroom = div_u64((u64)physical << 32, nits);
+	}
+	swap->bl_update = 1;
+	swap->bl_flags[1] = 1;
+	swap->bl_flags[2] = 1;
+	swap->bl_flags[4] = 1;
+	put_unaligned_le64(dcp_nits_binary64(physical), &swap->bl_nits);
+	put_unaligned_le64(dcp_nits_binary64(hdr ? 1600 : maximum),
+			   &swap->bl_limit_nits);
+	put_unaligned_le64(apple_color_fixed_to_binary64(scale, 32),
+			   &swap->bl_scale);
+	put_unaligned_le64(apple_color_fixed_to_binary64(headroom, 32),
+			   &swap->bl_scale_inverse);
+}
+
 #else
 typedef struct dcp_set_power_state_req dcp_power_state_req_t;
 typedef struct iomfb_abort_swaps_dcp_req dcp_abort_swaps_req_t;
@@ -2372,11 +2402,13 @@ static int dcp_modeset_neo_blank(struct apple_dcp *dcp)
 #endif
 
 int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
-			       struct drm_crtc_state *crtc_state)
+			       struct drm_crtc_state *crtc_state,
+			       bool hdr)
 {
 	struct dcp_display_mode *mode;
 	struct dcp_wait_cookie *cookie;
-	struct dcp_color_mode *cmode = NULL;
+	const struct dcp_color_mode *cmode = NULL;
+	u32 color_mode_id;
 #if DCP_FW_VER >= DCP_FW_VERSION(26, 6, 0)
 	struct dcp_modeset_cookie *modeset_cookie;
 #endif
@@ -2389,18 +2421,31 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		return -EIO;
 	}
 
+	color_mode_id = mode->color_mode_id;
+	if (!dcp_has_panel(dcp) && hdr) {
+		const struct dcp_color_mode *hdr_cmode =
+			dcp_mode_hdr_color_mode(mode);
+
+		if (hdr_cmode) {
+			color_mode_id = hdr_cmode->id;
+			cmode = hdr_cmode;
+		}
+	}
+
 	dev_info(dcp->dev,
-		 "select_mode(color:%d timing:%d) " DRM_MODE_FMT "\n",
-		 mode->color_mode_id, mode->timing_mode_id,
+		 "select_mode(color:%d timing:%d hdr:%u) " DRM_MODE_FMT "\n",
+		 color_mode_id, mode->timing_mode_id, hdr,
 		 DRM_MODE_ARG(&crtc_state->mode));
-	if (mode->color_mode_id == mode->sdr_rgb.id)
-		cmode = &mode->sdr_rgb;
-	else if (mode->color_mode_id == mode->sdr_444.id)
-		cmode = &mode->sdr_444;
-	else if (mode->color_mode_id == mode->sdr.id)
-		cmode = &mode->sdr;
-	else if (mode->color_mode_id == mode->best.id)
-		cmode = &mode->best;
+	if (!cmode) {
+		if (color_mode_id == mode->sdr_rgb.id)
+			cmode = &mode->sdr_rgb;
+		else if (color_mode_id == mode->sdr_444.id)
+			cmode = &mode->sdr_444;
+		else if (color_mode_id == mode->sdr.id)
+			cmode = &mode->sdr;
+		else if (color_mode_id == mode->best.id)
+			cmode = &mode->best;
+	}
 	if (cmode)
 		dev_info(dcp->dev,
 			"select_mode() color mode depth:%hhu format:%u "
@@ -2409,9 +2454,11 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			cmode->range, mode->vrr);
 
 	dcp->mode = (struct dcp_set_digital_out_mode_req){
-		.color_mode_id = mode->color_mode_id,
+		.color_mode_id = color_mode_id,
 		.timing_mode_id = mode->timing_mode_id
 	};
+	if (!dcp_has_panel(dcp))
+		dcp->hdr_active = hdr && cmode && cmode->eotf == DCP_EOTF_ST_2084;
 
 	/* Keep track of suspected vrr modes */
 	dcp->use_timestamps = mode->vrr;
@@ -2602,8 +2649,19 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	struct DCP_FW_NAME(dcp_swap_submit_req) *req = &DCP_FW_UNION(dcp->swap);
 	int plane_idx, l;
 	int has_surface = 0;
+#if DCP_FW_VER >= DCP_FW_VERSION(26, 6, 0)
+	bool hdr = dcp->hdr_active;
+#endif
 
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
+#if DCP_FW_VER >= DCP_FW_VERSION(26, 6, 0)
+	new_state = drm_atomic_get_new_plane_state(commit, crtc->primary);
+	if (new_state)
+		hdr = crtc_state->active && new_state->visible &&
+		      to_apple_plane_state(new_state)->hdr;
+	if (dcp_has_panel(dcp) && hdr != dcp->hdr_active)
+		dcp->brightness.update = true;
+#endif
 
 	/* Reset all surfaces to defaults */
 	memset(req, 0, sizeof(*req));
@@ -2737,8 +2795,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			backlight_get_brightness(dcp->brightness.bl_dev) :
 			dcp->brightness.nits;
 
-		dcp_swap_set_brightness(&req->swap, brightness,
-					dcp->brightness.maximum);
+		if (apple_color_panel_hdr_supported(to_platform_device(dcp->dev)))
+			dcp_swap_set_hdr_brightness(&req->swap, brightness,
+						    dcp->brightness.maximum, hdr);
+		else
+			dcp_swap_set_brightness(&req->swap, brightness,
+						dcp->brightness.maximum);
+		dcp->hdr_active = hdr;
 		dcp->brightness.initialized = true;
 #else
 #if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)

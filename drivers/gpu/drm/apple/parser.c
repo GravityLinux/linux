@@ -368,6 +368,9 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 	out->sdr_444.score = -1;
 	out->sdr_rgb.score = -1;
 	out->sdr.score = -1;
+	out->hdr_444.score = -1;
+	out->hdr_rgb.score = -1;
+	out->hdr.score = -1;
 	out->best.score = -1;
 	out->bootstrap.score = -1;
 
@@ -438,6 +441,18 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 				cmode.depth <= 10)
 				fill_color_mode(&out->sdr_444, &cmode);
 			fill_color_mode(&out->sdr, &cmode);
+		} else if (cmode.eotf == DCP_EOTF_ST_2084 &&
+			   cmode.depth >= 10 &&
+			   cmode.colorimetry != DCP_COLORIMETRY_VSVDB) {
+			if (cmode.pixel_encoding == DCP_COLOR_FORMAT_RGB &&
+			    cmode.colorimetry == DCP_COLORIMETRY_BT2020_RGB)
+				fill_color_mode(&out->hdr_rgb, &cmode);
+			else if (cmode.pixel_encoding == DCP_COLOR_FORMAT_YCBCR444 &&
+				 (cmode.colorimetry == DCP_COLORIMETRY_BT2020_YCC ||
+				  cmode.colorimetry == DCP_COLORIMETRY_BT2020_CYCC))
+				fill_color_mode(&out->hdr_444, &cmode);
+			if (cmode.pixel_encoding <= DCP_COLOR_FORMAT_YCBCR422)
+				fill_color_mode(&out->hdr, &cmode);
 		}
 		fill_color_mode(&out->best, &cmode);
 	}

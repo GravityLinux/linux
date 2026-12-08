@@ -185,6 +185,11 @@ static_assert(offsetof(struct dcp_unmap_piodma_req_v26_6, dva) == 12);
 static_assert(offsetof(struct dcp_unmap_piodma_req_v26_6, unk) == 20);
 
 static_assert(sizeof(struct dcp_swap_v26_6_0) == 0x588);
+/* Independently measured in native SDR / EDR scanout frames. */
+static_assert(offsetof(struct dcp_swap_v26_6_0, bl_nits) == 0x35e);
+static_assert(offsetof(struct dcp_swap_v26_6_0, bl_limit_nits) == 0x376);
+static_assert(offsetof(struct dcp_swap_v26_6_0, bl_scale) == 0x37e);
+static_assert(offsetof(struct dcp_swap_v26_6_0, bl_scale_inverse) == 0x3e6);
 static_assert(offsetof(struct dcp_swap_v26_6_0, ts1) == 0);
 static_assert(offsetof(struct dcp_swap_v26_6_0, ts2) == 8);
 static_assert(offsetof(struct dcp_swap_v26_6_0, ts64_unk) == 0x20);
