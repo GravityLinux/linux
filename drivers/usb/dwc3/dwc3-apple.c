@@ -959,12 +959,11 @@ static int dwc3_apple_suspend(struct device *dev)
 	 * genpd cut power loses a configured gadget while its UDC still says
 	 * configured, and host controllers stop answering commands after
 	 * resume. Keep initialized controllers and their PHY dependency
-	 * powered during s2idle on J713, J773g, T6040/T6041, and T8140;
-	 * empty ports stay runtime-suspended and hardware automatic gating
-	 * remains available.
+	 * powered during s2idle on T8132, T6040/T6041, and T8140; empty
+	 * ports stay runtime-suspended and hardware automatic gating remains
+	 * available.
 	 */
-	if ((of_machine_is_compatible("apple,j713") ||
-	     of_machine_is_compatible("apple,j773g") ||
+	if ((of_machine_is_compatible("apple,t8132") ||
 	     of_machine_is_compatible("apple,t6040") ||
 	     of_machine_is_compatible("apple,t6041") ||
 	     of_machine_is_compatible("apple,t8140")) &&
