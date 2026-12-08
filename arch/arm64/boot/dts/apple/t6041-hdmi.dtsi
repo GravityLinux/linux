@@ -198,9 +198,9 @@
 		#power-domain-cells = <0>;
 		power-domains = <&ps_dispext0_sys>;
 	};
-	pmp_report_atc3: report@21 {
+	pmp_report_atc3: report@20 {
 		compatible = "apple,t6000-pmp-v2-report-entry";
-		reg = <33>;
+		reg = <32>;
 		label = "pmp-atc3-common";
 		#power-domain-cells = <0>;
 		power-domains = <&ps_atc3_common>;
