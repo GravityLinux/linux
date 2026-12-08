@@ -62,8 +62,8 @@
 		aop_audio: audio {
 			compatible = "apple,t6041-aop-audio", "apple,t6030-aop-audio";
 			#sound-dai-cells = <0>;
-			dmas = <&aop_admac 1>, <&speaker_admac 0>;
-			dma-names = "dma", "speaker-tx";
+			dmas = <&aop_admac 1>, <&speaker_admac 0>, <&speaker_admac 1>;
+			dma-names = "dma", "speaker-tx", "speaker-rx";
 			apple,speaker-channels = <6>;
 		};
 	};

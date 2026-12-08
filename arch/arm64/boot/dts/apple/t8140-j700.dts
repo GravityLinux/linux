@@ -17,14 +17,18 @@
 #include "t8140-avd.dtsi"
 #include "t8140-ave.dtsi"
 #include "t8140-ane.dtsi"
+#include "hwmon-common.dtsi"
+#include "hwmon-laptop.dtsi"
 
 / {
 	compatible = "apple,j700", "apple,t8140", "apple,arm-platform";
 	model = "Apple MacBook Neo (A18 Pro, 2026)";
+	chassis-type = "laptop";
 
 	aliases {
 		wifi0 = &wifi0;
 		bluetooth0 = &bluetooth0;
+		rtc1 = &wdt;
 		serial0 = &serial0;
 		keyboard = &keyboard;
 		atcphy0 = &atcphy0;

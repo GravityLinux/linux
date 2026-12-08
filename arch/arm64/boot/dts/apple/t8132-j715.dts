@@ -16,6 +16,7 @@
 / {
 	compatible = "apple,j715", "apple,t8132", "apple,arm-platform";
 	model = "Apple MacBook Air (15-inch, M4, 2025)";
+	chassis-type = "laptop";
 
 	speaker_sdz_supply: regulator-speaker-sdz {
 		compatible = "regulator-fixed";
@@ -31,6 +32,15 @@
 
 		dai-link@0 {
 			link-name = "Speakers";
+			/*
+			 * Match ADT amp-tx-zd-config (0xfff0f0f0 / 0xff0f0f0f):
+			 * the first amp on each I2S bus drives zeros in the
+			 * other bus's slots so AOP receives clean V/I sense.
+			 */
+			dai-tdm-idle-mode-0 = "zero";
+			dai-tdm-idle-mode-1 = "zero";
+			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
+			dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
 
 			cpu {
 				sound-dai = <&aop_audio>;
@@ -39,6 +49,14 @@
 				sound-dai = <&amp_left_woofer1>, <&amp_right_woofer1>,
 					    <&amp_left_tweeter>, <&amp_right_tweeter>,
 					    <&amp_left_woofer2>, <&amp_right_woofer2>;
+			};
+		};
+
+		dai-link@1 {
+			link-name = "Speaker Sense";
+
+			cpu {
+				sound-dai = <&aop_audio>;
 			};
 		};
 	};
@@ -91,8 +109,8 @@
 	#sound-dai-cells = <0>;
 	apple,speaker-channels = <6>;
 	apple,headphone-codec = <&jack_codec>;
-	dmas = <&aop_admac 1>, <&admac 0>, <&admac 4>;
-	dma-names = "dma", "speaker-tx", "headphone-tx";
+	dmas = <&aop_admac 1>, <&admac 0>, <&admac 1>, <&admac 4>;
+	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx";
 };
 
 &i2c3 {
@@ -166,3 +184,18 @@
 
 /* External DP wiring is build-tested; physical ports remain unqualified. */
 #include "t8132-air-dp-altmode.dtsi"
+
+/* Explicit ownership for primary-engine screen-off cycling (matches J713). */
+&dcp {
+	power-domains = <&ps_disp_fe>, <&ps_disp_cpu>;
+	power-domain-names = "fe", "cpu";
+};
+&ps_disp_cpu {
+	status = "okay";
+};
+&ps_disp_fe {
+	/delete-property/ apple,always-on;
+};
+&ps_disp_sys {
+	/delete-property/ apple,always-on;
+};

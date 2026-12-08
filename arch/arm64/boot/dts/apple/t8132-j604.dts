@@ -20,6 +20,7 @@
 #include "t8132-gpu.dtsi"
 #include "t8132-aop.dtsi"
 #include "hwmon-common.dtsi"
+#include "hwmon-laptop.dtsi"
 #include "hwmon-fan.dtsi"
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/phy/phy.h>
@@ -33,8 +34,6 @@
 		keyboard = &keyboard;
 		mtp = &mtp;
 		sio = &sio;
-		/* Keep dcpext1 off until USB-C DP alt-mode is qualified on J604. */
-		/delete-property/ dcpext1;
 	};
 
 	led-controller {
@@ -63,6 +62,15 @@
 
 		dai-link@0 {
 			link-name = "Speakers";
+			/*
+			 * Match ADT amp-tx-zd-config (0xfff0f0f0 / 0xff0f0f0f):
+			 * the first amp on each I2S bus drives zeros in the
+			 * other bus's slots so AOP receives clean V/I sense.
+			 */
+			dai-tdm-idle-mode-0 = "zero";
+			dai-tdm-idle-mode-1 = "zero";
+			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
+			dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
 
 			cpu {
 				sound-dai = <&aop_audio>;
@@ -71,6 +79,14 @@
 				sound-dai = <&amp_left_woofer1>, <&amp_right_woofer1>,
 					    <&amp_left_woofer2>, <&amp_right_woofer2>,
 					    <&amp_left_tweeter>, <&amp_right_tweeter>;
+			};
+		};
+
+		dai-link@1 {
+			link-name = "Speaker Sense";
+
+			cpu {
+				sound-dai = <&aop_audio>;
 			};
 		};
 	};
@@ -124,6 +140,8 @@
 	phys = <&dptxphy>;
 	phy-names = "dp-phy";
 	apple,dptx-phy = <4>;
+	power-domains = <&ps_disp_fe>, <&ps_disp_cpu>;
+	power-domain-names = "fe", "cpu";
 
 	panel: panel {
 		compatible = "apple,panel-mini-led", "apple,panel";
@@ -133,6 +151,18 @@
 		adj-height-mm = <189>;
 		apple,max-brightness = <500>;
 	};
+};
+
+&ps_disp_cpu {
+	status = "okay";
+};
+
+&ps_disp_fe {
+	/delete-property/ apple,always-on;
+};
+
+&ps_disp_sys {
+	/delete-property/ apple,always-on;
 };
 
 /*
@@ -211,15 +241,83 @@
 	/* m1n1 enables dcpext0 after reserving firmware. */
 	status = "disabled";
 
-	port {
-		dcpext0_dp: endpoint {
-			remote-endpoint = <&atcphy2_dp>;
+	ports {
+		port@1 {
+			reg = <1>;
+			dcpext0_dp: endpoint {
+				remote-endpoint = <&atcphy2_dp>;
+			};
+		};
+	};
+};
+
+/*
+ * External USB-C DP alt-mode: dcpext1 (UFP endpoint 2, stream 0 -> mux-index 4)
+ * routed to ATC0 (USB-C Left-front / typec0) via fixed-dp crossbar binding.
+ */
+&dispext1_dart {
+	status = "okay";
+};
+
+&dcpext1_dart {
+	status = "okay";
+};
+
+&dcpext1_mbox {
+	status = "okay";
+};
+
+&dpaudio2 {
+	status = "okay";
+};
+
+&dcpext1 {
+	apple,connector-type = "DP";
+	apple,dp-altmode;
+	status = "okay";
+};
+
+&{/soc} {
+	atcphy0_dpxbar: mux@40304c000 {
+		compatible = "apple,t8132-display-crossbar", "apple,t6020-display-crossbar";
+		reg = <0x4 0x0304c000 0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc0_usb>;
+	};
+
+	dp_altmode0: display-port-0 {
+		compatible = "apple,t8132-fixed-dp";
+		apple,atc-index = <0>;
+		mode-switch;
+		phys = <&atcphy0 PHY_TYPE_DP>;
+		phy-names = "dp-phy";
+		mux-controls = <&atcphy0_dpxbar 0>;
+		mux-control-names = "dp-xbar";
+		apple,display-engine = <&dcpext1>;
+		/* ADT UFP endpoint 2, stream 0. */
+		mux-index = <4>;
+
+		port {
+			dp_altmode0_hpd: endpoint {
+				remote-endpoint = <&typec0_dp_hpd>;
+			};
+		};
+	};
+};
+
+&typec0 {
+	ports {
+		port@3 {
+			reg = <3>;
+			typec0_dp_hpd: endpoint {
+				remote-endpoint = <&dp_altmode0_hpd>;
+			};
 		};
 	};
 };
 
 &display {
-	iommus = <&disp0_dart 0>, <&dispext0_dart 0>;
+	iommus = <&disp0_dart 0>, <&dispext0_dart 0>, <&dispext1_dart 0>;
 };
 
 /*
@@ -335,11 +433,12 @@
 };
 
 /*
- * Keyboard & trackpad (MTP): iBoot leaves J604's MTP powered off, so omit
- * apple,live-handoff-capable and let Linux cold-start it on DART stream 0.
+ * Keyboard & trackpad (MTP): adopt a live U-Boot session if present, falling
+ * back cleanly to cold-start on DART stream 0 if iBoot left MTP powered off.
  */
 &mtp {
 	status = "okay";
+	apple,live-handoff-capable;
 };
 
 &mtp_mbox {
@@ -386,8 +485,8 @@
 	#sound-dai-cells = <0>;
 	apple,speaker-channels = <6>;
 	apple,headphone-codec = <&jack_codec>;
-	dmas = <&aop_admac 1>, <&admac 0>, <&admac 4>;
-	dma-names = "dma", "speaker-tx", "headphone-tx";
+	dmas = <&aop_admac 1>, <&admac 0>, <&admac 1>, <&admac 4>;
+	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx";
 };
 
 &dart_audio {

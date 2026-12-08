@@ -113,6 +113,15 @@
 
 		dai-link@0 {
 			link-name = "Speakers";
+			/*
+			 * Match ADT amp-tx-zd-config (0xfff0f0f0 / 0xff0f0f0f):
+			 * the first amp on each I2S bus drives zeros in the
+			 * other bus's slots so AOP receives clean V/I sense.
+			 */
+			dai-tdm-idle-mode-0 = "zero";
+			dai-tdm-idle-mode-1 = "zero";
+			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
+			dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
 
 			cpu {
 				sound-dai = <&aop_audio>;
@@ -121,6 +130,14 @@
 				sound-dai = <&amp_left_woofer1>, <&amp_right_woofer1>,
 					    <&amp_left_woofer2>, <&amp_right_woofer2>,
 					    <&amp_left_tweeter>, <&amp_right_tweeter>;
+			};
+		};
+
+		dai-link@1 {
+			link-name = "Speaker Sense";
+
+			cpu {
+				sound-dai = <&aop_audio>;
 			};
 		};
 	};

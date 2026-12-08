@@ -31,6 +31,10 @@
 #include "t6041-usb4-right.dtsi"
 #include "t6041-usb.dtsi"
 #include "t6041-usb-left.dtsi"
+#include "t6041-usb4-atc1.dtsi"
+#include "t6041-usbc-dp-ports.dtsi"
+#include "hwmon-common.dtsi"
+#include "hwmon-laptop.dtsi"
 
 / {
 	compatible = "apple,j614c", "apple,t6041", "apple,arm-platform";
@@ -65,8 +69,13 @@
 	apple,chassis-name = "J614";
 	apple,machine-kind = "MacBook Pro";
 	apple,headphone-codec = <&jack_codec>;
-	dmas = <&aop_admac 1>, <&speaker_admac 0>, <&speaker_admac 4>;
-	dma-names = "dma", "speaker-tx", "headphone-tx";
+	dmas = <&aop_admac 1>, <&speaker_admac 0>, <&speaker_admac 1>, <&speaker_admac 4>;
+	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx";
+};
+
+/* Adopt MTP session if U-Boot leaves it running; falls back to cold boot. */
+&mtp {
+	apple,live-handoff-capable;
 };
 
 &wifi0 {
@@ -91,20 +100,16 @@
 	};
 };
 
-&smc {
-	hwmon {
-		compatible = "apple,smc-hwmon";
+&smc_hwmon {
+	/* Monitor the firmware-controlled fans without exposing overrides. */
+	fan-F0Ac {
+		apple,key-id = "F0Ac";
+		label = "Fan 1";
+	};
 
-		/* Monitor the firmware-controlled fans without exposing overrides. */
-		fan-F0Ac {
-			apple,key-id = "F0Ac";
-			label = "Fan 1";
-		};
-
-		fan-F1Ac {
-			apple,key-id = "F1Ac";
-			label = "Fan 2";
-		};
+	fan-F1Ac {
+		apple,key-id = "F1Ac";
+		label = "Fan 2";
 	};
 };
 

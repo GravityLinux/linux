@@ -118,5 +118,8 @@
 			gpio-controller;
 			#gpio-cells = <2>;
 		};
+		smc_hwmon: hwmon {
+			compatible = "apple,smc-hwmon";
+		};
 	};
 };

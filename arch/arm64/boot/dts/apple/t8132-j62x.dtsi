@@ -4,7 +4,7 @@
  *
  * UNTESTED bring-up verified against the macOS 26.6.2 J623 and J624 IPSW
  * ADTs (4x SN012776 speakers on i2c3, CS42L84 headphone jack on i2c1,
- * LEAP RX 1 mic, ISP sensor-type 47 kept disabled pending presets,
+ * LEAP RX 1 mic, ISP sensor-type 47 enabled with shared 12MP preset,
  * LmaxProduct 525 nits, power-brick Ethernet on port02, no nub-spmi-a1).
  *
  * Copyright The Asahi Linux Contributors
@@ -45,6 +45,14 @@
 					    <&amp_left_tweeter>, <&amp_right_tweeter>;
 			};
 		};
+
+		dai-link@1 {
+			link-name = "Speaker Sense";
+
+			cpu {
+				sound-dai = <&aop_audio>;
+			};
+		};
 	};
 };
 
@@ -79,6 +87,8 @@
 	phys = <&dptxphy>;
 	phy-names = "dp-phy";
 	apple,dptx-phy = <4>;
+	power-domains = <&ps_disp_fe>, <&ps_disp_cpu>;
+	power-domain-names = "fe", "cpu";
 	status = "okay";
 
 	panel: panel {
@@ -88,6 +98,18 @@
 		height-mm = <293>;
 		apple,max-brightness = <525>;
 	};
+};
+
+&ps_disp_cpu {
+	status = "okay";
+};
+
+&ps_disp_fe {
+	/delete-property/ apple,always-on;
+};
+
+&ps_disp_sys {
+	/delete-property/ apple,always-on;
 };
 
 /* Optional/built-in Gigabit Ethernet in the power brick on PCIe port 2. */
@@ -228,8 +250,8 @@
 	#sound-dai-cells = <0>;
 	apple,speaker-channels = <4>;
 	apple,headphone-codec = <&jack_codec>;
-	dmas = <&aop_admac 1>, <&admac 0>, <&admac 4>;
-	dma-names = "dma", "speaker-tx", "headphone-tx";
+	dmas = <&aop_admac 1>, <&admac 0>, <&admac 1>, <&admac 4>;
+	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx";
 };
 
 &i2c1 {

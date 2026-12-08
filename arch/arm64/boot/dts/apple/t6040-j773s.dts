@@ -207,6 +207,8 @@
 #include "t6041-usb4-right.dtsi"
 #include "t6041-usb.dtsi"
 #include "t6041-usb-left.dtsi"
+#include "t6041-usb4-atc1.dtsi"
+#include "hwmon-common.dtsi"
 
 &typec0 {
 	label = "USB-C Back-middle";
@@ -428,11 +430,13 @@
 
 	display: display-subsystem {
 		compatible = "apple,display-subsystem";
-		iommus = <&dispext0_dart 0>;
+		iommus = <&dispext0_dart 0>, <&dispext1_dart 0>;
 		dma-noncoherent;
 		phandle = <&display>;
 	};
 };
+
+#include "t6040-usbc-dp-dcpext1.dtsi"
 
 &wifi0 {
 	brcm,board-type = "apple,sakhalin";
@@ -517,14 +521,15 @@
 	};
 };
 
-&smc {
-	hwmon {
-		compatible = "apple,smc-hwmon";
+&smc_hwmon {
+	fan-F0Ac {
+		apple,key-id = "F0Ac";
+		label = "Fan";
+	};
 
-		fan-F0Ac {
-			apple,key-id = "F0Ac";
-			label = "Fan";
-		};
+	temperature-TW0P {
+		apple,key-id = "TW0P";
+		label = "WiFi/BT Module Temp";
 	};
 };
 
