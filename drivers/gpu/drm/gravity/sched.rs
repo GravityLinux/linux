@@ -394,6 +394,29 @@ pub(crate) fn parse_submit_cmdbuf(
                     return Err(EINVAL);
                 }
 
+                let rt_enabled = (cmd.flags & crate::fw::compute::COMPUTE_FLAG_RT) != 0;
+                if rt_enabled {
+                    if !check_opt_user_va(vm, cmd.rt.table_base)
+                        || !check_opt_user_va(vm, cmd.rt.table_lib_base)
+                        || !check_opt_user_va(vm, cmd.rt.default_stub)
+                    {
+                        return Err(EINVAL);
+                    }
+                } else if cmd.rt.table_base != 0
+                    || cmd.rt.table_lib_base != 0
+                    || cmd.rt.default_stub != 0
+                    || cmd.rt.table_prefix_ctrl != 0
+                    || cmd.rt.table_lib_ctrl != 0
+                    || cmd.rt.default_attr != 0
+                    || cmd.rt.ray_record_param != 0
+                    || cmd.rt.rt_mem_bytes != 0
+                    || cmd.rt.rt_mem_pages_ctrl != 0
+                    || cmd.rt.rt_slots_param != 0
+                    || cmd.rt.rt_mem_ctrl != 0
+                {
+                    return Err(EINVAL);
+                }
+
                 if chip.abi == ChipAbi::G16G
                     && (cmd.helper.binary != 0 || cmd.helper.cfg != 0 || cmd.helper.data != 0)
                 {

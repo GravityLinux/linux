@@ -74,13 +74,33 @@ pub(crate) struct ComputeProgramParams {
     pub(crate) pipeline_mode: u64,
     /// Enable the neural-accelerator (matrix) unit for this command's dispatches.
     pub(crate) neural_unit: bool,
+    /// Optional Apple10 (G17G) hardware ray-tracing unit configuration.
+    pub(crate) rt: Option<ComputeRtParams>,
+}
+
+/// Per-dispatch hardware ray-tracing configuration for Apple10 (`G17G`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ComputeRtParams {
+    pub(crate) table_base: u64,
+    pub(crate) table_lib_base: u64,
+    pub(crate) default_stub: u64,
+    pub(crate) table_prefix_ctrl: u32,
+    pub(crate) table_lib_ctrl: u32,
+    pub(crate) default_attr: u32,
+    pub(crate) ray_record_param: u32,
+    pub(crate) rt_mem_bytes: u32,
+    pub(crate) rt_mem_pages_ctrl: u32,
+    pub(crate) rt_slots_param: u32,
+    pub(crate) rt_mem_ctrl: u32,
 }
 
 /// `DRM_ASAHI_COMPUTE_NEURAL`: the command's shaders use the matrix (MMA) instructions.
 pub(crate) const COMPUTE_FLAG_NEURAL: u32 = 1 << 0;
+/// `DRM_ASAHI_COMPUTE_RT`: the command's shaders use the hardware ray-tracing unit.
+pub(crate) const COMPUTE_FLAG_RT: u32 = 1 << 1;
 
-/// Maximum entries in a [`ComputeProgram`] (`36`/`40` on G16/G17P, `44`/`46` on G17G).
-pub(crate) const MAX_COMPUTE_PROGRAM_REGS: usize = 46;
+/// Maximum entries in a [`ComputeProgram`] (`36`/`40` on G16/G17P, up to `48` on G17G).
+pub(crate) const MAX_COMPUTE_PROGRAM_REGS: usize = 48;
 
 /// Fixed-capacity compute register program (`36`, `40`, or `44` entries).
 #[derive(Copy, Clone)]

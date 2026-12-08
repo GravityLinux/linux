@@ -246,7 +246,14 @@ enum drm_asahi_feature {
 	 * @DRM_ASAHI_FEATURE_FRAGMENT_STORES: Render commands accept
 	 * @DRM_ASAHI_RENDER_FRAGMENT_STORES.
 	 */
-	DRM_ASAHI_FEATURE_FRAGMENT_STORES = (1UL) << 26,
+	DRM_ASAHI_FEATURE_FRAGMENT_STORES = (1UL) << 27,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_HW_RT: Compute commands accept
+	 * @DRM_ASAHI_COMPUTE_RT and @drm_asahi_cmd_compute::rt to enable the
+	 * hardware ray-tracing unit and program its callback dispatch table.
+	 */
+	DRM_ASAHI_FEATURE_HW_RT = (1UL) << 26,
 };
 
 /**
@@ -1197,6 +1204,58 @@ struct drm_asahi_cmd_render {
 #define DRM_ASAHI_COMPUTE_NEURAL (1 << 0)
 
 /**
+ * DRM_ASAHI_COMPUTE_RT - The command dispatches shaders that use the
+ * hardware ray-tracing unit. The kernel enables the RT unit and programs
+ * its callback table and per-dispatch RT sizing from @drm_asahi_cmd_compute::rt.
+ * Rejected on GPUs without the hardware RT unit.
+ */
+#define DRM_ASAHI_COMPUTE_RT (1 << 1)
+
+/**
+ * struct drm_asahi_compute_rt - Per-dispatch hardware RT state for Apple10 (G17G)
+ */
+struct drm_asahi_compute_rt {
+	/** @table_base: GPU VA of the callback dispatch table (0x1a059). */
+	__u64 table_base;
+
+	/**
+	 * @table_lib_base: GPU VA of the library portion of the callback table
+	 * (0x1a089 low 48 bits). When zero, defaults to table_base + 0x80.
+	 */
+	__u64 table_lib_base;
+
+	/** @default_stub: GPU VA of the default callback launch stub (0x1a0b9). */
+	__u64 default_stub;
+
+	/** @table_prefix_ctrl: Prefix control word (0x1a061; 0 => default 2). */
+	__u32 table_prefix_ctrl;
+
+	/** @table_lib_ctrl: Library size/flags (0x1a091; 0 => default 0xc0003800). */
+	__u32 table_lib_ctrl;
+
+	/** @default_attr: Default callback attribute word (0x1a0c1 >> 32; 0 => 0x160). */
+	__u32 default_attr;
+
+	/** @ray_record_param: Per-ray record size parameter R (0x1a0e9; 0 => 0x70). */
+	__u32 ray_record_param;
+
+	/** @rt_mem_bytes: Per-pipeline RT memory bytes TOTAL (0x1a141). */
+	__u32 rt_mem_bytes;
+
+	/**
+	 * @rt_mem_pages_ctrl: RT memory pages control (0x101d1). When zero and
+	 * rt_mem_bytes is nonzero, defaults to (1 << 18) | (rt_mem_bytes / 4096 + 1).
+	 */
+	__u32 rt_mem_pages_ctrl;
+
+	/** @rt_slots_param: RT slot parameter S in 0x107a1[23:16] (0 => 0x60). */
+	__u32 rt_slots_param;
+
+	/** @rt_mem_ctrl: RT memory control register 0x0d479 (0 => 0xe). */
+	__u32 rt_mem_ctrl;
+};
+
+/**
  * struct drm_asahi_cmd_compute - Command to submit compute
  *
  * This command submits a control stream consisting of compute dispatches. There
@@ -1204,7 +1263,7 @@ struct drm_asahi_cmd_render {
  * single compute command, although timestamps are at command granularity.
  */
 struct drm_asahi_cmd_compute {
-	/** @flags: MBZ */
+	/** @flags: Bitmask of DRM_ASAHI_COMPUTE_* flags */
 	__u32 flags;
 
 	/** @sampler_count: Number of samplers in the sampler heap. */
@@ -1231,6 +1290,9 @@ struct drm_asahi_cmd_compute {
 
 	/** @ts: Timestamps for the compute command */
 	struct drm_asahi_timestamps ts;
+
+	/** @rt: Hardware RT dispatch parameters (valid when DRM_ASAHI_COMPUTE_RT is set) */
+	struct drm_asahi_compute_rt rt;
 };
 
 /**
