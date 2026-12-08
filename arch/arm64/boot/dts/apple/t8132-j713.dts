@@ -153,28 +153,8 @@
 };
 
 &isp {
-	/*
-	 * ADT isp "sensor-type" is 23. Asahi uses sensor-type as the boot
-	 * argument platform-id; unconfirmed for J713.
-	 */
+	/* ADT /arm-io/isp sensor-type = 23. */
 	apple,platform-id = <23>;
-
-	sensor-presets {
-		/*
-		 * Config 0 reads 3072 x 3024. The lens's image circle does not
-		 * cover that window: in J713 frames it has a radius of about
-		 * 1570 pixels, centred about 58 pixels above the window's
-		 * centre. A full-width 16:9 crop puts all four corners outside
-		 * it; this 2560 x 1440 crop is centred on the circle and stays
-		 * about 100 pixels inside it, and scales by exactly 2.
-		 */
-		preset0 {
-			apple,config-index = <0>;
-			apple,input-size = <3072 3024>;
-			apple,output-size = <1280 720>;
-			apple,crop = <256 736 2560 1440>;
-		};
-	};
 };
 
 /* This kernel adopts the MTP session U-Boot leaves running. */
@@ -203,101 +183,6 @@
 		label = "Chassis Estimate TVS1";
 		apple,key-id = "TVS1";
 	};
-};
-
-/* Local qualification: enable the camera only on the 13-inch J713. */
-&isp {
-	status = "okay";
-};
-
-&isp_dart0 {
-	status = "okay";
-};
-
-&isp_dart1 {
-	status = "okay";
-};
-
-&isp_dart2 {
-	status = "okay";
-};
-
-&pmp_report_isp {
-	status = "okay";
-};
-
-&ps_isp_sys {
-	status = "okay";
-};
-
-&ps_ispsens0 {
-	status = "okay";
-};
-
-&ps_ispsens1 {
-	status = "okay";
-};
-
-&ps_isp_cpu {
-	status = "okay";
-};
-
-&ps_isp_cpu_core0 {
-	status = "okay";
-};
-
-&ps_isp_cpu_core1 {
-	status = "okay";
-};
-
-&ps_isp_fe {
-	status = "okay";
-};
-
-&ps_isp_dprx {
-	status = "okay";
-};
-
-&ps_isp_secure {
-	status = "okay";
-};
-
-&ps_isp_sts0 {
-	status = "okay";
-};
-
-&ps_isp_sts1 {
-	status = "okay";
-};
-
-&ps_isp_pearl {
-	status = "okay";
-};
-
-&ps_isp_be {
-	status = "okay";
-};
-
-&ps_isp_clr {
-	status = "okay";
-};
-
-&ps_isp_cvd {
-	status = "okay";
-};
-
-&ps_isp_cvm {
-	status = "okay";
-};
-
-&pmp_report_isp {
-	/* ISP's firmware record is notification-only, not acknowledged. */
-	/delete-property/ apple,always-on;
-	apple,boot-on;
-};
-
-&ps_isp_sys {
-	/delete-property/ apple,always-on;
 };
 
 /* Experimental explicit ownership for primary-engine screen-off cycling. */
