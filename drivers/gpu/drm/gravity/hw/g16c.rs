@@ -118,8 +118,9 @@ pub(crate) const HW_STATUS_SIZE: u64 = 0x2_0000;
 /// Number of firmware MMIO table entries configured on `G16C`.
 pub(crate) const MMIO_APERTURE_COUNT: usize = 25;
 
-/// Maximum UAT mappings generated when resolving all `G16C` MMIO apertures
-/// (including strided MCC banks, 4 cluster banks, and the shared status alias).
+/// Maximum UAT mappings generated when resolving all `G16C`/`G16S` MMIO
+/// apertures (including strided MCC banks, 4 strided SGX banks, and the shared
+/// status alias).
 pub(crate) const MAX_MMIO_MAPPINGS: usize = 60;
 
 /// Per-VM queue aperture bounds on `G16C`.
@@ -254,16 +255,21 @@ pub(crate) const MMIO_APERTURES: [MmioApertureSpec; MMIO_APERTURE_COUNT] = [
         access: MmioAccess::ReadWrite,
         kind: MmioKind::Flat,
     },
+    // NOTE: These 4 strided SGX register banks (+0x0300_0000, +0x0320_0000,
+    // +0x0340_0000, +0x0360_0000) are NOT GPU shader clusters and do not scale
+    // with `BootProfile::clusters`. Both T6040/G16S (2 shader clusters) and
+    // T6041/G16C (4 shader clusters) expose all 4 banks inside `/arm-io/sgx`
+    // and firmware accesses beyond the shader-cluster count during init.
     MmioApertureSpec {
         slot: 20,
-        name: "sgx-clusters",
+        name: "sgx-banks",
         phys_base: SGX_PHYS_BASE + 0x0300_0000,
         fixed_va: 0,
         size: 0x10_0000,
         elem_stride: 0x4_0000,
         sgx_relative: 0,
         access: MmioAccess::ReadWrite,
-        kind: MmioKind::StridedClusters {
+        kind: MmioKind::StridedBanks {
             count: 4,
             phys_stride: 0x20_0000,
         },
@@ -438,7 +444,6 @@ impl ResolvedMmioPlan {
         &mut self,
         sw_interrupt_phys: u64,
         active_mcc_mask: u32,
-        clusters: u32,
     ) -> Result<(), WireError> {
         let page = uat::PAGE_SIZE as u64;
         if !(page..(1u64 << 48)).contains(&sw_interrupt_phys) || active_mcc_mask == 0 {
@@ -459,9 +464,8 @@ impl ResolvedMmioPlan {
                     let total = (active_mcc_mask.count_ones() as u64) * spec.elem_stride;
                     (first_mcc, total)
                 }
-                MmioKind::StridedClusters { count, .. } => {
-                    let n = clusters.max(1).min(count);
-                    (spec.phys_base, u64::from(n) * spec.elem_stride)
+                MmioKind::StridedBanks { count, .. } => {
+                    (spec.phys_base, u64::from(count) * spec.elem_stride)
                 }
                 MmioKind::Flat => (spec.phys_base, spec.size),
             };
@@ -497,12 +501,11 @@ impl ResolvedMmioPlan {
                         }
                     }
                 }
-                MmioKind::StridedClusters { count, phys_stride } => {
-                    let n = clusters.max(1).min(count);
-                    for cluster in 0..u64::from(n) {
+                MmioKind::StridedBanks { count, phys_stride } => {
+                    for bank in 0..u64::from(count) {
                         self.push_mapping(
-                            fw_va + cluster * spec.elem_stride,
-                            phys + cluster * phys_stride,
+                            fw_va + bank * spec.elem_stride,
+                            phys + bank * phys_stride,
                             spec.elem_stride,
                             pte_flags,
                         )?;

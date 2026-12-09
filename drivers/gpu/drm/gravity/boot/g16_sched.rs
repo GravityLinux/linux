@@ -622,7 +622,7 @@ fn populate_g16_graph(
         mmio_plan.assume_init()
     };
     mmio_plan
-        .populate_into(sw_irq, mcc_mask, u32::from(chip.boot_profile.clusters))
+        .populate_into(sw_irq, mcc_mask)
         .map_err(|_| EINVAL)?;
 
     let mut obj_phys = [0u64; G16_OBJECTS.len()];
