@@ -5,7 +5,7 @@
  * target-type: J773s (Mac16,11)
  *
  * EXPERIMENTAL: T6040 (M4 Pro) headless desktop derived from the live 26.6.2
- * J773s ADT (sakhalin Wi-Fi/BT, Ethernet on apcie0 port2, HDMI on dcpext0,
+ * J773s ADT (sakhalin Wi-Fi/BT, Ethernet on apcie0 port2, HDMI on dcpext1,
  * CS42L84 headphone jack on i2c2, single fan F0Ac, no internal panel/ISP/MTP).
  */
 /dts-v1/;
@@ -91,29 +91,35 @@
 		apple,always-on;
 		power-domains = <&ps_afi>;
 	};
-	ps_dispext0_sys: power-controller@340 {
+	/*
+	 * Do NOT declare ps_dispext0_cpu (@350) or ps_dispext1_cpu (@4a0) on
+	 * T6040 J773s: reading either power-state register from EL1 during
+	 * apple-pmgr-pwrstate probe triggers an asynchronous SError.
+	 */
+	ps_fab7_soc: power-controller@488 {
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-		reg = <0x340 4>;
+		reg = <0x488 4>;
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
-		label = "dispext0_sys";
-		power-domains = <&ps_fab2_soc>;
+		label = "fab7_soc";
+		apple,always-on;
+		power-domains = <&ps_afi>;
 	};
-	ps_dispext0_fe: power-controller@348 {
+	ps_dispext1_sys: power-controller@490 {
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-		reg = <0x348 4>;
+		reg = <0x490 4>;
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
-		label = "dispext0_fe";
-		power-domains = <&ps_dispext0_sys>;
+		label = "dispext1_sys";
+		power-domains = <&ps_fab7_soc>;
 	};
-	ps_dispext0_cpu: power-controller@350 {
+	ps_dispext1_fe: power-controller@498 {
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-		reg = <0x350 4>;
+		reg = <0x498 4>;
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
-		label = "dispext0_cpu";
-		power-domains = <&ps_dispext0_fe>;
+		label = "dispext1_fe";
+		power-domains = <&ps_dispext1_sys>;
 	};
 	ps_atc3_common: power-controller@408 {
 		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -146,12 +152,12 @@
 };
 
 &pmp_report {
-	pmp_report_dispext0: report@11 {
+	pmp_report_dispext1: report@12 {
 		compatible = "apple,t6000-pmp-v2-report-entry";
-		reg = <17>;
-		label = "pmp-dispext0";
+		reg = <18>;
+		label = "pmp-dispext1";
 		#power-domain-cells = <0>;
-		power-domains = <&ps_dispext0_sys>;
+		power-domains = <&ps_dispext1_sys>;
 	};
 	pmp_report_atc3: report@20 {
 		compatible = "apple,t6000-pmp-v2-report-entry";
@@ -209,6 +215,7 @@
 #include "t6041-usb-left.dtsi"
 #include "t6041-usb4-atc1.dtsi"
 #include "hwmon-common.dtsi"
+#include "hwmon-mini.dtsi"
 
 &typec0 {
 	label = "USB-C Back-middle";
@@ -226,9 +233,9 @@
 	chassis-type = "desktop";
 
 	aliases {
-		dcpext0 = &dcpext0;
+		dcpext1 = &dcpext1;
 		disp0 = &display;
-		dispext0_piodma = &dispext0_piodma;
+		dispext1_piodma = &dispext1_piodma;
 		ethernet0 = &ethernet0;
 	};
 
@@ -241,7 +248,7 @@
 		framebuffer0: framebuffer@0 {
 			compatible = "apple,simple-framebuffer", "simple-framebuffer";
 			reg = <0 0 0 0>;
-			power-domains = <&ps_dispext0_fe>, <&ps_dptx_phy>;
+			power-domains = <&ps_dispext1_fe>, <&ps_dptx_phy>;
 			status = "disabled";
 		};
 	};
@@ -350,7 +357,16 @@
 		power-domains = <&ps_atc3_usb>;
 	};
 
-	/* HDMI routes through dedicated lpdptx-phy0 (dfp endpoint 4), not ATC3. */
+	/*
+	 * TEMPORARY STOPGAP: T6040's display crossbar can route any dcpextN
+	 * engine to any external output (atc0..3 or lpdptx-phy0 / HDMI).
+	 * Until apple-drm/dcp is refactored to dynamically allocate dcpext
+	 * engines across ports via the crossbar and properly wake cold dcpext
+	 * CPUs via PMP, pin HDMI (lpdptx-phy0, dfp endpoint 4) statically to
+	 * dcpext1 with fe-only power-domains — matching iBoot's pre-loaded
+	 * dcpext1 handoff on J773s — and leave dcpext0 / USB-C DP disabled so
+	 * apple-drm component bind succeeds cleanly.
+	 */
 	dptxphy: phy@51c200000 {
 		compatible = "apple,t8122-dptx-phy", "apple,dptx-phy";
 		reg = <5 0x1c200000 0 0x4000>,
@@ -361,53 +377,54 @@
 		#reset-cells = <0>;
 	};
 
-	dispext0_dart: iommu@3a2300000 {
+	dispext1_dart: iommu@602300000 {
 		compatible = "apple,t6041-dart", "apple,t8110-dart";
-		reg = <3 0xa2300000 0 0xc000>;
+		reg = <6 0x02300000 0 0xc000>;
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1165 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_dispext0_fe>;
+		interrupts = <AIC_IRQ 1237 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_dispext1_fe>;
 	};
 
-	dcpext0_dart: iommu@3a2340000 {
+	dcpext1_dart: iommu@602340000 {
 		compatible = "apple,t6041-dart", "apple,t8110-dart";
-		reg = <3 0xa2340000 0 0x20000>;
+		reg = <6 0x02340000 0 0xc000>;
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1165 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_dispext0_fe>;
+		interrupts = <AIC_IRQ 1237 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_dispext1_fe>;
 	};
 
-	dcpext0_mbox: mailbox@3a2e08000 {
+	dcpext1_mbox: mailbox@602e08000 {
 		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
-		reg = <3 0xa2e08000 0 0x4000>;
+		reg = <6 0x02e08000 0 0x4000>;
 		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1218 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 1219 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 1220 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 1221 IRQ_TYPE_LEVEL_HIGH>;
+		interrupts = <AIC_IRQ 1290 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1291 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1292 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1293 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-names = "send-empty", "send-not-empty",
 				  "recv-empty", "recv-not-empty";
 		#mbox-cells = <0>;
-		power-domains = <&ps_dispext0_fe>;
+		power-domains = <&ps_dispext1_fe>;
 	};
 
-	dcpext0: dcp@3a2e00000 {
+	dcpext1: dcp@602e00000 {
 		compatible = "apple,t6041-dcpext", "apple,dcpext";
 		#address-cells = <2>;
 		#size-cells = <2>;
-		mboxes = <&dcpext0_mbox>;
+		mboxes = <&dcpext1_mbox>;
 		mbox-names = "mbox";
-		iommus = <&dcpext0_dart 23>;
+		iommus = <&dcpext1_dart 23>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
-		reg = <3 0xa2e00000 0 0x4000>,
-		      <3 0xa0000000 0 0x4000000>,
-		      <3 0xa2240000 0 0x10000>,
-		      <3 0xa23a8000 0 0x4000>,
-		      <3 0xa2800000 0 0x800000>;
-		apple,bw-scratch = <&pmgr_dcp 0 4 0x2c000>;
-		apple,dcp-index = <1>;
+		reg = <6 0x02e00000 0 0x4000>,
+		      <6 0x00000000 0 0x4000000>,
+		      <6 0x02240000 0 0x10000>,
+		      <6 0x023a8000 0 0x4000>,
+		      <6 0x02800000 0 0x800000>;
+		/* T604x bwr-agent idx 4 (DISP_EXT1): PMGR scratch 0x504830000. */
+		apple,bw-scratch = <&pmgr_dcp 0 4 0x30000>;
+		apple,dcp-index = <2>;
 		apple,dptx-phy = <4>;
 		apple,connector-type = "HDMI-A";
 		phys = <&dptxphy>;
@@ -415,28 +432,26 @@
 		hdmi-hpd-gpios = <&pinctrl_aop 36 GPIO_ACTIVE_HIGH>;
 		hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
 		dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
-		power-domains = <&ps_dispext0_fe>, <&ps_dispext0_cpu>;
-		power-domain-names = "fe", "cpu";
-		apple,retirement-report = <&pmp_report_dispext0>;
+		power-domains = <&ps_dispext1_fe>;
+		power-domain-names = "fe";
+		apple,retirement-report = <&pmp_report_dispext1>;
 		clocks = <&clkref>;
-		phandle = <&dcpext0>;
+		phandle = <&dcpext1>;
 		status = "disabled";
 
-		dispext0_piodma: piodma {
-			iommus = <&dispext0_dart 16>;
-			phandle = <&dispext0_piodma>;
+		dispext1_piodma: piodma {
+			iommus = <&dispext1_dart 16>;
+			phandle = <&dispext1_piodma>;
 		};
 	};
 
 	display: display-subsystem {
 		compatible = "apple,display-subsystem";
-		iommus = <&dispext0_dart 0>, <&dispext1_dart 0>;
+		iommus = <&dispext1_dart 0>;
 		dma-noncoherent;
 		phandle = <&display>;
 	};
 };
-
-#include "t6040-usbc-dp-dcpext1.dtsi"
 
 &wifi0 {
 	brcm,board-type = "apple,sakhalin";
@@ -518,18 +533,6 @@
 			/* To be filled by the loader. */
 			local-mac-address = [00 10 18 00 00 00];
 		};
-	};
-};
-
-&smc_hwmon {
-	fan-F0Ac {
-		apple,key-id = "F0Ac";
-		label = "Fan";
-	};
-
-	temperature-TW0P {
-		apple,key-id = "TW0P";
-		label = "WiFi/BT Module Temp";
 	};
 };
 
