@@ -315,6 +315,7 @@
 		phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
 		dr_mode = "host";
+		wakeup-source;
 	};
 
 	dwc3_3_dart_0: iommu@39af00000 {
@@ -662,4 +663,20 @@
 	apple,headphone-codec = <&jack_codec>;
 	dmas = <&speaker_admac 0>, <&speaker_admac 4>;
 	dma-names = "speaker-tx", "headphone-tx";
+};
+
+/*
+ * Desktop Mac mini: allow connected USB keyboards/devices on rear and front
+ * USB-C controllers to wake the system from s2idle.
+ */
+&dwc3_0 {
+	wakeup-source;
+};
+
+&dwc3_1 {
+	wakeup-source;
+};
+
+&dwc3_2 {
+	wakeup-source;
 };
