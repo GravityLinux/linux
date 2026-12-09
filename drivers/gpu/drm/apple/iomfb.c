@@ -129,7 +129,7 @@ int dcp_host_wait_timeout(void *cookie, u32 timeout_ms, u32 *val_out)
 		*val_out = w->val;
 	if (w->err)
 		return w->err;
-	return jiffies_to_msecs(rem);
+	return 0;
 }
 
 /* ---- Transport & ordering hooks ---- */
