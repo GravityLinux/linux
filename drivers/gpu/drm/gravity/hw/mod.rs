@@ -727,7 +727,10 @@ pub(crate) enum MmioKind {
     Flat,
     SoftwareInterrupt,
     StridedMcc { stride_shift: u32 },
-    StridedClusters { count: u32, phys_stride: u64 },
+    /// Fixed number of strided MMIO register banks packed contiguously in
+    /// firmware VA space. `count` is the hardware register-bank count and does
+    /// not scale with GPU shader cluster count.
+    StridedBanks { count: u32, phys_stride: u64 },
 }
 
 /// Declarative specification for one firmware MMIO table slot in `HwData`.

@@ -268,7 +268,7 @@ pub(super) fn boot_g16g(
                     let total = (active_mcc.count_ones() as u64) * spec.elem_stride;
                     (first, total)
                 }
-                MmioKind::Flat | MmioKind::StridedClusters { .. } => (spec.phys_base, spec.size),
+                MmioKind::Flat | MmioKind::StridedBanks { .. } => (spec.phys_base, spec.size),
             };
             let page_off = phys & uat::PAGE_OFFSET_MASK;
             let fw_va = cursor + page_off;
