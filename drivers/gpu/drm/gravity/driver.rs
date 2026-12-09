@@ -578,7 +578,10 @@ impl PinnedDrop for GravityRegistrationData<'_> {
 
         // 3. Drain all remaining queues/VMs while `firmware` is still live so
         //    every DMA allocation and `TTBAT` slot is cleanly released.
-        self.mmu.drain_all_resources();
+        {
+            let _pm = self.power.runtime_get().ok();
+            self.mmu.drain_all_resources();
+        }
 
         // 4. Cancel power idle_work off-lock, ensure runtime PM is active and
         //    disabled before RTKit teardown, release cached firmware PBState
@@ -586,7 +589,7 @@ impl PinnedDrop for GravityRegistrationData<'_> {
         self.power.stop_work();
         self.power.disable_runtime_pm();
         let mut fw = self.firmware.lock();
-        self.mmu.slots().release_cached_tvbs(&mut fw);
+        self.mmu.slots().release_cached_tvbs(&mut fw, Some(&*self.sgx));
         self.power.shutdown(Some(&mut fw));
     }
 }

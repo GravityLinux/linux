@@ -793,11 +793,11 @@ pub(crate) struct BootProfile {
     pub(crate) cdm_save_aux_offsets: [u64; 4],
     pub(crate) operand_state_offsets: [u64; 6],
     pub(crate) operand_state_bytes: u64,
-    pub(crate) deflake_sizes: [u64; 2],
     pub(crate) operand_buffer_size: u64,
     pub(crate) operand_buffer_stride: u64,
     pub(crate) operand_initial_buffers: u32,
     pub(crate) default_max_power_mw: u32,
+    pub(crate) fast_die0_limit_temp: u32,
     pub(crate) fast_die0_release_temp: u32,
     pub(crate) firmware_sw_interrupt: Option<u64>,
     pub(crate) default_active_mcc_mask: u32,
@@ -808,9 +808,6 @@ pub(crate) struct BootProfile {
     pub(crate) primary_status_size: usize,
     pub(crate) region_c_defaults: &'static [(usize, u32)],
     pub(crate) primary_status_defaults: &'static [(usize, u32)],
-    pub(crate) hwdata_u32_overrides: &'static [(usize, u32)],
-    pub(crate) power_u32_overrides: &'static [(usize, u32)],
-    pub(crate) power_u64_overrides: &'static [(usize, u64)],
     pub(crate) power_spec: PowerSpec,
 }
 

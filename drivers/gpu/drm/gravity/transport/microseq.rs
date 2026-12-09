@@ -115,13 +115,18 @@ impl MicroseqLane {
         let ring_va = slots.alloc_fw_va(ring_bytes as u64, page as u64)?;
         let stamp_va = slots.alloc_fw_va(page as u64, page as u64)?;
 
-        // Map all lane pages (`queue_va`, `pointers_va`, `ring_va`, `stamp_va`)
-        // with `PTE_FW_SHARED_RW` (firmware-uncached): `release_fw()` returns
-        // these VAs to `slots.free_fw_va()` without a `devctrl` ASC cache flush,
-        // so ASC-cached `queue_va` lines would go stale on VA reuse (or write
-        // back dirty lines after physical page reclaim).
+        let asc_cached = fw.chip().abi == crate::hw::ChipAbi::G16G;
+        let queue_flags = if asc_cached {
+            uat::PTE_FW_PRIVATE_RW
+        } else {
+            uat::PTE_FW_SHARED_RW
+        };
+        // On G16G, map `queue_va` (immutable `QueueInfoG16G` + ASC-private state at
+        // `+0x100`) as ASC-cached (`PTE_FW_PRIVATE_RW`), flushed via `devctrl`
+        // `flush_fw_cache_with_sgx` in `release_fw()` before unmapping. Keep
+        // host-shared `pointers_va`, `ring_va`, and `stamp_va` uncached.
         for (va, sz, flags) in [
-            (queue_va, page, uat::PTE_FW_SHARED_RW),
+            (queue_va, page, queue_flags),
             (pointers_va, page, uat::PTE_FW_SHARED_RW),
             (ring_va, ring_bytes, uat::PTE_FW_SHARED_RW),
             (stamp_va, page, uat::PTE_FW_SHARED_RW),
@@ -195,29 +200,51 @@ impl MicroseqWorkSlot {
         vm: &Vm<'_>,
         fw: &mut FirmwareSession,
         dual_alias: bool,
+        asc_cached: bool,
     ) -> Result<Self> {
         let page = uat::PAGE_SIZE;
-        let priv_span = 3 * page;
-        let work_span = 4 * page;
+        let alias_span = 3 * page;
+        let shared_off = alias_span;
+        let extra_priv_off = alias_span + page;
+        let work_span = if asc_cached { 5 * page } else { 4 * page };
         let work_va = slots.alloc_fw_va(work_span as u64, page as u64)?;
-        // Map pages 0..3 as firmware-uncached (`PTE_FW_SHARED_RW`) as well:
-        // slots are hot-reused in place without a `devctrl` ASC cache flush, so
-        // ASC-cached Work/Microseq/inline `user_ts_ptr` pages would serve stale
-        // L1/L2 lines across reuses. Page 3 holds notifier/threshold/barrier.
-        if let Err(e) = fw.alloc_and_map_fw(dev, work_va, priv_span, uat::PTE_FW_SHARED_RW) {
+        let priv_flags = if asc_cached {
+            uat::PTE_FW_PRIVATE_RW
+        } else {
+            uat::PTE_FW_SHARED_RW
+        };
+        // On G16G, map pages 0..3 (TA/FR/CL Work + Microseq descriptors) and
+        // non-aliased page 4 (`+0x10000`, holding WaitBarrier/InitBM/threshold/
+        // non-host-polled timestamps with firmware VAs) as ASC-cached
+        // (`PTE_FW_PRIVATE_RW`), batch-flushed via `flush_fw_cache_with_sgx`
+        // once per pool wrap (~232 commands) and on teardown. Page 3 (`+0xc000`)
+        // holds host-polled NotifierG16G / fallback timestamps (`PTE_FW_SHARED_RW`).
+        if let Err(e) = fw.alloc_and_map_fw(dev, work_va, alias_span, priv_flags) {
             let _ = slots.free_fw_va(work_va, work_span as u64);
             return Err(e);
         }
         if let Err(e) =
-            fw.alloc_and_map_fw(dev, work_va + priv_span as u64, page, uat::PTE_FW_SHARED_RW)
+            fw.alloc_and_map_fw(dev, work_va + shared_off as u64, page, uat::PTE_FW_SHARED_RW)
         {
-            fw.unmap_and_free_fw(work_va, priv_span);
+            fw.unmap_and_free_fw(work_va, alias_span);
             let _ = slots.free_fw_va(work_va, work_span as u64);
             return Err(e);
         }
+        if asc_cached {
+            if let Err(e) = fw.alloc_and_map_fw(
+                dev,
+                work_va + extra_priv_off as u64,
+                page,
+                uat::PTE_FW_PRIVATE_RW,
+            ) {
+                fw.unmap_and_free_fw(work_va, alias_span + page);
+                let _ = slots.free_fw_va(work_va, work_span as u64);
+                return Err(e);
+            }
+        }
         let work_alias_va = if dual_alias {
             // Only alias pages 0..3 (TA/FR/CL work descriptors read by the GPU
-            // register loader) RO into `ctx0`/user VM; never expose page 3
+            // register loader) RO into `ctx0`/user VM; never expose pages 3..5
             // (notifiers, thresholds, timestamps, barriers with firmware VAs).
             match fw_va_to_ctx0_alias(fw, work_va) {
                 Ok(alias) => {
@@ -225,7 +252,7 @@ impl MicroseqWorkSlot {
                         dev,
                         alias,
                         work_va,
-                        priv_span,
+                        alias_span,
                         uat::PTE_GPU_SHARED_RO_EXEC,
                     ) {
                         fw.unmap_and_free_fw(work_va, work_span);
@@ -237,7 +264,7 @@ impl MicroseqWorkSlot {
                         match fw.translate_fw(work_va + (i * page) as u64) {
                             Ok(pa) => *slot = pa,
                             Err(e) => {
-                                fw.unmap_ctx0_alias(alias, priv_span);
+                                fw.unmap_ctx0_alias(alias, alias_span);
                                 fw.unmap_and_free_fw(work_va, work_span);
                                 let _ = slots.free_fw_va(work_va, work_span as u64);
                                 return Err(e);
@@ -245,7 +272,7 @@ impl MicroseqWorkSlot {
                         }
                     }
                     if let Err(e) = vm.map_fw_alias_pages(alias, &phys) {
-                        fw.unmap_ctx0_alias(alias, priv_span);
+                        fw.unmap_ctx0_alias(alias, alias_span);
                         fw.unmap_and_free_fw(work_va, work_span);
                         let _ = slots.free_fw_va(work_va, work_span as u64);
                         return Err(e);
@@ -288,7 +315,8 @@ pub(crate) struct MicroseqQueueStorage {
     pub(crate) shared_jobs_va: u64,
     pub(crate) shared_context_va: u64,
     pub(crate) work_slots: KVec<MicroseqWorkSlot>,
-    pub(crate) free_slots: KVec<usize>,
+    pub(crate) clean_slots: KVec<usize>,
+    pub(crate) dirty_slots: KVec<usize>,
     pub(crate) next_slot_id: usize,
     pub(crate) cl_in_flight: usize,
     pub(crate) rd_in_flight: usize,
@@ -296,6 +324,7 @@ pub(crate) struct MicroseqQueueStorage {
     pub(crate) max_rd_inflight: usize,
     pub(crate) slot_pool: usize,
     pub(crate) dual_alias_work_slots: bool,
+    pub(crate) asc_cached_slots: bool,
     pub(crate) shared_tail_ta_va: u64,
     pub(crate) shared_tail_fr_va: u64,
     pub(crate) cl_save_va: u64,
@@ -310,6 +339,7 @@ pub(crate) struct MicroseqQueueStorage {
     pub(crate) pending_fr: Option<(usize, bool)>,
     pub(crate) pending_ta: Option<(usize, bool)>,
     pub(crate) pending_cl: Option<(usize, bool)>,
+    ever_submitted: bool,
     staged_render_notifier: Option<StagedRenderNotifier>,
 }
 
@@ -331,13 +361,22 @@ impl MicroseqQueueStorage {
         let fr_slot = (event_slot + 1) % prof.max_event_slots;
         let cl_slot = (event_slot + 2) % prof.max_event_slots;
 
+        let asc_cached_slots = fw.chip().abi == crate::hw::ChipAbi::G16G;
+        let queue_priv_flags = if asc_cached_slots {
+            uat::PTE_FW_PRIVATE_RW
+        } else {
+            uat::PTE_FW_SHARED_RW
+        };
+
         // One shared notifier list (`jobs_va`) and GPU context (`context_va`) per
         // public queue, shared across its compute, tiling, and fragment lanes so
         // paired TA/FR works link and unlink their shared notifier consistently.
+        // Written once here and mutated solely by ASC firmware (`release_fw`
+        // closes `shared_context_va` and flushes ASC's data cache before unmap).
         let shared_jobs_va = slots.alloc_fw_va(page as u64, page as u64)?;
         let shared_context_va = slots.alloc_fw_va(page as u64, page as u64)?;
-        fw.alloc_and_map_fw(dev, shared_jobs_va, page, uat::PTE_FW_SHARED_RW)?;
-        fw.alloc_and_map_fw(dev, shared_context_va, page, uat::PTE_FW_SHARED_RW)?;
+        fw.alloc_and_map_fw(dev, shared_jobs_va, page, queue_priv_flags)?;
+        fw.alloc_and_map_fw(dev, shared_context_va, page, queue_priv_flags)?;
         let mut cbuf = [0u8; MICROSEQ_MAX_CONTEXT_BYTES];
         let mut jbuf = [0u8; 0x18];
         let clen = (codec.encode_context)(&mut cbuf).map_err(|_| EINVAL)?;
@@ -386,10 +425,18 @@ impl MicroseqQueueStorage {
         let max_rd_inflight = ((prof.codec.ring_capacity / 4) as usize).clamp(1, 112);
         let slot_pool = (max_cl_inflight + max_rd_inflight + 8).min(240);
         let mut work_slots = KVec::with_capacity(slot_pool, GFP_KERNEL)?;
-        let slot0 = MicroseqWorkSlot::allocate(dev, slots, vm, fw, prof.dual_alias_work_slots)?;
+        let slot0 = MicroseqWorkSlot::allocate(
+            dev,
+            slots,
+            vm,
+            fw,
+            prof.dual_alias_work_slots,
+            asc_cached_slots,
+        )?;
         work_slots.push(slot0, GFP_KERNEL)?;
-        let mut free_slots = KVec::with_capacity(slot_pool, GFP_KERNEL)?;
-        free_slots.push(0usize, GFP_KERNEL)?;
+        let mut clean_slots = KVec::with_capacity(slot_pool, GFP_KERNEL)?;
+        clean_slots.push(0usize, GFP_KERNEL)?;
+        let dirty_slots = KVec::with_capacity(slot_pool, GFP_KERNEL)?;
 
         let shared_tail_ta_va = slots.alloc_fw_va(page as u64, page as u64)?;
         let shared_tail_fr_va = slots.alloc_fw_va(page as u64, page as u64)?;
@@ -412,7 +459,8 @@ impl MicroseqQueueStorage {
             shared_jobs_va,
             shared_context_va,
             work_slots,
-            free_slots,
+            clean_slots,
+            dirty_slots,
             next_slot_id: 1,
             cl_in_flight: 0,
             rd_in_flight: 0,
@@ -420,6 +468,7 @@ impl MicroseqQueueStorage {
             max_rd_inflight,
             slot_pool,
             dual_alias_work_slots: prof.dual_alias_work_slots,
+            asc_cached_slots,
             shared_tail_ta_va,
             shared_tail_fr_va,
             cl_save_va: 0,
@@ -434,6 +483,7 @@ impl MicroseqQueueStorage {
             pending_fr: None,
             pending_ta: None,
             pending_cl: None,
+            ever_submitted: false,
             staged_render_notifier: None,
         })
     }
@@ -575,6 +625,9 @@ impl MicroseqQueueStorage {
 
         // Always ring doorbells for any lanes already pushed to outer TX, even
         // if a subsequent lane failed.
+        if pushed_fr || pushed_ta || pushed_cl {
+            self.ever_submitted = true;
+        }
         if pushed_ta || (pushed_fr && fw.chip().doorbells.share_ta_fr_doorbell) {
             if let Err(e) = fw.ring_work_doorbell(priority, Stage::Tiling) {
                 if first_err.is_none() {
@@ -602,16 +655,18 @@ impl MicroseqQueueStorage {
         Ok(())
     }
 
-    /// Acquire a reusable per-flight work VA slot with FIFO cool-down rotation
-    /// and independent render vs compute in-flight caps.
+    /// Acquire a reusable per-flight work VA slot with batched ASC cache-flush
+    /// rotation and independent render vs compute in-flight caps.
     /// When `exclusive` is true (first `InitBM` render), requires zero in-flight
     /// work across both lanes.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn acquire_work_slot(
         &mut self,
         dev: &Device<Bound>,
         slots: &MmuSlots,
         vm: &Vm<'_>,
         fw: &mut FirmwareSession,
+        sgx_io: &SgxIoMem<'_>,
         is_render: bool,
         exclusive: bool,
     ) -> Result<(usize, MicroseqWorkSlot)> {
@@ -630,31 +685,74 @@ impl MicroseqQueueStorage {
                 s.cl_in_flight += 1;
             }
         };
-        if !self.free_slots.is_empty() {
-            let idx = self.free_slots.remove(0).map_err(|_| EBUSY)?;
+        // Pop LIFO on ASC-cached queues (the dirty/clean rotation already
+        // provides full-pool cool-down) and FIFO on uncached queues to preserve
+        // cool-down spacing when firmware does not expose `active_links`.
+        let pop_clean = |clean: &mut KVec<usize>, asc_cached: bool| -> Option<usize> {
+            if asc_cached {
+                clean.pop()
+            } else {
+                clean.remove(0).ok()
+            }
+        };
+        if let Some(idx) = pop_clean(&mut self.clean_slots, self.asc_cached_slots) {
             let slot = self.work_slots[idx];
             inc(self);
             return Ok((idx, slot));
         }
         if self.next_slot_id < self.slot_pool {
-            let slot = MicroseqWorkSlot::allocate(dev, slots, vm, fw, self.dual_alias_work_slots)?;
+            let slot = MicroseqWorkSlot::allocate(
+                dev,
+                slots,
+                vm,
+                fw,
+                self.dual_alias_work_slots,
+                self.asc_cached_slots,
+            )?;
             let idx = self.work_slots.len();
             self.work_slots.push(slot, GFP_KERNEL)?;
             self.next_slot_id += 1;
             inc(self);
             return Ok((idx, slot));
         }
+        if !self.dirty_slots.is_empty() {
+            if self.asc_cached_slots {
+                fw.flush_fw_cache_with_sgx(Some(sgx_io))?;
+            }
+            while let Some(idx) = self.dirty_slots.pop() {
+                let _ = self.clean_slots.push_within_capacity(idx);
+            }
+            if let Some(idx) = pop_clean(&mut self.clean_slots, self.asc_cached_slots) {
+                let slot = self.work_slots[idx];
+                inc(self);
+                return Ok((idx, slot));
+            }
+        }
         Err(EBUSY)
     }
 
-    /// Return a quiescent microsequence work VA slot to the back of the FIFO ring.
+    /// Return a retired microsequence work VA slot to the dirty/clean pool.
     pub(crate) fn release_work_slot(&mut self, idx: usize, is_render: bool) {
         if is_render {
             self.rd_in_flight = self.rd_in_flight.saturating_sub(1);
         } else {
             self.cl_in_flight = self.cl_in_flight.saturating_sub(1);
         }
-        let _ = self.free_slots.push(idx, GFP_KERNEL);
+        if self.asc_cached_slots {
+            let _ = self.dirty_slots.push_within_capacity(idx);
+        } else {
+            let _ = self.clean_slots.push_within_capacity(idx);
+        }
+    }
+
+    /// Return an unused (never submitted to ASC) work VA slot directly to `clean_slots`.
+    pub(crate) fn release_work_slot_unused(&mut self, idx: usize, is_render: bool) {
+        if is_render {
+            self.rd_in_flight = self.rd_in_flight.saturating_sub(1);
+        } else {
+            self.cl_in_flight = self.cl_in_flight.saturating_sub(1);
+        }
+        let _ = self.clean_slots.push_within_capacity(idx);
     }
 
     /// Unmap and reclaim all firmware DMA pages, `ctx0` aliases, and `fw_arena`
@@ -666,22 +764,33 @@ impl MicroseqQueueStorage {
         fw: &mut FirmwareSession,
         sgx_io: Option<&crate::driver::SgxIoMem<'_>>,
     ) -> bool {
-        if fw.has_crashed()
-            && (self.cl.counter != 0 || self.ta.counter != 0 || self.fr.counter != 0)
-        {
-            return false;
-        }
-        if !fw.close_queue_context_with_sgx(self.shared_context_va, sgx_io) {
-            return false;
+        if self.ever_submitted {
+            if fw.has_crashed() {
+                return false;
+            }
+            // `shared_context_va` is mapped `PTE_FW_PRIVATE_RW` on ASC-cached
+            // queues, so flush ASC's private D-cache to DRAM *before* host
+            // reads firmware's written context indices inside
+            // `close_queue_context_with_sgx`, and flush again *after* closing
+            // so no dirty lines remain in any queue/slot page before unmap.
+            if self.asc_cached_slots && fw.flush_fw_cache_with_sgx(sgx_io).is_err() {
+                return false;
+            }
+            if !fw.close_queue_context_with_sgx(self.shared_context_va, sgx_io) {
+                return false;
+            }
+            if self.asc_cached_slots && fw.flush_fw_cache_with_sgx(sgx_io).is_err() {
+                return false;
+            }
         }
         let page = uat::PAGE_SIZE;
-        let priv_span = 3 * page;
-        let work_span = 4 * page;
+        let alias_span = 3 * page;
+        let work_span = if self.asc_cached_slots { 5 * page } else { 4 * page };
         let mut batch = crate::boot::FwUnmapBatch::new();
         for slot in self.work_slots.iter() {
             if slot.work_alias_va != slot.work_va {
-                vm.unmap_fw_alias_pages(slot.work_alias_va, priv_span as u64);
-                fw.unmap_ctx0_alias_deferred(slot.work_alias_va, priv_span);
+                vm.unmap_fw_alias_pages(slot.work_alias_va, alias_span as u64);
+                fw.unmap_ctx0_alias_deferred(slot.work_alias_va, alias_span);
             }
             fw.unmap_fw_deferred(slot.work_va, work_span, &mut batch);
             let _ = slots.free_fw_va(slot.work_va, work_span as u64);
@@ -831,17 +940,51 @@ pub(crate) fn stage_and_kick_microseq_compute(
     let codec = prof.codec;
     storage.ensure_compute_vm_scratch(input.dev, input.vm, fw)?;
 
-    // Place compute Work + microsequence on ASC-cached page 2 (`+0x8000`) and
-    // host-shared notifier/threshold/timestamps/barriers on page 3 (`+0xc000`).
+    let split_ts = |ts: Option<BoundTimestamp>,
+                    direct: bool|
+     -> (u64, Option<BoundTimestamp>, Option<Arc<crate::boot::TimestampAlias>>) {
+        match ts {
+            Some(b) if direct => {
+                if let Some(va) = b.fw_va {
+                    (va, None, b.fw_alias)
+                } else {
+                    (0, Some(b), None)
+                }
+            }
+            other => (0, other, None),
+        }
+    };
+    let (user_ts_start_va, host_ts_start, alias_ts_start) =
+        split_ts(input.user_ts_start, prof.has_fw_user_timestamp_ops);
+    let (user_ts_end_va, host_ts_end, alias_ts_end) =
+        split_ts(input.user_ts_end, prof.has_fw_user_timestamp_ops);
+
+    // Place compute Work + microsequence on ASC-cached page 2 (`+0x8000`),
+    // host-polled NotifierG16G / fallback timestamps on shared page 3 (`+0xc000`),
+    // and ASC-only threshold/timestamps/WaitBarriers on non-aliased cached page 4
+    // (`+0x10000`) when `storage.asc_cached_slots` is enabled.
     let base_va = input.work_slot.work_va;
     let work_va = base_va + 0x8000;
     let alias_va = input.work_slot.work_alias_va + 0x8000;
     let microseq_va = work_va + 0x1000;
     let notifier_va = base_va + 0xc000;
-    let threshold_va = base_va + 0xc100;
-    let ts_start_va = base_va + 0xc200;
-    let ts_end_va = base_va + 0xc208;
-    let barrier_base_va = base_va + 0xc800;
+    let priv_item_page = if storage.asc_cached_slots {
+        base_va + 0x10000
+    } else {
+        base_va + 0xc000
+    };
+    let threshold_va = priv_item_page + 0x100;
+    let ts_start_va = if host_ts_start.is_some() {
+        base_va + 0xc200
+    } else {
+        priv_item_page + 0x200
+    };
+    let ts_end_va = if host_ts_end.is_some() {
+        base_va + 0xc208
+    } else {
+        priv_item_page + 0x208
+    };
+    let barrier_base_va = priv_item_page + 0x800;
 
     let next_stamp = storage.cl.stamp_value.wrapping_add(0x100);
     let next_counter = storage.cl.counter.wrapping_add(1);
@@ -949,25 +1092,6 @@ pub(crate) fn stage_and_kick_microseq_compute(
     }
     fw.write_fw_u64(ts_start_va, 0)?;
     fw.write_fw_u64(ts_end_va, 0)?;
-
-    let split_ts = |ts: Option<BoundTimestamp>,
-                    direct: bool|
-     -> (u64, Option<BoundTimestamp>, Option<Arc<crate::boot::TimestampAlias>>) {
-        match ts {
-            Some(b) if direct => {
-                if let Some(va) = b.fw_va {
-                    (va, None, b.fw_alias)
-                } else {
-                    (0, Some(b), None)
-                }
-            }
-            other => (0, other, None),
-        }
-    };
-    let (user_ts_start_va, host_ts_start, alias_ts_start) =
-        split_ts(input.user_ts_start, prof.has_fw_user_timestamp_ops);
-    let (user_ts_end_va, host_ts_end, alias_ts_end) =
-        split_ts(input.user_ts_end, prof.has_fw_user_timestamp_ops);
 
     let params = MicroseqComputeParams {
         cmd: input.cmd,
@@ -1121,9 +1245,37 @@ pub(crate) fn stage_and_kick_microseq_render(
     let orig_fr_write = storage.fr.write_idx;
 
     let stage_res = (|| -> Result<(MicroseqFlight, DepToken)> {
+        let split_ts = |ts: Option<BoundTimestamp>,
+                        direct: bool|
+         -> (
+            u64,
+            Option<BoundTimestamp>,
+            Option<Arc<crate::boot::TimestampAlias>>,
+        ) {
+            match ts {
+                Some(b) if direct => {
+                    if let Some(va) = b.fw_va {
+                        (va, None, b.fw_alias)
+                    } else {
+                        (0, Some(b), None)
+                    }
+                }
+                other => (0, other, None),
+            }
+        };
+        let (user_ts_vtx_start_va, host_ts_vtx_start, alias_vtx_start) =
+            split_ts(input.user_ts_vtx_start, prof.has_fw_user_timestamp_ops);
+        let (user_ts_vtx_end_va, host_ts_vtx_end, alias_vtx_end) =
+            split_ts(input.user_ts_vtx_end, prof.has_fw_user_timestamp_ops);
+        let (user_ts_frag_start_va, host_ts_frag_start, alias_frag_start) =
+            split_ts(input.user_ts_frag_start, prof.has_fw_user_timestamp_ops);
+        let (user_ts_frag_end_va, host_ts_frag_end, alias_frag_end) =
+            split_ts(input.user_ts_frag_end, prof.has_fw_user_timestamp_ops);
+
         // Place TA on ASC-cached page 0 (`+0x0000`), FR on ASC-cached page 1
-        // (`+0x4000`), and host-shared notifier/threshold/timestamps/items on page 3
-        // (`+0xc400..+0x10000`), completely disjoint from compute on page 2 / `+0xc000`.
+        // (`+0x4000`), host-polled NotifierG16G / fallback timestamps on shared
+        // page 3 (`+0xc400`), and ASC-only threshold/timestamps/WaitBarriers/InitBM
+        // on non-aliased cached page 4 (`+0x10400..+0x14000`) on G16G.
         let base_va = input.work_slot.work_va;
         let base_alias_va = input.work_slot.work_alias_va;
         let ta_work_va = base_va;
@@ -1133,12 +1285,32 @@ pub(crate) fn stage_and_kick_microseq_render(
         let ta_ms_va = base_va + 0x1000;
         let fr_ms_va = base_va + 0x5000;
         let notifier_va = base_va + 0xc400;
-        let threshold_va = base_va + 0xc500;
-        let ts_ta_start_va = base_va + 0xc600;
-        let ts_ta_end_va = base_va + 0xc608;
-        let ts_fr_start_va = base_va + 0xc610;
-        let ts_fr_end_va = base_va + 0xc618;
-        let item_base_va = base_va + 0xc800;
+        let (priv_item_page, item_base_va) = if storage.asc_cached_slots {
+            (base_va + 0x10000, base_va + 0x11000)
+        } else {
+            (base_va + 0xc000, base_va + 0xc800)
+        };
+        let threshold_va = priv_item_page + 0x500;
+        let ts_ta_start_va = if host_ts_vtx_start.is_some() {
+            base_va + 0xc600
+        } else {
+            priv_item_page + 0x600
+        };
+        let ts_ta_end_va = if host_ts_vtx_end.is_some() {
+            base_va + 0xc608
+        } else {
+            priv_item_page + 0x608
+        };
+        let ts_fr_start_va = if host_ts_frag_start.is_some() {
+            base_va + 0xc610
+        } else {
+            priv_item_page + 0x610
+        };
+        let ts_fr_end_va = if host_ts_frag_end.is_some() {
+            base_va + 0xc618
+        } else {
+            priv_item_page + 0x618
+        };
 
         let next_ta_stamp = storage.ta.stamp_value.wrapping_add(0x100);
         let next_fr_stamp = storage.fr.stamp_value.wrapping_add(0x100);
@@ -1320,33 +1492,6 @@ pub(crate) fn stage_and_kick_microseq_render(
             input.pools.tvb.manager_va
         };
         let cycle = 0x24_0000 + scene_slot * 0x30;
-
-        let split_ts = |ts: Option<BoundTimestamp>,
-                        direct: bool|
-         -> (
-            u64,
-            Option<BoundTimestamp>,
-            Option<Arc<crate::boot::TimestampAlias>>,
-        ) {
-            match ts {
-                Some(b) if direct => {
-                    if let Some(va) = b.fw_va {
-                        (va, None, b.fw_alias)
-                    } else {
-                        (0, Some(b), None)
-                    }
-                }
-                other => (0, other, None),
-            }
-        };
-        let (user_ts_vtx_start_va, host_ts_vtx_start, alias_vtx_start) =
-            split_ts(input.user_ts_vtx_start, prof.has_fw_user_timestamp_ops);
-        let (user_ts_vtx_end_va, host_ts_vtx_end, alias_vtx_end) =
-            split_ts(input.user_ts_vtx_end, prof.has_fw_user_timestamp_ops);
-        let (user_ts_frag_start_va, host_ts_frag_start, alias_frag_start) =
-            split_ts(input.user_ts_frag_start, prof.has_fw_user_timestamp_ops);
-        let (user_ts_frag_end_va, host_ts_frag_end, alias_frag_end) =
-            split_ts(input.user_ts_frag_end, prof.has_fw_user_timestamp_ops);
 
         let params = MicroseqRenderParams {
             cmd: input.cmd,

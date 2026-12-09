@@ -48,6 +48,7 @@ use crate::{
         MmuSlots,
         Vm, //
     },
+    power::PowerController,
     sched::{
         GravityExecShared,
         GravityJob,
@@ -308,6 +309,7 @@ pub(crate) struct Queue<'drm> {
     vm: Arc<Vm<'drm>>,
     slots: Arc<MmuSlots>,
     sgx: Arc<SgxIoMem<'drm>>,
+    power: Arc<PowerController>,
     priority: QueuePriority,
     channel_idx: usize,
     usc_exec_base: u64,
@@ -367,6 +369,7 @@ impl<'drm> Queue<'drm> {
         let driver_name = CString::try_from_fmt(fmt!("gravity"))?;
         let timeline_name = CString::try_from_fmt(fmt!("agx-q{}", id))?;
         let sgx = exec.sgx().clone();
+        let power = vm.power().clone();
         let pending = PendingJobTable::new()?;
         let jq = KBox::pin_init(
             JobQueue::new(
@@ -457,6 +460,7 @@ impl<'drm> Queue<'drm> {
                 vm,
                 slots,
                 sgx,
+                power,
                 priority,
                 channel_idx,
                 usc_exec_base,
@@ -534,19 +538,19 @@ impl<'drm> Queue<'drm> {
         in_fences: KVec<ARef<Fence>>,
         out_syncs: KVec<OutSync>,
     ) -> Result {
-        // Allocate `job_box` before locking `dma_resv` via `DrmExecGuard` so
-        // any early error path releases `exec_guard` BEFORE dropping `job_box`
-        // (whose `VmWorkGuard` may drop retired `PinnedSGTable`s and take
-        // `dma_resv_lock`).
+        // Allocate `job_box` before acquiring `submit_lock` and `dma_resv` so
+        // any early error path drops `exec_guard` and `_sub_guard` BEFORE
+        // `job_box` (whose `VmWorkGuard` may drop retired `PinnedSGTable`s and
+        // take `dma_resv_lock`).
         let job_box = KBox::new(job, GFP_KERNEL)?;
         self.pending.reserve_one()?;
         let token = self.pending.alloc_token();
-        let mut exec_guard = DrmExecGuard::prepare_dmabuf_bos(dmabuf_bos)?;
 
         let _sub_guard = self.submit_lock.lock();
         if self.closed.load(Ordering::Acquire) {
             return Err(ENOENT);
         }
+        let mut exec_guard = DrmExecGuard::prepare_dmabuf_bos(dmabuf_bos)?;
         let own_ctx = self.jq.id();
         let mut jq_job = self.jq.new_job(1, token)?;
         for fence in in_fences {
@@ -587,11 +591,16 @@ impl<'drm> Queue<'drm> {
     /// (used from `reap_work` and driver unbind so a dead process with an
     /// unsignaled `in_fence` can never wedge closed-file reaping).
     pub(crate) fn kill(&self) {
-        let _sub_guard = self.submit_lock.lock();
-        self.closed.store(true, Ordering::Release);
-        self.inner.lock().killed = true;
-        self.jq.kill();
-        self.pending.drain_all();
+        let leftover = {
+            let _sub_guard = self.submit_lock.lock();
+            self.closed.store(true, Ordering::Release);
+            self.inner.lock().killed = true;
+            self.jq.kill();
+            self.pending.take_all()
+        };
+        // Drop canceled jobs outside `submit_lock` so any `VmWorkGuard` drop
+        // taking `dma_resv_lock` preserves `submit_lock -> dma_resv_lock` order.
+        drop(leftover);
     }
 
     /// Acquire an RAII [`QueueJobRef`] keeping this queue pinned out of
@@ -661,6 +670,10 @@ impl<'drm> Deref for QueueJobRef<'drm> {
 #[pinned_drop]
 impl PinnedDrop for Queue<'_> {
     fn drop(self: Pin<&mut Self>) {
+        // Keep runtime PM active across firmware context close and ASC cache
+        // flush regardless of which concurrent ioctl drops the final
+        // `Arc<Queue>`.
+        let _pm = self.power.runtime_get().ok();
         self.closed.store(true, Ordering::Release);
         self.jq.kill();
         self.pending.drain_all();

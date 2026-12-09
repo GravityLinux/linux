@@ -341,7 +341,11 @@ impl MmuSlots {
 
     /// Release all cached firmware `PBState` DMA pages and `fw_arena` VAs
     /// during driver unbind while `firmware` is still live.
-    pub(crate) fn release_cached_tvbs(&self, fw: &mut FirmwareSession) {
+    pub(crate) fn release_cached_tvbs(
+        &self,
+        fw: &mut FirmwareSession,
+        sgx_io: Option<&crate::driver::SgxIoMem<'_>>,
+    ) {
         let mut entries = KVec::new();
         {
             let mut cache = self.cached_tvbs.lock();
@@ -351,8 +355,18 @@ impl MmuSlots {
                 }
             }
         }
+        if entries.is_empty() {
+            return;
+        }
+        if fw.chip().abi == crate::hw::ChipAbi::G16G
+            && fw.flush_fw_cache_with_sgx(sgx_io).is_err()
+        {
+            // Firmware is crashed or timed out; retain ASC-cached pages until
+            // `FirmwareSession::drop` stops RTKit and frees `FirmwareMemory`.
+            return;
+        }
         for entry in entries {
-            entry.release_fw(self, fw);
+            entry.release_fw_after_flush(self, fw);
         }
     }
 }
@@ -1392,6 +1406,8 @@ pub(crate) struct Vm<'drm> {
     /// and `0x10_0800_0000` on `G17P`, matching Mesa's `context_heap` base).
     compact_reserved_end: u64,
     slots: Arc<MmuSlots>,
+    sgx: Arc<crate::driver::SgxIoMem<'drm>>,
+    power: Arc<crate::power::PowerController>,
     /// Set once any kernel/alias/overflow allocation falls outside the static
     /// excluded windows checked locklessly in [`Self::is_valid_user_va`].
     has_extra_user_exclusions: AtomicBool,
@@ -1406,6 +1422,8 @@ impl<'drm> Vm<'drm> {
     pub(crate) fn new(
         dev: &'drm Device<Bound>,
         slots: Arc<MmuSlots>,
+        sgx: Arc<crate::driver::SgxIoMem<'drm>>,
+        power: Arc<crate::power::PowerController>,
         uat_cfg: UatConfig,
         kernel_start: u64,
         kernel_end: u64,
@@ -1479,6 +1497,8 @@ impl<'drm> Vm<'drm> {
                 kernel_end,
                 compact_reserved_end,
                 slots,
+                sgx,
+                power,
                 has_extra_user_exclusions: AtomicBool::new(false),
                 kernel_pool_bytes: AtomicU64::new(dummy_bytes),
                 inner <- new_mutex!(VmInner {
@@ -1515,6 +1535,18 @@ impl<'drm> Vm<'drm> {
     #[inline]
     pub(crate) const fn id(&self) -> u32 {
         self.vm_id
+    }
+
+    /// Borrow the mapped SGX MMIO bank for control-channel cache flushes.
+    #[inline]
+    pub(crate) fn sgx(&self) -> &crate::driver::SgxIoMem<'drm> {
+        &self.sgx
+    }
+
+    /// Borrow the device power controller for runtime-PM-guarded teardown.
+    #[inline]
+    pub(crate) fn power(&self) -> &Arc<crate::power::PowerController> {
+        &self.power
     }
 
     /// Lower bound of this VM's kernel-reserved GPU VA range.
@@ -3202,6 +3234,10 @@ impl<'drm> Vm<'drm> {
 #[pinned_drop]
 impl PinnedDrop for Vm<'_> {
     fn drop(self: Pin<&mut Self>) {
+        // Keep runtime PM active across firmware quiesce, TTBAT clear, and
+        // ASC cache flush regardless of which concurrent ioctl drops the
+        // final `Arc<Vm>`.
+        let _pm = self.power.runtime_get().ok();
         let (render_pools, operand_pool, render_pb_slot) = {
             let mut inner = self.inner.lock();
             (
@@ -3223,7 +3259,7 @@ impl PinnedDrop for Vm<'_> {
                 let _ = fw.clear_user_context(rel_asid);
             }
             if let Some(pools) = render_pools {
-                pools.lock().release(&self.slots, &mut fw);
+                pools.lock().release(&self.slots, &mut fw, Some(&*self.sgx));
             }
             if let Some(slot) = render_pb_slot {
                 let _ = self.slots.pb_slots().lock().free(slot);

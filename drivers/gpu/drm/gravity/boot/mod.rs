@@ -1553,6 +1553,7 @@ impl FirmwareSession {
             )?;
         }
         let start = Instant::<Monotonic>::now();
+        let mut fast_polls = 0u32;
         loop {
             if self.has_crashed() {
                 return Err(EIO);
@@ -1581,8 +1582,30 @@ impl FirmwareSession {
             if start.elapsed().as_millis() >= BOOT_TIMEOUT_MS {
                 return Err(ETIMEDOUT);
             }
-            fsleep(Delta::from_micros(200));
+            if fast_polls < 32 {
+                fast_polls += 1;
+                fsleep(Delta::from_micros(2));
+            } else {
+                fsleep(Delta::from_micros(200));
+            }
         }
+    }
+
+    /// Flush the ASC data cache on `G16G` via a contextless `CloseContext`
+    /// (`0x14`, `[0, 0xff, 0xff, 0]`, `context_va = 0`) control transaction
+    /// before reusing or unmapping `PTE_FW_PRIVATE_RW` firmware mappings.
+    pub(crate) fn flush_fw_cache_with_sgx(
+        &mut self,
+        sgx_io: Option<&SgxIoMem<'_>>,
+    ) -> Result {
+        if self.chip.abi != ChipAbi::G16G {
+            return Ok(());
+        }
+        if self.mem.is_none() || sgx_io.is_none() || self.has_crashed() {
+            return Err(EIO);
+        }
+        let msg = CloseContextMsg::cache_flush();
+        self.send_control_sync_with_sgx(sgx_io, msg.as_bytes(), false)
     }
 
     /// Retire a firmware queue context (`CloseContext`, `0x14`) on scheduled-family
