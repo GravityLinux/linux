@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/usb.h>
 #include <linux/usb/hcd.h>
@@ -192,6 +193,9 @@ struct dwc3_apple {
 	struct dwc3_apple_host_port host_ports[2];
 
 	struct mutex lock;
+
+	int irq;
+	bool irq_wake_enabled;
 
 	enum dwc3_apple_state state;
 };
@@ -869,6 +873,12 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(appledwc->apple_regs),
 				     "Failed to map Apple-specific MMIO\n");
 
+	ret = platform_get_irq_optional(pdev, 0);
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	appledwc->irq = ret > 0 ? ret : 0;
+	device_init_wakeup(dev, of_property_read_bool(dev->of_node, "wakeup-source"));
+
 	/*
 	 * On this platform, DWC3 can only be brought up after parts of the PHY have been
 	 * initialized with knowledge of the target mode and cable orientation from typec_set_mux.
@@ -969,13 +979,43 @@ static int dwc3_apple_suspend(struct device *dev)
 	     of_machine_is_compatible("apple,t8140")) &&
 	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
 	    (appledwc->state == DWC3_APPLE_HOST ||
-	     appledwc->state == DWC3_APPLE_DEVICE))
+	     appledwc->state == DWC3_APPLE_DEVICE)) {
 		device_set_wakeup_path(dev);
+		if (appledwc->state == DWC3_APPLE_HOST &&
+		    device_may_wakeup(dev) &&
+		    appledwc->irq > 0) {
+			int err = enable_irq_wake(appledwc->irq);
+
+			if (err) {
+				dev_warn(dev, "s2idle: enable_irq_wake(%d) failed: %d\n",
+					 appledwc->irq, err);
+			} else {
+				appledwc->irq_wake_enabled = true;
+				dev_info(dev, "s2idle: armed USB wakeup irq %d\n",
+					 appledwc->irq);
+			}
+		}
+	}
 
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(dwc3_apple_pm_ops, dwc3_apple_suspend, NULL);
+static int dwc3_apple_resume(struct device *dev)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
+
+	guard(mutex)(&appledwc->lock);
+
+	if (appledwc->irq_wake_enabled) {
+		disable_irq_wake(appledwc->irq);
+		appledwc->irq_wake_enabled = false;
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dwc3_apple_pm_ops, dwc3_apple_suspend, dwc3_apple_resume);
 
 static const struct of_device_id dwc3_apple_of_match[] = {
 	{ .compatible = "apple,t8103-dwc3" },
