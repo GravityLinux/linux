@@ -2347,7 +2347,7 @@ impl IomfbEngine {
         let mut unused = 0u32;
         let ret = unsafe { dcp_host_wait_timeout(cookie, 1000, &mut unused) };
         unsafe { dcp_host_wait_put(cookie) };
-        ret
+        if ret < 0 { ret } else { 0 }
     }
 
     pub fn panel_prepare_idle(&mut self) -> c_int {
@@ -2375,7 +2375,7 @@ impl IomfbEngine {
         let mut unused = 0u32;
         let ret = unsafe { dcp_host_wait_timeout(cookie, 1000, &mut unused) };
         unsafe { dcp_host_wait_put(cookie) };
-        ret
+        if ret < 0 { ret } else { 0 }
     }
 
     pub fn shutdown(&mut self) {
