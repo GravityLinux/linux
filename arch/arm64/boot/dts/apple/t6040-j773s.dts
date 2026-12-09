@@ -297,17 +297,6 @@
 		mboxes = <&acio_phy3_mbox>;
 		power-domains = <&ps_atc3_usb_aon>, <&pmp_report_atc3>,
 				<&ps_atc3_phymxwrap>, <&ps_atc3_common_dp>, <&ps_atc3_usb>;
-
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
-			port@1 {
-				reg = <1>;
-				atcphy3_usb3: endpoint {
-					remote-endpoint = <&dwc3_3_ss>;
-				};
-			};
-		};
 	};
 
 	dwc3_3: usb@39a280000 {
@@ -326,17 +315,6 @@
 		phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
 		dr_mode = "host";
-
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
-			port@1 {
-				reg = <1>;
-				dwc3_3_ss: endpoint {
-					remote-endpoint = <&atcphy3_usb3>;
-				};
-			};
-		};
 	};
 
 	dwc3_3_dart_0: iommu@39af00000 {
