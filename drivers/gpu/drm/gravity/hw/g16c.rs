@@ -650,31 +650,11 @@ pub(crate) const PRIMARY_STATUS_DEFAULTS: &[(usize, u32)] = &[
     (0xea60, 0x0000_0384), // 900
 ];
 
-/// Default fast-die0 thermal release temperature (deg C) when DT omits it.
+/// Default fast-die0 thermal limit and release temperatures (deg C).
+pub(crate) const FAST_DIE0_LIMIT_TEMP_G16C: u32 = 110;
+pub(crate) const FAST_DIE0_LIMIT_TEMP_G16S: u32 = 101;
 pub(crate) const FAST_DIE0_RELEASE_TEMP_G16C: u32 = 80;
 pub(crate) const FAST_DIE0_RELEASE_TEMP_G16S: u32 = 96;
-
-/// `G16S` (M4 Pro, 20-core) overrides applied over the `G16C` `HwData` baseline:
-/// `(offset, le_u32_value)`. Note: `HwData + 0xfbc` stays `4` on Pro.
-pub(crate) const G16S_HWDATA_OVERRIDES: &[(usize, u32)] = &[
-    (0x0000, 0x6040), // chip_id = T6040
-    (0x0008, 20),     // core_count
-    (0x000c, 20),     // core_count_copy
-    (0x0f8c, 0x000f), // policy_f8c
-    (0x0fb8, 0x001c), // policy_fb8
-    (0x2570, 20),     // secondary core count mirror
-];
-
-/// `G16S` (M4 Pro) overrides applied over the `G16C` power-controller baseline.
-pub(crate) const G16S_POWER_U32_OVERRIDES: &[(usize, u32)] =
-    &[(0x7504, 10_100), (0xb568, 0), (0xb56c, 0), (0xb5a0, 3)];
-
-/// `G16S` (M4 Pro) 64-bit policy-mask overrides in the power-controller block.
-pub(crate) const G16S_POWER_U64_OVERRIDES: &[(usize, u64)] = &[
-    (0x74a8, 0x2a22_2aa2),
-    (0x8148, 0x2a22_2aa2),
-    (0x8d98, 0x2a22_2aa2),
-];
 
 /// Auxiliary `G16S`/`G16C` firmware telemetry credit cursors (relative to `FW_VA_BASE`).
 pub(crate) const AUX_CREDIT_OFFSETS: &[u64] = &[
@@ -872,11 +852,11 @@ pub(crate) const BOOT_PROFILE_G16C: BootProfile = BootProfile {
     cdm_save_aux_offsets: [0x2980, 0x2988, 0x2990, 0x2998],
     operand_state_offsets: [0x7_8800, 0x7_a800, 0x3_c405, 0x7_8400, 0x5, 0x3_c000],
     operand_state_bytes: 0x7_c000,
-    deflake_sizes: [0x120, 0xda0],
     operand_buffer_size: 0x80_0000,
     operand_buffer_stride: 0x80_8000,
     operand_initial_buffers: 20,
     default_max_power_mw: 132_183,
+    fast_die0_limit_temp: FAST_DIE0_LIMIT_TEMP_G16C,
     fast_die0_release_temp: FAST_DIE0_RELEASE_TEMP_G16C,
     firmware_sw_interrupt: Some(0x5_0241_4084),
     default_active_mcc_mask: 0xff,
@@ -887,9 +867,6 @@ pub(crate) const BOOT_PROFILE_G16C: BootProfile = BootProfile {
     primary_status_size: 0xeb00,
     region_c_defaults: REGION_C_DEFAULTS,
     primary_status_defaults: PRIMARY_STATUS_DEFAULTS,
-    hwdata_u32_overrides: &[],
-    power_u32_overrides: &[],
-    power_u64_overrides: &[],
     power_spec: PowerSpec::HostDvfsAndPmpPtd(DvfsPmpProfile {
         hwdata_controller_offset: 0x5db4,
         hwdata_scale_offset: 0x5db4,
@@ -915,11 +892,11 @@ pub(crate) const BOOT_PROFILE_G16S: BootProfile = BootProfile {
     cdm_save_aux_offsets: [0x1480, 0x1488, 0x1490, 0x1498],
     operand_state_offsets: [0x3_c800, 0x3_d800, 0x1_e405, 0x3_c400, 0x5, 0x1_e000],
     operand_state_bytes: 0x4_4000,
-    deflake_sizes: [0xa0, 0x820],
     operand_buffer_size: 0x80_0000,
     operand_buffer_stride: 0x80_8000,
     operand_initial_buffers: 20,
     default_max_power_mw: 68_444,
+    fast_die0_limit_temp: FAST_DIE0_LIMIT_TEMP_G16S,
     fast_die0_release_temp: FAST_DIE0_RELEASE_TEMP_G16S,
     firmware_sw_interrupt: Some(0x5_0241_4084),
     default_active_mcc_mask: 0x0f,
@@ -930,13 +907,10 @@ pub(crate) const BOOT_PROFILE_G16S: BootProfile = BootProfile {
     primary_status_size: 0xeb00,
     region_c_defaults: REGION_C_DEFAULTS,
     primary_status_defaults: PRIMARY_STATUS_DEFAULTS,
-    hwdata_u32_overrides: G16S_HWDATA_OVERRIDES,
-    power_u32_overrides: G16S_POWER_U32_OVERRIDES,
-    power_u64_overrides: G16S_POWER_U64_OVERRIDES,
     power_spec: PowerSpec::HostDvfsAndPmpPtd(DvfsPmpProfile {
-        hwdata_controller_offset: 0x5ef4,
-        hwdata_scale_offset: 0x5ef4,
-        hwdata_target_offsets: [0x5ef8, 0x5f00, 0x5f40],
+        hwdata_controller_offset: 0x5db4,
+        hwdata_scale_offset: 0x5db4,
+        hwdata_target_offsets: [0x5db8, 0x5dc0, 0x5e00],
         telemetry_ps_offset: 0x526c,
         telemetry_aux_offset: 0x5270,
         pmp_power_report_bit: 13,

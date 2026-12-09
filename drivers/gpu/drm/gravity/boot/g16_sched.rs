@@ -543,11 +543,18 @@ pub(super) fn boot_g16_sched(
     {
         let clusters = u64::from(chip.boot_profile.clusters);
         let cores_per_cl = u64::from(hw_id.cores_per_cluster.max(1));
-        let total_cores = clusters * cores_per_cl;
-        let cl_mask = (1u64 << cores_per_cl) - 1;
+        let full_mask = (1u64 << cores_per_cl) - 1;
         let mut packed_mask = 0u64;
-        for c in 0..clusters {
+        let mut total_cores = 0u64;
+        for c in 0..(clusters as usize) {
+            let hw_m = u64::from(hw_id.core_masks.get(c).copied().unwrap_or(0));
+            let cl_mask = if hw_m != 0 && (hw_m & !full_mask) == 0 {
+                hw_m
+            } else {
+                full_mask
+            };
             packed_mask |= cl_mask << (c * 16);
+            total_cores += u64::from(cl_mask.count_ones());
         }
         let topology = (clusters << 32) | (cores_per_cl << 40) | (total_cores << 48);
         let topo: &mut StatusBTopologyG16 = session.fw_mut(status_b_va + 0x4018)?;
@@ -760,6 +767,7 @@ fn populate_g16_graph(
         base + 0x15_0000,
         base + 0x15_0040,
         dt.power.max_power_mw,
+        dt.power.fast_die0_release_temp,
     )
     .map_err(|_| EINVAL)?;
     mem.write_phys_bytes(obj_phys[OBJ_STATUS], &status)?;

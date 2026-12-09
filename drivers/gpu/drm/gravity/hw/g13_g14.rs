@@ -2377,11 +2377,11 @@ const fn make_g13_g14_boot(abi: ChipAbi, clusters: u8, max_power_mw: u32) -> Boo
         cdm_save_aux_offsets: [0; 4],
         operand_state_offsets: [0; 6],
         operand_state_bytes: 0,
-        deflake_sizes: [0; 2],
         operand_buffer_size: 0,
         operand_buffer_stride: 0,
         operand_initial_buffers: 0,
         default_max_power_mw: max_power_mw,
+        fast_die0_limit_temp: 110,
         fast_die0_release_temp: 80,
         firmware_sw_interrupt: None,
         default_active_mcc_mask: 0,
@@ -2392,9 +2392,6 @@ const fn make_g13_g14_boot(abi: ChipAbi, clusters: u8, max_power_mw: u32) -> Boo
         primary_status_size: 0,
         region_c_defaults: &[],
         primary_status_defaults: &[],
-        hwdata_u32_overrides: &[],
-        power_u32_overrides: &[],
-        power_u64_overrides: &[],
         power_spec: PowerSpec::FirmwareAutonomous,
     }
 }
