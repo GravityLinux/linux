@@ -2533,11 +2533,11 @@ pub(crate) const BOOT_PROFILE_G16G: BootProfile = BootProfile {
     cdm_save_aux_offsets: [0x1480, 0x1488, 0x1490, 0x1498],
     operand_state_offsets: [0x1_2800, 0x1_3000, 0x0_9405, 0x1_2400, 0x5, 0x0_9000],
     operand_state_bytes: 0x1_8000,
-    deflake_sizes: [0x60, 0x560],
     operand_buffer_size: 0x20_0000,
     operand_buffer_stride: 0x20_8000,
     operand_initial_buffers: 20,
     default_max_power_mw: 18_000,
+    fast_die0_limit_temp: 110,
     fast_die0_release_temp: 80,
     firmware_sw_interrupt: Some(0x3_8101_4048),
     default_active_mcc_mask: 0x3,
@@ -2548,9 +2548,6 @@ pub(crate) const BOOT_PROFILE_G16G: BootProfile = BootProfile {
     primary_status_size: 0x4000,
     region_c_defaults: REGION_C_DEFAULTS,
     primary_status_defaults: &[],
-    hwdata_u32_overrides: &[],
-    power_u32_overrides: &[],
-    power_u64_overrides: &[],
     power_spec: PowerSpec::PmpActivityVoteOnly,
 };
 

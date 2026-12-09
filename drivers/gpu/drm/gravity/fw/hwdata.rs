@@ -69,11 +69,7 @@ unsafe impl WireStruct for TransportDefaultsBlock {}
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub(crate) struct HwDataG16Prefix {
-    pub(crate) chip_id_hdr: Le32,
-    pub(crate) pad_4: [u8; 0x4],
-    pub(crate) core_count: Le32,
-    pub(crate) core_count_copy: Le32,
-    pub(crate) pad_10: [u8; 0x18],
+    pub(crate) pad_0: [u8; 0x28],
     pub(crate) timestamp_va: FwPtr<u8>,
     pub(crate) pad_30: [u8; 0x610],
     pub(crate) mmio_table: [MmioRegionEntry; 53],
@@ -622,9 +618,6 @@ const _: () = {
     assert!(core::mem::offset_of!(TransportDefaultsBlock, flag_group_1) == 0x12);
     assert!(core::mem::offset_of!(TransportDefaultsBlock, unassigned) == 0x26);
     assert!(core::mem::size_of::<HwDataG16Prefix>() == 0x2544);
-    assert!(core::mem::offset_of!(HwDataG16Prefix, chip_id_hdr) == 0x0);
-    assert!(core::mem::offset_of!(HwDataG16Prefix, core_count) == 0x8);
-    assert!(core::mem::offset_of!(HwDataG16Prefix, core_count_copy) == 0xc);
     assert!(core::mem::offset_of!(HwDataG16Prefix, timestamp_va) == 0x28);
     assert!(core::mem::offset_of!(HwDataG16Prefix, mmio_table) == 0x640);
     assert!(core::mem::offset_of!(HwDataG16Prefix, hardware_status) == 0xe88);
@@ -1398,9 +1391,9 @@ pub(crate) fn encode_hwdata_g16(
 
     // G16S (M4 Pro, 20-core) typed overrides
     if chip.abi == crate::hw::ChipAbi::G16S {
-        hw.chip_id_hdr = 0x6040u32.into();
-        hw.core_count = 20u32.into();
-        hw.core_count_copy = 20u32.into();
+        hw.chip_id = 0x6040u32.into();
+        hw.policy_f88 = 20u32.into();
+        hw.policy_fc0 = 20u32.into();
         hw.policy_f8c = 0x000fu32.into();
         hw.policy_fb8 = 0x001cu32.into();
         tail.core_count_mirror = 20u32.into();
@@ -1450,7 +1443,7 @@ pub(crate) fn encode_hwdata_g16(
         }
     };
     fill_clock_table(&mut hw.table_a, &ladder.freq_a, 16, voltage);
-    fill_clock_table(&mut hw.table_b, &ladder.freq_b, 4, voltage);
+    fill_clock_table(&mut hw.table_b, &ladder.freq_b, clusters, voltage);
 
     const G16C_DEFAULT_REL_A: [u32; 11] = [0, 9, 18, 24, 29, 38, 48, 60, 68, 79, 100];
     const G16C_DEFAULT_REL_B: [u32; 11] = [0, 0, 22, 36, 47, 57, 68, 78, 84, 91, 100];
@@ -1641,7 +1634,11 @@ pub(crate) fn encode_power_controller_g16(
 
     // G16S (M4 Pro) typed power/sensor overrides
     if chip.abi == crate::hw::ChipAbi::G16S {
-        pc.fast_die_limit = 10_100u32.into();
+        pc.fast_die_limit = chip
+            .boot_profile
+            .fast_die0_limit_temp
+            .saturating_mul(100)
+            .into();
         pc.sensor_g2tr = 0u32.into();
         pc.sensor_g3tr = 0u32.into();
         pc.sensor_cluster_mask = 3u32.into();

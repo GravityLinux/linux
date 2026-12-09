@@ -1460,6 +1460,7 @@ fn populate_g17p_graph(
                 fwctl_va,
                 fwctl_va + 0x40,
                 dt.power.max_power_mw,
+                dt.power.fast_die0_release_temp,
             )
             .map_err(|_| EINVAL)?;
             let mut root0 = InitRoot::for_role(FirmwareRole::Primary);

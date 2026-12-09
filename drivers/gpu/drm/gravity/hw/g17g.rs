@@ -666,11 +666,11 @@ pub(crate) const BOOT_PROFILE_G17G: BootProfile = BootProfile {
     cdm_save_aux_offsets: [0x1480, 0x1488, 0x1490, 0x1498],
     operand_state_offsets: [0x1_e800, 0x1_f000, 0x0_f405, 0x1_e400, 0x5, 0x0_f000],
     operand_state_bytes: 0x2_0000,
-    deflake_sizes: [0x60, 0x560],
     operand_buffer_size: 0x20_0000,
     operand_buffer_stride: 0x20_8000,
     operand_initial_buffers: 8,
     default_max_power_mw: 0, // Must be supplied by board DT `apple,max-power-milliwatt`.
+    fast_die0_limit_temp: 110,
     fast_die0_release_temp: 80,
     firmware_sw_interrupt: None,
     default_active_mcc_mask: 0,
@@ -681,9 +681,6 @@ pub(crate) const BOOT_PROFILE_G17G: BootProfile = BootProfile {
     primary_status_size: g17p::init_layout::PRIMARY_STATUS_SIZE,
     region_c_defaults: g17p::REGION_C_DEFAULTS,
     primary_status_defaults: g17p::PRIMARY_STATUS_DEFAULTS,
-    hwdata_u32_overrides: &[],
-    power_u32_overrides: &[],
-    power_u64_overrides: &[],
     power_spec: PowerSpec::HostDvfsAndPmpPtd(DvfsPmpProfile {
         hwdata_controller_offset: 0,
         hwdata_scale_offset: 0,

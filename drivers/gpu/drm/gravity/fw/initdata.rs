@@ -517,12 +517,15 @@ pub(crate) const REGION_C_POWER_LIMIT_OFFSET: usize = 0x0084;
 /// Offsets of the `fwctl` state and ring pointers inside `PrimaryStatus`.
 pub(crate) const PRIMARY_STATUS_FWCTL_STATE_OFFSET: usize = 0x48e0;
 pub(crate) const PRIMARY_STATUS_FWCTL_RING_OFFSET: usize = 0x48e8;
+/// Offsets of the fast-die0 thermal limit/release thresholds (centi-deg C) inside `PrimaryStatus`.
+pub(crate) const PRIMARY_STATUS_FAST_DIE0_LIMIT_OFFSET: usize = 0xe508;
+pub(crate) const PRIMARY_STATUS_FAST_DIE0_RELEASE_OFFSET: usize = 0xe50c;
 /// Offset of the board peak power limit (mW) inside `PrimaryStatus`.
 pub(crate) const PRIMARY_STATUS_POWER_LIMIT_OFFSET: usize = 0xe56c;
 
 /// Populate a `RegionC` staging buffer in-place from a chip's [`BootProfile`]
 /// and optional board-specific DT power limit (mW).
-/// Typed `RegionC` dynamic fields (`power_limit_mw` at `+0x0e0c`).
+/// Typed `RegionC` dynamic fields (`power_limit_mw` at `+0x0084`).
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub(crate) struct RegionCDynamic {
@@ -531,14 +534,18 @@ pub(crate) struct RegionCDynamic {
 }
 unsafe impl WireStruct for RegionCDynamic {}
 
-/// Typed `PrimaryStatus` dynamic fields (`fwctl_state`/`fwctl_ring` at `+0xe3f0`, `power_limit_mw` at `+0xe56c`).
+/// Typed `PrimaryStatus` dynamic fields (`fwctl_state`/`fwctl_ring` at `+0x48e0`,
+/// `fast_die0_limit`/`fast_die0_release` at `+0xe508`, `power_limit_mw` at `+0xe56c`).
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub(crate) struct PrimaryStatusDynamic {
     pub(crate) pad_0000: [u8; PRIMARY_STATUS_FWCTL_STATE_OFFSET],
     pub(crate) fwctl_state: FwPtr<u8>,
     pub(crate) fwctl_ring: FwPtr<u8>,
-    pub(crate) pad_e400: [u8; PRIMARY_STATUS_POWER_LIMIT_OFFSET - PRIMARY_STATUS_FWCTL_RING_OFFSET - 8],
+    pub(crate) pad_48f0: [u8; PRIMARY_STATUS_FAST_DIE0_LIMIT_OFFSET - PRIMARY_STATUS_FWCTL_RING_OFFSET - 8],
+    pub(crate) fast_die0_limit: Le32,
+    pub(crate) fast_die0_release: Le32,
+    pub(crate) pad_e510: [u8; PRIMARY_STATUS_POWER_LIMIT_OFFSET - PRIMARY_STATUS_FAST_DIE0_RELEASE_OFFSET - 4],
     pub(crate) power_limit_mw: Le32,
 }
 unsafe impl WireStruct for PrimaryStatusDynamic {}
@@ -547,6 +554,8 @@ const _: () = {
     assert!(core::mem::offset_of!(RegionCDynamic, power_limit_mw) == REGION_C_POWER_LIMIT_OFFSET);
     assert!(core::mem::offset_of!(PrimaryStatusDynamic, fwctl_state) == PRIMARY_STATUS_FWCTL_STATE_OFFSET);
     assert!(core::mem::offset_of!(PrimaryStatusDynamic, fwctl_ring) == PRIMARY_STATUS_FWCTL_RING_OFFSET);
+    assert!(core::mem::offset_of!(PrimaryStatusDynamic, fast_die0_limit) == PRIMARY_STATUS_FAST_DIE0_LIMIT_OFFSET);
+    assert!(core::mem::offset_of!(PrimaryStatusDynamic, fast_die0_release) == PRIMARY_STATUS_FAST_DIE0_RELEASE_OFFSET);
     assert!(core::mem::offset_of!(PrimaryStatusDynamic, power_limit_mw) == PRIMARY_STATUS_POWER_LIMIT_OFFSET);
 };
 
@@ -565,20 +574,22 @@ pub(crate) fn write_region_c(
         }
         out[off..off + 4].copy_from_slice(&val.to_le_bytes());
     }
-    if let Some(limit) = max_power_mw {
+    let limit = max_power_mw.unwrap_or(profile.default_max_power_mw);
+    if limit != 0 {
         RegionCDynamic::wire_from_bytes_mut(out)?.power_limit_mw = limit.into();
     }
     Ok(())
 }
 
 /// Populate a `PrimaryStatus` (`0xeb00` bytes) staging buffer in-place from a
-/// chip's [`BootProfile`], `fwctl` state/ring VAs, and optional DT power limit.
+/// chip's [`BootProfile`], `fwctl` state/ring VAs, and optional DT power/thermal overrides.
 pub(crate) fn write_primary_status(
     out: &mut [u8],
     profile: &BootProfile,
     fwctl_state_va: u64,
     fwctl_ring_va: u64,
     max_power_mw: Option<u32>,
+    fast_die0_release_temp: Option<u32>,
 ) -> Result<(), WireError> {
     if out.len() != profile.primary_status_size || out.len() < PrimaryStatusDynamic::WIRE_SIZE {
         return Err(WireError::InvalidSize);
@@ -593,7 +604,13 @@ pub(crate) fn write_primary_status(
     let ps = PrimaryStatusDynamic::wire_from_bytes_mut(out)?;
     ps.fwctl_state = FwPtr::from_va(fwctl_state_va);
     ps.fwctl_ring = FwPtr::from_va(fwctl_ring_va);
-    if let Some(limit) = max_power_mw {
+    ps.fast_die0_limit = profile.fast_die0_limit_temp.saturating_mul(100).into();
+    ps.fast_die0_release = fast_die0_release_temp
+        .unwrap_or(profile.fast_die0_release_temp)
+        .saturating_mul(100)
+        .into();
+    let limit = max_power_mw.unwrap_or(profile.default_max_power_mw);
+    if limit != 0 {
         ps.power_limit_mw = limit.into();
     }
     Ok(())
