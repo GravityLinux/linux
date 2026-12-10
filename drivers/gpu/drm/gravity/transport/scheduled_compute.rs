@@ -1067,7 +1067,7 @@ pub(crate) fn stage_and_kick_compute(
             prof.completion_mode,
             ScheduledCompletionMode::DirectRingAndTimestampEcho
         ) {
-            let active = ordinal.wrapping_add(1);
+            let active = fw.next_compute_aux_counter();
             fw.write_fw_u32(input.pool.aux_va, active)?;
             let active64 = u64::from(active);
             fw.write_fw_u64(input.pool.support_va, active64)?;
@@ -1327,25 +1327,17 @@ pub(crate) fn poll_compute_flight_no_rx(
                     flight.inner_target_head,
                     layout::INNER_RING_CAPACITY,
                 );
+                let phase = fw.read_cached_u32(flight.ptr_sched_phase, flight.scheduler_va + 0x0c)?;
                 let start = fw.read_cached_u64(flight.ptr_ts_start, flight.ts_start_va)?;
                 let end = fw.read_cached_u64(flight.ptr_ts_end, flight.ts_end_va)?;
-                let mut echo = [0u8; 16];
-                fw.read_cached_bytes(flight.ptr_desc_echo, flight.desc_va + 0xf2c, &mut echo)?;
-                let echo_start = u64::from_le_bytes([
-                    echo[0], echo[1], echo[2], echo[3], echo[4], echo[5], echo[6], echo[7],
-                ]);
-                let echo_end = u64::from_le_bytes([
-                    echo[8], echo[9], echo[10], echo[11], echo[12], echo[13], echo[14], echo[15],
-                ]);
                 inner_done
                     && inner_read
                     && limit_done
                     && outer_read
                     && outer_done
+                    && phase >= 1
                     && start != 0
                     && start <= end
-                    && echo_start == start
-                    && echo_end == end
             }
             ScheduledCompletionMode::DriverStampAndPhase => {
                 let drv = fw.read_cached_u32(flight.ptr_driver_stamp, flight.driver_stamp_va)?;
