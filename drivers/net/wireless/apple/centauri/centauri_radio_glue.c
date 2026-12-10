@@ -695,12 +695,12 @@ static int centauri_cfg_connect(struct wiphy *wiphy, struct net_device *netdev,
 	struct ieee80211_channel *channel = sme->channel ?: sme->channel_hint;
 	const u8 *bssid = sme->bssid ?: sme->bssid_hint;
 	const u8 *rsn;
-	bool sae;
+	bool has_sae = false, has_psk = false, sae = false;
 	int error = 0;
 
 	if (!sme->ssid_len || sme->ssid_len > 32 ||
 	    (bssid && !is_valid_ether_addr(bssid)) ||
-	    sme->crypto.n_akm_suites != 1 ||
+	    !sme->crypto.n_akm_suites ||
 	    sme->crypto.n_ciphers_pairwise != 1 ||
 	    sme->crypto.ciphers_pairwise[0] != WLAN_CIPHER_SUITE_CCMP ||
 	    sme->crypto.cipher_group != WLAN_CIPHER_SUITE_CCMP ||
@@ -718,15 +718,20 @@ static int centauri_cfg_connect(struct wiphy *wiphy, struct net_device *netdev,
 			 sme->crypto.cipher_group, sme->flags);
 		return -EOPNOTSUPP;
 	}
-	sae = sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_SAE;
-	if (sae) {
+	for (int i = 0; i < sme->crypto.n_akm_suites; i++) {
+		if (sme->crypto.akm_suites[i] == WLAN_AKM_SUITE_SAE)
+			has_sae = true;
+		else if (sme->crypto.akm_suites[i] == WLAN_AKM_SUITE_PSK)
+			has_psk = true;
+	}
+	if (has_sae && sme->crypto.sae_pwd && sme->crypto.sae_pwd_len &&
+	    sme->mfp == NL80211_MFP_REQUIRED) {
+		sae = true;
 		if ((sme->crypto.wpa_versions != NL80211_WPA_VERSION_3 &&
 		     sme->crypto.wpa_versions != NL80211_WPA_VERSION_2) ||
-		    !sme->crypto.sae_pwd || !sme->crypto.sae_pwd_len ||
 		    sme->crypto.sae_pwd_len > sizeof(input->password) ||
 		    (sme->auth_type != NL80211_AUTHTYPE_SAE &&
-		     sme->auth_type != NL80211_AUTHTYPE_AUTOMATIC) ||
-		    sme->mfp != NL80211_MFP_REQUIRED)
+		     sme->auth_type != NL80211_AUTHTYPE_AUTOMATIC))
 			return -EOPNOTSUPP;
 		/* Default/automatic PWE negotiation is offloaded. A reported H2E
 		 * outcome does not establish enforcement of an H2E-only request;
@@ -736,15 +741,15 @@ static int centauri_cfg_connect(struct wiphy *wiphy, struct net_device *netdev,
 		    sme->crypto.sae_pwe != NL80211_SAE_PWE_BOTH &&
 		    sme->crypto.sae_pwe != NL80211_SAE_PWE_HASH_TO_ELEMENT)
 			return -EOPNOTSUPP;
-	} else if (sme->crypto.akm_suites[0] != WLAN_AKM_SUITE_PSK ||
-		   sme->crypto.wpa_versions != NL80211_WPA_VERSION_2 ||
+	} else if (!has_psk ||
+		   !(sme->crypto.wpa_versions & NL80211_WPA_VERSION_2) ||
 		   !sme->crypto.psk ||
 		   (sme->auth_type != NL80211_AUTHTYPE_OPEN_SYSTEM &&
 		    sme->auth_type != NL80211_AUTHTYPE_AUTOMATIC) ||
 		   sme->mfp == NL80211_MFP_REQUIRED) {
 		dev_warn(&radio->pdev->dev,
-			 "connect rejected(psk): akm=0x%x wpa=0x%x psk=%d auth=%d mfp=%d\n",
-			 sme->crypto.akm_suites[0], sme->crypto.wpa_versions,
+			 "connect rejected(psk): akm0=0x%x akm_n=%d wpa=0x%x psk=%d auth=%d mfp=%d\n",
+			 sme->crypto.akm_suites[0], sme->crypto.n_akm_suites, sme->crypto.wpa_versions,
 			 !!sme->crypto.psk, sme->auth_type, sme->mfp);
 		return -EOPNOTSUPP;
 	}
