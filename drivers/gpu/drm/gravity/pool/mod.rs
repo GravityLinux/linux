@@ -39,7 +39,7 @@ use self::{
 /// Bundle of all lazily initialized per-VM 3D render pools.
 pub(crate) struct VmRenderPools {
     pub(crate) operand: RenderOperandPool,
-    pub(crate) tvb: TvbPool,
+    pub(crate) tvb: Option<TvbPool>,
     pub(crate) scratch: RenderScratchCache,
     /// Native-mesh object payload regions, one per render queue (keyed by TA grid).
     pub(crate) mesh_payloads: KVec<(u8, u64)>,
@@ -55,10 +55,11 @@ impl VmRenderPools {
         asid: u16,
         fw: &mut FirmwareSession,
     ) -> Result<Self> {
-        let operand = RenderOperandPool::create(dev, slots, vm, asid, fw)?;
+        let mut operand = RenderOperandPool::create(dev, slots, vm, asid, fw)?;
         let mut tvb = match TvbPool::create(dev, slots, vm, asid, fw) {
             Ok(t) => t,
             Err(e) => {
+                operand.unmap_upper_render(vm, fw);
                 operand.release(slots, fw);
                 return Err(e);
             }
@@ -66,17 +67,70 @@ impl VmRenderPools {
         let scratch = match RenderScratchCache::create(vm, fw.chip().scratch) {
             Ok(s) => s,
             Err(e) => {
-                tvb.release(slots, fw, Some(vm.sgx()));
+                tvb.detach_from_vm(vm, slots, fw, Some(vm.sgx()));
+                operand.unmap_upper_render(vm, fw);
                 operand.release(slots, fw);
                 return Err(e);
             }
         };
         Ok(Self {
             operand,
-            tvb,
+            tvb: Some(tvb),
             scratch,
             mesh_payloads: KVec::new(),
         })
+    }
+
+    /// Borrow the active [`TvbPool`] (returns `EINVAL` if detached).
+    #[inline]
+    pub(crate) fn tvb(&self) -> Result<&TvbPool> {
+        self.tvb.as_ref().ok_or(EINVAL)
+    }
+
+    /// Mutably borrow the active [`TvbPool`] (returns `EINVAL` if detached).
+    #[inline]
+    pub(crate) fn tvb_mut(&mut self) -> Result<&mut TvbPool> {
+        self.tvb.as_mut().ok_or(EINVAL)
+    }
+
+    /// Detach a compact TVB pool on ASID eviction so another VM inheriting `asid`
+    /// can cleanly reattach the cached firmware `PBState[pb_slot]`.
+    pub(crate) fn detach_compact_tvb(
+        &mut self,
+        vm: &Vm<'_>,
+        slots: &MmuSlots,
+        fw: &mut FirmwareSession,
+        sgx_io: Option<&crate::driver::SgxIoMem<'_>>,
+    ) {
+        self.operand.detach_for_asid(slots);
+        if matches!(fw.chip().tvb, crate::hw::TvbSpec::Compact(_)) {
+            if let Some(mut tvb) = self.tvb.take() {
+                tvb.detach_from_vm(vm, slots, fw, sgx_io);
+            }
+        }
+    }
+
+    /// Ensure this VM has a [`TvbPool`] bound to `asid`, detaching any stale
+    /// compact TVB bound to an evicted ASID and reattaching/creating one for `asid`.
+    pub(crate) fn ensure_tvb_for_asid(
+        &mut self,
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        vm: &Vm<'_>,
+        asid: u16,
+        fw: &mut FirmwareSession,
+    ) -> Result {
+        self.operand.attach_for_asid(dev, slots, asid, fw)?;
+        if let Some(ref tvb) = self.tvb {
+            if !matches!(fw.chip().tvb, crate::hw::TvbSpec::Compact(_)) || tvb.bound_asid == asid {
+                return Ok(());
+            }
+            if let Some(mut old) = self.tvb.take() {
+                old.detach_from_vm(vm, slots, fw, Some(vm.sgx()));
+            }
+        }
+        self.tvb = Some(TvbPool::create(dev, slots, vm, asid, fw)?);
+        Ok(())
     }
 
     /// Release hardware PB slot, operand bank leases, and all firmware DMA +
@@ -87,7 +141,9 @@ impl VmRenderPools {
         fw: &mut FirmwareSession,
         sgx_io: Option<&crate::driver::SgxIoMem<'_>>,
     ) {
-        self.tvb.release(slots, fw, sgx_io);
+        if let Some(mut tvb) = self.tvb.take() {
+            tvb.release(slots, fw, sgx_io);
+        }
         self.operand.release(slots, fw);
     }
 

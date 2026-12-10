@@ -1227,8 +1227,8 @@ pub(crate) fn stage_and_kick_microseq_render(
     let codec = prof.codec;
     let geom = RenderGeometry::from_cmd(input.cmd, false, 9).map_err(|_| EINVAL)?;
     let scratch = input.pools.scratch.acquire(input.vm, &geom)?;
-    let tracked_scene_idx = if input.pools.tvb.scenes_va != 0 {
-        match input.pools.tvb.acquire_scene_slot(80) {
+    let tracked_scene_idx = if input.pools.tvb()?.scenes_va != 0 {
+        match input.pools.tvb_mut()?.acquire_scene_slot(80) {
             Ok(idx) => Some(idx),
             Err(e) => {
                 input
@@ -1326,20 +1326,24 @@ pub(crate) fn stage_and_kick_microseq_render(
         let mut fr_items = [0u64; 4];
         let mut fr_n = 0usize;
         let mut item_off = 0u64;
-        if !input.pools.tvb.initialized && input.pools.tvb.init_in_flight {
-            return Err(EBUSY);
+        {
+            let tvb = input.pools.tvb()?;
+            if !tvb.initialized && tvb.init_in_flight {
+                return Err(EBUSY);
+            }
         }
-        let need_init_bm = !input.pools.tvb.initialized;
+        let need_init_bm = !input.pools.tvb()?.initialized;
 
         // 1. Stage InitBuffer / tiling_prelude once per VM TVB pool.
         if need_init_bm {
+            let tvb = input.pools.tvb()?;
             let mut ibuf = [0u8; MICROSEQ_MAX_INIT_BM_BYTES];
             let ilen = (codec.encode_init_bm)(
                 &MicroseqInitBmParams {
                     asid: u32::from(input.asid),
-                    pb_slot: input.pools.tvb.pb_slot,
-                    block_count: input.pools.tvb.blocks,
-                    manager_va: input.pools.tvb.manager_va,
+                    pb_slot: tvb.pb_slot,
+                    block_count: tvb.blocks,
+                    manager_va: tvb.manager_va,
                     stamp_value: next_ta_stamp,
                 },
                 &mut ibuf,
@@ -1481,15 +1485,19 @@ pub(crate) fn stage_and_kick_microseq_render(
 
         let scene_slot = match tracked_scene_idx {
             Some(idx) => {
-                let _ = input.pools.tvb.next_tvb_ordinal();
+                let _ = input.pools.tvb_mut()?.next_tvb_ordinal();
                 idx as u64
             }
-            None => u64::from(input.pools.tvb.next_tvb_ordinal() % 80),
+            None => u64::from(input.pools.tvb_mut()?.next_tvb_ordinal() % 80),
         };
-        let scene_va = if input.pools.tvb.scenes_va != 0 {
-            input.pools.tvb.scenes_va + scene_slot * 0x80
-        } else {
-            input.pools.tvb.manager_va
+        let (tvb_pb_slot, tvb_manager_va, tvb_empty_scene_va, scene_va) = {
+            let tvb = input.pools.tvb()?;
+            let sva = if tvb.scenes_va != 0 {
+                tvb.scenes_va + scene_slot * 0x80
+            } else {
+                tvb.manager_va
+            };
+            (tvb.pb_slot, tvb.manager_va, tvb.empty_scene_va, sva)
         };
         let cycle = 0x24_0000 + scene_slot * 0x30;
 
@@ -1533,10 +1541,10 @@ pub(crate) fn stage_and_kick_microseq_render(
             user_ts_vtx_end_va,
             user_ts_frag_start_va,
             user_ts_frag_end_va,
-            pb_slot: input.pools.tvb.pb_slot,
-            manager_va: input.pools.tvb.manager_va,
+            pb_slot: tvb_pb_slot,
+            manager_va: tvb_manager_va,
             scene_va,
-            empty_buffer_va: input.pools.tvb.empty_scene_va,
+            empty_buffer_va: tvb_empty_scene_va,
             scene_slot,
             cycle,
             tilemap_va: scratch.tilemap_va,
@@ -1596,7 +1604,7 @@ pub(crate) fn stage_and_kick_microseq_render(
             );
             let next = fw.read_fw_u32(input.pools.operand.aux_va)?.wrapping_add(2);
             fw.write_fw_u32(input.pools.operand.aux_va, next)?;
-            input.pools.tvb.increment_submissions(fw)?;
+            input.pools.tvb_mut()?.increment_submissions(fw)?;
         }
 
         for &iva in &ta_items[..ta_n] {
@@ -1619,7 +1627,7 @@ pub(crate) fn stage_and_kick_microseq_render(
             storage.staged_render_notifier = None;
         }
         if need_init_bm {
-            input.pools.tvb.init_in_flight = true;
+            input.pools.tvb_mut()?.init_in_flight = true;
         }
 
         let ta_first = storage.ta.stamp_value == 0;
@@ -1701,7 +1709,9 @@ pub(crate) fn stage_and_kick_microseq_render(
         storage.ta.write_idx = orig_ta_write;
         storage.fr.write_idx = orig_fr_write;
         if let Some(sidx) = tracked_scene_idx {
-            input.pools.tvb.release_scene_slot(sidx);
+            if let Ok(tvb) = input.pools.tvb_mut() {
+                tvb.release_scene_slot(sidx);
+            }
         }
         input
             .pools

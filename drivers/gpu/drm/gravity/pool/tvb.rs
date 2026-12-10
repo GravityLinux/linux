@@ -77,6 +77,36 @@ const PB_WINDOW_VA: u64 = crate::fw::proto::layout::FW_VA_BASE + 0x015e_8000;
 /// Timeout waiting for firmware to converge `ParameterManager` after `TvbGrowthReply`.
 const TVB_GROWTH_TIMEOUT_MS: i64 = 5_000;
 
+/// Persistent kernel-owned `TTBR1` physical backing pages for one upper-root
+/// compact TVB region (`gpu_aux`, `gpu_scene_base`, `extra_control_regions`, or
+/// a 512 KiB TVB block). Preserved intact across ASID eviction/reattachment so
+/// live firmware `PBState[pb_slot]` never observes zeroed control state.
+pub(crate) struct PersistentUpperRegion {
+    pub(crate) va: u64,
+    pub(crate) pages: KVVec<crate::mmu::KernelPage>,
+    pub(crate) phys: KVVec<u64>,
+}
+
+impl PersistentUpperRegion {
+    fn alloc(va: u64, size: usize) -> Result<Self> {
+        let num_pages = size / uat::PAGE_SIZE;
+        let mut pages: KVVec<crate::mmu::KernelPage> = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
+        let mut phys: KVVec<u64> = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
+        for _ in 0..num_pages {
+            let pg = crate::mmu::KernelPage::alloc_zeroed()?;
+            let pa = pg.phys();
+            pages.push(pg, GFP_KERNEL)?;
+            phys.push(pa, GFP_KERNEL)?;
+        }
+        Ok(Self { va, pages, phys })
+    }
+
+    #[inline]
+    fn size_bytes(&self) -> usize {
+        self.pages.len() * uat::PAGE_SIZE
+    }
+}
+
 /// Retired compact-aperture firmware `PBState` metadata cached per `pb_slot` in
 /// [`MmuSlots`].
 ///
@@ -103,6 +133,8 @@ pub(crate) struct CachedCompactTvb {
     pub(crate) pool_a_slots_va: u64,
     pub(crate) ta_status_fw_va: u64,
     pub(crate) fr_status_fw_va: u64,
+    pub(crate) extra_status_fw_vas: KVec<u64>,
+    pub(crate) upper_regions: KVec<PersistentUpperRegion>,
     pub(crate) fw_allocs: KVec<(u64, usize)>,
     pub(crate) block_ids: KVec<u32>,
     pub(crate) initialized: bool,
@@ -177,6 +209,8 @@ pub(crate) struct TvbPool {
     pub(crate) pool_a_slots_va: u64,
     pub(crate) ta_status_fw_va: u64,
     pub(crate) fr_status_fw_va: u64,
+    extra_status_fw_vas: KVec<u64>,
+    upper_regions: KVec<PersistentUpperRegion>,
     /// Firmware `(va, size)` ranges owned by this pool, reclaimed or cached on VM drop.
     fw_allocs: KVec<(u64, usize)>,
     /// Raw compact TVB block IDs currently registered in `block_list_va`.
@@ -519,6 +553,8 @@ impl TvbPool {
             pool_a_slots_va: 0,
             ta_status_fw_va: 0,
             fr_status_fw_va: 0,
+            extra_status_fw_vas: KVec::new(),
+            upper_regions: KVec::new(),
             fw_allocs,
             block_ids: KVec::new(),
             initialized: false,
@@ -593,26 +629,75 @@ impl TvbPool {
                         vm.map_existing_kernel_pages(vm_va, &[fw.translate_fw(fw_va)?], true)?;
                     }
                 }
-                for &va in c.extra_status_low_vas {
-                    vm.alloc_and_map_render_region(va, page, None)?;
+                for (idx, &va) in c.extra_status_low_vas.iter().enumerate() {
+                    if let Some(&st_fw) = cached.extra_status_fw_vas.get(idx) {
+                        let pa = fw.translate_fw(st_fw)?;
+                        vm.map_existing_render_pages(va, &[pa], true)?;
+                        if c.status_in_primary_root {
+                            vm.map_existing_kernel_pages(va, &[pa], true)?;
+                        }
+                    } else {
+                        vm.alloc_and_map_render_region(va, page, None)?;
+                    }
                 }
             }
 
-            vm.alloc_and_map_render_region(c.gpu_aux_va, c.gpu_aux_size, None)?;
-            vm.alloc_and_map_render_region(c.gpu_scene_base_va, c.gpu_scene_base_size, None)?;
-            for &(va, sz) in c.extra_control_regions {
-                vm.alloc_and_map_render_region(va, sz, None)?;
-            }
+            if c.uses_upper_root && !cached.upper_regions.is_empty() {
+                for reg in cached.upper_regions.iter() {
+                    vm.map_existing_render_pages(reg.va, &reg.phys, true)?;
+                }
+            } else {
+                vm.alloc_and_map_render_region(c.gpu_aux_va, c.gpu_aux_size, None)?;
+                vm.alloc_and_map_render_region(c.gpu_scene_base_va, c.gpu_scene_base_size, None)?;
+                for &(va, sz) in c.extra_control_regions {
+                    vm.alloc_and_map_render_region(va, sz, None)?;
+                }
 
-            for &block_id in cached.block_ids.iter() {
-                let block_va = TVB_CONTEXT_BASE + u64::from(block_id) * c.page_size;
-                vm.alloc_and_map_render_region(block_va, c.block_size as usize, None)?;
+                for &block_id in cached.block_ids.iter() {
+                    let block_va = TVB_CONTEXT_BASE + u64::from(block_id) * c.page_size;
+                    vm.alloc_and_map_render_region(block_va, c.block_size as usize, None)?;
+                }
             }
             dsb_sy();
             Ok(())
         })();
 
         if let Err(e) = map_res {
+            vm.unmap_existing_render_pages(c.gpu_page_list_va, c.page_list_size);
+            vm.unmap_existing_render_pages(c.gpu_scene_slots_va, page);
+            if c.pool_a_entries > 0 {
+                vm.unmap_existing_render_pages(c.ta_status_low_va, page);
+                vm.unmap_existing_render_pages(c.fr_status_low_va, page);
+                if c.status_in_primary_root {
+                    vm.unmap_existing_kernel_pages(c.ta_status_low_va, page);
+                    vm.unmap_existing_kernel_pages(c.fr_status_low_va, page);
+                }
+                for (idx, &va) in c.extra_status_low_vas.iter().enumerate() {
+                    if cached.extra_status_fw_vas.get(idx).is_some() {
+                        vm.unmap_existing_render_pages(va, page);
+                        if c.status_in_primary_root {
+                            vm.unmap_existing_kernel_pages(va, page);
+                        }
+                    } else {
+                        let _ = vm.unmap_and_free_render_region(va, page);
+                    }
+                }
+            }
+            if c.uses_upper_root && !cached.upper_regions.is_empty() {
+                for reg in cached.upper_regions.iter() {
+                    vm.unmap_existing_render_pages(reg.va, reg.size_bytes());
+                }
+            } else {
+                let _ = vm.unmap_and_free_render_region(c.gpu_aux_va, c.gpu_aux_size);
+                let _ = vm.unmap_and_free_render_region(c.gpu_scene_base_va, c.gpu_scene_base_size);
+                for &(va, sz) in c.extra_control_regions {
+                    let _ = vm.unmap_and_free_render_region(va, sz);
+                }
+                for &block_id in cached.block_ids.iter() {
+                    let block_va = TVB_CONTEXT_BASE + u64::from(block_id) * c.page_size;
+                    let _ = vm.unmap_and_free_render_region(block_va, c.block_size as usize);
+                }
+            }
             for &va in reserved_dyn.iter() {
                 vm.free_compact_va(va, c.block_stride);
             }
@@ -638,6 +723,8 @@ impl TvbPool {
             pool_a_slots_va: cached.pool_a_slots_va,
             ta_status_fw_va: cached.ta_status_fw_va,
             fr_status_fw_va: cached.fr_status_fw_va,
+            extra_status_fw_vas: cached.extra_status_fw_vas,
+            upper_regions: cached.upper_regions,
             fw_allocs: cached.fw_allocs,
             block_ids: cached.block_ids,
             initialized: cached.initialized,
@@ -748,10 +835,27 @@ impl TvbPool {
         )?;
         alias_fw_pages_to_vm(fw, vm, scene_list_va, c.gpu_scene_slots_va, page, true)?;
 
-        vm.alloc_and_map_render_region(c.gpu_aux_va, c.gpu_aux_size, None)?;
-        vm.alloc_and_map_render_region(c.gpu_scene_base_va, c.gpu_scene_base_size, None)?;
-        for &(va, sz) in c.extra_control_regions {
-            vm.alloc_and_map_render_region(va, sz, None)?;
+        let mut upper_regions: KVec<PersistentUpperRegion> = KVec::new();
+        if c.uses_upper_root {
+            for &(va, sz) in &[
+                (c.gpu_aux_va, c.gpu_aux_size),
+                (c.gpu_scene_base_va, c.gpu_scene_base_size),
+            ] {
+                let reg = PersistentUpperRegion::alloc(va, sz)?;
+                vm.map_existing_render_pages(reg.va, &reg.phys, true)?;
+                upper_regions.push(reg, GFP_KERNEL)?;
+            }
+            for &(va, sz) in c.extra_control_regions {
+                let reg = PersistentUpperRegion::alloc(va, sz)?;
+                vm.map_existing_render_pages(reg.va, &reg.phys, true)?;
+                upper_regions.push(reg, GFP_KERNEL)?;
+            }
+        } else {
+            vm.alloc_and_map_render_region(c.gpu_aux_va, c.gpu_aux_size, None)?;
+            vm.alloc_and_map_render_region(c.gpu_scene_base_va, c.gpu_scene_base_size, None)?;
+            for &(va, sz) in c.extra_control_regions {
+                vm.alloc_and_map_render_region(va, sz, None)?;
+            }
         }
 
         let mut page_list_buf = KVVec::new();
@@ -775,11 +879,17 @@ impl TvbPool {
                 };
                 (TVB_CONTEXT_BASE + u64::from(bid) * c.page_size, bid)
             } else {
-                let va = vm.alloc_compact_va(c.block_stride, c.page_size)?;
+                let va = vm.alloc_compact_tvb_va(c.block_stride, c.page_size)?;
                 let bid = ((va - TVB_CONTEXT_BASE) / c.page_size) as u32;
                 (va, bid)
             };
-            vm.alloc_and_map_render_region(block_va, c.block_size as usize, None)?;
+            if c.uses_upper_root {
+                let reg = PersistentUpperRegion::alloc(block_va, c.block_size as usize)?;
+                vm.map_existing_render_pages(reg.va, &reg.phys, true)?;
+                upper_regions.push(reg, GFP_KERNEL)?;
+            } else {
+                vm.alloc_and_map_render_region(block_va, c.block_size as usize, None)?;
+            }
             block_ids.push(block_id, GFP_KERNEL)?;
             let wire_id = block_id | id_root_tag;
             put_u64(&mut block_list_buf, (i as usize) * 8, u64::from(wire_id));
@@ -903,6 +1013,7 @@ impl TvbPool {
             fw.write_pb_table_entry(pb_slot, &pb_desc)?;
         }
 
+        let mut extra_status_fw_vas = KVec::new();
         let (pool_a_va, pool_a_slots_va, ta_status_fw_va, fr_status_fw_va) =
             if c.pool_a_entries > 0 {
                 let pa_va = alloc_fw_region(fw, fw_allocs, page, uat::PTE_FW_SHARED_RW)?;
@@ -945,6 +1056,7 @@ impl TvbPool {
                     if c.status_in_primary_root {
                         vm.map_existing_kernel_pages(va, &[pa], true)?;
                     }
+                    extra_status_fw_vas.push(st, GFP_KERNEL)?;
                 }
 
                 (pa_va, pa_slots_va, ta_st_va, fr_st_va)
@@ -972,6 +1084,8 @@ impl TvbPool {
             pool_a_slots_va,
             ta_status_fw_va,
             fr_status_fw_va,
+            extra_status_fw_vas,
+            upper_regions,
             fw_allocs: core::mem::take(fw_allocs),
             block_ids,
             initialized: false,
@@ -1084,6 +1198,8 @@ impl TvbPool {
                 pool_a_slots_va: self.pool_a_slots_va,
                 ta_status_fw_va: self.ta_status_fw_va,
                 fr_status_fw_va: self.fr_status_fw_va,
+                extra_status_fw_vas: core::mem::take(&mut self.extra_status_fw_vas),
+                upper_regions: core::mem::take(&mut self.upper_regions),
                 fw_allocs: core::mem::take(&mut self.fw_allocs),
                 block_ids: core::mem::take(&mut self.block_ids),
                 initialized: self.initialized,
@@ -1105,6 +1221,71 @@ impl TvbPool {
         if self.owns_pb_slot {
             self.owns_pb_slot = false;
             let _ = slots.pb_slots().lock().free(self.pb_slot);
+        }
+    }
+
+    /// Detach a compact TVB pool from an idle VM whose hardware ASID is being
+    /// evicted, unmapping all TVB pages from `vm`, returning dynamic compact
+    /// VAs, caching firmware `PBState` metadata for `(pb_slot, bound_asid)`,
+    /// and releasing `pb_slot` so the incoming ASID owner can reattach it.
+    pub(crate) fn detach_from_vm(
+        &mut self,
+        vm: &Vm<'_>,
+        slots: &MmuSlots,
+        fw: &mut FirmwareSession,
+        sgx_io: Option<&crate::driver::SgxIoMem<'_>>,
+    ) {
+        if let TvbSpec::Compact(c) = self.spec {
+            let page = uat::PAGE_SIZE;
+            vm.unmap_existing_render_pages(c.gpu_page_list_va, c.page_list_size);
+            vm.unmap_existing_render_pages(c.gpu_scene_slots_va, page);
+            if c.pool_a_entries > 0 {
+                vm.unmap_existing_render_pages(c.ta_status_low_va, page);
+                vm.unmap_existing_render_pages(c.fr_status_low_va, page);
+                if c.status_in_primary_root {
+                    vm.unmap_existing_kernel_pages(c.ta_status_low_va, page);
+                    vm.unmap_existing_kernel_pages(c.fr_status_low_va, page);
+                }
+                for (idx, &va) in c.extra_status_low_vas.iter().enumerate() {
+                    if self.extra_status_fw_vas.get(idx).is_some() {
+                        vm.unmap_existing_render_pages(va, page);
+                        if c.status_in_primary_root {
+                            vm.unmap_existing_kernel_pages(va, page);
+                        }
+                    } else {
+                        let _ = vm.unmap_and_free_render_region(va, page);
+                    }
+                }
+            }
+            if c.uses_upper_root && !self.upper_regions.is_empty() {
+                for reg in self.upper_regions.iter() {
+                    vm.unmap_existing_render_pages(reg.va, reg.size_bytes());
+                }
+                for &block_id in self.block_ids.iter() {
+                    let block_va = TVB_CONTEXT_BASE + u64::from(block_id) * c.page_size;
+                    if block_va >= crate::mmu::COMPACT_DYNAMIC_BASE {
+                        vm.free_compact_va(block_va, c.block_stride);
+                    }
+                }
+            } else {
+                let _ = vm.unmap_and_free_render_region(c.gpu_aux_va, c.gpu_aux_size);
+                let _ = vm.unmap_and_free_render_region(c.gpu_scene_base_va, c.gpu_scene_base_size);
+                for &(va, sz) in c.extra_control_regions {
+                    let _ = vm.unmap_and_free_render_region(va, sz);
+                }
+                for &block_id in self.block_ids.iter() {
+                    let block_va = TVB_CONTEXT_BASE + u64::from(block_id) * c.page_size;
+                    let _ = vm.unmap_and_free_render_region(block_va, c.block_size as usize);
+                    if block_va >= crate::mmu::COMPACT_DYNAMIC_BASE {
+                        vm.free_compact_va(block_va, c.block_stride);
+                    }
+                }
+            }
+            dsb_sy();
+        }
+        self.release(slots, fw, sgx_io);
+        if let Some(slot) = vm.clear_render_pb_slot() {
+            let _ = slots.pb_slots().lock().free(slot);
         }
     }
 
@@ -1164,10 +1345,24 @@ impl TvbPool {
             let mut new_ids = KVec::new();
             let mut new_raw_ids = KVec::new();
             for _ in 0..additional {
-                let Ok(block_va) = vm.alloc_compact_va(c.block_stride, c.page_size) else {
+                let Ok(block_va) = vm.alloc_compact_tvb_va(c.block_stride, c.page_size) else {
                     break;
                 };
-                if vm
+                if c.uses_upper_root {
+                    let Ok(reg) = PersistentUpperRegion::alloc(block_va, c.block_size as usize) else {
+                        vm.free_compact_va(block_va, c.block_stride);
+                        break;
+                    };
+                    if vm.map_existing_render_pages(reg.va, &reg.phys, true).is_err() {
+                        vm.free_compact_va(block_va, c.block_stride);
+                        break;
+                    }
+                    if self.upper_regions.push(reg, GFP_KERNEL).is_err() {
+                        vm.unmap_existing_render_pages(block_va, c.block_size as usize);
+                        vm.free_compact_va(block_va, c.block_stride);
+                        break;
+                    }
+                } else if vm
                     .alloc_and_map_render_region(block_va, c.block_size as usize, None)
                     .is_err()
                 {
@@ -1184,7 +1379,12 @@ impl TvbPool {
                 if new_ids.push(block_id, GFP_KERNEL).is_err()
                     || new_raw_ids.push(raw_id, GFP_KERNEL).is_err()
                 {
-                    let _ = vm.unmap_and_free_render_region(block_va, c.block_size as usize);
+                    if c.uses_upper_root {
+                        vm.unmap_existing_render_pages(block_va, c.block_size as usize);
+                        let _ = self.upper_regions.pop();
+                    } else {
+                        let _ = vm.unmap_and_free_render_region(block_va, c.block_size as usize);
+                    }
                     vm.free_compact_va(block_va, c.block_stride);
                     break;
                 }

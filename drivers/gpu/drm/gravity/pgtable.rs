@@ -1105,7 +1105,8 @@ impl FirmwarePageTables {
         let prev1 = mem.read_phys_u64(at + 8)?;
         mem.write_pte_u64(at, prev0 & !uat::TTBAT_VALID)?;
         mem.write_pte_u64(at + 8, prev1 & !uat::TTBAT_VALID)?;
-        tlbi_aside1os(asid);
+        let _ = prev0;
+        crate::mem::tlbi_vmalle1os();
 
         let tag = ((asid as u64) << uat::TTBAT_ASID_SHIFT) | uat::TTBAT_VALID;
         mem.write_pte_u64(at, (user_ttbr0_pa & uat::PTE_ADDR_MASK) | tag)?;
@@ -1125,7 +1126,7 @@ impl FirmwarePageTables {
             .ok_or(EINVAL)?;
         mem.write_pte_u64(at, 0)?;
         mem.write_pte_u64(at + 8, 0)?;
-        tlbi_aside1os(asid);
+        crate::mem::tlbi_vmalle1os();
         Ok(())
     }
 

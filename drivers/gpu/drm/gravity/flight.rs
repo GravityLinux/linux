@@ -83,7 +83,15 @@ pub(crate) const fn ring_reached(current: u32, target: u32, capacity: u32) -> bo
 /// One active in-flight scheduled compute submission tracked from kick through
 /// full hardware completion and ring/channel quiescence.
 pub(crate) struct ComputeFlight {
-    /// Index of the reusable firmware [`crate::transport::ComputeWorkSlot`] in the queue.
+    /// Index of the pooled hardware compute lane in [`crate::queue::ScheduledLanePool`].
+    pub(crate) lane_idx: usize,
+    /// Hardware compute event grid executing this flight.
+    pub(crate) event_grid: u8,
+    /// Per-VM compute preemption save slot index released on retirement.
+    pub(crate) save_slot_idx: Option<u8>,
+    /// True when this dispatch holds exclusive access to the hardware RT unit.
+    pub(crate) is_rt: bool,
+    /// Index of the reusable firmware [`crate::transport::ComputeWorkSlot`] in the lane.
     pub(crate) slot_idx: usize,
     /// Outer work TX channel index (`0..12`).
     pub(crate) channel_idx: usize,
@@ -91,7 +99,8 @@ pub(crate) struct ComputeFlight {
     pub(crate) pointers_va: u64,
     /// Firmware VA of the queue's `QueueRecord` (`+0x1c` = `queue_limit` on `G17G`).
     pub(crate) queue_va: u64,
-    /// Firmware VA of this work's `ComputeDescriptor` (`+0xf2c` = echoed timestamps on `G17G`).
+    /// Firmware VA of this work's `ComputeDescriptor`.
+    #[expect(dead_code)]
     pub(crate) desc_va: u64,
     /// Firmware VA of this work's `ComputeScheduler` (`+0x0c` increments to `1`).
     pub(crate) scheduler_va: u64,
@@ -111,6 +120,7 @@ pub(crate) struct ComputeFlight {
     pub(crate) ptr_driver_stamp: CachedFwPtr,
     pub(crate) ptr_ts_start: CachedFwPtr,
     pub(crate) ptr_ts_end: CachedFwPtr,
+    #[expect(dead_code)]
     pub(crate) ptr_desc_echo: CachedFwPtr,
     /// Target inner ring head (`0..INNER_RING_CAPACITY`).
     pub(crate) inner_target_head: u32,
@@ -162,6 +172,8 @@ impl ComputeFlight {
 
 /// One active in-flight scheduled 3D render submission (paired TA + FR stages).
 pub(crate) struct RenderFlight {
+    /// Index of the pooled hardware render lane in [`crate::queue::ScheduledLanePool`].
+    pub(crate) lane_idx: usize,
     /// Index of the reusable firmware [`crate::transport::RenderWorkSlot`].
     pub(crate) slot_idx: usize,
     /// Outer work TX channel indices for TA (`stage=0`) and FR (`stage=1`).

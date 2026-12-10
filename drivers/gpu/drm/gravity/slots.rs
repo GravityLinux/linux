@@ -305,6 +305,34 @@ impl EventGridAllocator {
         Ok((ta_grid, ta_grid + 1))
     }
 
+    /// Lease an idle, unpinned render grid pair from all valid ranges in `spec`
+    /// (`0..render_max_grid` skipping `render_reserved_mask` plus `render_extra_grids`).
+    pub(crate) fn alloc_render_pair(&mut self, spec: &crate::hw::GridAllocSpec) -> Result<(u8, u8)> {
+        let count = spec.render_pair_count();
+        let idx = (0..count)
+            .filter_map(|slot| spec.render_pair_for_slot(slot).map(usize::from))
+            .filter(|&idx| {
+                idx + 1 < layout::MAX_EVENT_GRIDS
+                    && !self.grids[idx].leased
+                    && self.grids[idx].consumer_pins == 0
+                    && !self.grids[idx + 1].leased
+                    && self.grids[idx + 1].consumer_pins == 0
+            })
+            .min_by_key(|&idx| self.grids[idx].released_seq)
+            .ok_or(ENOSPC)?;
+        self.grids[idx].leased = true;
+        self.grids[idx + 1].leased = true;
+        Ok((idx as u8, (idx + 1) as u8))
+    }
+
+    /// Returns `true` if `grid` has zero downstream cross-queue consumer pins.
+    #[inline]
+    pub(crate) fn is_unpinned(&self, grid: u8) -> bool {
+        self.grids
+            .get(usize::from(grid))
+            .is_some_and(|g| g.consumer_pins == 0)
+    }
+
     pub(crate) fn alloc_pair_below(
         &mut self,
         max_grid: u8,

@@ -402,7 +402,10 @@ pub(crate) fn ensure_vm_render_pools(
     fw: &mut FirmwareSession,
 ) -> Result<Arc<Mutex<VmRenderPools>>> {
     if let Some(existing) = vm.render_pools() {
-        existing.lock().operand.bind_asid(asid);
+        let mut guard = existing.lock();
+        guard.operand.bind_asid(asid);
+        guard.ensure_tvb_for_asid(dev, slots, vm, asid, fw)?;
+        drop(guard);
         return Ok(existing);
     }
     let pools = VmRenderPools::create(dev, slots, vm, asid, fw)?;
@@ -424,6 +427,7 @@ pub(crate) struct RenderKickInput<'a, 'drm> {
     pub(crate) fr_grid: u8,
     pub(crate) usc_exec_base: u64,
     pub(crate) storage: &'a mut RenderQueueStorage,
+    pub(crate) lane_idx: usize,
     pub(crate) slot: RenderWorkSlot,
     pub(crate) slot_idx: usize,
     pub(crate) ordinal: u32,
@@ -508,13 +512,18 @@ pub(crate) fn stage_and_kick_render(
     )
     .map_err(|_| EINVAL)?;
 
+    if fw.work_tx_available(input.fr_channel_idx)? == 0
+        || fw.work_tx_available(input.ta_channel_idx)? == 0
+    {
+        return Err(EBUSY);
+    }
     let tvb_spec = match chip.tvb {
         TvbSpec::Compact(c) => c,
         TvbSpec::BufferManager { .. } => return Err(EINVAL),
     };
     let scratch = input.pools.acquire_scratch(input.vm, &geom)?;
     let mut input = input;
-    let scene_idx = match input.pools.tvb.acquire_scene_slot(tvb_spec.scene_table_slots) {
+    let scene_idx = match input.pools.tvb_mut()?.acquire_scene_slot(tvb_spec.scene_table_slots) {
         Ok(idx) => idx,
         Err(e) => {
             input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
@@ -522,10 +531,12 @@ pub(crate) fn stage_and_kick_render(
         }
     };
     let pool_a_idx = if tvb_spec.pool_a_entries > 0 {
-        match input.pools.tvb.acquire_pool_a_slot(tvb_spec.pool_a_entries) {
+        match input.pools.tvb_mut()?.acquire_pool_a_slot(tvb_spec.pool_a_entries) {
             Ok(idx) => Some(idx),
             Err(e) => {
-                input.pools.tvb.release_scene_slot(scene_idx);
+                if let Ok(tvb) = input.pools.tvb_mut() {
+                    tvb.release_scene_slot(scene_idx);
+                }
                 input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
                 return Err(e);
             }
@@ -543,10 +554,12 @@ pub(crate) fn stage_and_kick_render(
         pool_a_idx,
     );
     if res.is_err() {
-        if let Some(pidx) = pool_a_idx {
-            input.pools.tvb.release_pool_a_slot(pidx);
+        if let Ok(tvb) = input.pools.tvb_mut() {
+            if let Some(pidx) = pool_a_idx {
+                tvb.release_pool_a_slot(pidx);
+            }
+            tvb.release_scene_slot(scene_idx);
         }
-        input.pools.tvb.release_scene_slot(scene_idx);
         input.pools.release_scratch(scratch.ring_va, scratch.slot_idx);
     }
     res
@@ -568,12 +581,37 @@ fn stage_and_kick_render_with_scratch(
         TvbSpec::BufferManager { .. } => return Err(EINVAL),
     };
     let cmd = input.cmd;
-    let tvb_ordinal = input.pools.tvb.next_tvb_ordinal();
-    let pb_slot = input.pools.tvb.pb_slot;
-    let manager_va = input.pools.tvb.manager_va;
-    let empty_scene_va = input.pools.tvb.empty_scene_va;
+    let (
+        tvb_ordinal,
+        pb_slot,
+        manager_va,
+        empty_scene_va,
+        tvb_scenes_va,
+        tvb_pool_a_va,
+        tvb_pool_a_slots_va,
+        tvb_ta_status_fw_va,
+        tvb_fr_status_fw_va,
+        tvb_block_control_va,
+        tvb_counter_va,
+    ) = {
+        let tvb = input.pools.tvb_mut()?;
+        (
+            tvb.next_tvb_ordinal(),
+            tvb.pb_slot,
+            tvb.manager_va,
+            tvb.empty_scene_va,
+            tvb.scenes_va,
+            tvb.pool_a_va,
+            tvb.pool_a_slots_va,
+            tvb.ta_status_fw_va,
+            tvb.fr_status_fw_va,
+            tvb.block_control_va,
+            tvb.counter_va,
+        )
+    };
     let support_va = input.pools.operand.support_va;
     let aux_va = input.pools.operand.aux_va;
+    let aux_ordinal = input.pools.operand.next_aux_ordinal();
 
     // Generation-agnostic cold first-render activation hook.
     fw.lifecycle_hook(FwLifecycleHook::BeforeFirstRender)?;
@@ -589,7 +627,7 @@ fn stage_and_kick_render_with_scratch(
     } else {
         (scene_idx + 1) % tvb_spec.scene_table_slots
     };
-    let scene_va = input.pools.tvb.scenes_va + (scene_slot as u64) * 0x80;
+    let scene_va = tvb_scenes_va + (scene_slot as u64) * 0x80;
     let cycle = if tvb_spec.scene_slot0_separate {
         let phase = scene_idx % 36;
         if phase == 35 {
@@ -634,14 +672,14 @@ fn stage_and_kick_render_with_scratch(
 
     let (event_control_va, ta_status_low_va, fr_status_low_va, ta_shared_tail_va, fr_shared_tail_va) =
         if let Some(pidx) = pool_a_idx {
-            let ec_va = input.pools.tvb.pool_a_va + ((pidx + 1) as u64) * 0x100;
+            let ec_va = tvb_pool_a_va + ((pidx + 1) as u64) * 0x100;
             let status_off = u64::from(tvb_ordinal & 0xff) * 0x40;
             (
                 ec_va,
                 scratch.ta_status_va + status_off,
                 scratch.fr_status_va + status_off,
-                input.pools.tvb.ta_status_fw_va + status_off,
-                input.pools.tvb.fr_status_fw_va + status_off,
+                tvb_ta_status_fw_va + status_off,
+                tvb_fr_status_fw_va + status_off,
             )
         } else {
             let status_off = u64::from(tvb_ordinal & 0x3f) * 0x40;
@@ -919,7 +957,7 @@ fn stage_and_kick_render_with_scratch(
 
 
     if let Some(pidx) = pool_a_idx {
-        let pool_a_slot_va = input.pools.tvb.pool_a_slots_va + 4 + (pidx as u64) * 4;
+        let pool_a_slot_va = tvb_pool_a_slots_va + 4 + (pidx as u64) * 4;
         let pool_a_reused = fw.fw_ref::<EventControl>(event_control_va)?.pool_a_reused.get() != 0;
         let pool_a_cur = fw.read_fw_u32(pool_a_slot_va)?;
         let phase_base = if pool_a_reused { pool_a_cur } else { 0 };
@@ -928,18 +966,18 @@ fn stage_and_kick_render_with_scratch(
         evt.render_node = render_node.into();
         evt.enable = layout::COMPUTE_SCHEDULER_ENABLE.into();
         fw.fw_mut::<SceneRecord>(scene_va)?.active = 1u32.into();
-        fw.fw_mut::<TvbBlockControl>(input.pools.tvb.block_control_va)?.enable = 1u32.into();
+        fw.fw_mut::<TvbBlockControl>(tvb_block_control_va)?.enable = 1u32.into();
         fw.write_fw_u32(pool_a_slot_va, phase_base)?;
 
         fw.write_fw_bytes(fr_desc_va, &input.storage.fr_stage)?;
         fw.write_fw_u32(pool_a_slot_va, phase_base.wrapping_add(1))?;
-        fw.write_fw_u32(aux_va, tvb_ordinal.wrapping_mul(2).wrapping_add(1))?;
+        fw.write_fw_u32(aux_va, aux_ordinal.wrapping_mul(2).wrapping_add(1))?;
         fw.write_fw_bytes(fr_shared_tail_va, &[0u8; 0x40])?;
-        fw.write_fw_u32(input.pools.tvb.counter_va, tvb_ordinal.wrapping_add(1))?;
+        fw.write_fw_u32(tvb_counter_va, tvb_ordinal.wrapping_add(1))?;
 
         fw.write_fw_bytes(ta_desc_va, &input.storage.ta_stage)?;
         fw.write_fw_u32(pool_a_slot_va, phase_base.wrapping_add(2))?;
-        fw.write_fw_u32(aux_va, tvb_ordinal.wrapping_mul(2).wrapping_add(2))?;
+        fw.write_fw_u32(aux_va, aux_ordinal.wrapping_mul(2).wrapping_add(2))?;
         fw.write_fw_bytes(ta_shared_tail_va, &[0u8; 0x40])?;
 
         fw.write_fw_u32(ta_driver_stamp_va, prev_stamp)?;
@@ -955,7 +993,7 @@ fn stage_and_kick_render_with_scratch(
         evt.counter = FwPtr::from_va(event_counter_va);
         evt.enable = layout::COMPUTE_SCHEDULER_ENABLE.into();
         fw.write_fw_u32(event_counter_va, 2)?;
-        fw.write_fw_u32(aux_va, tvb_ordinal.wrapping_add(1).wrapping_mul(2))?;
+        fw.write_fw_u32(aux_va, aux_ordinal.wrapping_add(1).wrapping_mul(2))?;
         fw.write_fw_u32(ta_driver_stamp_va, prev_stamp)?;
         fw.write_fw_u32(fr_driver_stamp_va, prev_stamp)?;
     }
@@ -1250,6 +1288,7 @@ fn stage_and_kick_render_with_scratch(
 
     let event_counter_va = event_control_va + 0x0c;
     let flight = RenderFlight {
+        lane_idx: input.lane_idx,
         slot_idx: input.slot_idx,
         ta_channel_idx: input.ta_channel_idx,
         fr_channel_idx: input.fr_channel_idx,

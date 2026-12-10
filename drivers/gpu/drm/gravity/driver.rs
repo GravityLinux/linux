@@ -589,7 +589,9 @@ impl PinnedDrop for GravityRegistrationData<'_> {
         self.power.stop_work();
         self.power.disable_runtime_pm();
         let mut fw = self.firmware.lock();
+        self.mmu.slots().release_lane_pool(&mut fw);
         self.mmu.slots().release_cached_tvbs(&mut fw, Some(&*self.sgx));
+        self.mmu.slots().release_cached_render_operands(&mut fw);
         self.power.shutdown(Some(&mut fw));
     }
 }
