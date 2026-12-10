@@ -704,8 +704,20 @@ static int centauri_cfg_connect(struct wiphy *wiphy, struct net_device *netdev,
 	    sme->crypto.n_ciphers_pairwise != 1 ||
 	    sme->crypto.ciphers_pairwise[0] != WLAN_CIPHER_SUITE_CCMP ||
 	    sme->crypto.cipher_group != WLAN_CIPHER_SUITE_CCMP ||
-	    (sme->flags & ~(CONNECT_REQ_MLO_SUPPORT | CONNECT_REQ_EXTERNAL_AUTH_SUPPORT)))
+	    (sme->flags & ~(CONNECT_REQ_MLO_SUPPORT |
+			    CONNECT_REQ_EXTERNAL_AUTH_SUPPORT |
+			    ASSOC_REQ_USE_RRM |
+			    ASSOC_REQ_DISABLE_VHT |
+			    ASSOC_REQ_DISABLE_EHT |
+			    ASSOC_REQ_DISABLE_UHR |
+			    ASSOC_REQ_SPP_AMSDU))) {
+		dev_warn(&radio->pdev->dev,
+			 "connect rejected(1): ssid_len=%zu akm_n=%d pw_n=%d pw=0x%x grp=0x%x flags=0x%x\n",
+			 sme->ssid_len, sme->crypto.n_akm_suites, sme->crypto.n_ciphers_pairwise,
+			 sme->crypto.n_ciphers_pairwise ? sme->crypto.ciphers_pairwise[0] : 0,
+			 sme->crypto.cipher_group, sme->flags);
 		return -EOPNOTSUPP;
+	}
 	sae = sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_SAE;
 	if (sae) {
 		if ((sme->crypto.wpa_versions != NL80211_WPA_VERSION_3 &&
@@ -730,6 +742,10 @@ static int centauri_cfg_connect(struct wiphy *wiphy, struct net_device *netdev,
 		   (sme->auth_type != NL80211_AUTHTYPE_OPEN_SYSTEM &&
 		    sme->auth_type != NL80211_AUTHTYPE_AUTOMATIC) ||
 		   sme->mfp == NL80211_MFP_REQUIRED) {
+		dev_warn(&radio->pdev->dev,
+			 "connect rejected(psk): akm=0x%x wpa=0x%x psk=%d auth=%d mfp=%d\n",
+			 sme->crypto.akm_suites[0], sme->crypto.wpa_versions,
+			 !!sme->crypto.psk, sme->auth_type, sme->mfp);
 		return -EOPNOTSUPP;
 	}
 	/* These bits declare userspace capabilities. This offloaded connection
