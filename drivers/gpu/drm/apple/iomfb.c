@@ -26,6 +26,9 @@
 #include <linux/unaligned.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_modeset_lock.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_modes.h>
@@ -924,6 +927,37 @@ void dcp_host_log_rpc_err(void *dcp_ptr, u32 kind, u32 ctx, s32 tag, u32 a, u32 
 
 /* ---- DRM hotplug, mode enumeration, and CRTC entry points ---- */
 
+/*
+ * A short HPD drop (monitor switched off and on, input switch, ...) makes
+ * the firmware power the display pipe down, but userspace may only ever
+ * see the connector as connected with the same mode, so it keeps flipping
+ * and never asks for a modeset. The swaps are then swallowed and the
+ * screen stays black ("flip_done timed out"). Re-run the modeset on the
+ * active CRTC ourselves once the display is back.
+ */
+static void dcp_hotplug_restore(struct apple_dcp *dcp)
+{
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc *crtc;
+	int ret;
+
+	if (!dcp->crtc)
+		return;
+
+	crtc = &dcp->crtc->base;
+	DRM_MODESET_LOCK_ALL_BEGIN(crtc->dev, ctx, 0, ret);
+	if (crtc->state && crtc->state->active && !dcp->valid_mode &&
+	    dcp->connector->connected) {
+		dev_info(dcp->dev, "restoring mode after display reconnect\n");
+		ret = drm_atomic_helper_reset_crtc(crtc, &ctx);
+	}
+	DRM_MODESET_LOCK_ALL_END(crtc->dev, ctx, ret);
+
+	if (ret)
+		dev_warn(dcp->dev, "mode restore after reconnect failed: %d\n",
+			 ret);
+}
+
 void dcp_hotplug(struct work_struct *work)
 {
 	struct apple_connector *connector;
@@ -945,6 +979,9 @@ void dcp_hotplug(struct work_struct *work)
 						       DRM_MODE_LINK_STATUS_BAD);
 
 	drm_kms_helper_connector_hotplug_event(&connector->base);
+
+	if (connector->connected && !dcp->valid_mode)
+		dcp_hotplug_restore(dcp);
 }
 
 static bool dcp_vrr_capable(struct apple_dcp *dcp)
