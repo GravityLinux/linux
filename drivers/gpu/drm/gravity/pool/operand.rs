@@ -42,17 +42,16 @@ use crate::{
 /// Per-VM render operand pool metadata.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct RenderOperandPool {
-    #[expect(dead_code)]
     pub(crate) directory_va: u64,
-    #[expect(dead_code)]
     pub(crate) table_va: u64,
     pub(crate) support_va: u64,
     pub(crate) aux_va: u64,
-    #[expect(dead_code)]
     pub(crate) num_buffers: u32,
     pub(crate) operand_bank: u32,
     pub(crate) owns_operand_bank: bool,
+    pub(crate) is_upper_render: bool,
     pub(crate) last_asid: u16,
+    pub(crate) aux_ordinal: u32,
 }
 
 impl RenderOperandPool {
@@ -79,7 +78,9 @@ impl RenderOperandPool {
                     num_buffers: 0,
                     operand_bank: 0,
                     owns_operand_bank: false,
+                    is_upper_render: false,
                     last_asid: asid,
+                    aux_ordinal: 0,
                 });
             }
             OperandPoolSpec::DirectFList {
@@ -156,27 +157,51 @@ impl RenderOperandPool {
         let uses_bank_table = bank_fmt.is_some();
         let total_4k_pages = num_bufs * (pages_per_buf as u32);
         if upper_render {
-            if stage_spec.repeat_directory {
-                vm.alloc_and_map_upper_region_tiled(directory_va, dir_size, &dir_bytes, true, false)?;
-            } else {
-                vm.alloc_and_map_upper_region(directory_va, dir_size, Some(&dir_bytes), true, false)?;
+            let mut pool = Self {
+                directory_va,
+                table_va,
+                support_va: 0,
+                aux_va: 0,
+                num_buffers: num_bufs,
+                operand_bank: 0,
+                owns_operand_bank: false,
+                is_upper_render: true,
+                last_asid: 0,
+                aux_ordinal: 0,
+            };
+            // Attach/reserve the per-ASID operand bank BEFORE populating
+            // `vm.upper_pgtable` so transient `EBUSY` leaves zero orphaned PTEs.
+            pool.attach_for_asid(dev, slots, asid, fw)?;
+            let map_res: Result = (|| {
+                if stage_spec.repeat_directory {
+                    vm.alloc_and_map_upper_region_tiled(directory_va, dir_size, &dir_bytes, true, false)?;
+                } else {
+                    vm.alloc_and_map_upper_region(directory_va, dir_size, Some(&dir_bytes), true, false)?;
+                }
+                vm.alloc_and_map_upper_region(table_va, page, Some(&table_bytes), true, false)?;
+                for i in 0..(num_bufs as usize) {
+                    let buf_va = first_buf_va + (i as u64) * buf_stride;
+                    vm.alloc_and_map_upper_region(buf_va, buf_size, None, true, false)?;
+                }
+                // Immutable VDM Stream Terminate (`0xc000_0000`) immediately below `table_va`
+                // for parameter-buffer drains.
+                let mut empty_vdm = [0u8; 4];
+                empty_vdm.copy_from_slice(&0xc000_0000u32.to_le_bytes());
+                vm.alloc_and_map_upper_region(
+                    table_va - (page as u64),
+                    page,
+                    Some(&empty_vdm),
+                    false,
+                    true,
+                )?;
+                Ok(())
+            })();
+            if let Err(e) = map_res {
+                pool.unmap_upper_render(vm, fw);
+                pool.detach_for_asid(slots);
+                return Err(e);
             }
-            vm.alloc_and_map_upper_region(table_va, page, Some(&table_bytes), true, false)?;
-            for i in 0..(num_bufs as usize) {
-                let buf_va = first_buf_va + (i as u64) * buf_stride;
-                vm.alloc_and_map_upper_region(buf_va, buf_size, None, true, false)?;
-            }
-            // Immutable VDM Stream Terminate (`0xc000_0000`) immediately below `table_va`
-            // for parameter-buffer drains.
-            let mut empty_vdm = [0u8; 4];
-            empty_vdm.copy_from_slice(&0xc000_0000u32.to_le_bytes());
-            vm.alloc_and_map_upper_region(
-                table_va - (page as u64),
-                page,
-                Some(&empty_vdm),
-                false,
-                true,
-            )?;
+            return Ok(pool);
         } else {
             if is_banked_flist {
                 vm.alloc_and_map_kernel_region_tiled(dev, directory_va, dir_size, &dir_bytes)?;
@@ -278,7 +303,9 @@ impl RenderOperandPool {
                 num_buffers: num_bufs,
                 operand_bank,
                 owns_operand_bank,
+                is_upper_render: false,
                 last_asid: asid,
+                aux_ordinal: 0,
             });
         }
 
@@ -363,28 +390,193 @@ impl RenderOperandPool {
             num_buffers: num_bufs,
             operand_bank,
             owns_operand_bank,
+            is_upper_render: upper_render,
             last_asid: asid,
+            aux_ordinal: 0,
         })
+    }
+
+    /// Detach a `G17G` upper-root render operand bank back to the per-ASID cache
+    /// when this VM loses its hardware ASID.
+    pub(crate) fn detach_for_asid(&mut self, slots: &MmuSlots) {
+        if self.is_upper_render
+            && self.owns_operand_bank
+            && self.support_va != 0
+            && self.aux_va != 0
+            && self.last_asid != 0
+        {
+            let entry = crate::mmu::CachedRenderOperand {
+                operand_bank: self.operand_bank,
+                support_va: self.support_va,
+                aux_va: self.aux_va,
+                aux_ordinal: self.aux_ordinal,
+            };
+            if slots.put_cached_render_operand(self.last_asid, entry) {
+                self.support_va = 0;
+                self.aux_va = 0;
+                self.owns_operand_bank = false;
+                self.last_asid = 0;
+            }
+        }
+    }
+
+    /// Attach or lazily initialize the `G17G` upper-root render operand bank
+    /// paired 1:1 with hardware `asid` (`operand_bank == asid`, strictly `< 64`).
+    pub(crate) fn attach_for_asid(
+        &mut self,
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        asid: u16,
+        fw: &mut FirmwareSession,
+    ) -> Result {
+        if !self.is_upper_render {
+            self.last_asid = asid;
+            return Ok(());
+        }
+        if self.last_asid == asid && self.support_va != 0 && self.aux_va != 0 {
+            return Ok(());
+        }
+        self.detach_for_asid(slots);
+        if let Some(cached) = slots.take_cached_render_operand(asid) {
+            self.operand_bank = cached.operand_bank;
+            self.support_va = cached.support_va;
+            self.aux_va = cached.aux_va;
+            self.aux_ordinal = cached.aux_ordinal;
+            self.owns_operand_bank = true;
+            self.last_asid = asid;
+            return Ok(());
+        }
+        let page = uat::PAGE_SIZE;
+        let bank = u32::from(asid);
+        slots.operand_banks().lock().alloc_exact(bank)?;
+        let support_va = match slots.alloc_fw_va(page as u64, page as u64) {
+            Ok(va) => va,
+            Err(e) => {
+                let _ = slots.operand_banks().lock().free(bank);
+                return Err(e);
+            }
+        };
+        let aux_va = match slots.alloc_fw_va(page as u64, page as u64) {
+            Ok(va) => va,
+            Err(e) => {
+                let _ = slots.free_fw_va(support_va, page as u64);
+                let _ = slots.operand_banks().lock().free(bank);
+                return Err(e);
+            }
+        };
+        let cleanup = |slots: &MmuSlots, fw: &mut FirmwareSession| {
+            fw.unmap_and_free_fw(support_va, page);
+            fw.unmap_and_free_fw(aux_va, page);
+            let _ = slots.free_fw_va(support_va, page as u64);
+            let _ = slots.free_fw_va(aux_va, page as u64);
+            let _ = slots.operand_banks().lock().free(bank);
+        };
+        if let Err(e) = fw.alloc_and_map_fw(dev, support_va, page, uat::PTE_FW_SHARED_RW) {
+            cleanup(slots, fw);
+            return Err(e);
+        }
+        if let Err(e) = fw.alloc_and_map_fw(dev, aux_va, page, uat::PTE_FW_SHARED_RW) {
+            cleanup(slots, fw);
+            return Err(e);
+        }
+        if let Err(e) = fw.write_fw_u64(aux_va, 2) {
+            cleanup(slots, fw);
+            return Err(e);
+        }
+        if let Err(e) = fw.init_operand_bank(
+            OperandBankFormat::G17GBankTable,
+            bank,
+            self.directory_va,
+            self.num_buffers,
+        ) {
+            cleanup(slots, fw);
+            return Err(e);
+        }
+        let Some(prof) = fw.chip().scheduled_profile() else {
+            cleanup(slots, fw);
+            return Err(EINVAL);
+        };
+        let support_bytes = match (prof.codec.encode_render_operand_support)(
+            bank,
+            self.directory_va,
+            self.table_va,
+            aux_va,
+            self.num_buffers,
+            self.num_buffers,
+        ) {
+            Ok(b) => b,
+            Err(_) => {
+                cleanup(slots, fw);
+                return Err(EINVAL);
+            }
+        };
+        if let Err(e) = fw.write_fw_bytes(support_va, &support_bytes) {
+            cleanup(slots, fw);
+            return Err(e);
+        }
+        self.operand_bank = bank;
+        self.support_va = support_va;
+        self.aux_va = aux_va;
+        self.aux_ordinal = 0;
+        self.owns_operand_bank = true;
+        self.last_asid = asid;
+        Ok(())
     }
 
     /// Record the VM's current active ASID.
     pub(crate) fn bind_asid(&mut self, asid: u16) {
-        self.last_asid = asid;
+        if !self.is_upper_render {
+            self.last_asid = asid;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn next_aux_ordinal(&mut self) -> u32 {
+        let ord = self.aux_ordinal;
+        self.aux_ordinal = ord.wrapping_add(1);
+        ord
     }
 
     /// Release the hardware operand bank lease and reclaim firmware support/aux
     /// DMA backing + `fw_arena` VAs when the owning VM drops.
-    pub(crate) fn release(&self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+    /// Roll back `vm.upper_pgtable` mappings installed by `RenderOperandPool::create`
+    /// if a subsequent pool initialization step fails so a retry never hits `EEXIST`.
+    pub(crate) fn unmap_upper_render(&self, vm: &Vm<'_>, fw: &FirmwareSession) {
+        if !self.is_upper_render {
+            return;
+        }
+        let OperandPoolSpec::SharedComputeAndUpperRender { render, .. } = fw.chip().operand_pool else {
+            return;
+        };
+        let page = uat::PAGE_SIZE;
+        let first_buf_va = self.table_va + 0x1_8000;
+        let _ = vm.unmap_and_free_render_region(self.table_va - (page as u64), page);
+        for i in 0..(self.num_buffers as usize) {
+            let buf_va = first_buf_va + (i as u64) * render.buffer_stride;
+            let _ = vm.unmap_and_free_render_region(buf_va, render.buffer_size);
+        }
+        let _ = vm.unmap_and_free_render_region(self.table_va, page);
+        let _ = vm.unmap_and_free_render_region(self.directory_va, render.directory_size);
+    }
+
+    pub(crate) fn release(&mut self, slots: &MmuSlots, fw: &mut FirmwareSession) {
+        if self.is_upper_render {
+            self.detach_for_asid(slots);
+            return;
+        }
         if self.support_va != 0 {
             fw.unmap_and_free_fw(self.support_va, uat::PAGE_SIZE);
             let _ = slots.free_fw_va(self.support_va, uat::PAGE_SIZE as u64);
+            self.support_va = 0;
         }
         if self.aux_va != 0 {
             fw.unmap_and_free_fw(self.aux_va, uat::PAGE_SIZE);
             let _ = slots.free_fw_va(self.aux_va, uat::PAGE_SIZE as u64);
+            self.aux_va = 0;
         }
         if self.owns_operand_bank {
             let _ = slots.operand_banks().lock().free(self.operand_bank);
+            self.owns_operand_bank = false;
         }
     }
 }

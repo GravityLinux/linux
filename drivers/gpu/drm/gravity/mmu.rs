@@ -92,10 +92,10 @@ pub(crate) const FW_DYNAMIC_ARENA_BASE: u64 = 0xffff_fc22_0000_0000;
 pub(crate) const FW_DYNAMIC_ARENA_SIZE: u64 = 58u64 << 30;
 
 /// Maximum number of VMs a single open DRM file may own simultaneously.
-pub(crate) const MAX_VMS_PER_FILE: usize = 64;
+pub(crate) const MAX_VMS_PER_FILE: usize = 128;
 /// Maximum number of persistent queues a single open DRM file may own simultaneously.
-/// Bounded to prevent a single unprivileged process from exhausting hardware EventGrids.
-pub(crate) const MAX_QUEUES_PER_FILE: usize = 48;
+/// Bounded to prevent a single unprivileged process from exhausting hardware resources.
+pub(crate) const MAX_QUEUES_PER_FILE: usize = 128;
 
 /// Allowed `DRM_ASAHI_VM_BIND` flag bits.
 pub(crate) const ALLOWED_BIND_FLAGS: u32 = uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_UNBIND
@@ -123,6 +123,17 @@ pub(crate) struct SharedComputeBacking {
 
 /// Device-wide hardware slot allocators and firmware VA arena shared by
 /// [`MmuManager`], [`Vm`], and [`Queue`] without reference cycles.
+/// Cached firmware-bound upper-root render operand pool (`G17G`) retained across
+/// VM teardown so `support_va`/`aux_va` are never unmapped while firmware is live
+/// and `aux_ordinal` remains strictly monotonic per `operand_bank`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct CachedRenderOperand {
+    pub(crate) operand_bank: u32,
+    pub(crate) support_va: u64,
+    pub(crate) aux_va: u64,
+    pub(crate) aux_ordinal: u32,
+}
+
 #[pin_data]
 pub(crate) struct MmuSlots {
     firmware: Arc<Mutex<KBox<FirmwareSession>>>,
@@ -142,6 +153,10 @@ pub(crate) struct MmuSlots {
     shared_compute: Mutex<Option<SharedComputeBacking>>,
     #[pin]
     cached_tvbs: Mutex<KVec<Option<CachedCompactTvb>>>,
+    #[pin]
+    cached_render_operands: Mutex<KVec<Option<CachedRenderOperand>>>,
+    #[pin]
+    lane_pool: Mutex<crate::queue::ScheduledLanePool>,
     next_vm_id: AtomicU32,
     next_queue_id: AtomicU32,
 }
@@ -182,6 +197,10 @@ impl MmuSlots {
         for _ in 0..(MAX_ACTIVE_PB_SLOTS as usize) {
             cached_tvbs.push(None, GFP_KERNEL)?;
         }
+        let mut cached_render_operands = KVec::with_capacity(uat::MAX_CONTEXTS, GFP_KERNEL)?;
+        for _ in 0..uat::MAX_CONTEXTS {
+            cached_render_operands.push(None, GFP_KERNEL)?;
+        }
         Arc::pin_init(
             try_pin_init!(Self {
                 firmware,
@@ -193,6 +212,8 @@ impl MmuSlots {
                 fw_arena <- new_mutex!(fw_arena),
                 shared_compute <- new_mutex!(None),
                 cached_tvbs <- new_mutex!(cached_tvbs),
+                cached_render_operands <- new_mutex!(cached_render_operands),
+                lane_pool <- new_mutex!(crate::queue::ScheduledLanePool::new()),
                 next_vm_id: AtomicU32::new(1),
                 next_queue_id: AtomicU32::new(1),
             }),
@@ -210,6 +231,17 @@ impl MmuSlots {
     /// Access the device-wide shared compute operand pool mutex.
     pub(crate) fn shared_compute(&self) -> &Mutex<Option<SharedComputeBacking>> {
         &self.shared_compute
+    }
+
+    /// Access the device-wide pooled Scheduled compute/render lane allocator.
+    pub(crate) fn lane_pool(&self) -> &Mutex<crate::queue::ScheduledLanePool> {
+        &self.lane_pool
+    }
+
+    /// Release all pooled Scheduled hardware lanes during driver unbind.
+    pub(crate) fn release_lane_pool(&self, fw: &mut FirmwareSession) {
+        let mut pool = self.lane_pool.lock();
+        pool.release_all(self, fw);
     }
 
     /// Allocate a globally unique non-zero VM identifier without ever wrapping
@@ -340,6 +372,49 @@ impl MmuSlots {
         }
     }
 
+    /// Take the cached upper-root render operand pool (`G17G`) bound 1:1 to `asid`.
+    pub(crate) fn take_cached_render_operand(&self, asid: u16) -> Option<CachedRenderOperand> {
+        self.cached_render_operands
+            .lock()
+            .get_mut(usize::from(asid))
+            .and_then(Option::take)
+    }
+
+    /// Return an upper-root render operand pool (`G17G`) to the per-ASID cache
+    /// on ASID eviction or VM teardown so `operand_bank == asid` (`4..=63`),
+    /// `support_va`/`aux_va` remain mapped, and `aux_ordinal` stays strictly monotonic.
+    pub(crate) fn put_cached_render_operand(&self, asid: u16, entry: CachedRenderOperand) -> bool {
+        let mut cache = self.cached_render_operands.lock();
+        if let Some(slot) = cache.get_mut(usize::from(asid)) {
+            *slot = Some(entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release all cached upper-root render operand pools during driver unbind
+    /// while `firmware` is still live.
+    pub(crate) fn release_cached_render_operands(&self, fw: &mut FirmwareSession) {
+        let mut entries = {
+            let mut cache = self.cached_render_operands.lock();
+            core::mem::replace(&mut *cache, KVec::new())
+        };
+        while let Some(slot) = entries.pop() {
+            if let Some(entry) = slot {
+                if entry.support_va != 0 {
+                    fw.unmap_and_free_fw(entry.support_va, uat::PAGE_SIZE);
+                    let _ = self.free_fw_va(entry.support_va, uat::PAGE_SIZE as u64);
+                }
+                if entry.aux_va != 0 {
+                    fw.unmap_and_free_fw(entry.aux_va, uat::PAGE_SIZE);
+                    let _ = self.free_fw_va(entry.aux_va, uat::PAGE_SIZE as u64);
+                }
+                let _ = self.operand_banks().lock().free(entry.operand_bank);
+            }
+        }
+    }
+
     /// Release all cached firmware `PBState` DMA pages and `fw_arena` VAs
     /// during driver unbind while `firmware` is still live.
     pub(crate) fn release_cached_tvbs(
@@ -466,6 +541,22 @@ impl<'drm> MmuManager<'drm> {
             .ok_or(ENOENT)
     }
 
+    /// Borrow any live [`Vm`] by its globally unique `vm_id` without cloning or
+    /// dropping an `Arc<Vm>` (safe while caller holds `firmware.lock()`, because
+    /// `Vm::drop` also locks `firmware.lock()`).
+    pub(crate) fn with_vm_by_id<R>(&self, vm_id: u32, f: impl FnOnce(&Vm<'drm>) -> R) -> Option<R> {
+        {
+            let vms = self.vms.lock();
+            if let Some(entry) = vms.iter().find(|e| e.vm.id() == vm_id) {
+                return Some(f(&entry.vm));
+            }
+        }
+        let rq = self.retiring_queues.lock();
+        rq.iter()
+            .find(|q| q.vm().id() == vm_id)
+            .map(|q| f(q.vm()))
+    }
+
     /// Returns `true` if `file_id` owns a VM with identifier `vm_id`.
     pub(crate) fn has_vm(&self, file_id: u64, vm_id: u32) -> bool {
         self.vms
@@ -509,9 +600,11 @@ impl<'drm> MmuManager<'drm> {
         if unsafe { bindings::capable(bindings::CAP_SYS_ADMIN as i32) } {
             return MAX_QUEUES_PER_FILE;
         }
-        let hw_total = if let Some(sp) = chip.scheduled_profile() {
-            (sp.grid_alloc.render_pair_count() as usize).max(16)
-        } else if let Some(mp) = chip.microseq_profile() {
+        if chip.scheduled_profile().is_some() {
+            // Scheduled chips dynamically multiplex queues over pooled hardware lanes.
+            return 64;
+        }
+        let hw_total = if let Some(mp) = chip.microseq_profile() {
             ((mp.max_event_slots.saturating_sub(mp.first_event_slot)) / 3) as usize
         } else {
             MAX_QUEUES_PER_FILE
@@ -977,6 +1070,16 @@ impl SharedComputeBacking {
     }
 }
 
+/// Lazily initialized per-VM compute preemption save areas, robustness page,
+/// and CDM flush stream shared across pooled hardware compute lanes.
+pub(crate) struct VmComputeScratch {
+    pub(crate) save_area_va: u64,
+    pub(crate) robustness_va: u64,
+    pub(crate) cdm_flush_va: u64,
+    mapped_save_slots: usize,
+    save_slot_in_use: u64,
+}
+
 struct VmInner<'drm> {
     pgtable: UatPageTable<'drm>,
     /// Optional per-VM upper root (`TTBAT[asid].ttb1`), active when `UpperRootPolicy::PerVmUpperTable`.
@@ -998,6 +1101,7 @@ struct VmInner<'drm> {
     /// PB slot owned by this VM when the chip ties PB slots to render grid pairs
     /// (`GridAllocSpec::pb_slot_per_render_pair`); freed when the VM drops.
     render_pb_slot: Option<u32>,
+    compute_scratch: Option<VmComputeScratch>,
     mappings: KVec<VmMapping>,
     deferred_unmaps: KVec<DeferredUnmap>,
     pinned_bos: Arc<KVec<ARef<Bo>>>,
@@ -1517,6 +1621,7 @@ impl<'drm> Vm<'drm> {
                     operand_pool: None,
                     render_pools: None,
                     render_pb_slot: None,
+                    compute_scratch: None,
                     mappings: KVec::new(),
                     deferred_unmaps: KVec::new(),
                     pinned_bos,
@@ -2014,6 +2119,7 @@ impl<'drm> Vm<'drm> {
         self.inner.lock().pgtable.translate(va)
     }
 
+
     /// Fast O(1) snapshot of all currently bound BOs, refreshing lazily only
     /// when bindings changed since the previous snapshot.
     pub(crate) fn snapshot_bos(&self) -> Result<Arc<KVec<ARef<Bo>>>> {
@@ -2345,6 +2451,195 @@ impl<'drm> Vm<'drm> {
         Ok(())
     }
 
+    /// Unmap previously aliased firmware pages from this VM's low page table (`pgtable`).
+    pub(crate) fn unmap_existing_kernel_pages(&self, va: u64, size: usize) {
+        let asid = self.slots.lookup_vm_asid(self.vm_id);
+        let mut inner = self.inner.lock();
+        let _ = inner.pgtable.unmap_range(va, size as u64);
+        if let Some(pos) = inner
+            .aliased_render_ranges
+            .iter()
+            .position(|&(a, l)| a == va && l == size as u64)
+        {
+            let _ = inner.aliased_render_ranges.remove(pos);
+        }
+        if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
+            crate::mem::tlbi_va_range(a, va, size as u64);
+        }
+    }
+
+    /// Unmap previously aliased firmware pages from this VM's compact render aperture
+    /// (`upper_pgtable` + relative alias on `PerVmUpperTable`, or `pgtable` otherwise).
+    pub(crate) fn unmap_existing_render_pages(&self, va: u64, size: usize) {
+        let asid = self.slots.lookup_vm_asid(self.vm_id);
+        let mut inner = self.inner.lock();
+        if inner.upper_pgtable.is_some() {
+            let rel_va = va.checked_sub(TVB_CONTEXT_BASE);
+            if let Some(ref mut upper) = inner.upper_pgtable {
+                let _ = upper.unmap_range(va, size as u64);
+                if let Some(rva) = rel_va {
+                    let _ = upper.unmap_range(rva, size as u64);
+                }
+            }
+            if let Some(pos) = inner
+                .upper_aliased_ranges
+                .iter()
+                .position(|&(a, l)| a == va && l == size as u64)
+            {
+                let _ = inner.upper_aliased_ranges.remove(pos);
+            }
+            if let Some(rva) = rel_va {
+                if let Some(pos) = inner
+                    .upper_aliased_ranges
+                    .iter()
+                    .position(|&(a, l)| a == rva && l == size as u64)
+                {
+                    let _ = inner.upper_aliased_ranges.remove(pos);
+                }
+            }
+            if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
+                crate::mem::tlbi_aside1os(a);
+            }
+            return;
+        }
+        let _ = inner.pgtable.unmap_range(va, size as u64);
+        if let Some(pos) = inner
+            .aliased_render_ranges
+            .iter()
+            .position(|&(a, l)| a == va && l == size as u64)
+        {
+            let _ = inner.aliased_render_ranges.remove(pos);
+        }
+        if let Some(a) = self.slots.lookup_vm_asid(self.vm_id).or(asid) {
+            crate::mem::tlbi_va_range(a, va, size as u64);
+        }
+    }
+
+    /// Lazily allocate and map this VM's per-VM compute robustness, CDM flush,
+    /// and preemption save-area VA span for Scheduled compute submissions.
+    pub(crate) fn ensure_compute_scratch(
+        &self,
+        dev: &Device<Bound>,
+        prof: &crate::hw::ScheduledProfile,
+    ) -> Result<(u64, u64, u64)> {
+        if let Some(cs) = self.inner.lock().compute_scratch.as_ref() {
+            return Ok((cs.save_area_va, cs.robustness_va, cs.cdm_flush_va));
+        }
+        let page = uat::PAGE_SIZE;
+        let base_va = match prof.fixed_save_area_offset {
+            Some(off) => self
+                .alloc_kernel_va_fixed(off, prof.save_span)
+                .or_else(|_| self.alloc_kernel_va_high(prof.save_span, page as u64))?,
+            None => self.alloc_kernel_va_high(prof.save_span, page as u64)?,
+        };
+        let robustness_va = base_va;
+        let cdm_flush_va = base_va + 0x4000;
+        let save_area_va = base_va + 0x1_0000;
+        let init_res: Result = (|| {
+            self.alloc_and_map_kernel_region(dev, robustness_va, page, None)?;
+            let mut cdm_flush_bytes = [0u8; 12];
+            // Bare CDM Barrier (0x600f_ffff) + 8-byte CDM Stream Terminate (0x4000_0000, 0).
+            cdm_flush_bytes[0..4].copy_from_slice(&0x600f_ffffu32.to_le_bytes());
+            cdm_flush_bytes[4..8].copy_from_slice(&0x4000_0000u32.to_le_bytes());
+            self.alloc_and_map_kernel_region(dev, cdm_flush_va, page, Some(&cdm_flush_bytes))?;
+            if prof.robustness_extra_page {
+                self.alloc_and_map_kernel_region(dev, robustness_va + 0x8000, page, None)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = init_res {
+            self.unmap_and_free_kernel_region(robustness_va + 0x8000, page);
+            self.unmap_and_free_kernel_region(cdm_flush_va, page);
+            self.unmap_and_free_kernel_region(robustness_va, page);
+            self.free_kernel_va(base_va, prof.save_span);
+            return Err(e);
+        }
+        let mut inner = self.inner.lock();
+        if let Some(cs) = inner.compute_scratch.as_ref() {
+            let ret = (cs.save_area_va, cs.robustness_va, cs.cdm_flush_va);
+            drop(inner);
+            self.unmap_and_free_kernel_region(robustness_va + 0x8000, page);
+            self.unmap_and_free_kernel_region(cdm_flush_va, page);
+            self.unmap_and_free_kernel_region(robustness_va, page);
+            self.free_kernel_va(base_va, prof.save_span);
+            return Ok(ret);
+        }
+        inner.compute_scratch = Some(VmComputeScratch {
+            save_area_va,
+            robustness_va,
+            cdm_flush_va,
+            mapped_save_slots: 0,
+            save_slot_in_use: 0,
+        });
+        Ok((save_area_va, robustness_va, cdm_flush_va))
+    }
+
+    /// Acquire an exclusive per-VM compute preemption save slot + robustness offset,
+    /// lazily mapping its save-area pages on first use.
+    pub(crate) fn acquire_compute_save_slot(
+        &self,
+        dev: &Device<Bound>,
+        prof: &crate::hw::ScheduledProfile,
+    ) -> Result<(u8, u64, u64)> {
+        let _ = self.ensure_compute_scratch(dev, prof)?;
+        let limit = prof.save_slot_count.min(64);
+        let (slot_idx, save_area_va, robustness_va, need_map_from) = {
+            let mut inner = self.inner.lock();
+            let cs = inner.compute_scratch.as_mut().ok_or(EINVAL)?;
+            let mut chosen = None;
+            for i in 0..limit {
+                if (cs.save_slot_in_use & (1u64 << i)) == 0 {
+                    cs.save_slot_in_use |= 1u64 << i;
+                    chosen = Some(i);
+                    break;
+                }
+            }
+            let idx = chosen.ok_or(EBUSY)?;
+            let need_from = if idx >= cs.mapped_save_slots {
+                Some(cs.mapped_save_slots)
+            } else {
+                None
+            };
+            (idx, cs.save_area_va, cs.robustness_va, need_from)
+        };
+        if let Some(start) = need_map_from {
+            for idx in start..=slot_idx {
+                let va = save_area_va + (idx as u64) * prof.save_stride;
+                if let Err(e) = self.alloc_and_map_kernel_region(dev, va, prof.save_size, None) {
+                    let mut inner = self.inner.lock();
+                    if let Some(cs) = inner.compute_scratch.as_mut() {
+                        cs.save_slot_in_use &= !(1u64 << slot_idx);
+                    }
+                    return Err(e);
+                }
+                let mut inner = self.inner.lock();
+                if let Some(cs) = inner.compute_scratch.as_mut() {
+                    if cs.mapped_save_slots <= idx {
+                        cs.mapped_save_slots = idx + 1;
+                    }
+                }
+            }
+        }
+        let slot_save_va = save_area_va + (slot_idx as u64) * prof.save_stride;
+        let slot_rob_va = robustness_va + (slot_idx as u64) * 0x40;
+        Ok((slot_idx as u8, slot_save_va, slot_rob_va))
+    }
+
+    /// Release a previously acquired per-VM compute preemption save slot.
+    pub(crate) fn release_compute_save_slot(&self, slot_idx: u8) {
+        if slot_idx < 64 {
+            let mut inner = self.inner.lock();
+            if let Some(cs) = inner.compute_scratch.as_mut() {
+                cs.save_slot_in_use &= !(1u64 << slot_idx);
+            }
+        }
+    }
+
+    /// Clear any cached per-VM `render_pb_slot` when detaching TVB on ASID eviction.
+    pub(crate) fn clear_render_pb_slot(&self) -> Option<u32> {
+        self.inner.lock().render_pb_slot.take()
+    }
+
     /// Map an existing list of physical 16 KiB pages into this VM's per-VM upper
     /// page table (`TTBAT[asid].ttb1`), if enabled by [`UpperRootPolicy`].
     pub(crate) fn map_existing_upper_pages(
@@ -2607,9 +2902,21 @@ impl<'drm> Vm<'drm> {
     /// aperture (`0x10_c000_0000..0x11_0000_0000`, verified disjoint from user
     /// mappings, on `G17P` VMs whose `kernel_start` lies near 4 TiB).
     pub(crate) fn alloc_compact_va(&self, size: u64, align: u64) -> Result<u64> {
+        self.alloc_compact_va_order(size, align, AllocOrder::LowFirst)
+    }
+
+    /// Reserve a page-aligned range for dynamic TVB growth blocks from the TOP
+    /// (`AllocOrder::HighFirst`) of the compact render sub-arena so grown TVB
+    /// block VAs cached per `pb_slot` never collide with `LowFirst` per-VM
+    /// `RenderScratchCache` (`ring_va` / `tpc_va`) allocations during ASID reattach.
+    pub(crate) fn alloc_compact_tvb_va(&self, size: u64, align: u64) -> Result<u64> {
+        self.alloc_compact_va_order(size, align, AllocOrder::HighFirst)
+    }
+
+    fn alloc_compact_va_order(&self, size: u64, align: u64, order: AllocOrder) -> Result<u64> {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
-        if let Ok(va) = inner.compact_va.alloc(size, align, AllocOrder::LowFirst) {
+        if let Ok(va) = inner.compact_va.alloc(size, align, order) {
             return Ok(va);
         }
         if self.kernel_start >= TVB_CONTEXT_BASE && self.kernel_end <= TVB_CONTEXT_LIMIT {
@@ -3234,20 +3541,20 @@ impl PinnedDrop for Vm<'_> {
         // ASC cache flush regardless of which concurrent ioctl drops the
         // final `Arc<Vm>`.
         let _pm = self.power.runtime_get().ok();
-        let (render_pools, operand_pool, render_pb_slot) = {
-            let mut inner = self.inner.lock();
-            (
-                inner.render_pools.take(),
-                inner.operand_pool.take(),
-                inner.render_pb_slot.take(),
-            )
-        };
-
-        // Clear `TTBAT[asid]` + shoot down ASID TLB FIRST while holding
-        // `firmware.lock()` so hardware UAT can never walk partially unmapped
-        // page tables or observe freed pages, and never wipe a reassigned ASID.
+        // Acquire `firmware.lock()` BEFORE detaching `render_pools` from
+        // `self.inner` so a concurrent `pin_vm_asid()` cannot evict this VM's
+        // ASID in the window where `render_pools` is `None` while `pb_slot` is
+        // still held by our local variable.
         {
             let mut fw = self.slots.firmware().lock();
+            let (render_pools, operand_pool, render_pb_slot) = {
+                let mut inner = self.inner.lock();
+                (
+                    inner.render_pools.take(),
+                    inner.operand_pool.take(),
+                    inner.render_pb_slot.take(),
+                )
+            };
             if render_pools.is_some() || operand_pool.is_some() {
                 fw.quiesce_before_asid_clear();
             }

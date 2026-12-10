@@ -522,8 +522,8 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
         // The compute work record encodes the receiver as `(grid - 32) & 0x3f`, so only 64
         // compute grids are distinguishable.
         compute_max_grid: 96,
-        pb_slot_per_render_pair: true,
-        render_extra_grids: (96, 128),
+        pb_slot_per_render_pair: false,
+        render_extra_grids: (0, 0),
     },
     save_span: 0x0800_0000,
     save_stride: 0x8_0000,
@@ -585,7 +585,7 @@ pub(crate) const OPERAND_SPEC_G17G: OperandPoolSpec =
 
 /// M5 (`G17G`) 512 KiB TVB blocks in `ttb1`, Pool A = 36, OOM opaque cookie echo.
 pub(crate) const TVB_SPEC_G17G: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
-    max_pb_slots: 31,
+    max_pb_slots: 0,
     block_size: 0x8_0000,
     block_stride: 0x8_8000,
     page_size: 0x8000,

@@ -177,25 +177,20 @@ pub(crate) struct QueueStorage {
     pub(crate) ring_va: u64,
     pub(crate) scratch_high_va: u64,
     pub(crate) scratch_low_va: u64,
-    pub(crate) save_area_va: u64,
-    pub(crate) robustness_va: u64,
-    pub(crate) cdm_flush_va: u64,
     pub(crate) slots: KVec<ComputeWorkSlot>,
     pub(crate) desc_stage: KVVec<u8>,
 }
 
 impl QueueStorage {
-    /// Allocate and initialize persistent firmware queue structures and
-    /// VM-private preemption/robustness scratch pages driven by [`ScheduledProfile`].
+    /// Allocate and initialize persistent VM-independent firmware compute lane
+    /// structures (queue record, pointers, inner ring, and 128 KiB WorkRecord array).
     pub(crate) fn create(
         dev: &Device<Bound>,
         slots: &MmuSlots,
-        vm: &Vm<'_>,
         fw: &mut FirmwareSession,
         priority: QueuePriority,
         uuid: u16,
     ) -> Result<Self> {
-        let prof = fw.chip().scheduled_profile().ok_or(EINVAL)?;
         let page = uat::PAGE_SIZE;
         let queue_va = slots.alloc_fw_va(page as u64, page as u64)?;
         let pointers_va = slots.alloc_fw_va(page as u64, page as u64)?;
@@ -243,25 +238,6 @@ impl QueueStorage {
             },
         )?;
 
-        let base_va = match prof.fixed_save_area_offset {
-            Some(off) => vm
-                .alloc_kernel_va_fixed(off, prof.save_span)
-                .or_else(|_| vm.alloc_kernel_va_high(prof.save_span, page as u64))?,
-            None => vm.alloc_kernel_va_high(prof.save_span, page as u64)?,
-        };
-        let robustness_va = base_va;
-        let cdm_flush_va = base_va + 0x4000;
-        let save_area_va = base_va + 0x1_0000;
-        vm.alloc_and_map_kernel_region(dev, robustness_va, page, None)?;
-        let mut cdm_flush_bytes = [0u8; 12];
-        // Bare CDM Barrier (0x600f_ffff) + 8-byte CDM Stream Terminate (0x4000_0000, 0).
-        cdm_flush_bytes[0..4].copy_from_slice(&0x600f_ffffu32.to_le_bytes());
-        cdm_flush_bytes[4..8].copy_from_slice(&0x4000_0000u32.to_le_bytes());
-        vm.alloc_and_map_kernel_region(dev, cdm_flush_va, page, Some(&cdm_flush_bytes))?;
-        if prof.robustness_extra_page {
-            vm.alloc_and_map_kernel_region(dev, robustness_va + 0x8000, page, None)?;
-        }
-
         let mut desc_stage = KVVec::new();
         desc_stage.extend_with(ComputeDescriptor::SIZE, 0, GFP_KERNEL)?;
 
@@ -272,31 +248,20 @@ impl QueueStorage {
             ring_va,
             scratch_high_va,
             scratch_low_va,
-            save_area_va,
-            robustness_va,
-            cdm_flush_va,
             slots: KVec::new(),
             desc_stage,
         })
     }
 
-    /// Ensure at least `slot_idx + 1` reusable work slots are allocated and
-    /// backed by per-slot VM preemption save areas.
+    /// Ensure at least `slot_idx + 1` reusable firmware work slots are allocated.
     pub(crate) fn get_or_alloc_slot(
         &mut self,
         dev: &Device<Bound>,
         slots: &MmuSlots,
-        vm: &Vm<'_>,
         fw: &mut FirmwareSession,
         slot_idx: usize,
     ) -> Result<ComputeWorkSlot> {
-        let prof = fw.chip().scheduled_profile().ok_or(EINVAL)?;
         while self.slots.len() <= slot_idx {
-            let idx = self.slots.len();
-            if idx < prof.save_slot_count {
-                let slot_save_va = self.save_area_va + (idx as u64) * prof.save_stride;
-                vm.alloc_and_map_kernel_region(dev, slot_save_va, prof.save_size, None)?;
-            }
             let slot = ComputeWorkSlot::allocate(dev, slots, fw)?;
             self.slots.push(slot, GFP_KERNEL)?;
         }
@@ -369,22 +334,8 @@ impl QueueStorage {
         true
     }
 
-    /// Reclaim VM-private preemption save areas, robustness buffers, and kernel VA
-    /// span owned by this compute queue (called off `firmware.lock()`).
-    pub(crate) fn release_vm(&self, vm: &Vm<'_>, prof: &crate::hw::ScheduledProfile) {
-        let page = uat::PAGE_SIZE;
-        let mapped_slots = self.slots.len().min(prof.save_slot_count);
-        for idx in 0..mapped_slots {
-            let slot_save_va = self.save_area_va + (idx as u64) * prof.save_stride;
-            vm.unmap_and_free_kernel_region(slot_save_va, prof.save_size);
-        }
-        if prof.robustness_extra_page {
-            vm.unmap_and_free_kernel_region(self.robustness_va + 0x8000, page);
-        }
-        vm.unmap_and_free_kernel_region(self.cdm_flush_va, page);
-        vm.unmap_and_free_kernel_region(self.robustness_va, page);
-        vm.free_kernel_va(self.robustness_va, prof.save_span);
-    }
+    // VM-private compute save areas live in `Vm::compute_scratch` and are
+    // reclaimed automatically when the owning `Vm` drops.
 }
 
 /// Build the 1-page read-only native CDM STOP drain payload mapped at
@@ -885,12 +836,17 @@ pub(crate) struct ComputeKickInput<'a, 'drm> {
     pub(crate) usc_exec_base: u64,
     pub(crate) pool: VmOperandPool,
     pub(crate) storage: &'a mut QueueStorage,
+    pub(crate) lane_idx: usize,
+    pub(crate) save_slot_idx: Option<u8>,
+    pub(crate) slot_save_area_va: u64,
+    pub(crate) slot_robustness_va: u64,
     pub(crate) slot: ComputeWorkSlot,
     pub(crate) slot_idx: usize,
     pub(crate) ordinal: u32,
     pub(crate) wrap_reuse: bool,
     pub(crate) inner_write: u32,
     pub(crate) first_on_queue: bool,
+    pub(crate) emit_wrapper: bool,
     pub(crate) sksm_bound: bool,
     pub(crate) user_ts_start: Option<BoundTimestamp>,
     pub(crate) user_ts_end: Option<BoundTimestamp>,
@@ -939,9 +895,11 @@ pub(crate) fn stage_and_kick_compute(
         }
     };
 
-    let save_idx = input.slot_idx % prof.save_slot_count;
-    let slot_save_area_va = input.storage.save_area_va + (save_idx as u64) * prof.save_stride;
-    let slot_robustness_va = input.storage.robustness_va + (input.slot_idx as u64) * 0x40;
+    if fw.work_tx_available(input.channel_idx)? == 0 {
+        return Err(EBUSY);
+    }
+    let slot_save_area_va = input.slot_save_area_va;
+    let slot_robustness_va = input.slot_robustness_va;
 
     // Preemption save areas are zeroed at initial allocation and written by HW
     // only on preemption; only the 64-byte robustness record needs per-dispatch zeroing.
@@ -1084,8 +1042,9 @@ pub(crate) fn stage_and_kick_compute(
 
     // 4. Write WorkWrapper (`0xc0`) + terminal item (`EndMarker` or `EventSignalItem`).
     let wrapped_namespace = input.asid.checked_sub(1).ok_or(EINVAL)?;
-    let emit_wrapper =
-        matches!(prof.framing, ScheduledFraming::WrappedWithEndMarker) || input.first_on_queue;
+    let emit_wrapper = matches!(prof.framing, ScheduledFraming::WrappedWithEndMarker)
+        || input.first_on_queue
+        || input.emit_wrapper;
     if emit_wrapper {
         let (wrap_item_index, wrap_ordinal, wrap_support_id, wrap_sched_id) =
             match (prof.framing, prof.completion_mode) {
@@ -1186,7 +1145,7 @@ pub(crate) fn stage_and_kick_compute(
     let cap = layout::INNER_RING_CAPACITY;
     let (items, item_count): ([u64; 3], u32) = match prof.framing {
         ScheduledFraming::DirectWithEventSignal => {
-            if input.first_on_queue {
+            if input.first_on_queue || input.emit_wrapper {
                 ([desc_va, prelude_va, end_item_va], 3)
             } else {
                 ([desc_va, end_item_va, 0], 2)
@@ -1243,6 +1202,10 @@ pub(crate) fn stage_and_kick_compute(
     }
 
     let flight = ComputeFlight {
+        lane_idx: input.lane_idx,
+        event_grid: input.event_grid as u8,
+        save_slot_idx: input.save_slot_idx,
+        is_rt: (input.cmd.flags & crate::fw::compute::COMPUTE_FLAG_RT) != 0,
         slot_idx: input.slot_idx,
         channel_idx: input.channel_idx,
         pointers_va: input.storage.pointers_va,

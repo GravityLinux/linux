@@ -272,13 +272,13 @@ impl OuterTxChannel {
         self.push_entry_with_sgx(mem, pt, None, entry)
     }
 
-    pub(crate) fn push_entry_with_sgx(
+    pub(crate) fn push_entry_with_cursors(
         &self,
         mem: &mut FirmwareMemory,
         pt: &FirmwarePageTables,
         sgx_io: Option<&SgxIoMem<'_>>,
         entry: &[u8],
-    ) -> Result<u32> {
+    ) -> Result<(u32, RingCursors)> {
         if entry.len() != self.entry_size {
             return Err(EINVAL);
         }
@@ -296,7 +296,18 @@ impl OuterTxChannel {
         let next = (cursors.producer + 1) & (RingCursors::CAPACITY - 1);
         self.write_producer(mem, pt, sgx_io, next)?;
         dsb_sy();
-        Ok(next)
+        Ok((next, cursors))
+    }
+
+    pub(crate) fn push_entry_with_sgx(
+        &self,
+        mem: &mut FirmwareMemory,
+        pt: &FirmwarePageTables,
+        sgx_io: Option<&SgxIoMem<'_>>,
+        entry: &[u8],
+    ) -> Result<u32> {
+        self.push_entry_with_cursors(mem, pt, sgx_io, entry)
+            .map(|(next, _)| next)
     }
 
     /// Append a contiguous batch of entries and advance producer once at the end.

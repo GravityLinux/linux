@@ -1221,8 +1221,8 @@ impl FirmwareSession {
         };
         let key = (user_ttbr0_pa, resolved_ttbr1.unwrap_or(0));
         let idx = usize::from(asid);
-        if !force_update
-            && idx < self.installed_user_roots.len()
+        let _ = force_update;
+        if idx < self.installed_user_roots.len()
             && self.installed_user_roots[idx] == key
             && user_ttbr0_pa != 0
         {
@@ -1241,8 +1241,13 @@ impl FirmwareSession {
     /// via `EngineMaintenance` (`0x1b`) before tearing down a VM's `TTBAT[asid]`
     /// entry so asynchronous writebacks never fault against a cleared root.
     pub(crate) fn quiesce_before_asid_clear(&mut self) {
-        if !self.has_crashed() && matches!(self.state, BootState::ScheduledG16 { .. }) {
+        if self.has_crashed() {
+            return;
+        }
+        if matches!(self.state, BootState::ScheduledG16 { .. }) {
             let _ = g16_sched::send_maintenance_6(self);
+        } else if matches!(self.state, BootState::ScheduledG17 { .. }) {
+            let _ = self.wait_control_drained();
         }
     }
 
@@ -1368,17 +1373,75 @@ impl FirmwareSession {
             if self.has_crashed() {
                 return Err(EIO);
             }
-            let drained = {
-                let mem = self.mem.as_ref().ok_or(ENODEV)?;
+            let (drained, c_read, c_prod) = {
+                let mem = self.mem.as_mut().ok_or(ENODEV)?;
                 let pt = self.pt.as_ref().ok_or(ENODEV)?;
                 let c = ctrl.cursors(mem, pt)?;
-                c.read == c.producer
+                if c.read == c.producer {
+                    (true, c.read, c.producer)
+                } else {
+                    // Drain EventRx/TraceRx/AuxRx so firmware never blocks on full
+                    // RX rings while we hold `firmware.lock()` waiting for control.
+                    let buffered = &mut self.pending_work_reports;
+                    let mut saw_timeout = false;
+                    let mut defer = |report: RxReport| -> Result<bool> {
+                        if matches!(report, RxReport::Timeout { .. }) {
+                            saw_timeout = true;
+                        }
+                        if matches!(
+                            report,
+                            RxReport::TvbGrowth(_)
+                                | RxReport::TvbOutOfMemory(_)
+                                | RxReport::Timeout { .. }
+                        ) {
+                            if buffered.push(report, GFP_KERNEL).is_err() {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    };
+                    let _ = self.rx.drain(mem, pt, None, Some(&mut defer));
+                    if saw_timeout {
+                        self.notify_hub.signal();
+                        return Err(ETIMEDOUT);
+                    }
+                    let c2 = ctrl.cursors(mem, pt)?;
+                    (c2.read == c2.producer, c2.read, c2.producer)
+                }
             };
             if drained {
+                if !self.pending_work_reports.is_empty() {
+                    self.notify_hub.signal();
+                }
                 return Ok(());
             }
-            if start.elapsed().as_millis() >= 250 {
-                pr_err!("gravity: control ring did not drain before render kick\n");
+            if polls == 120 || (polls > 120 && polls % 4000 == 0) {
+                if let Some(enable_msg) = self.chip.doorbells.enable_proc_msg {
+                    let _ = self.send_rtkit(0, RtkitEndpoint::Doorbell as u8, enable_msg);
+                }
+                let _ = self.send_rtkit(
+                    0,
+                    RtkitEndpoint::Doorbell as u8,
+                    self.chip.doorbells.control_kick_msg,
+                );
+            }
+            if start.elapsed().as_millis() >= 1000 {
+                let mut hdr = [0u32; 4];
+                if let (Some(mem), Some(pt)) = (self.mem.as_ref(), self.pt.as_ref()) {
+                    let slot_va = ctrl.ring_va() + u64::from(c_read & 0xff) * (layout::CONTROL_ENTRY_SIZE as u64);
+                    for i in 0..4 {
+                        hdr[i] = pt.read_fw_u32(mem, slot_va + (i as u64) * 4).unwrap_or(0);
+                    }
+                }
+                pr_err!(
+                    "gravity: control ring did not drain before render kick (read={} prod={} w=[{:#x},{:#x},{:#x},{:#x}])\n",
+                    c_read,
+                    c_prod,
+                    hdr[0],
+                    hdr[1],
+                    hdr[2],
+                    hdr[3],
+                );
                 return Err(ETIMEDOUT);
             }
             if polls < 100 {
@@ -1596,7 +1659,9 @@ impl FirmwareSession {
                             | RxReport::TvbOutOfMemory(_)
                             | RxReport::Timeout { .. }
                     ) {
-                        let _ = buffered.push(report, GFP_KERNEL);
+                        if buffered.push(report, GFP_KERNEL).is_err() {
+                            return Ok(false);
+                        }
                     }
                     Ok(true)
                 };
@@ -1604,6 +1669,9 @@ impl FirmwareSession {
                 ctrl.is_retired_with_sgx(mem, pt, sgx_io, target)?
             };
             if retired {
+                if !self.pending_work_reports.is_empty() {
+                    self.notify_hub.signal();
+                }
                 return Ok(());
             }
             if start.elapsed().as_millis() >= BOOT_TIMEOUT_MS {
@@ -1743,7 +1811,12 @@ impl FirmwareSession {
     /// Take any RX work reports (`TvbGrowth`/`Oom`/`Timeout`) buffered while a
     /// synchronous control-channel operation was polling RX.
     pub(crate) fn take_pending_work_reports(&mut self) -> KVec<RxReport> {
-        core::mem::take(&mut self.pending_work_reports)
+        let replacement = KVec::with_capacity(128, GFP_KERNEL).unwrap_or_else(|_| KVec::new());
+        core::mem::replace(&mut self.pending_work_reports, replacement)
+    }
+
+    pub(crate) fn requeue_pending_work_report(&mut self, report: RxReport) {
+        let _ = self.pending_work_reports.push(report, GFP_KERNEL);
     }
 
     /// Push one outer work TX entry and return its monotonic 64-bit cumulative
@@ -1755,24 +1828,8 @@ impl FirmwareSession {
 
     /// Push one raw outer work TX entry onto channel `ch_idx` (`0..12`), using
     /// `sgx_io` when the channel is SGX MMIO cursor-backed (`G16G`).
-    pub(crate) fn push_work_tx_with_sgx(
-        &mut self,
-        ch_idx: usize,
-        sgx_io: Option<&SgxIoMem<'_>>,
-        entry: &[u8],
-    ) -> Result<u8> {
-        let ch = *self.work_tx.get(ch_idx).ok_or(EINVAL)?;
-        let mem = self.mem.as_mut().ok_or(ENODEV)?;
-        let pt = self.pt.as_ref().ok_or(ENODEV)?;
-        let prod = ch.push_entry_with_sgx(mem, pt, sgx_io, entry)?;
-        self.outer_prod_total[ch_idx] = self.outer_prod_total[ch_idx].wrapping_add(1);
-        Ok(prod as u8)
-    }
-
-    /// Advance and return cumulative 64-bit `(read_total, done_total)` for
-    /// outer work TX channel `ch_idx` so >128 concurrent submits never wrap.
-    pub(crate) fn work_tx_totals(&mut self, ch_idx: usize) -> Result<(u64, u64)> {
-        let cur = self.work_tx_cursors_with_sgx(ch_idx, None)?;
+    #[inline]
+    fn record_work_tx_cursors(&mut self, ch_idx: usize, cur: RingCursors) {
         let r = (cur.read & 0xff) as u8;
         let d = (cur.done & 0xff) as u8;
         let dr = u64::from(r.wrapping_sub(self.outer_last_read[ch_idx]));
@@ -1781,6 +1838,37 @@ impl FirmwareSession {
         self.outer_last_done[ch_idx] = d;
         self.outer_read_total[ch_idx] = self.outer_read_total[ch_idx].wrapping_add(dr);
         self.outer_done_total[ch_idx] = self.outer_done_total[ch_idx].wrapping_add(dd);
+    }
+
+    /// Return currently available free slots on outer work TX channel `ch_idx`.
+    pub(crate) fn work_tx_available(&self, ch_idx: usize) -> Result<u32> {
+        Ok(self.work_tx_cursors(ch_idx)?.available())
+    }
+
+    pub(crate) fn push_work_tx_with_sgx(
+        &mut self,
+        ch_idx: usize,
+        sgx_io: Option<&SgxIoMem<'_>>,
+        entry: &[u8],
+    ) -> Result<u8> {
+        let ch = *self.work_tx.get(ch_idx).ok_or(EINVAL)?;
+        let (prod, cur) = {
+            let mem = self.mem.as_mut().ok_or(ENODEV)?;
+            let pt = self.pt.as_ref().ok_or(ENODEV)?;
+            ch.push_entry_with_cursors(mem, pt, sgx_io, entry)?
+        };
+        // Update 64-bit read/done totals on every push so bursts of >=256
+        // outer pushes without an intervening poll can never miss an 8-bit wrap.
+        self.record_work_tx_cursors(ch_idx, cur);
+        self.outer_prod_total[ch_idx] = self.outer_prod_total[ch_idx].wrapping_add(1);
+        Ok(prod as u8)
+    }
+
+    /// Advance and return cumulative 64-bit `(read_total, done_total)` for
+    /// outer work TX channel `ch_idx` so >128 concurrent submits never wrap.
+    pub(crate) fn work_tx_totals(&mut self, ch_idx: usize) -> Result<(u64, u64)> {
+        let cur = self.work_tx_cursors_with_sgx(ch_idx, None)?;
+        self.record_work_tx_cursors(ch_idx, cur);
         Ok((self.outer_read_total[ch_idx], self.outer_done_total[ch_idx]))
     }
 
@@ -1840,7 +1928,9 @@ impl FirmwareSession {
                             | RxReport::TvbOutOfMemory(_)
                             | RxReport::Timeout { .. }
                     ) {
-                        let _ = buffered.push(report, GFP_KERNEL);
+                        if buffered.push(report, GFP_KERNEL).is_err() {
+                            return Ok(false);
+                        }
                     }
                     Ok(true)
                 };
@@ -1909,7 +1999,7 @@ impl FirmwareSession {
                 outer_last_read: [0; ChannelIndex::WORK_TX_COUNT],
                 outer_last_done: [0; ChannelIndex::WORK_TX_COUNT],
                 compute_aux_counter: 1,
-                pending_work_reports: KVec::new(),
+                pending_work_reports: KVec::with_capacity(128, GFP_KERNEL)?,
                 ts_aperture,
                 ts_retire_queue,
                 deferred_releases: KVec::new(),

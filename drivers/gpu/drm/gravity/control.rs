@@ -29,13 +29,19 @@ use crate::{
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ControlChannel {
     tx: OuterTxChannel,
+    ring_va: u64,
 }
 
 impl ControlChannel {
     /// Wrap a decoded [`ChannelDesc`] for `ChannelIndex::Control`.
+    pub(crate) const fn ring_va(&self) -> u64 {
+        self.ring_va
+    }
+
     pub(crate) const fn new(desc: ChannelDesc) -> Self {
         Self {
             tx: OuterTxChannel::new(desc, layout::CONTROL_ENTRY_SIZE),
+            ring_va: desc.ring,
         }
     }
 
@@ -43,6 +49,7 @@ impl ControlChannel {
     pub(crate) const fn with_backing(desc: ChannelDesc, backing: CursorBacking) -> Self {
         Self {
             tx: OuterTxChannel::with_backing(desc, backing, layout::CONTROL_ENTRY_SIZE),
+            ring_va: desc.ring,
         }
     }
 
