@@ -1014,7 +1014,7 @@ fn encode_compute_operand_support_g17g(
 }
 
 fn encode_render_operand_support_g17g(
-    _operand_bank: u32,
+    operand_bank: u32,
     directory_va: u64,
     table_va: u64,
     aux_va: u64,
@@ -1024,7 +1024,7 @@ fn encode_render_operand_support_g17g(
     let upper = uat::G17G_UPPER_ROOT_BIT;
     let rec = crate::fw::render::OperandSupport::for_g17g(
         2,
-        1,
+        operand_bank,
         2,
         3,
         0,

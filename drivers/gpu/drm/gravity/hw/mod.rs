@@ -559,6 +559,8 @@ pub(crate) enum OperandBankFormat {
     G16PolicyTable,
     /// `G17P`: `(1 << 59) | (dir_va >> 7)` at `0x015e_8000 + bank * 32`, `pages = bufs * 256`.
     G17PBankTable,
+    /// `G17G`: `((1 << 42) | dir_va) >> 7` at `0x015f_0000 + bank * 32`, `pages = bufs * 512`, cap `0x80000`.
+    G17GBankTable,
 }
 
 /// Per-stage operand pool sizing parameters.

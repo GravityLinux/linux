@@ -197,6 +197,7 @@ pub(super) enum BootState {
     },
     ScheduledG17 {
         render_ordinal: u32,
+        lifetime_tick_seq: u32,
     },
 }
 
@@ -1409,9 +1410,19 @@ impl FirmwareSession {
                 is_first_opening,
                 global_ordinal,
             } => {
-                if matches!(self.state, BootState::ScheduledG17 { .. }) {
-                    if global_ordinal >= 1 {
-                        g17_dual::send_lifetime_tick(self, global_ordinal)?;
+                if let BootState::ScheduledG17 {
+                    ref mut lifetime_tick_seq,
+                    ..
+                } = self.state
+                {
+                    let tick_seq = if !is_first_opening && global_ordinal >= 1 {
+                        *lifetime_tick_seq = lifetime_tick_seq.wrapping_add(1).max(1);
+                        Some(*lifetime_tick_seq)
+                    } else {
+                        None
+                    };
+                    if let Some(seq) = tick_seq {
+                        g17_dual::send_lifetime_tick(self, seq)?;
                     }
                     let count = if is_first_opening { 2 } else { 1 };
                     for _ in 0..count {
@@ -1433,7 +1444,7 @@ impl FirmwareSession {
     pub(crate) fn next_render_ordinal(&mut self) -> u32 {
         match &mut self.state {
             BootState::ScheduledG16 { render_ordinal, .. }
-            | BootState::ScheduledG17 { render_ordinal } => {
+            | BootState::ScheduledG17 { render_ordinal, .. } => {
                 let cur = *render_ordinal;
                 *render_ordinal = cur.wrapping_add(1);
                 cur
@@ -1469,14 +1480,18 @@ impl FirmwareSession {
         if (bank as usize) >= layout::MAX_OPERAND_BANKS {
             return Err(EINVAL);
         }
-        let (pages_per_buf, tag_bit, table_va) = match format {
+        let (pages_per_buf, tag_bit, table_va, is_g17g) = match format {
             OperandBankFormat::G16PolicyTable => (
                 2048u32,
                 0x4000_0000_0000_0000u64,
                 layout::FW_VA_BASE + g16_sched::POLICY_TABLE_OFFSET,
+                false,
             ),
             OperandBankFormat::G17PBankTable => {
-                (256u32, 1u64 << 59, layout::FW_VA_BASE + 0x015e_8000)
+                (256u32, 1u64 << 59, layout::FW_VA_BASE + 0x015e_8000, false)
+            }
+            OperandBankFormat::G17GBankTable => {
+                (512u32, 0u64, layout::FW_VA_BASE + 0x015f_0000, true)
             }
         };
         let pages = buffers.checked_mul(pages_per_buf).ok_or(EINVAL)?;
@@ -1490,7 +1505,19 @@ impl FirmwareSession {
                 let _ = mem.clean_phys(pa & !63, 64);
             }
         }
-        *self.fw_mut(va)? = crate::fw::render::OperandBankEntry::new(tag_bit, directory_va, pages);
+        if is_g17g {
+            let mut raw = [0u8; 32];
+            let w0 = (uat::G17G_UPPER_ROOT_BIT | directory_va) >> 7;
+            let w1 = u64::from(pages) << 32;
+            let w2 = 0x0008_0000_0000_0000u64 | u64::from(pages);
+            raw[0..8].copy_from_slice(&w0.to_le_bytes());
+            raw[8..16].copy_from_slice(&w1.to_le_bytes());
+            raw[16..24].copy_from_slice(&w2.to_le_bytes());
+            self.write_fw_bytes(va, &raw)?;
+        } else {
+            *self.fw_mut(va)? =
+                crate::fw::render::OperandBankEntry::new(tag_bit, directory_va, pages);
+        }
         if let Some(pa) = entry_pa {
             if let Some(mem) = self.mem.as_ref() {
                 let _ = mem.clean_phys(pa & !63, 64);

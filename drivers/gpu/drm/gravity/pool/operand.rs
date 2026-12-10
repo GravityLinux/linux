@@ -94,7 +94,7 @@ impl RenderOperandPool {
                 ..
             } => (render, Some(bank_format), None, false),
             OperandPoolSpec::SharedComputeAndUpperRender { render, .. } => {
-                (render, Some(OperandBankFormat::G17PBankTable), None, true)
+                (render, Some(OperandBankFormat::G17GBankTable), None, true)
             }
         };
 
@@ -153,6 +153,7 @@ impl RenderOperandPool {
         }
 
         let is_banked_flist = !upper_render && bank_fmt.is_some();
+        let uses_bank_table = bank_fmt.is_some();
         let total_4k_pages = num_bufs * (pages_per_buf as u32);
         if upper_render {
             if stage_spec.repeat_directory {
@@ -194,7 +195,7 @@ impl RenderOperandPool {
                 let max_slots = slot_end.saturating_sub(slot_start);
                 let bank = slots.operand_banks().lock().alloc_below(max_slots)?;
                 (bank, true, Some(slot_start + bank), false)
-            } else if is_banked_flist {
+            } else if uses_bank_table {
                 let (bank, reused) =
                     slots.alloc_operand_bank_tagged(directory_va, total_4k_pages)?;
                 (bank, true, None, reused)
@@ -281,7 +282,7 @@ impl RenderOperandPool {
             });
         }
 
-        if !upper_render && !bank_already_live {
+        if uses_bank_table && !bank_already_live {
             let Some(bank_format) = bank_fmt else {
                 cleanup(slots, fw);
                 return Err(EINVAL);
@@ -350,7 +351,7 @@ impl RenderOperandPool {
                 return Err(e);
             }
         }
-        if is_banked_flist && !bank_already_live {
+        if uses_bank_table && !bank_already_live {
             slots.mark_operand_bank_tag(operand_bank, directory_va, total_4k_pages);
         }
 

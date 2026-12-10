@@ -162,8 +162,9 @@ impl MmuSlots {
             crate::hw::OperandPoolSpec::BankedFList {
                 bank_format: crate::hw::OperandBankFormat::G17PBankTable,
                 ..
-            } => {
-                // Boot seeds G17P hardware operand banks 0 and 1; keep dynamic VMs at 2..512.
+            }
+            | crate::hw::OperandPoolSpec::SharedComputeAndUpperRender { .. } => {
+                // Boot seeds G17P/G17G hardware operand banks 0 and 1; keep dynamic VMs at 2..512.
                 let _ = operand_banks.alloc();
                 let _ = operand_banks.alloc();
             }
