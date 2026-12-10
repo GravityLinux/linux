@@ -22,6 +22,8 @@
 		dispext0_piodma = &dispext0_piodma;
 		dispext1_piodma = &dispext1_piodma;
 		pmp = &pmp;
+		/* WD0 wake alarm; rtc0 stays reserved for the SMC RTC. */
+		rtc1 = &wdt;
 		serial0 = &serial0;
 		scanout-pool = &dcp_scanout;
 		wifi-control = &centauri_control;
