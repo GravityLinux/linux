@@ -600,10 +600,7 @@ fn stage_and_kick_render_with_scratch(
     } else {
         tvb_spec.cycle_base + ((scene_slot % 36) as u64) * tvb_spec.cycle_stride
     };
-    let render_flist_select = match fw.chip().operand_pool {
-        crate::hw::OperandPoolSpec::SharedComputeAndUpperRender { .. } => 1u64,
-        _ => u64::from(input.pools.operand.operand_bank),
-    };
+    let render_flist_select = u64::from(input.pools.operand.operand_bank);
     let record_index = (tvb_spec.gpu_scene_slots_va - TVB_CONTEXT_BASE)
         + 1
         + (scene_slot as u64) * tvb_spec.scene_slot_stride;

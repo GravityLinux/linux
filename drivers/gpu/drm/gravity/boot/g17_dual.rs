@@ -298,7 +298,7 @@ pub(super) fn boot_g17p(
         true,
         layout::FW_VA_BASE + g17p::init_layout::HWDATA_OFFSET,
         layout::FW_VA_BASE + PB_TABLE_OFFSET,
-        BootState::ScheduledG17 { render_ordinal: 0 },
+        BootState::ScheduledG17 { render_ordinal: 0, lifetime_tick_seq: 0 },
     )?;
     let mut mem = FirmwareMemory::new(&dt.regions)?;
     let pt = FirmwarePageTables::new(dev, &mut mem, chip.uat.ias, true)?;
@@ -1029,7 +1029,7 @@ pub(super) fn boot_g17g(
         true,
         G17G_HWDATA,
         0,
-        BootState::ScheduledG17 { render_ordinal: 0 },
+        BootState::ScheduledG17 { render_ordinal: 0, lifetime_tick_seq: 0 },
     )?;
 
     // Prepare host-owned UAT roots, borrowed `l2`, cold handoff, full Stage-1

@@ -600,6 +600,9 @@ impl TvbPool {
 
             vm.alloc_and_map_render_region(c.gpu_aux_va, c.gpu_aux_size, None)?;
             vm.alloc_and_map_render_region(c.gpu_scene_base_va, c.gpu_scene_base_size, None)?;
+            for &(va, sz) in c.extra_control_regions {
+                vm.alloc_and_map_render_region(va, sz, None)?;
+            }
 
             for &block_id in cached.block_ids.iter() {
                 let block_va = TVB_CONTEXT_BASE + u64::from(block_id) * c.page_size;
