@@ -1132,6 +1132,12 @@
 		#reset-cells = <0>;
 		label = "gfx";
 		power-domains = <&ps_gpx>;
+		/*
+		 * Live dual-ASC GPU firmware and agx_mbox/agx1_mbox do not
+		 * survive losing ps_gfx across s2idle; PMP still drops the GPU
+		 * to idle power when no jobs are in flight.
+		 */
+		apple,always-on;
 	};
 
 };
