@@ -115,12 +115,7 @@ impl MicroseqLane {
         let ring_va = slots.alloc_fw_va(ring_bytes as u64, page as u64)?;
         let stamp_va = slots.alloc_fw_va(page as u64, page as u64)?;
 
-        let asc_cached = fw.chip().abi == crate::hw::ChipAbi::G16G;
-        let queue_flags = if asc_cached {
-            uat::PTE_FW_PRIVATE_RW
-        } else {
-            uat::PTE_FW_SHARED_RW
-        };
+        let queue_flags = fw.chip().fw_private_pte_flags();
         // On G16G, map `queue_va` (immutable `QueueInfoG16G` + ASC-private state at
         // `+0x100`) as ASC-cached (`PTE_FW_PRIVATE_RW`), flushed via `devctrl`
         // `flush_fw_cache_with_sgx` in `release_fw()` before unmapping. Keep
@@ -361,12 +356,8 @@ impl MicroseqQueueStorage {
         let fr_slot = (event_slot + 1) % prof.max_event_slots;
         let cl_slot = (event_slot + 2) % prof.max_event_slots;
 
-        let asc_cached_slots = fw.chip().abi == crate::hw::ChipAbi::G16G;
-        let queue_priv_flags = if asc_cached_slots {
-            uat::PTE_FW_PRIVATE_RW
-        } else {
-            uat::PTE_FW_SHARED_RW
-        };
+        let asc_cached_slots = prof.uses_asc_cached_slots;
+        let queue_priv_flags = fw.chip().fw_private_pte_flags();
 
         // One shared notifier list (`jobs_va`) and GPU context (`context_va`) per
         // public queue, shared across its compute, tiling, and fragment lanes so

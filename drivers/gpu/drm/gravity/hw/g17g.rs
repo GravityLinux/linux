@@ -716,6 +716,7 @@ pub(crate) const CHIP_T8142_G17G: ChipConfig = ChipConfig {
     needs_firmware_region: true,
     fault_reg_layout: FaultRegLayout::AscPrivate,
     core_mask_layout: CoreMaskLayout::PackedG14X,
+    uses_asc_private_fw_pages: false,
     accepted_fw_compats: COMPAT_G17G,
     uat: UatConfig {
         ias: 42,

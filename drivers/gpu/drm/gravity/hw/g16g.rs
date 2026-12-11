@@ -2438,6 +2438,8 @@ pub(crate) const MICROSEQ_PROFILE_G16G: MicroseqProfile = MicroseqProfile {
         payload_size: 0x4000,
         payload_align: 0x4000,
     }),
+    close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
+    uses_asc_cached_slots: true,
 };
 
 pub(crate) const OPERAND_SPEC_G16G: OperandPoolSpec = OperandPoolSpec::DirectFList {
@@ -2569,6 +2571,7 @@ pub(crate) const CHIP_T8132_G16G: ChipConfig = ChipConfig {
     needs_firmware_region: true,
     fault_reg_layout: FaultRegLayout::AscPrivate,
     core_mask_layout: CoreMaskLayout::PackedG14X,
+    uses_asc_private_fw_pages: true,
     accepted_fw_compats: COMPAT_G16G,
     uat: UatConfig {
         ias: 42,
