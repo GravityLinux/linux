@@ -11,6 +11,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pci.h>
+#include <linux/suspend.h>
 #include <linux/pm_runtime.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -1630,7 +1631,11 @@ static int __maybe_unused centauri_runtime_suspend(struct device *dev)
 
 static int __maybe_unused centauri_system_suspend(struct device *dev)
 {
-	return centauri_pm_suspend(dev, true);
+	int ret = centauri_pm_suspend(dev, true);
+
+	if (!ret && pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+		device_set_wakeup_path(dev);
+	return ret;
 }
 
 static int __maybe_unused centauri_hibernate_freeze(struct device *dev)

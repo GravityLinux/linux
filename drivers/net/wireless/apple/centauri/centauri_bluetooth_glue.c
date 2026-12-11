@@ -9,6 +9,7 @@
 #include <linux/sizes.h>
 #include <linux/ktime.h>
 #include <linux/pci.h>
+#include <linux/suspend.h>
 #include <linux/of.h>
 #include <linux/skbuff.h>
 #include <linux/workqueue.h>
@@ -371,6 +372,8 @@ static int centauri_bt_suspend(struct device *dev)
 	 * transitions the function to D3hot.
 	 */
 	priv->pm_suspended = true;
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+		device_set_wakeup_path(dev);
 	return 0;
 }
 
