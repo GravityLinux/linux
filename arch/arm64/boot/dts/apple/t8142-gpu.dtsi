@@ -62,7 +62,7 @@
 		reg-names = "sgx", "asc", "asc-secondary", "sgx-aux";
 		mboxes = <&agx_mbox>, <&agx1_mbox>;
 		mbox-names = "primary", "secondary";
-		power-domains = <&ps_gfx>;
+		power-domains = <&pmp_report_agx>;
 		memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_l2>,
 				<&uat_handoff>, <&gpu_firmware>,
 				<&gpu_firmware_secondary>;
