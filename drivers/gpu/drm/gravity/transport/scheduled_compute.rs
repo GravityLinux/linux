@@ -852,7 +852,6 @@ pub(crate) struct ComputeKickInput<'a, 'drm> {
     pub(crate) user_ts_start: Option<BoundTimestamp>,
     pub(crate) user_ts_end: Option<BoundTimestamp>,
     pub(crate) extra_deps: &'a [GridDependency],
-    pub(crate) pinned_bos: kernel::sync::Arc<KVec<kernel::sync::aref::ARef<crate::gem::Bo>>>,
 }
 
 /// Outcome of staging and kicking one compute command.
@@ -1204,7 +1203,6 @@ pub(crate) fn stage_and_kick_compute(
         completion_mode: prof.completion_mode,
         user_ts_start: input.user_ts_start,
         user_ts_end: input.user_ts_end,
-        _pinned_bos: input.pinned_bos,
         completed: false,
         quiescent: false,
         near_complete: false,

@@ -442,7 +442,6 @@ pub(crate) struct RenderKickInput<'a, 'drm> {
     pub(crate) user_ts_vtx_end: Option<BoundTimestamp>,
     pub(crate) user_ts_frag_start: Option<BoundTimestamp>,
     pub(crate) user_ts_frag_end: Option<BoundTimestamp>,
-    pub(crate) pinned_bos: kernel::sync::Arc<KVec<kernel::sync::aref::ARef<crate::gem::Bo>>>,
     /// Object payload region for `DRM_ASAHI_RENDER_NATIVE_MESH` renders.
     pub(crate) mesh_payload_va: Option<u64>,
     pub(crate) mesh_payload_slot: Option<u16>,
@@ -1324,7 +1323,6 @@ fn stage_and_kick_render_with_scratch(
         user_ts_vtx_end: input.user_ts_vtx_end.clone(),
         user_ts_frag_start: input.user_ts_frag_start.clone(),
         user_ts_frag_end: input.user_ts_frag_end.clone(),
-        _pinned_bos: input.pinned_bos.clone(),
         completed: false,
         quiescent: false,
         near_complete: false,

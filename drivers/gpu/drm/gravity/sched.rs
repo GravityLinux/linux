@@ -84,7 +84,6 @@ use crate::{
         },
         work::GridDependency, //
     },
-    gem::Bo,
     hw::{
         ChipConfig,
         SubmissionModel,
@@ -647,9 +646,9 @@ pub(crate) struct VmWorkGuard<'drm> {
 }
 
 impl<'drm> VmWorkGuard<'drm> {
-    pub(crate) fn acquire(vm: Arc<Vm<'drm>>) -> Result<(Self, Arc<KVec<ARef<Bo>>>)> {
-        let (seq, pinned_bos) = vm.begin_work()?;
-        Ok((Self { vm, seq }, pinned_bos))
+    pub(crate) fn acquire(vm: Arc<Vm<'drm>>) -> Result<Self> {
+        let seq = vm.begin_work()?;
+        Ok(Self { vm, seq })
     }
 }
 
@@ -674,7 +673,6 @@ struct ActiveJob<'drm> {
     started_at: Instant<Monotonic>,
     queue: QueueJobRef<'drm>,
     asid: u16,
-    pinned_bos: Arc<KVec<ARef<Bo>>>,
     _work_guard: VmWorkGuard<'drm>,
     _pm_guard: RuntimePmGuard,
     has_compute: bool,
@@ -744,7 +742,6 @@ impl ActiveJob<'_> {
 /// hung shaders/firmware can never DMA into freed pages or recycled ASIDs.
 struct QuarantinedJob<'drm> {
     _asid: u16,
-    _pinned_bos: Arc<KVec<ARef<Bo>>>,
     _work_guard: VmWorkGuard<'drm>,
     _pm_guard: RuntimePmGuard,
     _queue: QueueJobRef<'drm>,
@@ -853,7 +850,6 @@ struct FailedImmediateJob<'drm> {
     jq_seqno: u64,
     err: Error,
     work_guard: Option<VmWorkGuard<'drm>>,
-    pinned_bos: Option<Arc<KVec<ARef<Bo>>>>,
     render_pools: Option<Arc<Mutex<VmRenderPools>>>,
 }
 
@@ -1611,31 +1607,26 @@ impl<'drm> GravityExecShared<'drm> {
                 };
                 let jq_seqno = raw_job.jq_seqno;
                 let queue = raw_job.queue.take();
-                let pinned_bos = raw_job.pinned_bos.take();
                 let work_guard = raw_job.work_guard.take();
                 let Some(queue) = queue else {
                     continue;
                 };
                 let vm_id_for_cleanup = queue.vm().id();
-                let (pinned_bos, work_guard) = match (pinned_bos, work_guard) {
-                    (Some(p), Some(w)) => (p, w),
-                    (pinned_bos, work_guard) => {
-                        if let Some(a) = acq_opt {
-                            let _ = self.slots.unpin_vm_asid(a.asid, vm_id_for_cleanup);
-                        }
-                        push_failed_imm(
-                            &mut failed_imm,
-                            FailedImmediateJob {
-                                queue,
-                                jq_seqno,
-                                err: EINVAL,
-                                work_guard,
-                                pinned_bos,
-                                render_pools: None,
-                            },
-                        );
-                        continue;
+                let Some(work_guard) = work_guard else {
+                    if let Some(a) = acq_opt {
+                        let _ = self.slots.unpin_vm_asid(a.asid, vm_id_for_cleanup);
                     }
+                    push_failed_imm(
+                        &mut failed_imm,
+                        FailedImmediateJob {
+                            queue,
+                            jq_seqno,
+                            err: EINVAL,
+                            work_guard: None,
+                            render_pools: None,
+                        },
+                    );
+                    continue;
                 };
                 let reserved = core::mem::take(&mut raw_job.reserved_batch_len);
                 let cmds = core::mem::replace(&mut raw_job.cmds, KVec::new());
@@ -1662,7 +1653,6 @@ impl<'drm> GravityExecShared<'drm> {
                             jq_seqno,
                             err: ENODEV,
                             work_guard: Some(work_guard),
-                            pinned_bos: Some(pinned_bos),
                             render_pools: None,
                         },
                     );
@@ -1680,7 +1670,6 @@ impl<'drm> GravityExecShared<'drm> {
                             jq_seqno,
                             err: EINVAL,
                             work_guard: Some(work_guard),
-                            pinned_bos: Some(pinned_bos),
                             render_pools: None,
                         },
                     );
@@ -1700,7 +1689,6 @@ impl<'drm> GravityExecShared<'drm> {
                                 jq_seqno,
                                 err: e,
                                 work_guard: Some(work_guard),
-                                pinned_bos: Some(pinned_bos),
                                 render_pools: None,
                             },
                         );
@@ -1728,7 +1716,6 @@ impl<'drm> GravityExecShared<'drm> {
                                         jq_seqno,
                                         err: e,
                                         work_guard: Some(work_guard),
-                                        pinned_bos: Some(pinned_bos),
                                         render_pools: None,
                                     },
                                 );
@@ -1752,7 +1739,6 @@ impl<'drm> GravityExecShared<'drm> {
                             jq_seqno,
                             err: ENOMEM,
                             work_guard: Some(work_guard),
-                            pinned_bos: Some(pinned_bos),
                             render_pools: None,
                         },
                     );
@@ -1767,7 +1753,6 @@ impl<'drm> GravityExecShared<'drm> {
                     started_at: Instant::<Monotonic>::now(),
                     queue,
                     asid: acq.asid,
-                    pinned_bos,
                     _work_guard: work_guard,
                     _pm_guard: pm_guard,
                     has_compute,
@@ -1808,7 +1793,6 @@ impl<'drm> GravityExecShared<'drm> {
                                 queue,
                                 jq_seqno,
                                 _work_guard,
-                                pinned_bos,
                                 render_pools,
                                 ..
                             } = job;
@@ -1819,7 +1803,6 @@ impl<'drm> GravityExecShared<'drm> {
                                     jq_seqno,
                                     err: e,
                                     work_guard: Some(_work_guard),
-                                    pinned_bos: Some(pinned_bos),
                                     render_pools,
                                 },
                             );
@@ -1867,13 +1850,11 @@ impl<'drm> GravityExecShared<'drm> {
                 jq_seqno,
                 err,
                 work_guard,
-                pinned_bos,
                 render_pools,
             }) = failed_immediate.pop()
             {
-                // Release VM work guard and BO refs strictly off `state.lock()`.
+                // Release VM work guard strictly off `state.lock()`.
                 drop(work_guard);
-                drop(pinned_bos);
                 drop(render_pools);
                 queue.complete_job(jq_seqno, Err(err));
                 drop(queue);
@@ -2163,7 +2144,6 @@ impl<'drm> GravityExecShared<'drm> {
                                 user_ts_start: parsed.ts_start.clone(),
                                 user_ts_end: parsed.ts_end.clone(),
                                 extra_deps: &extra_deps[..dep_count],
-                                pinned_bos: job.pinned_bos.clone(),
                             },
                         );
                         match kicked {
@@ -2246,7 +2226,6 @@ impl<'drm> GravityExecShared<'drm> {
                                 user_ts_end: parsed.ts_end,
                                 work_slot,
                                 work_slot_idx,
-                                pinned_bos: job.pinned_bos.clone(),
                             },
                         );
                         match kicked {
@@ -2390,7 +2369,6 @@ impl<'drm> GravityExecShared<'drm> {
                             user_ts_start: None,
                             user_ts_end: None,
                             extra_deps: &extra_deps[..dep_count],
-                            pinned_bos: job.pinned_bos.clone(),
                         },
                     );
                     match kicked {
@@ -2574,7 +2552,6 @@ impl<'drm> GravityExecShared<'drm> {
                                 user_ts_vtx_end: parsed.ts_vtx_end.clone(),
                                 user_ts_frag_start: parsed.ts_frag_start.clone(),
                                 user_ts_frag_end: parsed.ts_frag_end.clone(),
-                                pinned_bos: job.pinned_bos.clone(),
                                 mesh_payload_va: mesh_payload.map(|(_, va)| va),
                                 mesh_payload_slot: mesh_payload.map(|(idx, _)| idx),
                             },
@@ -2715,7 +2692,6 @@ impl<'drm> GravityExecShared<'drm> {
                                 user_ts_frag_end: parsed.ts_frag_end.clone(),
                                 work_slot,
                                 work_slot_idx,
-                                pinned_bos: job.pinned_bos.clone(),
                                 mesh_payload_va: mesh_payload.map(|(_, va)| va),
                                 mesh_payload_slot: mesh_payload.map(|(idx, _)| idx),
                             },
@@ -3484,7 +3460,6 @@ impl<'drm> GravityExecShared<'drm> {
                 job.queue.complete_job(job.jq_seqno, Err(err));
                 let q = QuarantinedJob {
                     _asid: job.asid,
-                    _pinned_bos: job.pinned_bos,
                     _work_guard: job._work_guard,
                     _pm_guard: job._pm_guard,
                     _queue: job.queue,
@@ -3692,7 +3667,6 @@ impl<'drm> GravityExecShared<'drm> {
             queue,
             jq_seqno,
             _work_guard,
-            pinned_bos,
             render_pools,
             ..
         } = job;
@@ -3706,7 +3680,6 @@ impl<'drm> GravityExecShared<'drm> {
                 pools_arc.lock().scratch.reclaim_idle(vm);
             }
         }
-        drop(pinned_bos);
         drop(render_pools);
         queue.complete_job(jq_seqno, result);
         // Drop `QueueJobRef` (releasing `Arc<Queue>` then decrementing
@@ -3783,7 +3756,7 @@ impl<'drm> GravityExecShared<'drm> {
     /// forward progress for [`SCHED_TIMEOUT_MS`].
     ///
     /// Security invariant: GPU hangs are unrecoverable — mark firmware crashed
-    /// and QUARANTINE every in-flight job's `(asid, pinned_bos, work_guard, pm_guard)`
+    /// and QUARANTINE every in-flight job's `(asid, work_guard, pm_guard)`
     /// instead of releasing its pages or recycling its ASID while hung
     /// shaders/DMA may still be referencing them. Queued jobs that never kicked
     /// any hardware flight are finished cleanly with `ETIMEDOUT`.
@@ -3927,7 +3900,6 @@ impl<'drm> GravityExecShared<'drm> {
             // autosuspending while HW may still DMA).
             let q = QuarantinedJob {
                 _asid: job.asid,
-                _pinned_bos: job.pinned_bos,
                 _work_guard: job._work_guard,
                 _pm_guard: job._pm_guard,
                 _queue: job.queue,
@@ -4082,7 +4054,6 @@ pub(crate) struct GravityJob<'drm> {
     queue: Option<QueueJobRef<'drm>>,
     /// Commands stored in reverse order so `start_ready_batch` / `poll_active_jobs` pop in O(1).
     cmds: KVec<ParsedCmd>,
-    pinned_bos: Option<Arc<KVec<ARef<Bo>>>>,
     work_guard: Option<VmWorkGuard<'drm>>,
     batch_cdm_deps: KVec<DepToken>,
     batch_vdm_deps: KVec<DepToken>,
@@ -4149,7 +4120,7 @@ impl<'drm> GravityJob<'drm> {
         };
         shared.preprovision_for_submit(&queue, has_compute, has_render, batch_len, is_microseq)?;
         cmds.reverse();
-        let (work_guard, pinned_bos) = match VmWorkGuard::acquire(queue.vm().clone()) {
+        let work_guard = match VmWorkGuard::acquire(queue.vm().clone()) {
             Ok(v) => v,
             Err(e) => {
                 shared.release_submit_reservation(batch_len);
@@ -4161,7 +4132,6 @@ impl<'drm> GravityJob<'drm> {
             shared,
             queue: Some(queue_ref),
             cmds,
-            pinned_bos: Some(pinned_bos),
             work_guard: Some(work_guard),
             batch_cdm_deps,
             batch_vdm_deps,

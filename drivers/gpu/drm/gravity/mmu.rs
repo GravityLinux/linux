@@ -1086,8 +1086,6 @@ struct VmInner<'drm> {
     compute_scratch: Option<VmComputeScratch>,
     mappings: KVec<VmMapping>,
     deferred_unmaps: KVec<DeferredUnmap>,
-    pinned_bos: Arc<KVec<ARef<Bo>>>,
-    pinned_bos_dirty: bool,
     dmabuf_bos: Arc<KVec<(ARef<Bo>, bool)>>,
     dmabuf_gen: u64,
     in_flight_works: u32,
@@ -1196,7 +1194,6 @@ struct RetiredRefs {
     deferred: KVec<DeferredUnmap>,
     pins: KVec<Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>>,
     bos: KVec<ARef<Bo>>,
-    pinned_snaps: KVec<Arc<KVec<ARef<Bo>>>>,
     dmabuf_snaps: KVec<Arc<KVec<(ARef<Bo>, bool)>>>,
 }
 
@@ -1207,23 +1204,27 @@ impl RetiredRefs {
             deferred: KVec::new(),
             pins: KVec::new(),
             bos: KVec::new(),
-            pinned_snaps: KVec::new(),
             dmabuf_snaps: KVec::new(),
         }
     }
 }
 
 impl VmInner<'_> {
-    fn rebuild_pinned_bos(&mut self, retired: &mut RetiredRefs) -> Result {
-        let mut list = KVec::with_capacity(self.mappings.len(), GFP_KERNEL)?;
-        for m in self.mappings.iter() {
-            list.push(m.bo.clone(), GFP_KERNEL)?;
+    /// Returns `true` if mutating a mapping of `bo` can change the cached
+    /// `dmabuf_bos` snapshot: either `bo` is currently PRIME-exported/imported,
+    /// or `bo` is a non-private BO still referenced in the cached snapshot
+    /// (covering the case where a previously exported `dma_buf` fd closed
+    /// before `GEM_CLOSE` / `VM_UNBIND`).
+    #[inline]
+    fn affects_dmabuf_cache(&self, bo: &Bo) -> bool {
+        if crate::gem::is_dmabuf_bo(bo) {
+            return true;
         }
-        retired.pinned_snaps.reserve(1, GFP_KERNEL)?;
-        let old = core::mem::replace(&mut self.pinned_bos, Arc::new(list, GFP_KERNEL)?);
-        let _ = retired.pinned_snaps.push_within_capacity(old);
-        self.pinned_bos_dirty = false;
-        Ok(())
+        if self.dmabuf_bos.is_empty() || bo.private_vm_id().is_some() {
+            return false;
+        }
+        let raw = bo.as_raw();
+        self.dmabuf_bos.iter().any(|(b, _)| b.as_raw() == raw)
     }
 
     /// Unmap/trim all live user mappings overlapping `[addr, end)`.
@@ -1276,6 +1277,7 @@ impl VmInner<'_> {
 
         let mut idx = start_idx;
         let mut mutated = false;
+        let mut touched_dmabuf = false;
 
         while idx < self.mappings.len() {
             let m_va = self.mappings[idx].va;
@@ -1295,6 +1297,9 @@ impl VmInner<'_> {
             let overlap_len = overlap_end - overlap_start;
 
             let old = self.mappings.remove(idx).map_err(|_| EINVAL)?;
+            if !touched_dmabuf && self.affects_dmabuf_cache(&old.bo) {
+                touched_dmabuf = true;
+            }
 
             // Preserve any un-overlapped left prefix.
             if m_va < overlap_start {
@@ -1374,8 +1379,9 @@ impl VmInner<'_> {
                     crate::mem::tlbi_vmalle1os();
                 }
             }
-            self.dmabuf_gen = 0;
-            self.pinned_bos_dirty = true;
+            if touched_dmabuf {
+                self.dmabuf_gen = 0;
+            }
         }
         Ok(())
     }
@@ -1428,14 +1434,6 @@ impl VmInner<'_> {
             crate::mem::tlbi_vmalle1os();
         }
         if unmapped_any && self.in_flight_works == 0 {
-            if self.pinned_bos_dirty && !self.pinned_bos.is_empty() {
-                if retired.pinned_snaps.reserve(1, GFP_NOWAIT).is_ok() {
-                    if let Ok(empty) = Arc::new(KVec::new(), GFP_NOWAIT) {
-                        let old = core::mem::replace(&mut self.pinned_bos, empty);
-                        let _ = retired.pinned_snaps.push_within_capacity(old);
-                    }
-                }
-            }
             if self.dmabuf_gen == 0 && !self.dmabuf_bos.is_empty() {
                 if retired.dmabuf_snaps.reserve(1, GFP_NOWAIT).is_ok() {
                     if let Ok(empty) = Arc::new(KVec::new(), GFP_NOWAIT) {
@@ -1573,7 +1571,6 @@ impl<'drm> Vm<'drm> {
         } else {
             0
         };
-        let pinned_bos = Arc::new(KVec::new(), GFP_KERNEL)?;
         let dmabuf_bos = Arc::new(KVec::new(), GFP_KERNEL)?;
 
         Arc::pin_init(
@@ -1606,8 +1603,6 @@ impl<'drm> Vm<'drm> {
                     compute_scratch: None,
                     mappings: KVec::new(),
                     deferred_unmaps: KVec::new(),
-                    pinned_bos,
-                    pinned_bos_dirty: false,
                     dmabuf_bos,
                     dmabuf_gen: crate::gem::export_generation(),
                     in_flight_works: 0,
@@ -1913,6 +1908,7 @@ impl<'drm> Vm<'drm> {
             crate::mem::tlbi_va_range(a, addr, range);
         }
 
+        let is_dmabuf = crate::gem::is_dmabuf_bo(&bo);
         let insert_idx = inner.mappings.partition_point(|m| m.va < addr);
         if let Err(e) = kvec_insert(
             &mut inner.mappings,
@@ -1934,8 +1930,9 @@ impl<'drm> Vm<'drm> {
             return Err(e);
         }
 
-        inner.dmabuf_gen = 0;
-        inner.pinned_bos_dirty = true;
+        if is_dmabuf {
+            inner.dmabuf_gen = 0;
+        }
         Ok(())
     }
 
@@ -1998,7 +1995,6 @@ impl<'drm> Vm<'drm> {
             Arc<kernel::drm::gem::shmem::PinnedSGTable<crate::gem::BoData>>,
         > = KVec::new();
         let mut retired_bos: KVec<ARef<Bo>> = KVec::new();
-        let mut old_pinned_snap: Option<Arc<KVec<ARef<Bo>>>> = None;
         let mut old_dmabuf_snap: Option<Arc<KVec<(ARef<Bo>, bool)>>> = None;
 
         {
@@ -2006,6 +2002,7 @@ impl<'drm> Vm<'drm> {
             if inner.in_flight_works == 0 {
                 let _ = inner.drain_deferred(asid, &mut retired);
             }
+            let affects_dmabuf = inner.affects_dmabuf_cache(bo);
             let mut idx = 0usize;
             let mut mutated = false;
             let mut unmapped_count = 0usize;
@@ -2067,16 +2064,9 @@ impl<'drm> Vm<'drm> {
                         crate::mem::tlbi_vmalle1os();
                     }
                 }
-                inner.dmabuf_gen = 0;
-                inner.pinned_bos_dirty = true;
-                if inner.in_flight_works == 0 {
-                    if !inner.pinned_bos.is_empty() {
-                        if let Ok(empty) = Arc::new(KVec::new(), GFP_KERNEL) {
-                            old_pinned_snap =
-                                Some(core::mem::replace(&mut inner.pinned_bos, empty));
-                        }
-                    }
-                    if !inner.dmabuf_bos.is_empty() {
+                if affects_dmabuf {
+                    inner.dmabuf_gen = 0;
+                    if inner.in_flight_works == 0 && !inner.dmabuf_bos.is_empty() {
                         if let Ok(empty) = Arc::new(KVec::new(), GFP_KERNEL) {
                             old_dmabuf_snap =
                                 Some(core::mem::replace(&mut inner.dmabuf_bos, empty));
@@ -2088,7 +2078,6 @@ impl<'drm> Vm<'drm> {
 
         // Drop all BO/pin references strictly after releasing `self.inner` and
         // issuing GPU UAT TLB invalidation.
-        drop(old_pinned_snap);
         drop(old_dmabuf_snap);
         drop(retired_pins);
         drop(retired_bos);
@@ -2099,22 +2088,6 @@ impl<'drm> Vm<'drm> {
     /// Walk this VM's UAT page table for `va` and return its mapped physical address.
     pub(crate) fn translate(&self, va: u64) -> Option<u64> {
         self.inner.lock().pgtable.translate(va)
-    }
-
-
-    /// Fast O(1) snapshot of all currently bound BOs, refreshing lazily only
-    /// when bindings changed since the previous snapshot.
-    pub(crate) fn snapshot_bos(&self) -> Result<Arc<KVec<ARef<Bo>>>> {
-        let mut retired = RetiredRefs::new();
-        let res = {
-            let mut inner = self.inner.lock();
-            if inner.pinned_bos_dirty {
-                inner.rebuild_pinned_bos(&mut retired)?;
-            }
-            Ok(inner.pinned_bos.clone())
-        };
-        drop(retired);
-        res
     }
 
     /// Fast O(1) snapshot of PRIME-exported/imported `dma_buf` BOs currently
@@ -3470,24 +3443,17 @@ impl<'drm> Vm<'drm> {
         self.inner.lock().operand_pool = Some(pool);
     }
 
-    /// Increment `in_flight_works`, register a monotonic work epoch, and take
-    /// an O(1) pinned snapshot of all currently bound user BOs.
-    pub(crate) fn begin_work(&self) -> Result<(u64, Arc<KVec<ARef<Bo>>>)> {
-        let mut retired = RetiredRefs::new();
-        let res = {
-            let mut inner = self.inner.lock();
-            if inner.pinned_bos_dirty {
-                inner.rebuild_pinned_bos(&mut retired)?;
-            }
-            let next_works = inner.in_flight_works.checked_add(1).ok_or(EOVERFLOW)?;
-            let seq = inner.work_seq.wrapping_add(1).max(1);
-            inner.active_work_seqs.push(seq, GFP_KERNEL)?;
-            inner.work_seq = seq;
-            inner.in_flight_works = next_works;
-            Ok((seq, inner.pinned_bos.clone()))
-        };
-        drop(retired);
-        res
+    /// Increment `in_flight_works` and register a monotonic work epoch so
+    /// concurrent `VM_UNBIND` / `GEM_CLOSE` operations defer PTE tear-down and
+    /// BO/sg-table unpinning via [`DeferredUnmap`] until this work retires.
+    pub(crate) fn begin_work(&self) -> Result<u64> {
+        let mut inner = self.inner.lock();
+        let next_works = inner.in_flight_works.checked_add(1).ok_or(EOVERFLOW)?;
+        let seq = inner.work_seq.wrapping_add(1).max(1);
+        inner.active_work_seqs.push(seq, GFP_KERNEL)?;
+        inner.work_seq = seq;
+        inner.in_flight_works = next_works;
+        Ok(seq)
     }
 
     /// Decrement `in_flight_works` after GPU retirement and drain any deferred
