@@ -698,7 +698,7 @@ pub(crate) const BOOT_PROFILE_G17G: BootProfile = BootProfile {
     }),
 };
 
-const COMPAT_G17G: &[[u32; 3]] = &[[27, 3, 0]];
+const COMPAT_G17G: &[[u32; 3]] = &[[27, 3, 0], [27, 2, 98]];
 
 /// Apple M5 (`T8142` / `G17G`) static configuration.
 pub(crate) const CHIP_T8142_G17G: ChipConfig = ChipConfig {
