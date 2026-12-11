@@ -2229,7 +2229,9 @@ pub(crate) const CODEC_G13: MicroseqCodec = MicroseqCodec {
     encode_queue_info: encode_queue_info_g13,
     encode_ring_state: encode_ring_state_g13,
     encode_context: encode_context_g13,
+    notifier_size: 0xb0,
     encode_notifier: encode_notifier_g13,
+    write_notifier_header: None,
     encode_outer_slot: encode_outer_slot_g13,
     encode_barrier: encode_barrier_g13,
     encode_init_bm: encode_init_bm_g13,
@@ -2248,7 +2250,9 @@ pub(crate) const CODEC_G14G: MicroseqCodec = MicroseqCodec {
     encode_queue_info: encode_queue_info_g13,
     encode_ring_state: encode_ring_state_g13,
     encode_context: encode_context_g13,
+    notifier_size: 0xb0,
     encode_notifier: encode_notifier_g13,
+    write_notifier_header: None,
     encode_outer_slot: encode_outer_slot_g14,
     encode_barrier: encode_barrier_g13,
     encode_init_bm: encode_init_bm_g13,
@@ -2267,7 +2271,9 @@ pub(crate) const CODEC_G14X: MicroseqCodec = MicroseqCodec {
     encode_queue_info: encode_queue_info_g14x,
     encode_ring_state: encode_ring_state_g13,
     encode_context: encode_context_g13,
+    notifier_size: 0xb0,
     encode_notifier: encode_notifier_g13,
+    write_notifier_header: None,
     encode_outer_slot: encode_outer_slot_g14,
     encode_barrier: encode_barrier_g13,
     encode_init_bm: encode_init_bm_g13,
@@ -2314,6 +2320,10 @@ pub(crate) const MICROSEQ_PROFILE_G13G: MicroseqProfile = MicroseqProfile {
     native_mesh: None,
     close_context_opcode: None,
     uses_asc_cached_slots: false,
+    notifier_active_links_offset: None,
+    batches_render_notifiers: false,
+    bumps_operand_aux: false,
+    tracks_tvb_submissions: false,
 };
 
 pub(crate) const MICROSEQ_PROFILE_G13X: MicroseqProfile = MicroseqProfile {
@@ -2343,6 +2353,10 @@ pub(crate) const MICROSEQ_PROFILE_G14X: MicroseqProfile = MicroseqProfile {
     native_mesh: None,
     close_context_opcode: None,
     uses_asc_cached_slots: false,
+    notifier_active_links_offset: None,
+    batches_render_notifiers: false,
+    bumps_operand_aux: false,
+    tracks_tvb_submissions: false,
 };
 
 // ============================================================================

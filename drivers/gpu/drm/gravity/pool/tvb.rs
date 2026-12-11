@@ -935,20 +935,20 @@ impl TvbPool {
                 scenes_buf[off..off + SceneRecord::SIZE].copy_from_slice(rec.as_bytes());
             }
         } else {
-            let is_g16g = fw.chip().abi == crate::hw::ChipAbi::G16G;
             for i in 0..=c.scene_table_slots.min(79) {
-                let compact_scene = if is_g16g {
-                    c.cycle_base + (i as u64) * c.cycle_stride
+                let cycle_idx = if c.scene_cycle_period != 0 {
+                    i % c.scene_cycle_period
                 } else {
-                    c.cycle_base + ((i % 36) as u64) * c.cycle_stride
+                    i
                 };
+                let compact_scene = c.cycle_base + (cycle_idx as u64) * c.cycle_stride;
                 let mut rec = SceneRecord::new(
                     upper_slot_bit | (c.gpu_scene_slots_va + (i as u64) * c.scene_slot_stride),
                     scene_list_va + (i as u64) * c.scene_slot_stride,
                     upper_rel_bit | compact_scene,
                     block_control_va + 0x40,
                 );
-                if is_g16g {
+                if c.seed_scene_active {
                     rec.active = 1u32.into();
                 }
                 let off = i * SceneRecord::SIZE;

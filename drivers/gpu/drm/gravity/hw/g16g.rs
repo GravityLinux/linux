@@ -2390,13 +2390,25 @@ fn encode_fragment_microseq_g16g(
     Ok(FragmentMicroseqG16G::WIRE_SIZE)
 }
 
+fn write_notifier_header_g16g(
+    threshold_va: u64,
+    event_gen: u32,
+    asid: u32,
+    out: &mut [u8],
+) -> Result<(), WireError> {
+    NotifierG16G::wire_from_bytes_mut(out)?.write_header(threshold_va, event_gen, asid);
+    Ok(())
+}
+
 pub(crate) const CODEC_G16G: MicroseqCodec = MicroseqCodec {
     ring_capacity: 0x500,
     outer_slot_size: 0x18,
     encode_queue_info: encode_queue_info_g16g,
     encode_ring_state: encode_ring_state_g16g,
     encode_context: encode_context_g16g,
+    notifier_size: NotifierG16G::WIRE_SIZE,
     encode_notifier: encode_notifier_g16g,
+    write_notifier_header: Some(write_notifier_header_g16g),
     encode_outer_slot: encode_outer_slot_g16g,
     encode_barrier: encode_barrier_g16g,
     encode_init_bm: encode_init_bm_g16g,
@@ -2440,6 +2452,10 @@ pub(crate) const MICROSEQ_PROFILE_G16G: MicroseqProfile = MicroseqProfile {
     }),
     close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
     uses_asc_cached_slots: true,
+    notifier_active_links_offset: Some(core::mem::offset_of!(NotifierG16G, active_links) as u64),
+    batches_render_notifiers: true,
+    bumps_operand_aux: true,
+    tracks_tvb_submissions: true,
 };
 
 pub(crate) const OPERAND_SPEC_G16G: OperandPoolSpec = OperandPoolSpec::DirectFList {
@@ -2510,6 +2526,8 @@ pub(crate) const TVB_SPEC_G16G: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
     scene_record1_word: 0,
     pool_a_hdr_word: 0,
     seed_pool_a_ready: false,
+    scene_cycle_period: 0,
+    seed_scene_active: true,
 });
 
 pub(crate) const SCRATCH_SPEC_G16G: ScratchSpec = ScratchSpec::Compact(CompactScratchSpec {

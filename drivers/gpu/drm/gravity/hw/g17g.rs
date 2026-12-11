@@ -629,6 +629,8 @@ pub(crate) const TVB_SPEC_G17G: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
     scene_record1_word: 1u64 << 32,
     pool_a_hdr_word: 0x50,
     seed_pool_a_ready: true,
+    scene_cycle_period: 36,
+    seed_scene_active: false,
 });
 
 /// M5 (`G17G`) render scratch specification in `ttb1` (3-page deflake + 2-page `aux_fb`).

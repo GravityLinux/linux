@@ -588,6 +588,8 @@ pub(crate) const TVB_SPEC_G17P: TvbSpec = TvbSpec::Compact(CompactTvbSpec {
     scene_record1_word: 0,
     pool_a_hdr_word: 0,
     seed_pool_a_ready: false,
+    scene_cycle_period: 36,
+    seed_scene_active: false,
 });
 
 pub(crate) const SCRATCH_SPEC_G17P: ScratchSpec = ScratchSpec::Compact(CompactScratchSpec {
