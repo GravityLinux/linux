@@ -1182,6 +1182,9 @@ static const struct of_device_id macaudio_snd_device_id[] = {
 };
 MODULE_DEVICE_TABLE(of, macaudio_snd_device_id);
 
+static int macaudio_resume_pre(struct snd_soc_card *card);
+static int macaudio_resume_post(struct snd_soc_card *card);
+
 static int macaudio_snd_platform_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
@@ -1211,6 +1214,8 @@ static int macaudio_snd_platform_probe(struct platform_device *pdev)
 	card->dev = dev;
 	card->late_probe = macaudio_late_probe;
 	card->fixup_controls = macaudio_fixup_controls;
+	card->resume_pre = macaudio_resume_pre;
+	card->resume_post = macaudio_resume_post;
 	card->component_chaining = true;
 	card->fully_routed = true;
 	card->dapm_widgets = macaudio_widgets;
@@ -1295,16 +1300,16 @@ static int macaudio_pm_suspend(struct device *dev)
 	return snd_soc_suspend(dev);
 }
 
-static int macaudio_pm_resume(struct device *dev)
+static int macaudio_resume_pre(struct snd_soc_card *card)
 {
-	struct macaudio_snd_data *ma = dev_get_drvdata(dev);
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
 	bool had_sdz_cut = (ma->sdz_pin || ma->enable_gpio) && READ_ONCE(ma->sdz_cut);
-	int ret;
 
 	/*
-	 * On shared-SDZ boards, briefly raise SDZ with DVC=MAX cached so codec
-	 * resume regcache_sync() succeeds over I2C, then immediately re-mute
-	 * and drop SDZ until userspace re-arms.
+	 * On shared-SDZ boards, briefly raise SDZ with DVC=MAX cached inside
+	 * ASoC's deferred resume work so codec regcache_sync() succeeds over
+	 * I2C; macaudio_resume_post() immediately re-mutes and drops SDZ until
+	 * userspace re-arms.
 	 */
 	if (had_sdz_cut && ma->cfg->amp != AMP_NONE) {
 		macaudio_reset_all_tas2764(ma, true);
@@ -1313,9 +1318,20 @@ static int macaudio_pm_resume(struct device *dev)
 		usleep_range(1000, 2000);
 	}
 
-	ret = snd_soc_resume(dev);
+	return 0;
+}
+
+static int macaudio_resume_post(struct snd_soc_card *card)
+{
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
+
 	macaudio_lease_set_mute(ma, true);
-	return ret;
+	return 0;
+}
+
+static int macaudio_pm_resume(struct device *dev)
+{
+	return snd_soc_resume(dev);
 }
 
 static const struct dev_pm_ops macaudio_pm_ops = {
