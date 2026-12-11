@@ -1415,8 +1415,7 @@ pub(crate) fn poll_render_flight_no_rx(
 
     if !flight.completed {
         let done_now = match flight.completion_mode {
-            ScheduledCompletionMode::DirectRingAndStatus
-            | ScheduledCompletionMode::DirectRingAndTimestampEcho => {
+            ScheduledCompletionMode::DirectRingAndStatus => {
                 let ta_drv =
                     fw.read_cached_u32(flight.ptr_ta_driver_stamp, flight.ta_driver_stamp_va)?;
                 let fr_drv =
@@ -1436,6 +1435,33 @@ pub(crate) fn poll_render_flight_no_rx(
                                 flight.ptr_fr_status,
                                 flight.fr_status_fw_va,
                             )?))
+            }
+            ScheduledCompletionMode::DirectRingAndTimestampEcho => {
+                let ta_drv =
+                    fw.read_cached_u32(flight.ptr_ta_driver_stamp, flight.ta_driver_stamp_va)?;
+                let fr_drv =
+                    fw.read_cached_u32(flight.ptr_fr_driver_stamp, flight.fr_driver_stamp_va)?;
+                let ta_ts_start =
+                    fw.read_cached_u64(flight.ptr_ta_ts_start, flight.ta_ts_start_va)?;
+                let fr_ts_start =
+                    fw.read_cached_u64(flight.ptr_fr_ts_start, flight.fr_ts_start_va)?;
+                let fr_ts_end =
+                    fw.read_cached_u64(flight.ptr_fr_ts_end, flight.fr_ts_end_va)?;
+                let ta_done_ok = ta_ts_start != 0
+                    || status_record_nonzero(fw, flight.ptr_ta_status, flight.ta_status_fw_va)?;
+                let fr_done_ok = (fr_ts_start != 0 && fr_ts_start <= fr_ts_end)
+                    || status_record_nonzero(fw, flight.ptr_fr_status, flight.fr_status_fw_va)?;
+                ta_inner_done
+                    && fr_inner_done
+                    && ta_outer_done
+                    && ta_outer_read
+                    && fr_outer_done
+                    && fr_outer_read
+                    && (flight.oom_reported
+                        || (stamp_reached(ta_drv, flight.target_stamp)
+                            && stamp_reached(fr_drv, flight.target_stamp)
+                            && ta_done_ok
+                            && fr_done_ok))
             }
             ScheduledCompletionMode::DriverStampAndPhase => {
                 if flight.oom_reported {
