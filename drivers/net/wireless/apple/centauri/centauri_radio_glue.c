@@ -425,10 +425,14 @@ static int centauri_cfg_scan(struct wiphy *wiphy,
 	struct centauri_radio *radio = centauri_wiphy_radio(wiphy);
 	int error = 0;
 
-	/* Extra probe-request IEs and firmware timing overrides are unsupported. */
-	if (request->n_ssids > CENTAURI_MAX_SCAN_SSIDS || request->ie_len ||
+	/* Firmware builds its own probe requests; ignore extra host scan IEs
+	 * and benign scheduling flags from wpa_supplicant/NetworkManager.
+	 */
+	if (request->n_ssids > CENTAURI_MAX_SCAN_SSIDS ||
 	    (request->flags & ~(NL80211_SCAN_FLAG_COLOCATED_6GHZ |
-				NL80211_SCAN_FLAG_FLUSH)) ||
+				NL80211_SCAN_FLAG_FLUSH |
+				NL80211_SCAN_FLAG_LOW_PRIORITY |
+				NL80211_SCAN_FLAG_MIN_PREQ_CONTENT)) ||
 	    request->duration_mandatory ||
 	    !request->n_channels || request->n_channels > CENTAURI_SCAN_CHANNELS)
 		return -EOPNOTSUPP;
@@ -1180,7 +1184,7 @@ static int centauri_wireless_register(struct centauri_radio *radio, const u8 *ad
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 	wiphy->flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT;
 	wiphy->max_scan_ssids = CENTAURI_MAX_SCAN_SSIDS;
-	wiphy->max_scan_ie_len = 0;
+	wiphy->max_scan_ie_len = 512;
 	wiphy->extended_capabilities = ext_caps;
 	wiphy->extended_capabilities_mask = ext_mask;
 	wiphy->extended_capabilities_len = sizeof(ext_caps);
