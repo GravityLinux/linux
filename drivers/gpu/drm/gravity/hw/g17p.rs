@@ -662,7 +662,7 @@ pub(crate) const CHIP_T8140_G17P: ChipConfig = ChipConfig {
     sgx_mmio_large: true,
     needs_l2_region: true,
     needs_firmware_region: true,
-    fault_reg_layout: FaultRegLayout::SplitG14X,
+    fault_reg_layout: FaultRegLayout::AscPrivate,
     core_mask_layout: CoreMaskLayout::PackedG14X,
     accepted_fw_compats: COMPAT_G17P,
     uat: UatConfig {
