@@ -1693,7 +1693,7 @@ impl FirmwareSession {
         &mut self,
         sgx_io: Option<&SgxIoMem<'_>>,
     ) -> Result {
-        if self.chip.abi != ChipAbi::G16G {
+        if !self.chip.uses_asc_private_fw_pages {
             return Ok(());
         }
         if self.mem.is_none() || sgx_io.is_none() || self.has_crashed() {
@@ -1718,7 +1718,10 @@ impl FirmwareSession {
         context_va: u64,
         sgx_io: Option<&SgxIoMem<'_>>,
     ) -> bool {
-        if self.chip.abi == ChipAbi::G16G {
+        if let Some(mprof) = self.chip.microseq_profile() {
+            if mprof.close_context_opcode.is_none() {
+                return true;
+            }
             if self.mem.is_none() || sgx_io.is_none() {
                 return false;
             }

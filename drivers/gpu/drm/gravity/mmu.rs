@@ -434,9 +434,7 @@ impl MmuSlots {
         if entries.is_empty() {
             return;
         }
-        if fw.chip().abi == crate::hw::ChipAbi::G16G
-            && fw.flush_fw_cache_with_sgx(sgx_io).is_err()
-        {
+        if fw.flush_fw_cache_with_sgx(sgx_io).is_err() {
             // Firmware is crashed or timed out; retain ASC-cached pages until
             // `FirmwareSession::drop` stops RTKit and frees `FirmwareMemory`.
             return;

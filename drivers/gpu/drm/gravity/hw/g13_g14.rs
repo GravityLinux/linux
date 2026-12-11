@@ -2312,6 +2312,8 @@ pub(crate) const MICROSEQ_PROFILE_G13G: MicroseqProfile = MicroseqProfile {
     tiling_control: 0xa041,
     has_fw_user_timestamp_ops: false,
     native_mesh: None,
+    close_context_opcode: None,
+    uses_asc_cached_slots: false,
 };
 
 pub(crate) const MICROSEQ_PROFILE_G13X: MicroseqProfile = MicroseqProfile {
@@ -2339,6 +2341,8 @@ pub(crate) const MICROSEQ_PROFILE_G14X: MicroseqProfile = MicroseqProfile {
     tiling_control: 0x180340,
     has_fw_user_timestamp_ops: false,
     native_mesh: None,
+    close_context_opcode: None,
+    uses_asc_cached_slots: false,
 };
 
 // ============================================================================
@@ -2426,6 +2430,7 @@ macro_rules! g13_g14_chip {
             needs_firmware_region: false,
             fault_reg_layout: $fault,
             core_mask_layout: $cmask,
+            uses_asc_private_fw_pages: false,
             accepted_fw_compats: $compat,
             uat: make_g13_g14_uat($oas, $upper),
             doorbells: DOORBELLS_G13_G14,

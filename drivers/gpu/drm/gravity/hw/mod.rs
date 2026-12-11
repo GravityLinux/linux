@@ -590,6 +590,10 @@ pub(crate) struct MicroseqProfile {
     pub(crate) has_fw_user_timestamp_ops: bool,
     /// Native object/mesh shader payload spec when supported on this chip.
     pub(crate) native_mesh: Option<NativeMeshSpec>,
+    /// Control-channel opcode used to close attached microsequence queue contexts, if any.
+    pub(crate) close_context_opcode: Option<crate::fw::proto::ControlOpcode>,
+    /// Split work slots into ASC-cached private pages and uncached host-shared pages.
+    pub(crate) uses_asc_cached_slots: bool,
 }
 
 /// Shader operand pool (`FList`) hardware entry format.
@@ -873,6 +877,9 @@ pub(crate) struct ChipConfig {
     pub(crate) needs_firmware_region: bool,
     pub(crate) fault_reg_layout: FaultRegLayout,
     pub(crate) core_mask_layout: CoreMaskLayout,
+    /// Map ASC-private firmware structures (`queue_va`, compact TVB tables, etc.)
+    /// with `PTE_FW_PRIVATE_RW` and flush the ASC data cache before unmapping.
+    pub(crate) uses_asc_private_fw_pages: bool,
     pub(crate) accepted_fw_compats: &'static [[u32; 3]],
     pub(crate) uat: UatConfig,
     pub(crate) doorbells: DoorbellMap,
@@ -889,6 +896,15 @@ impl ChipConfig {
     #[inline]
     pub(crate) const fn is_dual_asc(&self) -> bool {
         self.num_ascs > 1
+    }
+
+    #[inline]
+    pub(crate) const fn fw_private_pte_flags(&self) -> u64 {
+        if self.uses_asc_private_fw_pages {
+            regs::uat::PTE_FW_PRIVATE_RW
+        } else {
+            regs::uat::PTE_FW_SHARED_RW
+        }
     }
 
     #[inline]

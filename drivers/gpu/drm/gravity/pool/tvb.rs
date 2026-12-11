@@ -172,10 +172,7 @@ fn release_fw_allocs(
     if fw_allocs.is_empty() {
         return;
     }
-    if flush_asc
-        && fw.chip().abi == crate::hw::ChipAbi::G16G
-        && fw.flush_fw_cache_with_sgx(sgx_io).is_err()
-    {
+    if flush_asc && fw.flush_fw_cache_with_sgx(sgx_io).is_err() {
         // Do not unmap or return `PTE_FW_PRIVATE_RW` pages to the allocator
         // while ASC may still hold dirty cache lines for them; `FirmwareSession::drop`
         // reclaims all `FirmwareMemory` after RTKit stops.
@@ -783,11 +780,7 @@ impl TvbPool {
         let page = uat::PAGE_SIZE;
         let init_blocks = c.init_blocks;
 
-        let asc_priv_flags = if fw.chip().abi == crate::hw::ChipAbi::G16G {
-            uat::PTE_FW_PRIVATE_RW
-        } else {
-            uat::PTE_FW_SHARED_RW
-        };
+        let asc_priv_flags = fw.chip().fw_private_pte_flags();
         let alloc_fw_region = |fw: &mut FirmwareSession,
                                fw_allocs: &mut KVec<(u64, usize)>,
                                sz: usize,
