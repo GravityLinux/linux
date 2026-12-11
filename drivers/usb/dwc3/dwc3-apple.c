@@ -976,7 +976,8 @@ static int dwc3_apple_suspend(struct device *dev)
 	if ((of_machine_is_compatible("apple,t8132") ||
 	     of_machine_is_compatible("apple,t6040") ||
 	     of_machine_is_compatible("apple,t6041") ||
-	     of_machine_is_compatible("apple,t8140")) &&
+	     of_machine_is_compatible("apple,t8140") ||
+	     of_machine_is_compatible("apple,t8142")) &&
 	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
 	    (appledwc->state == DWC3_APPLE_HOST ||
 	     appledwc->state == DWC3_APPLE_DEVICE)) {
