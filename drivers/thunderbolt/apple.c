@@ -1055,7 +1055,8 @@ static bool apple_cio_can_keep_link(void)
 {
 	return (of_machine_is_compatible("apple,t8132") ||
 		of_machine_is_compatible("apple,t6040") ||
-		of_machine_is_compatible("apple,t6041")) &&
+		of_machine_is_compatible("apple,t6041") ||
+		of_machine_is_compatible("apple,t8142")) &&
 	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
 }
 
