@@ -542,7 +542,12 @@ pub(crate) struct MicroseqCodec {
     pub(crate) encode_queue_info: fn(&MicroseqQueueParams, &mut [u8]) -> Result<usize, WireError>,
     pub(crate) encode_ring_state: fn(u32, u32, &mut [u8]) -> Result<usize, WireError>,
     pub(crate) encode_context: fn(&mut [u8]) -> Result<usize, WireError>,
+    pub(crate) notifier_size: usize,
     pub(crate) encode_notifier: fn(u64, u32, u32, u32, &mut [u8]) -> Result<usize, WireError>,
+    /// Optional in-place notifier header updater (`(threshold_va, event_gen, asid, buf)`)
+    /// preserving firmware-owned link fields across reuses.
+    pub(crate) write_notifier_header:
+        Option<fn(u64, u32, u32, &mut [u8]) -> Result<(), WireError>>,
     pub(crate) encode_outer_slot:
         fn(&MicroseqOuterSlotParams, &mut [u8]) -> Result<usize, WireError>,
     pub(crate) encode_barrier: fn(&MicroseqBarrierParams, &mut [u8]) -> Result<usize, WireError>,
@@ -594,6 +599,15 @@ pub(crate) struct MicroseqProfile {
     pub(crate) close_context_opcode: Option<crate::fw::proto::ControlOpcode>,
     /// Split work slots into ASC-cached private pages and uncached host-shared pages.
     pub(crate) uses_asc_cached_slots: bool,
+    /// Byte offset of firmware's `active_links` u32 inside a microsequence notifier when
+    /// flight quiescence must wait for firmware to unlink the notifier.
+    pub(crate) notifier_active_links_offset: Option<u64>,
+    /// Batch consecutive render submissions onto a single shared notifier before flush.
+    pub(crate) batches_render_notifiers: bool,
+    /// Increment the operand pool `aux_va` counter on compute/render submission.
+    pub(crate) bumps_operand_aux: bool,
+    /// Increment the compact TVB submission counter on render submission.
+    pub(crate) tracks_tvb_submissions: bool,
 }
 
 /// Shader operand pool (`FList`) hardware entry format.
@@ -702,6 +716,11 @@ pub(crate) struct CompactTvbSpec {
     pub(crate) scene_record1_word: u64,
     pub(crate) pool_a_hdr_word: u64,
     pub(crate) seed_pool_a_ready: bool,
+    /// Modular wrap period for compact scene cycle addresses when `!scene_slot0_separate`
+    /// (`0` = unwrapped linear indexing).
+    pub(crate) scene_cycle_period: usize,
+    /// Pre-seed `SceneRecord::active = 1` when initializing compact TVB scene records.
+    pub(crate) seed_scene_active: bool,
 }
 
 /// TVB / Parameter Buffer pool selection.

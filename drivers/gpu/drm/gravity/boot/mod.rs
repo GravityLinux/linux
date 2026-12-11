@@ -1336,6 +1336,16 @@ impl FirmwareSession {
         Ok(unsafe { &mut *raw.cast::<T>() })
     }
 
+    /// Borrow a contiguous firmware-mapped byte slice at `va` mutably.
+    pub(crate) fn fw_bytes_mut(&mut self, va: u64, len: usize) -> Result<&mut [u8]> {
+        let pa = self.translate_fw_contiguous(va, len)?;
+        let mem = self.mem.as_mut().ok_or(ENODEV)?;
+        let raw = mem.phys_mut_ptr(pa, len)?;
+        crate::mem::dmb_oshld();
+        // SAFETY: `translate_fw_contiguous` + `phys_mut_ptr` validated `[raw, raw + len)` in bounds.
+        Ok(unsafe { core::slice::from_raw_parts_mut(raw, len) })
+    }
+
     pub(crate) fn write_fw_bytes(&mut self, va: u64, src: &[u8]) -> Result {
         let mem = self.mem.as_mut().ok_or(ENODEV)?;
         let pt = self.pt.as_ref().ok_or(ENODEV)?;

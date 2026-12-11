@@ -57,10 +57,7 @@ use crate::{
         render::RenderGeometry, //
     },
     gem::Bo,
-    hw::{
-        g16g::NotifierG16G,
-        regs::uat, //
-    },
+    hw::regs::uat,
     mem::dsb_sy,
     mmu::{
         MmuSlots,
@@ -1063,12 +1060,15 @@ pub(crate) fn stage_and_kick_microseq_compute(
 
     // 3. Encode Notifier + Threshold + Compute Work + Microsequence program.
     fw.write_fw_u64(threshold_va, 1)?;
-    if fw.chip().abi == crate::hw::ChipAbi::G16G {
-        fw.fw_mut::<NotifierG16G>(notifier_va)?.write_header(
+    if let Some(write_hdr) = codec.write_notifier_header {
+        let buf = fw.fw_bytes_mut(notifier_va, codec.notifier_size)?;
+        write_hdr(
             threshold_va,
             next_counter as u32,
             u32::from(input.asid),
-        );
+            buf,
+        )
+        .map_err(|_| EINVAL)?;
     } else {
         let mut nbuf = [0u8; MICROSEQ_MAX_NOTIFIER_BYTES];
         let nlen = (codec.encode_notifier)(
@@ -1130,7 +1130,7 @@ pub(crate) fn stage_and_kick_microseq_compute(
     fw.write_fw_bytes(work_va, &storage.work_stage[..wlen])?;
     fw.write_fw_bytes(microseq_va, &storage.ms_stage[..mlen])?;
     if let Some(pool) = input.compute_pool {
-        if fw.chip().abi == crate::hw::ChipAbi::G16G {
+        if prof.bumps_operand_aux {
             let next = fw.read_fw_u32(pool.aux_va)?.wrapping_add(1);
             fw.write_fw_u32(pool.aux_va, next)?;
         }
@@ -1179,11 +1179,9 @@ pub(crate) fn stage_and_kick_microseq_compute(
         ts_secondary_end_va: 0,
         ptr_driver_stamp: fw.cache_fw_u32(storage.cl.driver_stamp_va),
         ptr_secondary_driver_stamp: crate::mem::CachedFwPtr::empty(),
-        ptr_notifier_active_links: if fw.chip().abi == crate::hw::ChipAbi::G16G && notifier_va != 0
-        {
-            fw.cache_fw_u32(notifier_va + core::mem::offset_of!(NotifierG16G, active_links) as u64)
-        } else {
-            crate::mem::CachedFwPtr::empty()
+        ptr_notifier_active_links: match (prof.notifier_active_links_offset, notifier_va) {
+            (Some(off), va) if va != 0 => fw.cache_fw_u32(va + off),
+            _ => crate::mem::CachedFwPtr::empty(),
         },
         ptr_ts_start: fw.cache_fw_u64(ts_start_va),
         ptr_ts_end: fw.cache_fw_u64(ts_end_va),
@@ -1442,21 +1440,22 @@ pub(crate) fn stage_and_kick_microseq_render(
         //    across consecutive renders staged before `flush_staged()`, keeping
         //    `InitBM` solo). All flights in the batch keep `notifier_va` so
         //    `slot_0` cannot recycle until `NotifierG16G::active_links == 0`.
-        let is_g16g = fw.chip().abi == crate::hw::ChipAbi::G16G;
-        let (eff_notifier_va, eff_threshold_va, batch_count) = if is_g16g && !need_init_bm {
-            if let Some(sn) = storage.staged_render_notifier {
-                if sn.asid == u32::from(input.asid) {
-                    (sn.notifier_va, sn.threshold_va, sn.count.saturating_add(1))
+        let batch_notifiers = prof.batches_render_notifiers;
+        let (eff_notifier_va, eff_threshold_va, batch_count) =
+            if batch_notifiers && !need_init_bm {
+                if let Some(sn) = storage.staged_render_notifier {
+                    if sn.asid == u32::from(input.asid) {
+                        (sn.notifier_va, sn.threshold_va, sn.count.saturating_add(1))
+                    } else {
+                        (notifier_va, threshold_va, 1u32)
+                    }
                 } else {
                     (notifier_va, threshold_va, 1u32)
                 }
             } else {
                 (notifier_va, threshold_va, 1u32)
-            }
-        } else {
-            (notifier_va, threshold_va, 1u32)
-        };
-        if !is_g16g {
+            };
+        if codec.write_notifier_header.is_none() {
             fw.write_fw_u64(eff_threshold_va, 2)?;
             let mut nbuf = [0u8; MICROSEQ_MAX_NOTIFIER_BYTES];
             let nlen = (codec.encode_notifier)(
@@ -1586,15 +1585,17 @@ pub(crate) fn stage_and_kick_microseq_render(
         fw.write_fw_bytes(fr_work_va, &storage.work_stage[..fr_wlen])?;
         fw.write_fw_bytes(fr_ms_va, &storage.ms_stage[..fr_mlen])?;
 
-        if is_g16g {
+        if let Some(write_hdr) = codec.write_notifier_header {
             fw.write_fw_u64(eff_threshold_va, u64::from(batch_count) * 2)?;
-            fw.fw_mut::<NotifierG16G>(eff_notifier_va)?.write_header(
-                eff_threshold_va,
-                next_fr_stamp,
-                u32::from(input.asid),
-            );
+            let buf = fw.fw_bytes_mut(eff_notifier_va, codec.notifier_size)?;
+            write_hdr(eff_threshold_va, next_fr_stamp, u32::from(input.asid), buf)
+                .map_err(|_| EINVAL)?;
+        }
+        if prof.bumps_operand_aux {
             let next = fw.read_fw_u32(input.pools.operand.aux_va)?.wrapping_add(2);
             fw.write_fw_u32(input.pools.operand.aux_va, next)?;
+        }
+        if prof.tracks_tvb_submissions {
             input.pools.tvb_mut()?.increment_submissions(fw)?;
         }
 
@@ -1607,7 +1608,7 @@ pub(crate) fn stage_and_kick_microseq_render(
         }
         let _ = storage.fr.push_inner_item(fw, fr_work_va)?;
 
-        if is_g16g && !need_init_bm {
+        if batch_notifiers && !need_init_bm {
             storage.staged_render_notifier = Some(StagedRenderNotifier {
                 notifier_va: eff_notifier_va,
                 threshold_va: eff_threshold_va,
@@ -1663,12 +1664,9 @@ pub(crate) fn stage_and_kick_microseq_render(
             ts_secondary_end_va: ts_fr_end_va,
             ptr_driver_stamp: fw.cache_fw_u32(storage.fr.driver_stamp_va),
             ptr_secondary_driver_stamp: fw.cache_fw_u32(storage.ta.driver_stamp_va),
-            ptr_notifier_active_links: if is_g16g && eff_notifier_va != 0 {
-                fw.cache_fw_u32(
-                    eff_notifier_va + core::mem::offset_of!(NotifierG16G, active_links) as u64,
-                )
-            } else {
-                crate::mem::CachedFwPtr::empty()
+            ptr_notifier_active_links: match (prof.notifier_active_links_offset, eff_notifier_va) {
+                (Some(off), va) if va != 0 => fw.cache_fw_u32(va + off),
+                _ => crate::mem::CachedFwPtr::empty(),
             },
             ptr_ts_start: fw.cache_fw_u64(ts_ta_start_va),
             ptr_ts_end: fw.cache_fw_u64(ts_ta_end_va),
@@ -1763,14 +1761,19 @@ pub(crate) fn poll_microseq_flight(
             }
             flight.completed = true;
         }
-        let unlinked = if fw.chip().abi == crate::hw::ChipAbi::G16G && flight.notifier_va != 0 {
-            let active_links = match flight.ptr_notifier_active_links.read_u32_fast() {
-                Some(v) => v,
-                None => fw.fw_ref::<NotifierG16G>(flight.notifier_va)?.active_links.get(),
-            };
-            active_links == 0
-        } else {
-            true
+        let active_links_off = fw
+            .chip()
+            .microseq_profile()
+            .and_then(|p| p.notifier_active_links_offset);
+        let unlinked = match (active_links_off, flight.notifier_va) {
+            (Some(off), va) if va != 0 => {
+                let active_links = match flight.ptr_notifier_active_links.read_u32_fast() {
+                    Some(v) => v,
+                    None => fw.read_fw_u32(va + off)?,
+                };
+                active_links == 0
+            }
+            _ => true,
         };
         if unlinked {
             flight.quiescent = true;
