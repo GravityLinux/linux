@@ -26,7 +26,6 @@ use kernel::{
         JobQueueOps,
         JobRunnable, //
     },
-    io::Io,
     platform,
     prelude::*,
     sync::{
@@ -87,7 +86,6 @@ use crate::{
     },
     gem::Bo,
     hw::{
-        regs::sgx,
         ChipAbi,
         ChipConfig,
         SubmissionModel,
@@ -3959,27 +3957,11 @@ impl<'drm> GravityExecShared<'drm> {
         asid: u16,
         err: Error,
     ) {
-        let (info_lo, info_hi, addr_lo, addr_hi) =
-            if self.chip.is_dual_asc() || self.chip.abi == crate::hw::ChipAbi::G16G {
-                (0u32, 0u32, 0u32, 0u32)
-            } else {
-                (
-                    self.sgx
-                        .try_read(sgx::UAT_FAULT_INFO_LO)
-                        .map_or(0u32, |r| r.into_raw()),
-                    self.sgx
-                        .try_read(sgx::UAT_FAULT_INFO_HI)
-                        .map_or(0u32, |r| r.into_raw()),
-                    self.sgx
-                        .try_read(sgx::UAT_FAULT_ADDR_LO)
-                        .map_or(0u32, |r| r.into_raw()),
-                    self.sgx
-                        .try_read(sgx::UAT_FAULT_ADDR_HI)
-                        .map_or(0u32, |r| r.into_raw()),
-                )
-            };
-        let fault_info = (u64::from(info_hi) << 32) | u64::from(info_lo);
-        let fault_addr = (u64::from(addr_hi) << 32) | u64::from(addr_lo);
+        let (fault_info, fault_addr) = self
+            .chip
+            .fault_reg_layout
+            .read_uat_fault(&self.sgx)
+            .unwrap_or((0, 0));
         let fault_va = fault_addr << 6;
         let fault_unit = ((fault_info >> 9) & 0xff) as u8;
         let fault_slot = ((fault_info >> 17) & 0x3f) as u32;
@@ -4072,28 +4054,10 @@ impl<'drm> GravityExecShared<'drm> {
     }
 
     fn check_post_submit_uat_fault(&self, dev: &Device<Bound>, _vm: &Vm<'_>) {
-        if self.chip.is_dual_asc() || self.chip.abi == crate::hw::ChipAbi::G16G {
+        let Some((info, addr)) = self.chip.fault_reg_layout.read_uat_fault(&self.sgx) else {
             return;
-        }
-        let info_lo = self
-            .sgx
-            .try_read(sgx::UAT_FAULT_INFO_LO)
-            .map_or(0u32, |r| r.into_raw());
-        let info_hi = self
-            .sgx
-            .try_read(sgx::UAT_FAULT_INFO_HI)
-            .map_or(0u32, |r| r.into_raw());
-        let info = (u64::from(info_hi) << 32) | u64::from(info_lo);
+        };
         if info != 0 && self.allow_err_log() {
-            let addr_lo = self
-                .sgx
-                .try_read(sgx::UAT_FAULT_ADDR_LO)
-                .map_or(0u32, |r| r.into_raw());
-            let addr_hi = self
-                .sgx
-                .try_read(sgx::UAT_FAULT_ADDR_HI)
-                .map_or(0u32, |r| r.into_raw());
-            let addr = (u64::from(addr_hi) << 32) | u64::from(addr_lo);
             dev_warn!(
                 dev,
                 "{}: post-submit UAT_FAULT_INFO={:#x} UAT_FAULT_ADDR={:#x} (va={:#x})\n",

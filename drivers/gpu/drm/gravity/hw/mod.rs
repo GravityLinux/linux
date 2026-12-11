@@ -189,10 +189,50 @@ pub(crate) enum UscBasePolicy {
 /// UAT MMU fault register layout.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum FaultRegLayout {
-    /// Single 64-bit `0x17030` (`G13`/`G14G`).
+    /// Single 32-bit `0x17030` (`G13`/`G14G`).
     Single64,
-    /// Split 32-bit-readable `0xd8c0..0xd8cc` (`G14X`/`G16`/`G17`).
+    /// Split 32-bit-readable `0xd8c0..0xd8cc` (`G14X`/`G16S`/`G16C`).
     SplitG14X,
+    /// UAT fault registers are ASC-private (`G16G`/`G17P`/`G17G`); AP MMIO reads trigger SError.
+    AscPrivate,
+}
+
+impl FaultRegLayout {
+    /// Read `(fault_info, fault_addr)` from SGX MMIO, or `None` when UAT fault
+    /// registers are ASC-private and unreadable from the AP.
+    pub(crate) fn read_uat_fault(self, sgx: &crate::driver::SgxIoMem<'_>) -> Option<(u64, u64)> {
+        use regs::sgx;
+        match self {
+            Self::Single64 => {
+                let info = sgx
+                    .try_read(sgx::UAT_FAULT_INFO_64)
+                    .map_or(0u32, |r| r.into_raw());
+                Some((u64::from(info), 0))
+            }
+            Self::SplitG14X => {
+                let info_lo = sgx
+                    .try_read(sgx::UAT_FAULT_INFO_LO)
+                    .map_or(0u32, |r| r.into_raw());
+                let info_hi = sgx
+                    .try_read(sgx::UAT_FAULT_INFO_HI)
+                    .map_or(0u32, |r| r.into_raw());
+                let info = (u64::from(info_hi) << 32) | u64::from(info_lo);
+                let addr = if info != 0 {
+                    let addr_lo = sgx
+                        .try_read(sgx::UAT_FAULT_ADDR_LO)
+                        .map_or(0u32, |r| r.into_raw());
+                    let addr_hi = sgx
+                        .try_read(sgx::UAT_FAULT_ADDR_HI)
+                        .map_or(0u32, |r| r.into_raw());
+                    (u64::from(addr_hi) << 32) | u64::from(addr_lo)
+                } else {
+                    0
+                };
+                Some((info, addr))
+            }
+            Self::AscPrivate => None,
+        }
+    }
 }
 
 /// SGX shader core fuse mask register layout.
