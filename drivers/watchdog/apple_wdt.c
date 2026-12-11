@@ -216,7 +216,7 @@ static void apple_wdt_wd0_program_locked(struct apple_wdt *wdt, u32 ce_ticks)
 #endif
 
 	if (wdt->alarm_enabled) {
-		s64 left_ns = wdt->alarm_time * NSEC_PER_SEC - ktime_get_real_ns();
+		s64 left_ns = wdt->alarm_time * NSEC_PER_SEC - ktime_get_real_fast_ns();
 		u64 t = left_ns > 0 ?
 			mul_u64_u32_div(left_ns, wdt->clk_rate, NSEC_PER_SEC) : 1;
 
@@ -292,7 +292,7 @@ static irqreturn_t apple_wdt_wd0_irq(int irq, void *data)
 #endif
 
 	if (wdt->alarm_enabled &&
-	    ktime_get_real_ns() >= wdt->alarm_time * NSEC_PER_SEC) {
+	    ktime_get_real_fast_ns() >= wdt->alarm_time * NSEC_PER_SEC) {
 		wdt->alarm_enabled = false;
 		alarm_fired = true;
 	}
