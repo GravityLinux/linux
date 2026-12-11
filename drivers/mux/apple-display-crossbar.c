@@ -42,6 +42,23 @@
 #define T602X_REG_81C_STAT 0x81c // status of 0x024
 
 /*
+ * T8142 (M5) display crossbar registers (shifted relative to T602x).
+ */
+#define T8142_FIFO_WR_DPTX_CLK_EN 0x000
+#define T8142_FIFO_WR_N_CLK_EN 0x004
+#define T8142_FIFO_WR_UNK_EN 0x008
+#define T8142_REG_00C 0x00c
+#define T8142_FIFO_RD_N_CLK_EN 0x01c
+#define T8142_FIFO_RD_UNK_EN2 0x020
+#define T8142_OUT_PCLK1_EN 0x024
+#define T8142_OUT_N_CLK_EN 0x034
+#define T8142_OUT_UNK_EN 0x038
+#define T8142_FIFO_RD_UNK_EN 0x03c
+#define T8142_MUX_CTRL 0x044
+#define T8142_REG_048 0x048
+#define T8142_OUT_EN 0x04c
+
+/*
  * T8013, T600x, T8112 dp crossbar registers.
  */
 
@@ -241,6 +258,141 @@ static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 	return ret;
 }
 
+static int apple_dpxbar_set_t8142(struct mux_control *mux, int state)
+{
+	struct apple_dpxbar *dpxbar = mux_chip_priv(mux->chip);
+	unsigned int index = mux_control_get_index(mux);
+	unsigned long flags;
+	unsigned int mux_state;
+	unsigned int dispext_bit;
+	unsigned int dispext_bit_en;
+	unsigned int atc_bit;
+	u32 mux_mask, mux_set;
+	bool enable, was_active, now_active;
+	int ret = 0;
+
+	if (state == MUX_IDLE_DISCONNECT) {
+		mux_state = 0;
+		enable = false;
+	} else if (state >= 0 && state < 9) {
+		dispext_bit = 1 << state;
+		dispext_bit_en = 1 << (3 * state);
+		mux_state = state;
+		enable = true;
+	} else {
+		return -EINVAL;
+	}
+
+	switch (index) {
+	case MUX_DPPHY:
+		mux_mask = CROSSBAR_MUX_CTRL_DPPHY_SELECT0 |
+			   CROSSBAR_MUX_CTRL_DPPHY_SELECT1;
+		mux_set = FIELD_PREP(CROSSBAR_MUX_CTRL_DPPHY_SELECT0, mux_state) |
+			  FIELD_PREP(CROSSBAR_MUX_CTRL_DPPHY_SELECT1, mux_state);
+		atc_bit = ATC_DPPHY;
+		break;
+	case MUX_DPIN0:
+		mux_mask = CROSSBAR_MUX_CTRL_DPIN0_SELECT0 |
+			   CROSSBAR_MUX_CTRL_DPIN0_SELECT1;
+		mux_set = FIELD_PREP(CROSSBAR_MUX_CTRL_DPIN0_SELECT0, mux_state) |
+			  FIELD_PREP(CROSSBAR_MUX_CTRL_DPIN0_SELECT1, mux_state);
+		atc_bit = ATC_DPIN0;
+		break;
+	case MUX_DPIN1:
+		mux_mask = CROSSBAR_MUX_CTRL_DPIN1_SELECT0 |
+			   CROSSBAR_MUX_CTRL_DPIN1_SELECT1;
+		mux_set = FIELD_PREP(CROSSBAR_MUX_CTRL_DPIN1_SELECT0, mux_state) |
+			  FIELD_PREP(CROSSBAR_MUX_CTRL_DPIN1_SELECT1, mux_state);
+		atc_bit = ATC_DPIN1;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	ret = pm_runtime_resume_and_get(dpxbar->dev);
+	if (ret < 0)
+		return ret;
+
+	spin_lock_irqsave(&dpxbar->lock, flags);
+
+	if (enable) {
+		for (int i = 0; i < MUX_MAX; ++i) {
+			if (i == index)
+				continue;
+			if (dpxbar->selected_dispext[i] == state) {
+				spin_unlock_irqrestore(&dpxbar->lock, flags);
+				pm_runtime_put_sync(dpxbar->dev);
+				return -EBUSY;
+			}
+		}
+	}
+
+	was_active = dpxbar->selected_dispext[index] >= 0;
+
+	if (dpxbar->selected_dispext[index] >= 0) {
+		u32 prev_dispext_bit = 1 << dpxbar->selected_dispext[index];
+		u32 prev_dispext_bit_en = 1 << (3 * dpxbar->selected_dispext[index]);
+
+		dpxbar_clear32(dpxbar, T8142_FIFO_RD_UNK_EN, prev_dispext_bit);
+		dpxbar_clear32(dpxbar, T8142_FIFO_WR_DPTX_CLK_EN, prev_dispext_bit);
+		dpxbar_clear32(dpxbar, T8142_REG_00C, prev_dispext_bit);
+		dpxbar_clear32(dpxbar, T8142_OUT_PCLK1_EN, atc_bit);
+
+		dpxbar_clear32(dpxbar, T8142_FIFO_WR_UNK_EN, prev_dispext_bit);
+		dpxbar_clear32(dpxbar, T8142_FIFO_RD_UNK_EN2, prev_dispext_bit_en);
+		dpxbar_clear32(dpxbar, T8142_OUT_UNK_EN, atc_bit);
+
+		dpxbar_set32(dpxbar, T8142_FIFO_WR_N_CLK_EN, prev_dispext_bit);
+		dpxbar_set32(dpxbar, T8142_FIFO_RD_N_CLK_EN, prev_dispext_bit);
+		dpxbar_set32(dpxbar, T8142_OUT_N_CLK_EN, atc_bit);
+		dpxbar_clear32(dpxbar, T8142_OUT_EN, atc_bit);
+
+		dpxbar->selected_dispext[index] = -1;
+	}
+
+	if (enable) {
+		dpxbar_mask32(dpxbar, T8142_MUX_CTRL, mux_mask, mux_set);
+		udelay(10);
+
+		dpxbar_clear32(dpxbar, T8142_FIFO_WR_N_CLK_EN, dispext_bit);
+		dpxbar_clear32(dpxbar, T8142_FIFO_RD_N_CLK_EN, dispext_bit);
+		dpxbar_clear32(dpxbar, T8142_OUT_N_CLK_EN, atc_bit);
+
+		dpxbar_set32(dpxbar, T8142_FIFO_WR_UNK_EN, dispext_bit);
+		dpxbar_set32(dpxbar, T8142_FIFO_RD_UNK_EN2, dispext_bit_en);
+		dpxbar_set32(dpxbar, T8142_OUT_UNK_EN, atc_bit);
+		writel(0, dpxbar->regs + T8142_REG_048);
+
+		dpxbar_set32(dpxbar, T8142_FIFO_WR_DPTX_CLK_EN, dispext_bit);
+		dpxbar_set32(dpxbar, T8142_REG_00C, dispext_bit);
+		dpxbar_set32(dpxbar, T8142_OUT_PCLK1_EN, atc_bit);
+		dpxbar_set32(dpxbar, T8142_OUT_EN, atc_bit);
+		dpxbar_set32(dpxbar, T8142_FIFO_RD_UNK_EN, dispext_bit);
+
+		dpxbar->selected_dispext[index] = state;
+	}
+
+	now_active = dpxbar->selected_dispext[index] >= 0;
+	spin_unlock_irqrestore(&dpxbar->lock, flags);
+
+	if (was_active && !now_active) {
+		pm_runtime_put_noidle(dpxbar->dev);
+		pm_runtime_put_sync(dpxbar->dev);
+	} else if (was_active == now_active) {
+		pm_runtime_put_sync(dpxbar->dev);
+	}
+
+	if (enable)
+		dev_info(dpxbar->dev, "Switched %s to dispext%u,%u\n",
+			 apple_dpxbar_names[index], mux_state >> 1,
+			 mux_state & 1);
+	else
+		dev_info(dpxbar->dev, "Switched %s to disconnected state\n",
+			 apple_dpxbar_names[index]);
+
+	return ret;
+}
+
 static int apple_dpxbar_set(struct mux_control *mux, int state)
 {
 	struct apple_dpxbar *dpxbar = mux_chip_priv(mux->chip);
@@ -395,7 +547,7 @@ static int apple_dpxbar_runtime_resume(struct device *dev)
 {
 	struct apple_dpxbar *dpxbar = dev_get_drvdata(dev);
 
-	if (!dpxbar->is_t6020) {
+	if (!dpxbar->is_t6020 && !of_device_is_compatible(dev->of_node, "apple,t8142-display-crossbar")) {
 		readl(dpxbar->regs + UNK_TUNABLE);
 		writel(dpxbar->hw->tunable, dpxbar->regs + UNK_TUNABLE);
 		readl(dpxbar->regs + UNK_TUNABLE);
@@ -442,6 +594,10 @@ static const struct mux_control_ops apple_dpxbar_t602x_ops = {
 	.set = apple_dpxbar_set_t602x,
 };
 
+static const struct mux_control_ops apple_dpxbar_t8142_ops = {
+	.set = apple_dpxbar_set_t8142,
+};
+
 static int apple_dpxbar_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -467,7 +623,8 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 	if (IS_ERR(dpxbar->regs))
 		return PTR_ERR(dpxbar->regs);
 
-	if (!dpxbar->is_t6020) {
+	if (!dpxbar->is_t6020 &&
+	    !of_device_is_compatible(dev->of_node, "apple,t8142-display-crossbar")) {
 		readl(dpxbar->regs + UNK_TUNABLE);
 		writel(hw->tunable, dpxbar->regs + UNK_TUNABLE);
 		readl(dpxbar->regs + UNK_TUNABLE);
@@ -516,6 +673,11 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t6020 = {
 	.ops = &apple_dpxbar_t602x_ops,
 };
 
+static const struct apple_dpxbar_hw apple_dpxbar_hw_t8142 = {
+	.n_ufp = 9,
+	.ops = &apple_dpxbar_t8142_ops,
+};
+
 static const struct of_device_id apple_dpxbar_ids[] = {
 	{
 		.compatible = "apple,t8103-display-crossbar",
@@ -532,6 +694,10 @@ static const struct of_device_id apple_dpxbar_ids[] = {
 	{
 		.compatible = "apple,t6020-display-crossbar",
 		.data = &apple_dpxbar_hw_t6020,
+	},
+	{
+		.compatible = "apple,t8142-display-crossbar",
+		.data = &apple_dpxbar_hw_t8142,
 	},
 	{}
 };
