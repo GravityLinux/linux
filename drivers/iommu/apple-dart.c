@@ -516,8 +516,12 @@ apple_dart_hw_sync_locked(struct io_pgtable_cfg *cfg,
 			u64 *ptep = cfg->apple_dart_cfg.ttbr[idx];
 			if (!ttbrep || !ptep)
 				continue;
-			for (int entry = 0; entry < dart->pgsize / sizeof(*ptep); entry++)
-				ttbrep[entry] = ptep[entry];
+			for (int entry = 0; entry < dart->pgsize / sizeof(*ptep); entry++) {
+				u64 val = READ_ONCE(ptep[entry]);
+
+				if (READ_ONCE(ttbrep[entry]) != val)
+					WRITE_ONCE(ttbrep[entry], val);
+			}
 		}
 	}
 
@@ -601,8 +605,54 @@ apple_dart_t8020_hw_invalidate_tlb(struct apple_dart_stream_map *stream_map)
 }
 
 static int
+apple_dart_t8110_hw_invalidate_range_locked(struct apple_dart_stream_map *stream_map,
+					    u64 start, u64 end)
+{
+	struct apple_dart *dart = stream_map->dart;
+	int sid, ret = 0;
+	u32 val;
+
+	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
+		writel((start >> 14) << 2, dart->regs + DART_T8110_TLB_RANGE_START);
+		writel((end >> 14) << 2, dart->regs + DART_T8110_TLB_RANGE_END);
+		writel(DART_T8110_TLB_RANGE_COMMAND | sid,
+		       dart->regs + DART_T8110_TLB_CMD);
+		mb();
+		writel(0, dart->regs + DART_T8110_TLB_POST_COMMAND);
+		mb();
+		ret = readl_poll_timeout_atomic(
+			dart->regs + DART_T8110_TLB_CMD, val,
+			!(val & DART_T8110_TLB_CMD_BUSY), 1,
+			DART_STREAM_COMMAND_BUSY_TIMEOUT);
+		if (ret) {
+			dev_err(dart->dev,
+				"changed range invalidation timed out for SID %d\n",
+				sid);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static int
 apple_dart_t8110_hw_invalidate_tlb(struct apple_dart_stream_map *stream_map)
 {
+	struct apple_dart *dart = stream_map->dart;
+
+	if (dart->scoped_tlbi) {
+		unsigned long flags;
+		u64 end = min_t(u64, dart->dma_max, DMA_BIT_MASK(42));
+		int ret;
+
+		spin_lock_irqsave(&dart->lock, flags);
+		ret = apple_dart_t8110_hw_invalidate_range_locked(stream_map,
+								  dart->dma_min,
+								  end);
+		spin_unlock_irqrestore(&dart->lock, flags);
+		return ret;
+	}
+
 	return apple_dart_t8110_hw_tlb_command(
 		stream_map, DART_T8110_TLB_CMD_OP_FLUSH_SID);
 }
@@ -721,29 +771,23 @@ static int apple_dart_hw_reset(struct apple_dart *dart)
 	return dart->hw->invalidate_tlb(&stream_map);
 }
 
-/* Use DART 2.3 scoped range TLB invalidation when supported. */
+/* Use DART 2.3+ flush-by-DVA scoped range TLB invalidation when supported. */
 static bool apple_dart_uses_scoped_tlbi(struct apple_dart_domain *domain,
-                                      struct apple_dart *dart)
+					struct apple_dart *dart)
 {
-	struct io_pgtable_cfg *cfg =
-		&io_pgtable_ops_to_pgtable(domain->pgtbl_ops)->cfg;
-
-	return dart->scoped_tlbi && cfg->apple_dart_cfg.n_levels == 3;
+	return dart->scoped_tlbi && domain->pgtbl_ops;
 }
 
 static int apple_dart_invalidate_range(struct apple_dart_domain *domain,
-                                      struct apple_dart_stream_map *stream_map,
-                                      u64 start, u64 size)
+				       struct apple_dart_stream_map *stream_map,
+				       u64 start, u64 size)
 {
 	struct apple_dart *dart = stream_map->dart;
 	struct io_pgtable_cfg *cfg =
 		&io_pgtable_ops_to_pgtable(domain->pgtbl_ops)->cfg;
 	unsigned long flags;
-	int sid, ret = 0;
-	u32 val;
+	int ret;
 	u64 end;
-	struct { u64 start, end; } ranges[1];
-	unsigned int nranges = 1;
 
 	if (!size)
 		return 0;
@@ -751,36 +795,12 @@ static int apple_dart_invalidate_range(struct apple_dart_domain *domain,
 	    WARN_ON_ONCE(end > DMA_BIT_MASK(42)))
 		return -EINVAL;
 
-	ranges[0].start = start;
-	ranges[0].end = end;
 	spin_lock_irqsave(&dart->lock, flags);
-	apple_dart_hw_sync_locked(cfg, stream_map);
+	if (dart->locked)
+		apple_dart_hw_sync_locked(cfg, stream_map);
 	mb();
-	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
-		for (unsigned int r = 0; r < nranges; r++) {
-			writel((ranges[r].start >> 14) << 2,
-			       dart->regs + DART_T8110_TLB_RANGE_START);
-			writel((ranges[r].end >> 14) << 2,
-			       dart->regs + DART_T8110_TLB_RANGE_END);
-			writel(DART_T8110_TLB_RANGE_COMMAND | sid,
-			       dart->regs + DART_T8110_TLB_CMD);
-			mb();
-			writel(0, dart->regs + DART_T8110_TLB_POST_COMMAND);
-			mb();
-			ret = readl_poll_timeout_atomic(
-				dart->regs + DART_T8110_TLB_CMD, val,
-				!(val & DART_T8110_TLB_CMD_BUSY), 1,
-				DART_STREAM_COMMAND_BUSY_TIMEOUT);
-			if (ret)
-				break;
-		}
-		if (ret)
-			break;
-	}
+	ret = apple_dart_t8110_hw_invalidate_range_locked(stream_map, start, end);
 	spin_unlock_irqrestore(&dart->lock, flags);
-	if (ret)
-		dev_err(dart->dev, "changed range invalidation timed out for SID %d\n",
-			sid);
 	return ret;
 }
 
@@ -979,7 +999,7 @@ static bool apple_dart_firmware_leaves_unchanged(struct io_pgtable_cfg *cfg,
 			if (!(old & 1) && !(new & 1))
 				continue;
 			if (!(old & 1) || !(new & 1)) {
-				dev_err(dart->dev,
+				dev_dbg(dart->dev,
 					"retained import root mismatch sid=%d index=%u old=%#llx new=%#llx\n",
 					sid, i, old, new);
 				return false;
@@ -996,7 +1016,7 @@ static bool apple_dart_firmware_leaves_unchanged(struct io_pgtable_cfg *cfg,
 				for (unsigned int j = 0; j < dart->pgsize / sizeof(u64); j++) {
 					if (a[j] == b[j])
 						continue;
-					dev_err(dart->dev,
+					dev_dbg(dart->dev,
 						"retained import leaf mismatch sid=%d root=%u leaf=%u old=%#llx new=%#llx\n",
 						sid, i, j, a[j], b[j]);
 					break;
@@ -1035,17 +1055,19 @@ apple_dart_setup_translation_locked(struct apple_dart_domain *domain,
 				 "empty retained context initialized; scoped maintenance active\n");
 			return stream_map->dart->hw->invalidate_tlb(stream_map);
 		}
-		if (!apple_dart_firmware_leaves_unchanged(pgtbl_cfg, stream_map)) {
-			dev_err(stream_map->dart->dev,
-				"retained firmware leaf import changed mappings\n");
-			return -EINVAL;
+		if (apple_dart_firmware_leaves_unchanged(pgtbl_cfg, stream_map)) {
+			/* Equivalent complete leaf pages: no translation changed. */
+			apple_dart_hw_sync_locked(pgtbl_cfg, stream_map);
+			mb();
+			dev_info(stream_map->dart->dev,
+				 "retained firmware leaves unchanged; scoped maintenance active\n");
+			return 0;
 		}
-		/* Equivalent complete leaf pages: no translation changed. */
 		apple_dart_hw_sync_locked(pgtbl_cfg, stream_map);
 		mb();
 		dev_info(stream_map->dart->dev,
-			 "retained firmware leaves unchanged; scoped maintenance active\n");
-		return 0;
+			 "locked context initialized; scoped maintenance active\n");
+		return stream_map->dart->hw->invalidate_tlb(stream_map);
 	}
 	apple_dart_hw_sync_locked(pgtbl_cfg, stream_map);
 	return stream_map->dart->hw->invalidate_tlb(stream_map);
@@ -2049,10 +2071,11 @@ static int apple_dart_probe(struct platform_device *pdev)
 
 	dart->locked = apple_dart_is_locked(dart);
 	/* Cache this while the device is powered; never probe during map/unmap. */
-	dart->scoped_tlbi = dart->locked && dart->hw->type == DART_T8110 &&
-		FIELD_GET(DART_T8110_PARAMS3_VER_MAJ, dart_params[2]) == 2 &&
-		FIELD_GET(DART_T8110_PARAMS3_VER_MIN, dart_params[2]) == 3 &&
-		(dart_params[1] & BIT(3)) && (dart_params[1] & BIT(4));
+	dart->scoped_tlbi = dart->hw->type == DART_T8110 &&
+		(dart_params[2] & 0xffff) >= 0x203 &&
+		((dart_params[1] & BIT(7)) ||
+		 (dart->locked && (dart_params[1] & BIT(3)) &&
+		  (dart_params[1] & BIT(4))));
 	ret = apple_dart_parse_sid_remap(dart);
 	if (ret)
 		goto err_clk_disable;
