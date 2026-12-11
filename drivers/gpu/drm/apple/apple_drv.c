@@ -26,6 +26,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_crtc.h>
@@ -922,12 +923,66 @@ static int apple_platform_suspend(struct device *dev)
 	return 0;
 }
 
+static void apple_sanitize_resume_state(struct drm_device *drm)
+{
+	struct drm_atomic_commit *state = drm->mode_config.suspend_state;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *crtc_state;
+	int i, err;
+
+	if (!state)
+		return;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, err);
+	state->acquire_ctx = &ctx;
+
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+		struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
+		struct drm_connector *conn;
+		struct drm_connector_state *conn_state;
+		struct drm_plane *plane;
+		struct drm_plane_state *plane_state;
+		int j;
+
+		if (!crtc_state->enable && !crtc_state->active)
+			continue;
+		if (!dcp_is_unhealthy(apple_crtc->dcp))
+			continue;
+
+		dev_warn(drm->dev,
+			 "Disabling unhealthy CRTC %s in resume state\n",
+			 crtc->name);
+
+		for_each_new_connector_in_state(state, conn, conn_state, j) {
+			if (conn_state->crtc == crtc)
+				WARN_ON(drm_atomic_set_crtc_for_connector(conn_state, NULL));
+		}
+
+		for_each_new_plane_in_state(state, plane, plane_state, j) {
+			if (plane_state->crtc == crtc) {
+				WARN_ON(drm_atomic_set_crtc_for_plane(plane_state, NULL));
+				drm_atomic_set_fb_for_plane(plane_state, NULL);
+			}
+		}
+
+		crtc_state->active = false;
+		crtc_state->enable = false;
+		WARN_ON(drm_atomic_set_mode_for_crtc(crtc_state, NULL));
+	}
+
+	state->acquire_ctx = NULL;
+	DRM_MODESET_LOCK_ALL_END(drm, ctx, err);
+}
+
 static int apple_platform_resume(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
-	if (apple)
+	if (apple) {
+		apple_sanitize_resume_state(&apple->drm);
 		drm_mode_config_helper_resume(&apple->drm);
+	}
 
 	return 0;
 }

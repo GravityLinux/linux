@@ -524,12 +524,23 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 	}
 
 	needs_modeset = drm_atomic_crtc_needs_modeset(crtc_state) || !dcp->valid_mode;
-	if (!needs_modeset && !dcp->connector->connected) {
+	if (crtc_state->active && !needs_modeset && !dcp->connector->connected) {
 		dev_err(dcp->dev, "crtc_atomic_check: disconnected but no modeset\n");
 		return -EINVAL;
 	}
 
 	return 0;
+}
+
+bool dcp_is_unhealthy(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	if (!dcp)
+		return true;
+
+	return dcp->crashed || dcp_retirement_is_retired(dcp) ||
+	       dcp_retirement_failed(dcp);
 }
 
 int dcp_get_connector_type(struct platform_device *pdev)
