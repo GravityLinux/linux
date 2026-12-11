@@ -481,8 +481,8 @@ pub(super) fn boot_g17p(
             let full = (1u32 << cores_per_cl) - 1;
             if hw_core_mask != 0 && (hw_core_mask & !full) == 0 {
                 hw_core_mask
-            } else if chip.chip_id == 0x8140 {
-                0x3d
+            } else if let Some(default_mask) = chip.boot_profile.default_core_mask {
+                default_mask
             } else {
                 full
             }

@@ -906,6 +906,18 @@ pub(crate) enum PowerSpec {
     HostDvfsAndPmpPtd(DvfsPmpProfile),
 }
 
+/// Static per-variant `HardwareData` and `PowerController` parameters for `G16S`/`G16C`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct G16HwDataSpec {
+    pub(crate) core_count: u32,
+    pub(crate) cluster_mask: u32,
+    pub(crate) policy_fb8: u32,
+    pub(crate) sensor_g2tr: u32,
+    pub(crate) sensor_g3tr: u32,
+    pub(crate) sensor_cluster_mask: u32,
+    pub(crate) sensor_mask: u64,
+}
+
 /// Per-chip compute, operand-pool, and boot-data parameters shared by `fw/`
 /// codecs and runtime bringup.
 #[derive(Copy, Clone, Debug)]
@@ -934,6 +946,12 @@ pub(crate) struct BootProfile {
     pub(crate) power_spec: PowerSpec,
     /// Fallback maximum P-state index when the device tree exposes `<= 1` OPP.
     pub(crate) default_max_pstate: u32,
+    /// Promote OPP ladder group 5 branch B from row 5 to row 6 when active (`G16S`/`G16C`).
+    pub(crate) opp_promote_group5_row6: bool,
+    /// Fallback hardware core mask when neither DT nor `CORE_MASK_0` fuse provides one.
+    pub(crate) default_core_mask: Option<u32>,
+    /// Variant-specific `G16S`/`G16C` `HardwareData` / `PowerController` parameters.
+    pub(crate) g16_hwdata: Option<G16HwDataSpec>,
 }
 
 /// Static per-SoC descriptor attached to each `OF_ID_TABLE` entry.

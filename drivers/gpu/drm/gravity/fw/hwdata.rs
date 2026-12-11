@@ -27,7 +27,6 @@ use crate::{
         g16g,
         g17g,
         g17p,
-        ChipAbi,
         ChipConfig,
         HardwareId,
         MmioAccess, //
@@ -1307,8 +1306,8 @@ impl OppLadder {
             out.core_mv[i] = out.cluster_core[i][0];
             out.mem_mv[i] = out.cluster_mem[i][0];
         }
-        // Qualified T604x (M4 Pro/Max) active ladder: group 5 uses row 6 on both branches.
-        if matches!(chip.abi, ChipAbi::G16S | ChipAbi::G16C)
+        // Qualified active ladder quirk: group 5 uses row 6 on both branches.
+        if chip.boot_profile.opp_promote_group5_row6
             && out.index_a[5] == 6
             && out.index_b[5] == 5
         {
@@ -1345,8 +1344,10 @@ pub(crate) fn encode_hwdata_g16(
     let hw = HwDataG16Prefix::wire_from_bytes_mut(head_bytes)?;
     let tail = HwDataG16CTail::wire_from_bytes_mut(tail_bytes)?;
 
-    // Static G16C baseline policy words
-    hw.chip_id = 0x6041u32.into();
+    let g16 = chip.boot_profile.g16_hwdata.ok_or(WireError::Invalid)?;
+
+    // Static G16S/G16C baseline and variant policy words
+    hw.chip_id = chip.chip_id.into();
     hw.policy_ea4 = 1u32.into();
     hw.policy_eb8 = 1u32.into();
     hw.policy_ec0 = 1u32.into();
@@ -1363,12 +1364,12 @@ pub(crate) fn encode_hwdata_g16(
     hw.policy_f38 = 1u32.into();
     hw.policy_f4c = 0x31u32.into();
     hw.policy_f6c = 1u32.into();
-    hw.policy_f88 = 40u32.into();
-    hw.policy_f8c = 0xffu32.into();
+    hw.policy_f88 = g16.core_count.into();
+    hw.policy_f8c = g16.cluster_mask.into();
     hw.policy_fac = 1u32.into();
-    hw.policy_fb8 = 0x1du32.into();
+    hw.policy_fb8 = g16.policy_fb8.into();
     hw.policy_fbc = 4u32.into();
-    hw.policy_fc0 = 40u32.into();
+    hw.policy_fc0 = g16.core_count.into();
     hw.max_pstate_a = 10u32.into();
     hw.max_pstate_b = 10u32.into();
 
@@ -1377,7 +1378,7 @@ pub(crate) fn encode_hwdata_g16(
     tail.policy_254c = 3u32.into();
     tail.policy_2550 = 7u32.into();
     tail.policy_2554 = 7u32.into();
-    tail.core_count_mirror = 40u32.into();
+    tail.core_count_mirror = g16.core_count.into();
     tail.policy_2578 = 1u32.into();
     tail.policy_25f4 = 2u32.into();
     tail.policy_25fc = 1u32.into();
@@ -1388,16 +1389,6 @@ pub(crate) fn encode_hwdata_g16(
     tail.policy_26f4 = 1u32.into();
     tail.sentinel_3d98 = u32::MAX.into();
     tail.sentinel_3db0 = u32::MAX.into();
-
-    // G16S (M4 Pro, 20-core) typed overrides
-    if chip.abi == crate::hw::ChipAbi::G16S {
-        hw.chip_id = 0x6040u32.into();
-        hw.policy_f88 = 20u32.into();
-        hw.policy_fc0 = 20u32.into();
-        hw.policy_f8c = 0x000fu32.into();
-        hw.policy_fb8 = 0x001cu32.into();
-        tail.core_count_mirror = 20u32.into();
-    }
 
     // Static transport defaults (2 x [0, 1, 1, 1], channel_count = 46, 12 x u32::MAX)
     tail.transport.channel_count = 46u16.into();
@@ -1558,6 +1549,7 @@ pub(crate) fn encode_power_controller_g16(
         return Err(WireError::Invalid);
     }
 
+    let g16 = chip.boot_profile.g16_hwdata.ok_or(WireError::Invalid)?;
     let pc = PowerControllerG16::wire_init_in_slice(out)?;
 
     // Static G16C power-controller calibration baseline
@@ -1585,7 +1577,11 @@ pub(crate) fn encode_power_controller_g16(
     pc.fast_die_count = 4u32.into();
     pc.fast_die_one = 0x3f80_0000u32.into();
     pc.fast_die_scale_65536 = 0x4780_0000u32.into();
-    pc.fast_die_limit = 11_000u32.into();
+    pc.fast_die_limit = chip
+        .boot_profile
+        .fast_die0_limit_temp
+        .saturating_mul(100)
+        .into();
     pc.turbo_kp = 0x43c8_0000u32.into(); // 400.0f
     pc.turbo_scale_65536 = 0x4780_0000u32.into();
     pc.turbo_ki = 0x42c8_0000u32.into(); // 100.0f
@@ -1617,35 +1613,20 @@ pub(crate) fn encode_power_controller_g16(
     pc.aux_f5 = 0x40a0_0000u32.into(); // 5.0f
     pc.sensor_g0tr = u32::from_be_bytes(*b"g0TR").into();
     pc.sensor_g1tr = u32::from_be_bytes(*b"g1TR").into();
-    pc.sensor_g2tr = u32::from_be_bytes(*b"g2TR").into();
-    pc.sensor_g3tr = u32::from_be_bytes(*b"g3TR").into();
-    pc.sensor_cluster_mask = 0x0fu32.into();
+    pc.sensor_g2tr = g16.sensor_g2tr.into();
+    pc.sensor_g3tr = g16.sensor_g3tr.into();
+    pc.sensor_cluster_mask = g16.sensor_cluster_mask.into();
     pc.sensor_r0tr = u32::from_be_bytes(*b"r0TR").into();
     pc.sensor_enable = 1u32.into();
 
-    pc.fast_die_sensor_mask = 0x2a22_2aa2_2a22_2aa2u64.into();
-    pc.ceil_sensor_mask = 0x2a22_2aa2_2a22_2aa2u64.into();
-    pc.thermal_sensor_mask = 0x2a22_2aa2_2a22_2aa2u64.into();
+    pc.fast_die_sensor_mask = g16.sensor_mask.into();
+    pc.ceil_sensor_mask = g16.sensor_mask.into();
+    pc.thermal_sensor_mask = g16.sensor_mask.into();
 
     for i in 0..11 {
         pc.scale_102[i] = SCALE_1_02_BITS.into();
     }
     pc.power_halfwords.fill(0x7fffu16.into());
-
-    // G16S (M4 Pro) typed power/sensor overrides
-    if chip.abi == crate::hw::ChipAbi::G16S {
-        pc.fast_die_limit = chip
-            .boot_profile
-            .fast_die0_limit_temp
-            .saturating_mul(100)
-            .into();
-        pc.sensor_g2tr = 0u32.into();
-        pc.sensor_g3tr = 0u32.into();
-        pc.sensor_cluster_mask = 3u32.into();
-        pc.fast_die_sensor_mask = 0x2a22_2aa2u64.into();
-        pc.ceil_sensor_mask = 0x2a22_2aa2u64.into();
-        pc.thermal_sensor_mask = 0x2a22_2aa2u64.into();
-    }
 
     let max_scaled = 1000u32; // 100 * (11 - 1)
     let duty = 40u32;

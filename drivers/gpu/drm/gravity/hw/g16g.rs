@@ -2570,6 +2570,9 @@ pub(crate) const BOOT_PROFILE_G16G: BootProfile = BootProfile {
     primary_status_defaults: &[],
     power_spec: PowerSpec::PmpActivityVoteOnly,
     default_max_pstate: 10,
+    opp_promote_group5_row6: false,
+    default_core_mask: None,
+    g16_hwdata: None,
 };
 
 const COMPAT_G16G: &[[u32; 3]] = &[[26, 6, 2]];

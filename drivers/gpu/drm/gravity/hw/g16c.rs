@@ -62,6 +62,7 @@ use crate::{
         DoorbellMap,
         DvfsPmpProfile,
         FaultRegLayout,
+        G16HwDataSpec,
         GpuGen,
         GpuVariant,
         GridAllocSpec,
@@ -856,6 +857,26 @@ const UAT_CONFIG_G16_SCHED: UatConfig = UatConfig {
 
 const COMPAT_G16_SCHED: &[[u32; 3]] = &[[26, 6, 2]];
 
+const G16_HWDATA_G16C: G16HwDataSpec = G16HwDataSpec {
+    core_count: 40,
+    cluster_mask: 0xff,
+    policy_fb8: 0x1d,
+    sensor_g2tr: u32::from_be_bytes(*b"g2TR"),
+    sensor_g3tr: u32::from_be_bytes(*b"g3TR"),
+    sensor_cluster_mask: 0x0f,
+    sensor_mask: 0x2a22_2aa2_2a22_2aa2,
+};
+
+const G16_HWDATA_G16S: G16HwDataSpec = G16HwDataSpec {
+    core_count: 20,
+    cluster_mask: 0x0f,
+    policy_fb8: 0x1c,
+    sensor_g2tr: 0,
+    sensor_g3tr: 0,
+    sensor_cluster_mask: 3,
+    sensor_mask: 0x2a22_2aa2,
+};
+
 /// Boot & DVFS/PMP profile for M4 Max (`T6041` / `G16C`, 4 clusters / 40 cores).
 pub(crate) const BOOT_PROFILE_G16C: BootProfile = BootProfile {
     abi: ChipAbi::G16C,
@@ -895,6 +916,9 @@ pub(crate) const BOOT_PROFILE_G16C: BootProfile = BootProfile {
         dcs_base: 0x2_2020_0000,
     }),
     default_max_pstate: 10,
+    opp_promote_group5_row6: true,
+    default_core_mask: None,
+    g16_hwdata: Some(G16_HWDATA_G16C),
 };
 
 /// Boot & DVFS/PMP profile for M4 Pro (`T6040` / `G16S`, 2 clusters / 20 cores).
@@ -936,6 +960,9 @@ pub(crate) const BOOT_PROFILE_G16S: BootProfile = BootProfile {
         dcs_base: 0x2_2020_0000,
     }),
     default_max_pstate: 10,
+    opp_promote_group5_row6: true,
+    default_core_mask: None,
+    g16_hwdata: Some(G16_HWDATA_G16S),
 };
 
 /// M4 Pro (`T6040` / `G16S`) static configuration.
