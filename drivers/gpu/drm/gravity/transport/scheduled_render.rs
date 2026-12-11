@@ -463,14 +463,9 @@ fn write_work_record_with_wrap(
     wrap_reuse: bool,
     is_fragment: bool,
     framing: ScheduledFraming,
-    completion_mode: ScheduledCompletionMode,
+    merge_on_wrap_reuse: bool,
 ) -> Result {
-    if wrap_reuse
-        && !matches!(
-            completion_mode,
-            ScheduledCompletionMode::DirectRingAndTimestampEcho
-        )
-    {
+    if wrap_reuse && merge_on_wrap_reuse {
         fw.fw_mut::<WorkRecord>(rec_va)?.merge_wrapped_from(
             rec,
             matches!(framing, ScheduledFraming::DirectWithEventSignal),
@@ -1182,7 +1177,7 @@ fn stage_and_kick_render_with_scratch(
         input.wrap_reuse,
         false,
         prof.framing,
-        prof.completion_mode,
+        prof.merge_work_record_on_wrap_reuse,
     )?;
     write_work_record_with_wrap(
         fw,
@@ -1191,7 +1186,7 @@ fn stage_and_kick_render_with_scratch(
         input.wrap_reuse,
         true,
         prof.framing,
-        prof.completion_mode,
+        prof.merge_work_record_on_wrap_reuse,
     )?;
 
     // 7. Push inner ring pointers for FR and TA.

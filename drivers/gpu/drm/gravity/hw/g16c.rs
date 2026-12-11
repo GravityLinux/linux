@@ -74,6 +74,7 @@ use crate::{
         OperandStageSpec,
         PowerSpec,
         ScheduledCodec,
+        ComputeWrapperMode,
         ScheduledCompletionMode,
         ScheduledFraming,
         ScheduledKickMode,
@@ -718,10 +719,15 @@ pub(crate) const SCHEDULED_PROFILE_G16: ScheduledProfile = ScheduledProfile {
     close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
     slot_pool_depth: 8,
     render_lane_reuse_ignores_priority: false,
+    compute_event_grid_bias: 0,
+    compute_support_mirrors_active_counter: false,
+    compute_wrapper_mode: ComputeWrapperMode::WrappedNamespaceAndPriority,
+    merge_work_record_on_wrap_reuse: true,
 };
 
 pub(crate) const OPERAND_SPEC_G16: OperandPoolSpec = OperandPoolSpec::BankedFList {
     bank_format: OperandBankFormat::G16PolicyTable,
+    reserved_boot_banks: 1,
     // Power-of-2 buffer counts so total 4 KiB pages (16*2048 = 2^15 compute,
     // 32*2048 = 2^16 render) exactly divide the 2^21-entry (16 MiB) directory.
     // Tiling the directory with these pages keeps every hardware-cached FList

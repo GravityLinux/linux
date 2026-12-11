@@ -69,6 +69,7 @@ use crate::{
         OperandStageSpec,
         PowerSpec,
         ScheduledCodec,
+        ComputeWrapperMode,
         ScheduledCompletionMode,
         ScheduledFraming,
         ScheduledKickMode,
@@ -518,10 +519,15 @@ pub(crate) const SCHEDULED_PROFILE_G17P: ScheduledProfile = ScheduledProfile {
     close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
     slot_pool_depth: 8,
     render_lane_reuse_ignores_priority: false,
+    compute_event_grid_bias: 0,
+    compute_support_mirrors_active_counter: false,
+    compute_wrapper_mode: ComputeWrapperMode::DirectFixedOrdinal,
+    merge_work_record_on_wrap_reuse: true,
 };
 
 pub(crate) const OPERAND_SPEC_G17P: OperandPoolSpec = OperandPoolSpec::BankedFList {
     bank_format: OperandBankFormat::G17PBankTable,
+    reserved_boot_banks: 2,
     // Power-of-2 buffer counts so total 4 KiB pages (16*256 = 2^12 compute,
     // 32*256 = 2^13 render) exactly divide the 2^18-entry (2 MiB) directory.
     compute: OperandStageSpec {

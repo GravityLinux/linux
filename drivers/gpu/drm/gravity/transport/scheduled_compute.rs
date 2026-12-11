@@ -67,6 +67,7 @@ use crate::{
     hw::{
         regs::uat,
         OperandPoolSpec,
+        ComputeWrapperMode,
         ScheduledCompletionMode,
         ScheduledFraming,
         ScheduledKickMode, //
@@ -976,14 +977,7 @@ pub(crate) fn stage_and_kick_compute(
             sampler_array_va: input.cmd.sampler_heap,
             sampler_count: input.cmd.sampler_count,
             dispatch_addrs,
-            event_grid: if matches!(
-                prof.completion_mode,
-                ScheduledCompletionMode::DirectRingAndTimestampEcho
-            ) {
-                u32::from((input.event_grid.wrapping_sub(32)) & 0x3f)
-            } else {
-                u32::from(input.event_grid)
-            },
+            event_grid: u32::from(prof.encode_compute_grid(input.event_grid)),
             queue_submission: if prof.compute_queue_sub_from_ordinal {
                 ordinal + 1
             } else {
@@ -1021,18 +1015,12 @@ pub(crate) fn stage_and_kick_compute(
     fw.write_fw_u64(ts_end_va, 0)?;
     fw.write_fw_bytes(zero_page_va, &[0u8; 0x40])?;
     if prof.compute_dispatch_uses_slot_va {
-        if matches!(
-            prof.completion_mode,
-            ScheduledCompletionMode::DirectRingAndTimestampEcho
-        ) {
-            let active = fw.next_compute_aux_counter();
-            fw.write_fw_u32(input.pool.aux_va, active)?;
-            let active64 = u64::from(active);
+        let aux_seq = fw.next_compute_aux_counter();
+        fw.write_fw_u32(input.pool.aux_va, aux_seq)?;
+        if prof.compute_support_mirrors_active_counter {
+            let active64 = u64::from(aux_seq);
             fw.write_fw_u64(input.pool.support_va, active64)?;
             fw.write_fw_u64(input.pool.support_va + 0x40, active64 << 32)?;
-        } else {
-            let aux_seq = fw.next_compute_aux_counter();
-            fw.write_fw_u32(input.pool.aux_va, aux_seq)?;
         }
         fw.write_fw_u64(dispatch_a_va, 0)?;
         fw.write_fw_u64(dispatch_b_va, 0)?;
@@ -1047,15 +1035,14 @@ pub(crate) fn stage_and_kick_compute(
         || input.emit_wrapper;
     if emit_wrapper {
         let (wrap_item_index, wrap_ordinal, wrap_support_id, wrap_sched_id) =
-            match (prof.framing, prof.completion_mode) {
-                (
-                    ScheduledFraming::DirectWithEventSignal,
-                    ScheduledCompletionMode::DirectRingAndTimestampEcho,
-                ) => (0u16, ((ordinal % 0xffff) + 1) as u16, 0u16, 2u16),
-                (ScheduledFraming::DirectWithEventSignal, _) => {
+            match prof.compute_wrapper_mode {
+                ComputeWrapperMode::DirectIncrementingOrdinal => {
+                    (0u16, ((ordinal % 0xffff) + 1) as u16, 0u16, 2u16)
+                }
+                ComputeWrapperMode::DirectFixedOrdinal => {
                     ((ordinal & 0xff) as u16, 0x29u16, 2u16, 2u16)
                 }
-                (ScheduledFraming::WrappedWithEndMarker, _) => (
+                ComputeWrapperMode::WrappedNamespaceAndPriority => (
                     (ordinal & 0xff) as u16,
                     (ordinal & 0xffff) as u16,
                     wrapped_namespace,
@@ -1107,14 +1094,7 @@ pub(crate) fn stage_and_kick_compute(
         desc_low_va: input.slot.desc_alias_va,
         queue_va: input.storage.queue_va,
         event_grid: input.event_grid as u8,
-        receiver_slot: if matches!(
-            prof.completion_mode,
-            ScheduledCompletionMode::DirectRingAndTimestampEcho
-        ) {
-            ((input.event_grid.wrapping_sub(32)) & 0x3f) as u8
-        } else {
-            input.event_grid as u8
-        },
+        receiver_slot: prof.encode_compute_grid(input.event_grid),
         operand_bank: match prof.framing {
             ScheduledFraming::DirectWithEventSignal => input.pool.operand_bank as u16,
             ScheduledFraming::WrappedWithEndMarker => wrapped_namespace,
@@ -1125,12 +1105,7 @@ pub(crate) fn stage_and_kick_compute(
     })
     .map_err(|_| EINVAL)?;
 
-    if input.wrap_reuse
-        && !matches!(
-            prof.completion_mode,
-            ScheduledCompletionMode::DirectRingAndTimestampEcho
-        )
-    {
+    if input.wrap_reuse && prof.merge_work_record_on_wrap_reuse {
         fw.fw_mut::<WorkRecord>(rec_va)?.merge_wrapped_from(
             &rec,
             matches!(prof.framing, ScheduledFraming::DirectWithEventSignal),

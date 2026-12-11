@@ -79,6 +79,8 @@ use crate::{
         GpuGen,
         GpuVariant,
         GridAllocSpec,
+        ComputeWrapperMode,
+        OperandBankFormat,
         OperandPoolSpec,
         OperandStageSpec,
         PowerSpec,
@@ -554,12 +556,18 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
     close_context_opcode: None,
     slot_pool_depth: 64,
     render_lane_reuse_ignores_priority: true,
+    compute_event_grid_bias: 32,
+    compute_support_mirrors_active_counter: true,
+    compute_wrapper_mode: ComputeWrapperMode::DirectIncrementingOrdinal,
+    merge_work_record_on_wrap_reuse: false,
 };
 
 /// M5 (`G17G`) operand pool specification: shared device-wide compute ring (`11 × 2 MiB`)
 /// + per-VM `ttb1` render FList (`18 × 2 MiB`).
 pub(crate) const OPERAND_SPEC_G17G: OperandPoolSpec =
     OperandPoolSpec::SharedComputeAndUpperRender {
+        bank_format: OperandBankFormat::G17GBankTable,
+        reserved_boot_banks: 2,
         compute: OperandStageSpec {
             alloc_buffers: 64,
             initial_registered: 64,

@@ -173,24 +173,8 @@ impl MmuSlots {
             asids.reserve_boot_asid(boot_asid)?;
         }
         let mut operand_banks = OperandBankAllocator::new(layout::MAX_OPERAND_BANKS);
-        match chip.operand_pool {
-            crate::hw::OperandPoolSpec::BankedFList {
-                bank_format: crate::hw::OperandBankFormat::G17PBankTable,
-                ..
-            }
-            | crate::hw::OperandPoolSpec::SharedComputeAndUpperRender { .. } => {
-                // Boot seeds G17P/G17G hardware operand banks 0 and 1; keep dynamic VMs at 2..512.
-                let _ = operand_banks.alloc();
-                let _ = operand_banks.alloc();
-            }
-            crate::hw::OperandPoolSpec::BankedFList {
-                bank_format: crate::hw::OperandBankFormat::G16PolicyTable,
-                ..
-            } => {
-                // Boot seeds G16S/G16C OBJ_POLICY[0] for firmware; keep dynamic VMs at 1..512.
-                let _ = operand_banks.alloc();
-            }
-            _ => {}
+        for _ in 0..chip.operand_pool.reserved_boot_banks() {
+            let _ = operand_banks.alloc();
         }
         let fw_arena = VaAllocator::new(uat_cfg.fw_arena_base, uat_cfg.fw_arena_size)?;
         let mut cached_tvbs = KVec::with_capacity(MAX_ACTIVE_PB_SLOTS as usize, GFP_KERNEL)?;

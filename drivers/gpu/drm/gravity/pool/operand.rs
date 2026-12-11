@@ -48,6 +48,7 @@ pub(crate) struct RenderOperandPool {
     pub(crate) aux_va: u64,
     pub(crate) num_buffers: u32,
     pub(crate) operand_bank: u32,
+    pub(crate) bank_format: Option<OperandBankFormat>,
     pub(crate) owns_operand_bank: bool,
     pub(crate) is_upper_render: bool,
     pub(crate) last_asid: u16,
@@ -77,6 +78,7 @@ impl RenderOperandPool {
                     aux_va: 0,
                     num_buffers: 0,
                     operand_bank: 0,
+                    bank_format: None,
                     owns_operand_bank: false,
                     is_upper_render: false,
                     last_asid: asid,
@@ -94,9 +96,11 @@ impl RenderOperandPool {
                 render,
                 ..
             } => (render, Some(bank_format), None, false),
-            OperandPoolSpec::SharedComputeAndUpperRender { render, .. } => {
-                (render, Some(OperandBankFormat::G17GBankTable), None, true)
-            }
+            OperandPoolSpec::SharedComputeAndUpperRender {
+                bank_format,
+                render,
+                ..
+            } => (render, Some(bank_format), None, true),
         };
 
         let page = uat::PAGE_SIZE;
@@ -164,6 +168,7 @@ impl RenderOperandPool {
                 aux_va: 0,
                 num_buffers: num_bufs,
                 operand_bank: 0,
+                bank_format: bank_fmt,
                 owns_operand_bank: false,
                 is_upper_render: true,
                 last_asid: 0,
@@ -302,6 +307,7 @@ impl RenderOperandPool {
                 aux_va,
                 num_buffers: num_bufs,
                 operand_bank,
+                bank_format: bank_fmt,
                 owns_operand_bank,
                 is_upper_render: false,
                 last_asid: asid,
@@ -389,6 +395,7 @@ impl RenderOperandPool {
             aux_va,
             num_buffers: num_bufs,
             operand_bank,
+            bank_format: bank_fmt,
             owns_operand_bank,
             is_upper_render: upper_render,
             last_asid: asid,
@@ -483,8 +490,12 @@ impl RenderOperandPool {
             cleanup(slots, fw);
             return Err(e);
         }
+        let Some(bank_format) = self.bank_format else {
+            cleanup(slots, fw);
+            return Err(EINVAL);
+        };
         if let Err(e) = fw.init_operand_bank(
-            OperandBankFormat::G17GBankTable,
+            bank_format,
             bank,
             self.directory_va,
             self.num_buffers,
