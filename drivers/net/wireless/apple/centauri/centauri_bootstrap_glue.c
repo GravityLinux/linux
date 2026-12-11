@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pci.h>
+#include <linux/suspend.h>
 #include <linux/pm_runtime.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -611,6 +612,8 @@ static int centauri_boot_suspend(struct device *dev)
 	 * aborts (FIRMWARE_STATE=3).
 	 */
 	boot->pm_suspended = true;
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+		device_set_wakeup_path(dev);
 	return 0;
 }
 
