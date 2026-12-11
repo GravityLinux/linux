@@ -654,6 +654,9 @@ pub(crate) const BOOT_PROFILE_G17P: BootProfile = BootProfile {
         dcs_base: 0x2_2040_0000,
     }),
     default_max_pstate: 10,
+    opp_promote_group5_row6: false,
+    default_core_mask: Some(0x3d),
+    g16_hwdata: None,
 };
 
 const COMPAT_G17P: &[[u32; 3]] = &[[26, 6, 2]];

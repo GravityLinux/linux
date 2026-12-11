@@ -708,6 +708,9 @@ pub(crate) const BOOT_PROFILE_G17G: BootProfile = BootProfile {
         dcs_base: 0x2_2010_4000,
     }),
     default_max_pstate: (boot_tables::PSTATES - 1) as u32,
+    opp_promote_group5_row6: false,
+    default_core_mask: None,
+    g16_hwdata: None,
 };
 
 const COMPAT_G17G: &[[u32; 3]] = &[[27, 3, 0], [27, 2, 98]];
