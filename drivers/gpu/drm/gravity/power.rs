@@ -57,8 +57,8 @@ use crate::{
 const PMP_DVFS_TAG_BIT61: u64 = 1u64 << 61;
 const IDLE_RELEASE_MS: i64 = 120;
 const PMP_KEEPALIVE_MS: u32 = 25;
-const BOOST_BURST_WINDOW_NS: u64 = 50_000_000;
-const BOOST_SUBMIT_THRESHOLD: u32 = 4;
+const BOOST_BURST_WINDOW_NS: u64 = 120_000_000;
+const BOOST_SUBMIT_THRESHOLD: u32 = 2;
 const RPM_AUTOSUSPEND_DELAY_MS: i32 = 50;
 const PSTATE_IDLE: u32 = 1;
 const PSTATE_MAX_DEFAULT: u32 = 10;
@@ -338,17 +338,14 @@ impl PowerController {
         }
         unsafe { bindings::apple_pmp_cpu_vote_gpu_activity(1) };
         let target_ps = st.target_pstate;
-        let rpm_managed = self.rpm_enabled.load(Ordering::Acquire);
         let mut asserted = false;
         if let Some(ref io) = st.io {
             if io.pmp_ready() {
-                if !rpm_managed {
-                    let bit = 1u64 << prof.pmp_power_report_bit;
-                    let cur_req = io.read_ptd(prof.ptd_ps_req_index);
-                    if (cur_req & bit) == 0 {
-                        io.write_ptd(prof.ptd_ps_req_index, cur_req | bit);
-                        asserted = true;
-                    }
+                let bit = 1u64 << prof.pmp_power_report_bit;
+                let cur_req = io.read_ptd(prof.ptd_ps_req_index);
+                if (cur_req & bit) == 0 {
+                    io.write_ptd(prof.ptd_ps_req_index, cur_req | bit);
+                    asserted = true;
                 }
                 let dvfs_idx = prof.ptd_dvfs_index + prof.pmp_dvfs_slot;
                 let dvfs_val = PMP_DVFS_TAG_BIT61 | u64::from(target_ps);
@@ -409,6 +406,8 @@ impl PowerController {
         let spec = chip.boot_profile.power_spec;
         let max_pstate = if opp_count > 1 {
             (opp_count - 1) as u32
+        } else if chip.abi == crate::hw::ChipAbi::G17G {
+            (crate::hw::g17g::boot_tables::PSTATES - 1) as u32
         } else {
             PSTATE_MAX_DEFAULT
         };
@@ -626,18 +625,16 @@ impl PowerController {
             return;
         }
 
-        if !self.rpm_enabled.load(Ordering::Acquire) {
-            let bit = 1u64 << prof.pmp_power_report_bit;
-            let cur_req = io.read_ptd(prof.ptd_ps_req_index);
-            if (cur_req & bit) == 0 {
-                io.write_ptd(prof.ptd_ps_req_index, cur_req | bit);
-                st.we_asserted_ps_req = true;
-                for _ in 0..200 {
-                    if (io.read_ptd(prof.ptd_ps_ack_index) & bit) != 0 {
-                        break;
-                    }
-                    fsleep(Delta::from_micros(50));
+        let bit = 1u64 << prof.pmp_power_report_bit;
+        let cur_req = io.read_ptd(prof.ptd_ps_req_index);
+        if (cur_req & bit) == 0 {
+            io.write_ptd(prof.ptd_ps_req_index, cur_req | bit);
+            st.we_asserted_ps_req = true;
+            for _ in 0..200 {
+                if (io.read_ptd(prof.ptd_ps_ack_index) & bit) != 0 {
+                    break;
                 }
+                fsleep(Delta::from_micros(50));
             }
         }
 
@@ -684,7 +681,8 @@ fn apply_hwdata_pstate(
     }
     let scaled = pstate.clamp(PSTATE_IDLE, max_pstate) * 100;
     if prof.hwdata_scale_offset != 0 {
-        let scale = SoftF32::from_u32(1000u32.saturating_sub(scaled)) / SoftF32::from_u32(95);
+        let max_scaled = max_pstate.saturating_mul(100);
+        let scale = SoftF32::from_u32(max_scaled.saturating_sub(scaled)) / SoftF32::from_u32(95);
         let ctl: &mut DvfsPstateControls =
             fw.fw_mut(bundle_va + prof.hwdata_scale_offset as u64)?;
         ctl.slope_scale = scale.to_bits().into();
