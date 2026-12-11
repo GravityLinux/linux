@@ -517,6 +517,7 @@ pub(crate) const SCHEDULED_PROFILE_G17P: ScheduledProfile = ScheduledProfile {
     render_needs_drain: false,
     close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
     slot_pool_depth: 8,
+    render_lane_reuse_ignores_priority: false,
 };
 
 pub(crate) const OPERAND_SPEC_G17P: OperandPoolSpec = OperandPoolSpec::BankedFList {
@@ -646,6 +647,7 @@ pub(crate) const BOOT_PROFILE_G17P: BootProfile = BootProfile {
         ptd_update_base: 0x3_003d_0000,
         dcs_base: 0x2_2040_0000,
     }),
+    default_max_pstate: 10,
 };
 
 const COMPAT_G17P: &[[u32; 3]] = &[[26, 6, 2]];
@@ -667,6 +669,10 @@ pub(crate) const CHIP_T8140_G17P: ChipConfig = ChipConfig {
     fault_reg_layout: FaultRegLayout::AscPrivate,
     core_mask_layout: CoreMaskLayout::PackedG14X,
     uses_asc_private_fw_pages: false,
+    supports_soft_faults: false,
+    supports_shader_helpers: true,
+    extra_render_flags: kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
+        | kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING,
     accepted_fw_compats: COMPAT_G17P,
     uat: UatConfig {
         ias: 42,

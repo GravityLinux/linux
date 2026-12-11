@@ -2411,6 +2411,7 @@ const fn make_g13_g14_boot(abi: ChipAbi, clusters: u8, max_power_mw: u32) -> Boo
         region_c_defaults: &[],
         primary_status_defaults: &[],
         power_spec: PowerSpec::FirmwareAutonomous,
+        default_max_pstate: 10,
     }
 }
 
@@ -2445,6 +2446,10 @@ macro_rules! g13_g14_chip {
             fault_reg_layout: $fault,
             core_mask_layout: $cmask,
             uses_asc_private_fw_pages: false,
+            supports_soft_faults: false,
+            supports_shader_helpers: true,
+            extra_render_flags: kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
+                | kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING,
             accepted_fw_compats: $compat,
             uat: make_g13_g14_uat($oas, $upper),
             doorbells: DOORBELLS_G13_G14,

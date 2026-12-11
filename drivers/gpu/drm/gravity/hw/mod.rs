@@ -507,6 +507,8 @@ pub(crate) struct ScheduledProfile {
     /// Rotating work-slot pool depth per scheduled compute/render lane (`8` on
     /// `G16S`/`G16C`/`G17P`, `64` on `G17G` to match hardware slot cool-down).
     pub(crate) slot_pool_depth: usize,
+    /// Reuse or steal idle render lanes regardless of `QueuePriority`.
+    pub(crate) render_lane_reuse_ignores_priority: bool,
 }
 
 /// Microsequence backend flavor (shared by M1/M2 and Base M4 `G16G`).
@@ -877,6 +879,8 @@ pub(crate) struct BootProfile {
     pub(crate) region_c_defaults: &'static [(usize, u32)],
     pub(crate) primary_status_defaults: &'static [(usize, u32)],
     pub(crate) power_spec: PowerSpec,
+    /// Fallback maximum P-state index when the device tree exposes `<= 1` OPP.
+    pub(crate) default_max_pstate: u32,
 }
 
 /// Static per-SoC descriptor attached to each `OF_ID_TABLE` entry.
@@ -899,6 +903,12 @@ pub(crate) struct ChipConfig {
     /// Map ASC-private firmware structures (`queue_va`, compact TVB tables, etc.)
     /// with `PTE_FW_PRIVATE_RW` and flush the ASC data cache before unmapping.
     pub(crate) uses_asc_private_fw_pages: bool,
+    /// Advertise `DRM_ASAHI_FEATURE_SOFT_FAULTS` in `GET_PARAMS`.
+    pub(crate) supports_soft_faults: bool,
+    /// Accept shader helper programs on compute/render commands (`false` -> `EOPNOTSUPP`).
+    pub(crate) supports_shader_helpers: bool,
+    /// Extra `DRM_ASAHI_RENDER_*` UAPI command flags supported beyond the common baseline.
+    pub(crate) extra_render_flags: u32,
     pub(crate) accepted_fw_compats: &'static [[u32; 3]],
     pub(crate) uat: UatConfig,
     pub(crate) doorbells: DoorbellMap,
@@ -952,6 +962,19 @@ impl ChipConfig {
     #[inline]
     pub(crate) fn microseq_profile(&self) -> Option<&'static MicroseqProfile> {
         self.microseq
+    }
+
+    #[inline]
+    pub(crate) const fn native_mesh(&self) -> Option<NativeMeshSpec> {
+        if let Some(p) = self.scheduled {
+            if p.native_mesh.is_some() {
+                return p.native_mesh;
+            }
+        }
+        if let Some(p) = self.microseq {
+            return p.native_mesh;
+        }
+        None
     }
 }
 

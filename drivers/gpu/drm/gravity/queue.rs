@@ -364,7 +364,7 @@ impl ScheduledLanePool {
         let now = self.tick();
         let chip = fw.chip();
         let prof = chip.scheduled_profile().ok_or(EINVAL)?;
-        let ignore_prio = chip.abi == crate::hw::ChipAbi::G17G;
+        let ignore_prio = prof.render_lane_reuse_ignores_priority;
 
         // 1. Sticky fast path: queue still owns its last render lane.
         if let Some(idx) = *hint {

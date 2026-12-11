@@ -196,13 +196,7 @@ impl GravityFile {
         params.features = u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIER)
             | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FEW_PRIMITIVES)
             | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_STORES);
-        if chip
-            .scheduled_profile()
-            .is_some_and(|p| p.native_mesh.is_some())
-            || chip
-                .microseq_profile()
-                .is_some_and(|p| p.native_mesh.is_some())
-        {
+        if chip.native_mesh().is_some() {
             params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_NATIVE_MESH);
         }
         if chip
@@ -211,7 +205,7 @@ impl GravityFile {
         {
             params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_HW_RT);
         }
-        if chip.abi == crate::hw::ChipAbi::G16G {
+        if chip.supports_soft_faults {
             params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SOFT_FAULTS);
         }
         params.gpu_generation = chip.gpu_gen.number();
