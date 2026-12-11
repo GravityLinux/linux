@@ -1231,6 +1231,7 @@ static CB_M5_V27_3: &[CallbackEntry<IomfbEngine>] = &[
     const_cb_true(110, "IOMFB_AP::create_iomfb_service"),
     const_cb_false(111, "IOMFB_AP::unk_111"),
     raw_cb(112, "IOMFB_AP::create_backlight_service", cb_create_backlight_service),
+    raw_cb(113, "IOMFB_AP::passthrough_stats_dict", cb_passthrough_dict_v26),
     raw_cb(114, "IOMFB_AP::get_tiling_state", cb_get_tiling_state),
     const_cb_nop(116, "IOMFB_AP::unk_116"),
     raw_cb(120, "IOMFB_AP::boot_1", cb_boot_1),
