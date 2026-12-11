@@ -437,6 +437,7 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 {
 	u8 type = FIELD_GET(APPLE_RTKIT_SYSLOG_TYPE, msg);
 	u8 *bfr __free(kfree) = NULL;
+	bool undiscovered_ep = !test_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
 
 	if (type != APPLE_RTKIT_CRASHLOG_CRASH) {
 		dev_warn(rtk->dev, "RTKit: Unknown crashlog message: %llx\n",
@@ -448,7 +449,14 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 		if (!apple_rtkit_common_rx_get_buffer(rtk, &rtk->crashlog_buffer,
 						 APPLE_RTKIT_EP_CRASHLOG, msg))
 			complete_all(&rtk->crashlog_completion);
-		return;
+		/*
+		 * Firmware that advertises EP_CRASHLOG during EPMAP sends an
+		 * initial buffer setup message at boot. Firmware that omits
+		 * EP_CRASHLOG from EPMAP (e.g. M5 DCP) only sends on this
+		 * endpoint when crashing, so fall through to report the crash.
+		 */
+		if (!undiscovered_ep)
+			return;
 	}
 
 	dev_err(rtk->dev, "RTKit: co-processor has crashed\n");
@@ -459,14 +467,16 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 	 * the buffer is in normal memory and not iomem for e.g. the SMC.
 	 * No I/O: the crashed co-processor may be the one backing writeback.
 	 */
-	bfr = kzalloc(rtk->crashlog_buffer.size, GFP_NOIO);
-	if (bfr) {
-		apple_rtkit_memcpy(rtk, bfr, &rtk->crashlog_buffer, 0,
-				   rtk->crashlog_buffer.size);
-		apple_rtkit_crashlog_dump(rtk, bfr, rtk->crashlog_buffer.size);
-	} else {
-		dev_err(rtk->dev,
-			"RTKit: Couldn't allocate crashlog shadow buffer\n");
+	if (rtk->crashlog_buffer.size) {
+		bfr = kzalloc(rtk->crashlog_buffer.size, GFP_NOIO);
+		if (bfr) {
+			apple_rtkit_memcpy(rtk, bfr, &rtk->crashlog_buffer, 0,
+					   rtk->crashlog_buffer.size);
+			apple_rtkit_crashlog_dump(rtk, bfr, rtk->crashlog_buffer.size);
+		} else {
+			dev_err(rtk->dev,
+				"RTKit: Couldn't allocate crashlog shadow buffer\n");
+		}
 	}
 
 	rtk->crashed = true;
