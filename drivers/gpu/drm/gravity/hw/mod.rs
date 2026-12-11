@@ -310,6 +310,17 @@ pub(crate) enum ScheduledFraming {
     DirectWithEventSignal,
 }
 
+/// Header-tuple encoding for `WorkWrapper::for_compute`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ComputeWrapperMode {
+    /// `G16S`/`G16C`: `(ordinal & 0xff, ordinal & 0xffff, asid - 1, priority)`.
+    WrappedNamespaceAndPriority,
+    /// `G17P`: `(ordinal & 0xff, 0x29, 2, 2)`.
+    DirectFixedOrdinal,
+    /// `G17G`: `(0, (ordinal % 0xffff) + 1, 0, 2)`.
+    DirectIncrementingOrdinal,
+}
+
 /// Completion detection strategy in the Scheduled submission backend.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ScheduledCompletionMode {
@@ -509,6 +520,28 @@ pub(crate) struct ScheduledProfile {
     pub(crate) slot_pool_depth: usize,
     /// Reuse or steal idle render lanes regardless of `QueuePriority`.
     pub(crate) render_lane_reuse_ignores_priority: bool,
+    /// Bias subtracted from `event_grid` (masked to `& 0x3f`) when encoding compute
+    /// descriptors and `receiver_slot` (`0` = identity).
+    pub(crate) compute_event_grid_bias: u8,
+    /// Mirror the monotonic compute `aux` counter into `support_va + 0x00` and
+    /// `support_va + 0x40` (`<< 32`) on each compute submission.
+    pub(crate) compute_support_mirrors_active_counter: bool,
+    /// `WorkWrapper::for_compute` header-tuple encoding convention.
+    pub(crate) compute_wrapper_mode: ComputeWrapperMode,
+    /// Merge firmware-owned bytes via `WorkRecord::merge_wrapped_from` when reusing
+    /// a wrapped ring slot instead of overwriting the full 512-byte record.
+    pub(crate) merge_work_record_on_wrap_reuse: bool,
+}
+
+impl ScheduledProfile {
+    #[inline]
+    pub(crate) const fn encode_compute_grid(&self, event_grid: u16) -> u8 {
+        if self.compute_event_grid_bias != 0 {
+            (event_grid.wrapping_sub(self.compute_event_grid_bias as u16) & 0x3f) as u8
+        } else {
+            event_grid as u8
+        }
+    }
 }
 
 /// Microsequence backend flavor (shared by M1/M2 and Base M4 `G16G`).
@@ -655,14 +688,34 @@ pub(crate) enum OperandPoolSpec {
     /// M4 Pro/Max (`G16S`/`G16C`) and Neo (`G17P`): leased hardware bank `0..512`.
     BankedFList {
         bank_format: OperandBankFormat,
+        reserved_boot_banks: u32,
         compute: OperandStageSpec,
         render: OperandStageSpec,
     },
     /// M5 (`G17G`): device-wide shared compute ring + per-VM `ttb1` render FList.
     SharedComputeAndUpperRender {
+        bank_format: OperandBankFormat,
+        reserved_boot_banks: u32,
         compute: OperandStageSpec,
         render: OperandStageSpec,
     },
+}
+
+impl OperandPoolSpec {
+    #[inline]
+    pub(crate) const fn reserved_boot_banks(&self) -> u32 {
+        match *self {
+            Self::None | Self::DirectFList { .. } => 0,
+            Self::BankedFList {
+                reserved_boot_banks,
+                ..
+            }
+            | Self::SharedComputeAndUpperRender {
+                reserved_boot_banks,
+                ..
+            } => reserved_boot_banks,
+        }
+    }
 }
 
 /// TVB mid-render growth strategy.
