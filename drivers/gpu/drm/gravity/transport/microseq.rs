@@ -11,10 +11,7 @@ use kernel::{
         Device, //
     },
     prelude::*,
-    sync::{
-        aref::ARef,
-        Arc, //
-    },
+    sync::Arc,
     uapi, //
 };
 
@@ -56,7 +53,6 @@ use crate::{
         queue::QueuePointersG16G,
         render::RenderGeometry, //
     },
-    gem::Bo,
     hw::regs::uat,
     mem::dsb_sy,
     mmu::{
@@ -890,7 +886,6 @@ pub(crate) struct MicroseqComputeKickInput<'a, 'drm> {
     pub(crate) user_ts_end: Option<BoundTimestamp>,
     pub(crate) work_slot: MicroseqWorkSlot,
     pub(crate) work_slot_idx: usize,
-    pub(crate) pinned_bos: Arc<KVec<ARef<Bo>>>,
 }
 
 /// Input bundle for staging one 3D render command on the Microsequence backend.
@@ -912,7 +907,6 @@ pub(crate) struct MicroseqRenderKickInput<'a, 'drm> {
     pub(crate) user_ts_frag_end: Option<BoundTimestamp>,
     pub(crate) work_slot: MicroseqWorkSlot,
     pub(crate) work_slot_idx: usize,
-    pub(crate) pinned_bos: Arc<KVec<ARef<Bo>>>,
     pub(crate) mesh_payload_va: Option<u64>,
     pub(crate) mesh_payload_slot: Option<u16>,
 }
@@ -1193,7 +1187,6 @@ pub(crate) fn stage_and_kick_microseq_compute(
         user_ts_secondary_start: None,
         user_ts_secondary_end: None,
         _ts_aliases: [alias_ts_start, alias_ts_end, None, None],
-        _pinned_bos: input.pinned_bos,
         completed: false,
         quiescent: false,
         scratch_ring_va: 0,
@@ -1684,7 +1677,6 @@ pub(crate) fn stage_and_kick_microseq_render(
                 alias_frag_start,
                 alias_frag_end,
             ],
-            _pinned_bos: input.pinned_bos,
             completed: false,
             quiescent: false,
             scratch_ring_va: scratch.ring_va,

@@ -16,18 +16,12 @@ use kernel::{
         IoBase, //
     },
     prelude::*,
-    sync::{
-        aref::ARef,
-        Arc, //
-    }, //
+    sync::Arc, //
 };
 
 use crate::{
     boot::TimestampAlias,
-    gem::{
-        Bo,
-        BoData, //
-    },
+    gem::BoData,
     hw::ScheduledCompletionMode,
     mem::CachedFwPtr, //
 };
@@ -131,8 +125,6 @@ pub(crate) struct ComputeFlight {
     /// Optional user timestamp BO targets written back upon completion.
     pub(crate) user_ts_start: Option<BoundTimestamp>,
     pub(crate) user_ts_end: Option<BoundTimestamp>,
-    /// Strong BO references pinning all VM user mappings until retirement.
-    pub(crate) _pinned_bos: Arc<KVec<ARef<Bo>>>,
     /// Set once hardware execution completed (stamps/ring reached).
     pub(crate) completed: bool,
     /// Set once both inner ring and outer TX channel have retired this flight.
@@ -228,8 +220,6 @@ pub(crate) struct RenderFlight {
     pub(crate) user_ts_vtx_end: Option<BoundTimestamp>,
     pub(crate) user_ts_frag_start: Option<BoundTimestamp>,
     pub(crate) user_ts_frag_end: Option<BoundTimestamp>,
-    /// Strong BO references pinning all VM user mappings until retirement.
-    pub(crate) _pinned_bos: Arc<KVec<ARef<Bo>>>,
     /// Set once hardware TA + FR execution completed.
     pub(crate) completed: bool,
     /// Set once both TA & FR inner rings and outer TX channels have retired.
@@ -280,7 +270,6 @@ pub(crate) struct MicroseqFlight {
     pub(crate) user_ts_secondary_end: Option<BoundTimestamp>,
     /// Pinned firmware timestamp-aperture mappings held until flight retirement.
     pub(crate) _ts_aliases: [Option<Arc<TimestampAlias>>; 4],
-    pub(crate) _pinned_bos: Arc<KVec<ARef<Bo>>>,
     pub(crate) completed: bool,
     pub(crate) quiescent: bool,
     pub(crate) scratch_ring_va: u64,
