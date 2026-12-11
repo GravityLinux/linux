@@ -820,8 +820,13 @@ void dcp_host_crtc_vblank(void *dcp_ptr)
 void dcp_host_set_crashed(void *dcp_ptr)
 {
 	struct apple_dcp *dcp = dcp_ptr;
+	bool was_crashed = dcp->crashed;
 
 	dcp->crashed = true;
+	if (!was_crashed && dcp->connector) {
+		dcp->connector->connected = 0;
+		schedule_work(&dcp->connector->hotplug_wq);
+	}
 }
 
 void dcp_host_set_mode_flags(void *dcp_ptr, s32 during_modeset, s32 valid_mode,
