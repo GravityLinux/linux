@@ -61,7 +61,6 @@ const BOOST_BURST_WINDOW_NS: u64 = 120_000_000;
 const BOOST_SUBMIT_THRESHOLD: u32 = 2;
 const RPM_AUTOSUSPEND_DELAY_MS: i32 = 50;
 const PSTATE_IDLE: u32 = 1;
-const PSTATE_MAX_DEFAULT: u32 = 10;
 
 /// RAII runtime-PM reference for the GPU platform device.
 ///
@@ -406,10 +405,8 @@ impl PowerController {
         let spec = chip.boot_profile.power_spec;
         let max_pstate = if opp_count > 1 {
             (opp_count - 1) as u32
-        } else if chip.abi == crate::hw::ChipAbi::G17G {
-            (crate::hw::g17g::boot_tables::PSTATES - 1) as u32
         } else {
-            PSTATE_MAX_DEFAULT
+            chip.boot_profile.default_max_pstate
         };
         let io = match spec {
             PowerSpec::HostDvfsAndPmpPtd(ref prof) => PtdIo::map(prof),

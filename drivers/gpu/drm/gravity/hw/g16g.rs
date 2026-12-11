@@ -2569,6 +2569,7 @@ pub(crate) const BOOT_PROFILE_G16G: BootProfile = BootProfile {
     region_c_defaults: REGION_C_DEFAULTS,
     primary_status_defaults: &[],
     power_spec: PowerSpec::PmpActivityVoteOnly,
+    default_max_pstate: 10,
 };
 
 const COMPAT_G16G: &[[u32; 3]] = &[[26, 6, 2]];
@@ -2590,6 +2591,9 @@ pub(crate) const CHIP_T8132_G16G: ChipConfig = ChipConfig {
     fault_reg_layout: FaultRegLayout::AscPrivate,
     core_mask_layout: CoreMaskLayout::PackedG14X,
     uses_asc_private_fw_pages: true,
+    supports_soft_faults: true,
+    supports_shader_helpers: false,
+    extra_render_flags: 0,
     accepted_fw_compats: COMPAT_G16G,
     uat: UatConfig {
         ias: 42,

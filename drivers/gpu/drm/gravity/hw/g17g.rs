@@ -553,6 +553,7 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
     render_needs_drain: false,
     close_context_opcode: None,
     slot_pool_depth: 64,
+    render_lane_reuse_ignores_priority: true,
 };
 
 /// M5 (`G17G`) operand pool specification: shared device-wide compute ring (`11 × 2 MiB`)
@@ -698,6 +699,7 @@ pub(crate) const BOOT_PROFILE_G17G: BootProfile = BootProfile {
         ptd_update_base: 0x3_803d_0000,
         dcs_base: 0x2_2010_4000,
     }),
+    default_max_pstate: (boot_tables::PSTATES - 1) as u32,
 };
 
 const COMPAT_G17G: &[[u32; 3]] = &[[27, 3, 0], [27, 2, 98]];
@@ -719,6 +721,10 @@ pub(crate) const CHIP_T8142_G17G: ChipConfig = ChipConfig {
     fault_reg_layout: FaultRegLayout::AscPrivate,
     core_mask_layout: CoreMaskLayout::PackedG14X,
     uses_asc_private_fw_pages: false,
+    supports_soft_faults: false,
+    supports_shader_helpers: true,
+    extra_render_flags: kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
+        | kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING,
     accepted_fw_compats: COMPAT_G17G,
     uat: UatConfig {
         ias: 42,

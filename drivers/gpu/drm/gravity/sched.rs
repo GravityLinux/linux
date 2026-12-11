@@ -86,7 +86,6 @@ use crate::{
     },
     gem::Bo,
     hw::{
-        ChipAbi,
         ChipConfig,
         SubmissionModel,
         TvbSpec,
@@ -163,36 +162,12 @@ const fn supported_render_flags(chip: &ChipConfig) -> u32 {
         | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES
         | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_STORES
         | RENDER_FLAG_VDM_BARRIER_FRAGMENT;
-    let mesh = match (chip.scheduled, chip.microseq) {
-        (Some(p), _) if p.native_mesh.is_some() => {
-            uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NATIVE_MESH
-        }
-        (_, Some(p)) if p.native_mesh.is_some() => {
-            uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NATIVE_MESH
-        }
-        _ => 0,
+    let mesh = if chip.native_mesh().is_some() {
+        uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NATIVE_MESH
+    } else {
+        0
     };
-    match chip.abi {
-        ChipAbi::G13G
-        | ChipAbi::G13S
-        | ChipAbi::G13C
-        | ChipAbi::G13D
-        | ChipAbi::G14G
-        | ChipAbi::G14S
-        | ChipAbi::G14C
-        | ChipAbi::G14D => {
-            common
-                | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
-                | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
-        }
-        ChipAbi::G16G => common | mesh,
-        ChipAbi::G16S | ChipAbi::G16C | ChipAbi::G17P | ChipAbi::G17G => {
-            common
-                | mesh
-                | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
-                | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
-        }
-    }
+    common | mesh | chip.extra_render_flags
 }
 
 /// One validated compute command extracted from a UAPI command buffer.
@@ -415,7 +390,7 @@ pub(crate) fn parse_submit_cmdbuf(
                     return Err(EINVAL);
                 }
 
-                if chip.abi == ChipAbi::G16G
+                if !chip.supports_shader_helpers
                     && (cmd.helper.binary != 0 || cmd.helper.cfg != 0 || cmd.helper.data != 0)
                 {
                     return Err(EOPNOTSUPP);
@@ -469,7 +444,7 @@ pub(crate) fn parse_submit_cmdbuf(
                 if (cmd.flags & !supported_rflags) != 0 {
                     return Err(EOPNOTSUPP);
                 }
-                if chip.abi == ChipAbi::G16G
+                if !chip.supports_shader_helpers
                     && (cmd.vertex_helper.binary != 0
                         || cmd.vertex_helper.cfg != 0
                         || cmd.vertex_helper.data != 0

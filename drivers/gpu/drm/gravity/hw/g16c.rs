@@ -717,6 +717,7 @@ pub(crate) const SCHEDULED_PROFILE_G16: ScheduledProfile = ScheduledProfile {
     render_needs_drain: true,
     close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
     slot_pool_depth: 8,
+    render_lane_reuse_ignores_priority: false,
 };
 
 pub(crate) const OPERAND_SPEC_G16: OperandPoolSpec = OperandPoolSpec::BankedFList {
@@ -887,6 +888,7 @@ pub(crate) const BOOT_PROFILE_G16C: BootProfile = BootProfile {
         ptd_update_base: 0x5_003d_0000,
         dcs_base: 0x2_2020_0000,
     }),
+    default_max_pstate: 10,
 };
 
 /// Boot & DVFS/PMP profile for M4 Pro (`T6040` / `G16S`, 2 clusters / 20 cores).
@@ -927,6 +929,7 @@ pub(crate) const BOOT_PROFILE_G16S: BootProfile = BootProfile {
         ptd_update_base: 0x5_003d_0000,
         dcs_base: 0x2_2020_0000,
     }),
+    default_max_pstate: 10,
 };
 
 /// M4 Pro (`T6040` / `G16S`) static configuration.
@@ -946,6 +949,10 @@ pub(crate) const CHIP_T6040_G16S: ChipConfig = ChipConfig {
     fault_reg_layout: FaultRegLayout::SplitG14X,
     core_mask_layout: CoreMaskLayout::PackedG14X,
     uses_asc_private_fw_pages: false,
+    supports_soft_faults: false,
+    supports_shader_helpers: true,
+    extra_render_flags: kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
+        | kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING,
     accepted_fw_compats: COMPAT_G16_SCHED,
     uat: UAT_CONFIG_G16_SCHED,
     doorbells: DOORBELLS_G16_SCHED,
@@ -977,6 +984,10 @@ pub(crate) const CHIP_T6041_G16C: ChipConfig = ChipConfig {
     fault_reg_layout: FaultRegLayout::SplitG14X,
     core_mask_layout: CoreMaskLayout::PackedG14X,
     uses_asc_private_fw_pages: false,
+    supports_soft_faults: false,
+    supports_shader_helpers: true,
+    extra_render_flags: kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
+        | kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING,
     accepted_fw_compats: COMPAT_G16_SCHED,
     uat: UAT_CONFIG_G16_SCHED,
     doorbells: DOORBELLS_G16_SCHED,
