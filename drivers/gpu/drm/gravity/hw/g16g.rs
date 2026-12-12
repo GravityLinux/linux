@@ -2465,9 +2465,11 @@ pub(crate) const MICROSEQ_PROFILE_G16G: MicroseqProfile = MicroseqProfile {
 pub(crate) const OPERAND_SPEC_G16G: OperandPoolSpec = OperandPoolSpec::DirectFList {
     slot_start: 3,
     slot_end: 59,
+    // 16 x 2 MiB buffers per stage: 8,192 4 KiB pages, a power of two that
+    // evenly divides the 524,288-entry directory.
     compute: OperandStageSpec {
-        alloc_buffers: 20,
-        initial_registered: 20,
+        alloc_buffers: 16,
+        initial_registered: 16,
         buffer_size: 0x20_0000,
         buffer_stride: 0x20_8000,
         directory_size: 0x40_0000,
@@ -2477,8 +2479,8 @@ pub(crate) const OPERAND_SPEC_G16G: OperandPoolSpec = OperandPoolSpec::DirectFLi
         repeat_directory: false,
     },
     render: OperandStageSpec {
-        alloc_buffers: 24,
-        initial_registered: 24,
+        alloc_buffers: 16,
+        initial_registered: 16,
         buffer_size: 0x20_0000,
         buffer_stride: 0x20_8000,
         directory_size: 0x40_0000,
