@@ -20,6 +20,8 @@ use crate::{
 };
 
 const MAX_CACHED_GEOMETRIES: usize = 32;
+/// Per-VM cap on cached render scratch (tilemap ring + TPC) bytes.
+const MAX_CACHED_SCRATCH_BYTES: usize = 64 << 20;
 /// Initial physical scratch ring depth mapped per geometry; grows lazily
 /// (`4 -> 8 -> 16 -> 32 -> 64`) in-place inside its reserved VA span on demand.
 const INITIAL_SCRATCH_SLOTS: usize = 4;
@@ -344,7 +346,7 @@ impl RenderScratchCache {
             (base_meta_va, base_meta_va)
         };
 
-        Ok(ScratchBinding {
+        let binding = ScratchBinding {
             ring_va: entry.ring_va,
             slot_idx: slot as u8,
             tilemap_va,
@@ -358,7 +360,10 @@ impl RenderScratchCache {
             ta_status_va: self.ta_status_va,
             fr_status_va: self.fr_status_va,
             aux_fb_va: self.aux_fb_va,
-        })
+        };
+        // The slot just acquired keeps its own geometry out of the trim.
+        self.reclaim_idle(vm);
+        Ok(binding)
     }
 
     /// Release a previously acquired scratch slot back to its geometry ring.
@@ -371,16 +376,17 @@ impl RenderScratchCache {
         }
     }
 
-    /// Reclaim idle scratch geometries beyond a small warm keep-set when the VM
-    /// drains to idle (`in_flight_works == 0`), returning unused tilemap/TPC
-    /// pages to the OS without hurting steady-state single-window rendering.
+    /// Evict least-recently-used idle geometries until the cached tilemap/TPC
+    /// bytes fit [`MAX_CACHED_SCRATCH_BYTES`]. Runs after every acquire and when
+    /// the VM drains to idle, so the working set stays warm across frames.
     pub(crate) fn reclaim_idle(&mut self, vm: &Vm<'_>) {
-        const IDLE_WARM_GEOMETRIES: usize = 2;
-        if self.entries.len() <= IDLE_WARM_GEOMETRIES {
-            return;
-        }
         let use_kernel_va = matches!(self.spec, ScratchSpec::PerScene { .. });
-        while self.entries.len() > IDLE_WARM_GEOMETRIES {
+        let mut cached: usize = self
+            .entries
+            .iter()
+            .map(|e| e.ring_mapped_bytes + e.tpc_mapped_bytes)
+            .sum();
+        while cached > MAX_CACHED_SCRATCH_BYTES {
             let Some((evict_idx, _)) = self
                 .entries
                 .iter()
@@ -390,14 +396,14 @@ impl RenderScratchCache {
             else {
                 break;
             };
-            if let Ok(old) = self.entries.remove(evict_idx) {
-                let _ = vm.unmap_and_free_render_region(old.ring_va, old.ring_mapped_bytes);
-                let _ = vm.unmap_and_free_render_region(old.tpc_va, old.tpc_mapped_bytes);
-                free_scratch_va(vm, use_kernel_va, old.ring_va, old.ring_span);
-                free_scratch_va(vm, use_kernel_va, old.tpc_va, old.tpc_span);
-            } else {
+            let Ok(old) = self.entries.remove(evict_idx) else {
                 break;
-            }
+            };
+            cached -= old.ring_mapped_bytes + old.tpc_mapped_bytes;
+            let _ = vm.unmap_and_free_render_region(old.ring_va, old.ring_mapped_bytes);
+            let _ = vm.unmap_and_free_render_region(old.tpc_va, old.tpc_mapped_bytes);
+            free_scratch_va(vm, use_kernel_va, old.ring_va, old.ring_span);
+            free_scratch_va(vm, use_kernel_va, old.tpc_va, old.tpc_span);
         }
     }
 }
