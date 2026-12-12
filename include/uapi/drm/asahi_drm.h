@@ -246,14 +246,14 @@ enum drm_asahi_feature {
 	 * @DRM_ASAHI_FEATURE_FRAGMENT_STORES: Render commands accept
 	 * @DRM_ASAHI_RENDER_FRAGMENT_STORES.
 	 */
-	DRM_ASAHI_FEATURE_FRAGMENT_STORES = (1UL) << 27,
+	DRM_ASAHI_FEATURE_FRAGMENT_STORES = (1UL) << 26,
 
 	/**
 	 * @DRM_ASAHI_FEATURE_HW_RT: Compute commands accept
 	 * @DRM_ASAHI_COMPUTE_RT and @drm_asahi_cmd_compute::rt to enable the
 	 * hardware ray-tracing unit and program its callback dispatch table.
 	 */
-	DRM_ASAHI_FEATURE_HW_RT = (1UL) << 26,
+	DRM_ASAHI_FEATURE_HW_RT = (1UL) << 25,
 };
 
 /**
