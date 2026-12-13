@@ -279,6 +279,7 @@ impl RenderOperandPool {
         if let Some(flist_slot) = direct_flist_slot {
             let total_4k_pages = num_bufs * (pages_per_buf as u32);
             let dir_cap = (dir_size / 8) as u32;
+            let native_mesh = fw.chip().native_mesh();
             let sup: &mut OperandSupportDirectFList = match fw.fw_mut(support_va) {
                 Ok(sup) => sup,
                 Err(e) => {
@@ -289,6 +290,10 @@ impl RenderOperandPool {
             *sup = OperandSupportDirectFList::default();
             sup.slot_hi = u64::from(flist_slot).into();
             sup.slot = flist_slot.into();
+            if let Some(mesh) = native_mesh {
+                sup.resource_class = mesh.flist_resource_class.into();
+                sup.page_scale = mesh.flist_page_scale.into();
+            }
             sup.directory = directory_va.into();
             sup.dir_capacity = dir_cap.into();
             sup.registered_pages = (total_4k_pages % dir_cap).into();

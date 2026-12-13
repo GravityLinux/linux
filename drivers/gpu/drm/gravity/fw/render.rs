@@ -121,7 +121,8 @@ impl core::ops::Deref for EncodedOperandSupport {
 pub(crate) struct OperandSupportDirectFList {
     pub(crate) slot_hi: Le64,
     pub(crate) slot: Le32,
-    pub(crate) pad_0c: [u8; 0x08],
+    pub(crate) pad_0c: [u8; 0x04],
+    pub(crate) resource_class: Le32,
     pub(crate) directory: Le64,
     pub(crate) dir_capacity: Le32,
     pub(crate) pad_20: [u8; 0x04],
@@ -129,7 +130,9 @@ pub(crate) struct OperandSupportDirectFList {
     pub(crate) pad_28: [u8; 0x04],
     pub(crate) total_pages: Le32,
     pub(crate) table: Le64,
-    pub(crate) pad_38: [u8; 0x10],
+    pub(crate) pad_38: [u8; 0x08],
+    pub(crate) page_scale: Le32,
+    pub(crate) pad_44: [u8; 0x04],
     pub(crate) entries_bytes: Le32,
     pub(crate) auxiliary: FwPtr<Le32>,
     pub(crate) pad_54: [u8; 0xac],
@@ -1792,11 +1795,13 @@ const _: () = {
     assert!(core::mem::size_of::<OperandSupportDirectFList>() == 0x100);
     assert!(core::mem::offset_of!(OperandSupportDirectFList, slot_hi) == 0x00);
     assert!(core::mem::offset_of!(OperandSupportDirectFList, slot) == 0x08);
+    assert!(core::mem::offset_of!(OperandSupportDirectFList, resource_class) == 0x10);
     assert!(core::mem::offset_of!(OperandSupportDirectFList, directory) == 0x14);
     assert!(core::mem::offset_of!(OperandSupportDirectFList, dir_capacity) == 0x1c);
     assert!(core::mem::offset_of!(OperandSupportDirectFList, registered_pages) == 0x24);
     assert!(core::mem::offset_of!(OperandSupportDirectFList, total_pages) == 0x2c);
     assert!(core::mem::offset_of!(OperandSupportDirectFList, table) == 0x30);
+    assert!(core::mem::offset_of!(OperandSupportDirectFList, page_scale) == 0x40);
     assert!(core::mem::offset_of!(OperandSupportDirectFList, entries_bytes) == 0x48);
     assert!(core::mem::offset_of!(OperandSupportDirectFList, auxiliary) == 0x4c);
     assert!(EventControl::SIZE == 0x28);

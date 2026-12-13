@@ -914,6 +914,7 @@ pub(crate) struct MicroseqRenderKickInput<'a, 'drm> {
     pub(crate) work_slot_idx: usize,
     pub(crate) pinned_bos: Arc<KVec<ARef<Bo>>>,
     pub(crate) mesh_payload_va: Option<u64>,
+    pub(crate) mesh_payload_slot: Option<u16>,
 }
 
 /// Stage one compute command onto the Microsequence inner ring; the caller
@@ -1198,6 +1199,7 @@ pub(crate) fn stage_and_kick_microseq_compute(
         scratch_ring_va: 0,
         scratch_slot_idx: 0,
         tvb_scene_idx: None,
+        mesh_payload_slot: None,
         is_render: false,
         is_init_bm: false,
     };
@@ -1688,6 +1690,7 @@ pub(crate) fn stage_and_kick_microseq_render(
             scratch_ring_va: scratch.ring_va,
             scratch_slot_idx: scratch.slot_idx,
             tvb_scene_idx: tracked_scene_idx.map(|i| i as u8),
+            mesh_payload_slot: input.mesh_payload_slot,
             is_render: true,
             is_init_bm: need_init_bm,
         };

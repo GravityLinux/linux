@@ -467,6 +467,10 @@ impl core::fmt::Debug for ScheduledCodec {
 pub(crate) struct NativeMeshSpec {
     pub(crate) payload_size: usize,
     pub(crate) payload_align: u64,
+    /// `OperandSupportDirectFList::resource_class` (`+0x10`) on `DirectFList` chips.
+    pub(crate) flist_resource_class: u32,
+    /// `OperandSupportDirectFList::page_scale` (`+0x40`) on `DirectFList` chips.
+    pub(crate) flist_page_scale: u32,
 }
 
 /// Complete data-driven profile for the Scheduled submission backend (`G16S`/`G16C`/`G17P`/`G17G`).
