@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config DRM_GRAVITY
+	tristate "Gravity (Apple AGX GPU DRM driver)"
+	depends on DRM=y
+	depends on RUST
+	depends on (ARM64 && ARM64_16K_PAGES) || COMPILE_TEST
+	depends on OF
+	depends on MMU
+	depends on !GENERIC_ATOMIC64 # for IOMMU_IO_PGTABLE_APPLE_UAT
+	depends on IOMMU_SUPPORT
+	default n
+	select IOMMU_IO_PGTABLE_APPLE_UAT
+	select DRM_EXEC
+	select RUST_APPLE_RTKIT
+	select RUST_DRM_GEM_SHMEM_HELPER
+	help
+	  DRM driver for Apple Silicon AGX GPUs (M4 Pro/Max G16S/G16C,
+	  A18 Pro / MacBook Neo G17P, M5 G17G, and related Apple AGX GPUs).
+
+	  If M is selected, the module will be called gravity.
