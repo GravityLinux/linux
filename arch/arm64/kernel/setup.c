@@ -26,6 +26,7 @@
 #include <linux/panic_notifier.h>
 #include <linux/proc_fs.h>
 #include <linux/memblock.h>
+#include <linux/of.h>
 #include <linux/of_fdt.h>
 #include <linux/efi.h>
 #include <linux/psci.h>
@@ -36,6 +37,7 @@
 #include <asm/acpi.h>
 #include <asm/fixmap.h>
 #include <asm/cpu.h>
+#include <asm/cpuidle.h>
 #include <asm/cputype.h>
 #include <asm/daifflags.h>
 #include <asm/elf.h>
@@ -278,6 +280,29 @@ u64 cpu_logical_map(unsigned int cpu)
 	return __cpu_logical_map[cpu];
 }
 
+/* Whether setup_arch() still holds the poll idle forced on lossy-WFI Apple CPUs. */
+static bool apple_lossy_wfi_poll_idle_forced;
+
+/*
+ * Called by the Apple lossy-WFI cpuidle driver once it owns idle on every CPU,
+ * so that the default idle (a plain WFI) can no longer run.
+ */
+void apple_lossy_wfi_release_poll_idle(void)
+{
+	if (WARN_ON_ONCE(!apple_lossy_wfi_poll_idle_forced))
+		return;
+	apple_lossy_wfi_poll_idle_forced = false;
+	cpu_idle_poll_ctrl(false);
+}
+
+static int __init apple_lossy_wfi_check_poll_idle(void)
+{
+	if (apple_lossy_wfi_poll_idle_forced)
+		pr_err("Apple Silicon (lossy WFI): no CPU idle driver took over idle. Every CPU busy-polls whenever it is idle, which costs several watts and keeps the cores hot. Enable CONFIG_ARM_APPLE_M4_CPUIDLE and check the cpuidle_apple_m4 parameters and messages.\n");
+	return 0;
+}
+late_initcall_sync(apple_lossy_wfi_check_poll_idle);
+
 void __init __no_sanitize_address setup_arch(char **cmdline_p)
 {
 	setup_initial_init_mm(_text, _etext, _edata, _end);
@@ -340,6 +365,17 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 
 	if (acpi_disabled)
 		unflatten_device_tree();
+
+	/*
+	 * Apple M4 and later cores lose their register state in a plain WFI,
+	 * so the default idle must never run there. Poll instead, as "nohlt"
+	 * would, until cpuidle-apple-m4 takes idle over. This has to happen
+	 * before the boot CPU first idles in rest_init().
+	 */
+	if (apple_cpu_has_lossy_wfi()) {
+		cpu_idle_poll_ctrl(true);
+		apple_lossy_wfi_poll_idle_forced = true;
+	}
 
 	bootmem_init();
 
