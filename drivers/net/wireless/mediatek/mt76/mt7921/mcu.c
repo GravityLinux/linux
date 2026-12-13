@@ -253,7 +253,7 @@ mt7921_mcu_tx_done_event(struct mt792x_dev *dev, struct sk_buff *skb)
 	skb_pull(skb, sizeof(struct mt76_connac2_mcu_rxd));
 	event = (struct mt7921_mcu_tx_done_event *)skb->data;
 
-	mt7921_mac_add_txs(dev, event->txs);
+	mt792x_connac2_mac_add_txs(dev, event->txs, MT792x_WTBL_SIZE);
 }
 
 static void

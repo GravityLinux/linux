@@ -250,6 +250,7 @@ struct mt792x_irq_map {
 		u32 data_complete_mask;
 		u32 wm_complete_mask;
 		u32 wm2_complete_mask;
+		u32 extra[__MT_RXQ_MAX];
 	} rx;
 };
 
@@ -283,9 +284,13 @@ struct mt792x_hif_ops {
 	int (*mcu_init)(struct mt792x_dev *dev);
 	int (*drv_own)(struct mt792x_dev *dev);
 	int (*fw_own)(struct mt792x_dev *dev);
+	void (*dma_prefetch)(struct mt792x_dev *dev);
+	void (*dma_config)(struct mt792x_dev *dev);
+	int (*wfsys_reset)(struct mt792x_dev *dev);
 };
 
 struct mt792x_pcie_reg {
+	u32 irq_mask;
 	u32 imask;
 	u32 pm;
 };
@@ -343,6 +348,12 @@ struct mt792x_dev {
 	const struct ieee80211_iface_combination *iface_combinations;
 	int n_iface_combinations;
 };
+
+static inline u32 mt792x_pcie_mac_irq_mask(struct mt792x_dev *dev)
+{
+	/* Use the probe mask again after reset or DMA/power-state recovery. */
+	return dev->pcie_reg->irq_mask ?: GENMASK(7, 0);
+}
 
 static inline struct mt792x_bss_conf *
 mt792x_vif_to_link(struct mt792x_vif *mvif, u8 link_id)
@@ -460,6 +471,9 @@ struct mt76_wcid *mt792x_rx_get_wcid(struct mt792x_dev *dev, u16 idx,
 void mt792x_mac_update_mib_stats(struct mt792x_phy *phy);
 void mt792x_mac_set_timeing(struct mt792x_phy *phy);
 void mt792x_mac_work(struct work_struct *work);
+void mt792x_mac_link_bss_cleanup(struct mt792x_dev *dev,
+				 struct mt792x_bss_conf *mconf,
+				 struct mt792x_link_sta *mlink);
 void mt792x_remove_interface(struct ieee80211_hw *hw,
 			     struct ieee80211_vif *vif);
 void mt792x_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control,
