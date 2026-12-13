@@ -20,7 +20,13 @@
 #include <linux/acpi.h>
 #include <linux/usb/of.h>
 #include <linux/reset.h>
+#include <linux/suspend.h>
 #include <linux/usb/xhci-sideband.h>
+
+static bool apple_keep_running_s2idle = true;
+module_param(apple_keep_running_s2idle, bool, 0644);
+MODULE_PARM_DESC(apple_keep_running_s2idle,
+		 "Keep wakeup-enabled Apple DWC3 xHCI running in U3 during s2idle (default: Y)");
 
 #include "xhci.h"
 #include "xhci-plat.h"
@@ -505,6 +511,34 @@ static int xhci_plat_suspend(struct device *dev)
 		return 0;
 	}
 
+#ifdef CONFIG_PM_SLEEP
+	/*
+	 * Desktop Apple Silicon boards that mark dwc3 as wakeup-source retain
+	 * USB and PHY power domains during s2idle. Keep the xHC running in its
+	 * bus-suspended U3 state (CMD_RUN=1, PORT_WK* set) so USB remote wakeup
+	 * fires the standard xHCI event ring IRQ armed by dwc3-apple.
+	 */
+	if (apple_keep_running_s2idle &&
+	    dev->parent &&
+	    of_device_is_compatible(dev->parent->of_node, "apple,t8103-dwc3") &&
+	    device_may_wakeup(dev) &&
+	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+
+		if (pm_runtime_suspended(dev))
+			pm_runtime_resume(dev);
+		clear_bit(HCD_FLAG_POLL_RH, &hcd->flags);
+		timer_delete_sync(&hcd->rh_timer);
+		if (xhci->shared_hcd) {
+			clear_bit(HCD_FLAG_POLL_RH, &xhci->shared_hcd->flags);
+			timer_delete_sync(&xhci->shared_hcd->rh_timer);
+		}
+		priv->apple_kept_running = 1;
+		dev_info(dev, "s2idle: keeping xHC running in U3 for USB wakeup\n");
+		return 0;
+	}
+#endif
+
 	return xhci_plat_suspend_common(dev);
 }
 
@@ -567,6 +601,11 @@ static int xhci_plat_resume(struct device *dev)
 	if (priv->sideband_at_suspend) {
 		priv->sideband_at_suspend = 0;
 		dev_dbg(dev, "sideband instance active, skip resume.\n");
+		return 0;
+	}
+
+	if (priv->apple_kept_running) {
+		priv->apple_kept_running = 0;
 		return 0;
 	}
 
