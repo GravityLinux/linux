@@ -157,7 +157,6 @@ impl RenderOperandPool {
             }
         }
 
-        let is_banked_flist = !upper_render && bank_fmt.is_some();
         let uses_bank_table = bank_fmt.is_some();
         let total_4k_pages = num_bufs * (pages_per_buf as u32);
         if upper_render {
@@ -208,7 +207,7 @@ impl RenderOperandPool {
             }
             return Ok(pool);
         } else {
-            if is_banked_flist {
+            if stage_spec.repeat_directory {
                 vm.alloc_and_map_kernel_region_tiled(dev, directory_va, dir_size, &dir_bytes)?;
             } else {
                 vm.alloc_and_map_kernel_region(dev, directory_va, dir_size, Some(&dir_bytes))?;

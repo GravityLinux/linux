@@ -2476,7 +2476,7 @@ pub(crate) const OPERAND_SPEC_G16G: OperandPoolSpec = OperandPoolSpec::DirectFLi
         table_flag: 1u64 << 61,
         fixed_vm_offset: None,
         needs_ctrl_registration: false,
-        repeat_directory: false,
+        repeat_directory: true,
     },
     render: OperandStageSpec {
         alloc_buffers: 16,
@@ -2487,7 +2487,7 @@ pub(crate) const OPERAND_SPEC_G16G: OperandPoolSpec = OperandPoolSpec::DirectFLi
         table_flag: 1u64 << 61,
         fixed_vm_offset: None,
         needs_ctrl_registration: false,
-        repeat_directory: false,
+        repeat_directory: true,
     },
 };
 
