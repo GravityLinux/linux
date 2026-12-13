@@ -56,6 +56,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
 #include <linux/errname.h>
+#include <linux/etherdevice.h>
 #include <linux/ethtool.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
@@ -102,6 +103,7 @@
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <net/genetlink.h>
+#include <net/cfg80211.h>
 #include <net/netlink.h>
 #include <sound/core.h>
 #include <sound/dmaengine_pcm.h>
