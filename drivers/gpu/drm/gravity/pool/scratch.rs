@@ -85,6 +85,8 @@ pub(crate) struct ScratchBinding {
 /// Per-VM render scratch buffer owner and geometry LRU cache.
 pub(crate) struct RenderScratchCache {
     spec: ScratchSpec,
+    /// The shrinker may drop the backing of cached geometries while the VM is idle.
+    evictable: bool,
     deflake_1_va: u64,
     deflake_2_va: u64,
     deflake_3_va: u64,
@@ -97,7 +99,10 @@ pub(crate) struct RenderScratchCache {
 
 impl RenderScratchCache {
     /// Allocate and initialize fixed render scratch buffers driven solely by `spec`.
-    pub(crate) fn create(vm: &Vm<'_>, spec: ScratchSpec) -> Result<Self> {
+    ///
+    /// `evictable` lets the shrinker drop the backing of cached geometries
+    /// while the VM is idle; the fixed buffers allocated here stay pinned.
+    pub(crate) fn create(vm: &Vm<'_>, spec: ScratchSpec, evictable: bool) -> Result<Self> {
         let page = uat::PAGE_SIZE;
         match spec {
             ScratchSpec::PerScene { aux_fb_size, .. } => {
@@ -109,6 +114,7 @@ impl RenderScratchCache {
                 vm.alloc_and_map_render_region(preempt_va, preempt_size, None)?;
                 Ok(Self {
                     spec,
+                    evictable,
                     deflake_1_va: preempt_va,
                     deflake_2_va: preempt_va + 0x4000,
                     deflake_3_va: preempt_va + 0x6000,
@@ -139,6 +145,7 @@ impl RenderScratchCache {
                 }
                 Ok(Self {
                     spec,
+                    evictable,
                     deflake_1_va: c.deflake_va + c.deflake_offsets[0],
                     deflake_2_va: c.deflake_va + c.deflake_offsets[1],
                     deflake_3_va: c.deflake_va + c.deflake_offsets[2],
@@ -256,12 +263,17 @@ impl RenderScratchCache {
                     return Err(e);
                 }
             };
-            if let Err(e) = vm.alloc_and_map_render_region(ring_va, ring_mapped_bytes, None) {
+            let evictable = self.evictable;
+            if let Err(e) =
+                vm.alloc_and_map_zeroed_render_region(ring_va, ring_mapped_bytes, evictable)
+            {
                 free_scratch_va(vm, use_kernel_va, ring_va, ring_span);
                 free_scratch_va(vm, use_kernel_va, tpc_va, tpc_span);
                 return Err(e);
             }
-            if let Err(e) = vm.alloc_and_map_render_region(tpc_va, tpc_mapped_bytes, None) {
+            if let Err(e) =
+                vm.alloc_and_map_zeroed_render_region(tpc_va, tpc_mapped_bytes, evictable)
+            {
                 let _ = vm.unmap_and_free_render_region(ring_va, ring_mapped_bytes);
                 free_scratch_va(vm, use_kernel_va, ring_va, ring_span);
                 free_scratch_va(vm, use_kernel_va, tpc_va, tpc_span);

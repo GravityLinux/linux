@@ -261,6 +261,12 @@ impl MmuSlots {
         self.asids.lock().lookup(vm_id)
     }
 
+    /// [`Self::lookup_vm_asid`] for the shrinker: never blocks, and reports a
+    /// contended allocator lock as "no ASID known".
+    fn try_lookup_vm_asid(&self, vm_id: u32) -> Option<u16> {
+        self.asids.try_lock()?.lookup(vm_id)
+    }
+
     /// Pin or reuse a sticky hardware ASID (`1..=63`) for `vm_id`.
     pub(crate) fn pin_vm_asid(&self, vm_id: u32) -> Result<AsidAcquire> {
         self.asids.lock().pin_for_vm(vm_id)
@@ -796,6 +802,33 @@ impl<'drm> MmuManager<'drm> {
             .map(|e| e.vm.kernel_pool_bytes())
             .fold(0u64, u64::saturating_add)
     }
+
+    /// Shrinker `count_objects`: resident pages in evictable regions of all VMs.
+    pub(crate) fn shrink_count(&self) -> u64 {
+        let Some(vms) = self.vms.try_lock() else {
+            return 0;
+        };
+        vms.iter()
+            .map(|e| e.vm.evictable_pages.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Shrinker `scan_objects`: evict up to `nr_to_scan` pages from idle VMs
+    /// and return the number freed. Runs in reclaim context, so it only
+    /// try-locks and never allocates.
+    pub(crate) fn shrink_scan(&self, nr_to_scan: u64) -> u64 {
+        let Some(vms) = self.vms.try_lock() else {
+            return 0;
+        };
+        let mut freed = 0;
+        for entry in vms.iter() {
+            if freed >= nr_to_scan {
+                break;
+            }
+            freed += entry.vm.evict_idle(nr_to_scan - freed);
+        }
+        freed
+    }
 }
 
 /// One live userspace VA mapping inside a [`Vm`].
@@ -936,7 +969,13 @@ impl Drop for KernelPage {
 struct KernelRegion {
     va: u64,
     size: u64,
+    /// Empty while the shrinker has evicted the backing of an `evictable` region.
     pages: KVVec<KernelPage>,
+    /// Zero-filled region in the primary page table whose contents are not
+    /// needed while the VM has no work in flight: the shrinker may then unmap
+    /// and free its pages, and [`Vm::repopulate_evicted`] maps fresh zeroed
+    /// pages at the same VA before the next job.
+    evictable: bool,
 }
 
 /// Start of the kernel-reserved low compact render aperture (`0x10_0006_0000`).
@@ -1498,6 +1537,10 @@ pub(crate) struct Vm<'drm> {
     has_extra_user_exclusions: AtomicBool,
     /// Resident bytes backed by driver-owned `KernelPage` regions in this VM.
     kernel_pool_bytes: AtomicU64,
+    /// Resident pages in evictable regions (what the shrinker could free).
+    evictable_pages: AtomicU64,
+    /// Set when the shrinker evicts a region; cleared by [`Self::repopulate_evicted`].
+    has_evicted: AtomicBool,
     #[pin]
     inner: Mutex<VmInner<'drm>>,
 }
@@ -1585,6 +1628,8 @@ impl<'drm> Vm<'drm> {
                 power,
                 has_extra_user_exclusions: AtomicBool::new(false),
                 kernel_pool_bytes: AtomicU64::new(dummy_bytes),
+                evictable_pages: AtomicU64::new(0),
+                has_evicted: AtomicBool::new(false),
                 inner <- new_mutex!(VmInner {
                     pgtable,
                     upper_pgtable,
@@ -1676,6 +1721,137 @@ impl<'drm> Vm<'drm> {
     #[inline]
     pub(crate) fn kernel_pool_bytes(&self) -> u64 {
         self.kernel_pool_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Account `pages` resident pages entering a primary-table region.
+    fn account_pages_added(&self, evictable: bool, pages: usize) {
+        let bytes = (pages * uat::PAGE_SIZE) as u64;
+        self.kernel_pool_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if evictable {
+            self.evictable_pages
+                .fetch_add(pages as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Account `pages` resident pages leaving a primary-table region.
+    fn account_pages_removed(&self, evictable: bool, pages: usize) {
+        let bytes = (pages * uat::PAGE_SIZE) as u64;
+        self.kernel_pool_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        if evictable {
+            self.evictable_pages
+                .fetch_sub(pages as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Shrinker: if this VM has no work in flight, unmap and free the backing
+    /// of evictable regions until about `budget` pages are freed, keeping the
+    /// regions and their VA. Returns the number of pages freed.
+    ///
+    /// Runs in reclaim context: try-locks only, no allocation.
+    fn evict_idle(&self, budget: u64) -> u64 {
+        let Some(mut guard) = self.inner.try_lock() else {
+            return 0;
+        };
+        if guard.in_flight_works != 0 {
+            return 0;
+        }
+        let VmInner {
+            pgtable,
+            kernel_regions,
+            ..
+        } = &mut *guard;
+        let resident = |r: &&mut KernelRegion| r.evictable && !r.pages.is_empty();
+
+        // Break before make: unmap, flush the TLB, and only then free.
+        let mut unmapped = 0u64;
+        for reg in kernel_regions.iter_mut().filter(resident) {
+            if unmapped >= budget {
+                break;
+            }
+            let _ = pgtable.unmap_range(reg.va, reg.size);
+            unmapped += reg.pages.len() as u64;
+        }
+        if unmapped == 0 {
+            return 0;
+        }
+        match self.slots.try_lookup_vm_asid(self.vm_id) {
+            Some(asid) => crate::mem::tlbi_aside1os(asid),
+            None => crate::mem::tlbi_vmalle1os(),
+        }
+        // The walk above unmapped the first resident regions in list order;
+        // free exactly those. `clear()` keeps the page vector's capacity.
+        let mut freed = 0u64;
+        for reg in kernel_regions.iter_mut().filter(resident) {
+            if freed >= unmapped {
+                break;
+            }
+            freed += reg.pages.len() as u64;
+            reg.pages.clear();
+        }
+        self.account_pages_removed(true, freed as usize);
+        self.has_evicted.store(true, Ordering::Release);
+        freed
+    }
+
+    /// Allocate and map fresh zeroed pages for one evicted region.
+    fn populate_region(pgtable: &mut UatPageTable<'_>, reg: &mut KernelRegion) -> Result {
+        let iommu_prot = user_leaf_iommu_prot(true, true).ok_or(EINVAL)?;
+        for _ in 0..(reg.size as usize / uat::PAGE_SIZE) {
+            let page = KernelPage::alloc_zeroed()?;
+            if (page.phys() & !uat::PTE_ADDR_MASK) != 0 {
+                return Err(ERANGE);
+            }
+            // Eviction kept the vector's capacity.
+            reg.pages.push_within_capacity(page).map_err(|_| ENOMEM)?;
+        }
+        crate::mem::dmb_oshst();
+        let mut va = reg.va;
+        for page in reg.pages.iter() {
+            pgtable.map_range(va, page.phys(), uat::PAGE_SIZE as u64, iommu_prot)?;
+            va += uat::PAGE_SIZE as u64;
+        }
+        Ok(())
+    }
+
+    /// Map fresh zeroed pages into every region the shrinker evicted.
+    ///
+    /// Called at job creation with the job's work guard held, so the shrinker
+    /// leaves this VM alone until the job retires.
+    pub(crate) fn repopulate_evicted(&self) -> Result {
+        if !self.has_evicted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock();
+        let VmInner {
+            pgtable,
+            kernel_regions,
+            ..
+        } = &mut *guard;
+        let mut failed = None;
+        for (idx, reg) in kernel_regions.iter_mut().enumerate() {
+            if !reg.evictable || !reg.pages.is_empty() {
+                continue;
+            }
+            if let Err(e) = Self::populate_region(pgtable, reg) {
+                let _ = pgtable.unmap_range(reg.va, reg.size);
+                failed = Some((idx, e));
+                break;
+            }
+            self.account_pages_added(true, reg.pages.len());
+        }
+        // Flush like every other path that installs PTEs in a live VM; on
+        // failure this also precedes freeing the partly populated region.
+        match self.slots.lookup_vm_asid(self.vm_id) {
+            Some(asid) => crate::mem::tlbi_aside1os(asid),
+            None if failed.is_some() => crate::mem::tlbi_vmalle1os(),
+            None => {}
+        }
+        if let Some((idx, e)) = failed {
+            kernel_regions[idx].pages.clear();
+            return Err(e);
+        }
+        self.has_evicted.store(false, Ordering::Release);
+        Ok(())
     }
 
     #[inline]
@@ -2167,9 +2343,9 @@ impl<'drm> Vm<'drm> {
             if let Some(a) = asid {
                 crate::mem::tlbi_va_range(a, va, size as u64);
             }
-            let _ = inner.kernel_regions.remove(pos);
-            self.kernel_pool_bytes
-                .fetch_sub(size as u64, Ordering::Relaxed);
+            if let Ok(reg) = inner.kernel_regions.remove(pos) {
+                self.account_pages_removed(reg.evictable, reg.pages.len());
+            }
         }
     }
 
@@ -2223,7 +2399,19 @@ impl<'drm> Vm<'drm> {
         size: usize,
         init_data: Option<&[u8]>,
     ) -> Result {
-        self.alloc_and_map_kernel_region_inner(dev, va, size, init_data, false)
+        self.alloc_and_map_kernel_region_inner(dev, va, size, init_data, false, false)
+    }
+
+    /// [`Self::alloc_and_map_kernel_region`] for a zero-filled region whose
+    /// backing the shrinker may drop while the VM is idle if `evictable`.
+    pub(crate) fn alloc_and_map_zeroed_kernel_region(
+        &self,
+        dev: &Device<Bound>,
+        va: u64,
+        size: usize,
+        evictable: bool,
+    ) -> Result {
+        self.alloc_and_map_kernel_region_inner(dev, va, size, None, false, evictable)
     }
 
     /// Allocate, tile `pattern` across all `size` bytes (`size % pattern.len() == 0`),
@@ -2239,7 +2427,7 @@ impl<'drm> Vm<'drm> {
         if pattern.is_empty() || (size % pattern.len()) != 0 {
             return Err(EINVAL);
         }
-        self.alloc_and_map_kernel_region_inner(dev, va, size, Some(pattern), true)
+        self.alloc_and_map_kernel_region_inner(dev, va, size, Some(pattern), true, false)
     }
 
     fn alloc_and_map_kernel_region_inner(
@@ -2249,6 +2437,7 @@ impl<'drm> Vm<'drm> {
         size: usize,
         init_data: Option<&[u8]>,
         tile: bool,
+        evictable: bool,
     ) -> Result {
         if PAGE_SIZE != uat::PAGE_SIZE {
             return Err(EINVAL);
@@ -2260,7 +2449,20 @@ impl<'drm> Vm<'drm> {
         if va < self.kernel_start || end > self.kernel_end {
             return Err(EINVAL);
         }
+        self.map_new_region(va, size, init_data, tile, evictable)
+    }
 
+    /// Allocate `size` bytes of zeroed pages, optionally initialize them from
+    /// `init_data`, and map them at the already validated `va` in the primary
+    /// page table as a new [`KernelRegion`].
+    fn map_new_region(
+        &self,
+        va: u64,
+        size: usize,
+        init_data: Option<&[u8]>,
+        tile: bool,
+        evictable: bool,
+    ) -> Result {
         let num_pages = size / uat::PAGE_SIZE;
         let mut pages: KVVec<KernelPage> = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
         let mut phys_addrs: KVVec<u64> = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
@@ -2313,12 +2515,12 @@ impl<'drm> Vm<'drm> {
                 va,
                 size: size as u64,
                 pages,
+                evictable,
             },
             GFP_KERNEL,
         )?;
         self.note_extra_exclusion_if_needed(va, size as u64);
-        self.kernel_pool_bytes
-            .fetch_add(size as u64, Ordering::Relaxed);
+        self.account_pages_added(evictable, num_pages);
         Ok(())
     }
 
@@ -2751,6 +2953,7 @@ impl<'drm> Vm<'drm> {
                 va,
                 size: size as u64,
                 pages,
+                evictable: false,
             },
             GFP_KERNEL,
         );
@@ -2840,6 +3043,7 @@ impl<'drm> Vm<'drm> {
                 va,
                 size: size as u64,
                 pages,
+                evictable: false,
             },
             GFP_KERNEL,
         )?;
@@ -2994,6 +3198,28 @@ impl<'drm> Vm<'drm> {
         size: usize,
         init_data: Option<&[u8]>,
     ) -> Result {
+        self.alloc_and_map_render_region_inner(va, size, init_data, false)
+    }
+
+    /// [`Self::alloc_and_map_render_region`] for a zero-filled region whose
+    /// backing the shrinker may drop while the VM is idle if `evictable`.
+    /// Regions in a per-VM upper page table are never evicted.
+    pub(crate) fn alloc_and_map_zeroed_render_region(
+        &self,
+        va: u64,
+        size: usize,
+        evictable: bool,
+    ) -> Result {
+        self.alloc_and_map_render_region_inner(va, size, None, evictable)
+    }
+
+    fn alloc_and_map_render_region_inner(
+        &self,
+        va: u64,
+        size: usize,
+        init_data: Option<&[u8]>,
+        evictable: bool,
+    ) -> Result {
         if PAGE_SIZE != uat::PAGE_SIZE {
             return Err(EINVAL);
         }
@@ -3010,58 +3236,7 @@ impl<'drm> Vm<'drm> {
         ) {
             return self.alloc_and_map_upper_region(va, size, init_data, true, true);
         }
-
-        let num_pages = size / uat::PAGE_SIZE;
-        let mut pages: KVVec<KernelPage> = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
-        let mut phys_addrs: KVVec<u64> = KVVec::with_capacity(num_pages, GFP_KERNEL)?;
-        for idx in 0..num_pages {
-            let mut page = KernelPage::alloc_zeroed()?;
-            let off = idx * uat::PAGE_SIZE;
-            if let Some(src) = init_data {
-                if off < src.len() {
-                    let copy_len = (src.len() - off).min(uat::PAGE_SIZE);
-                    page.write_at(0, &src[off..off + copy_len])?;
-                }
-            }
-            let phys = page.phys();
-            if (phys & !uat::PTE_ADDR_MASK) != 0 {
-                return Err(ERANGE);
-            }
-            pages.push(page, GFP_KERNEL)?;
-            phys_addrs.push(phys, GFP_KERNEL)?;
-        }
-        crate::mem::dmb_oshst();
-
-        let iommu_prot = user_leaf_iommu_prot(true, true).ok_or(EINVAL)?;
-        let asid = self.slots.lookup_vm_asid(self.vm_id);
-        let mut inner = self.inner.lock();
-        inner.kernel_regions.reserve(1, GFP_KERNEL)?;
-        let mut cur_va = va;
-        let page_u64 = uat::PAGE_SIZE as u64;
-        for &phys in phys_addrs.iter() {
-            if let Err(e) = inner.pgtable.map_range(cur_va, phys, page_u64, iommu_prot) {
-                if cur_va > va {
-                    let _ = inner.pgtable.unmap_range(va, cur_va - va);
-                }
-                return Err(e);
-            }
-            cur_va += page_u64;
-        }
-        if let Some(a) = asid {
-            crate::mem::tlbi_va_range(a, va, size as u64);
-        }
-        inner.kernel_regions.push(
-            KernelRegion {
-                va,
-                size: size as u64,
-                pages,
-            },
-            GFP_KERNEL,
-        )?;
-        self.note_extra_exclusion_if_needed(va, size as u64);
-        self.kernel_pool_bytes
-            .fetch_add(size as u64, Ordering::Relaxed);
-        Ok(())
+        self.map_new_region(va, size, init_data, false, evictable)
     }
 
     /// Unmap and release a previously allocated render region (e.g. LRU geometry eviction).
@@ -3107,9 +3282,9 @@ impl<'drm> Vm<'drm> {
             .iter()
             .position(|r| r.va == va && r.size == size as u64)
         {
-            let _ = inner.kernel_regions.remove(pos);
-            self.kernel_pool_bytes
-                .fetch_sub(size as u64, Ordering::Relaxed);
+            if let Ok(reg) = inner.kernel_regions.remove(pos) {
+                self.account_pages_removed(reg.evictable, reg.pages.len());
+            }
         }
         Ok(())
     }
@@ -3222,10 +3397,11 @@ impl<'drm> Vm<'drm> {
             return Ok(());
         }
 
+        // An evicted region cannot be extended; jobs repopulate before they run.
         let reg_idx = inner
             .kernel_regions
             .iter()
-            .position(|r| r.va == va && r.size == old_size as u64)
+            .position(|r| r.va == va && r.size == old_size as u64 && !r.pages.is_empty())
             .ok_or(ENOENT)?;
         inner.kernel_regions[reg_idx]
             .pages
@@ -3248,9 +3424,9 @@ impl<'drm> Vm<'drm> {
             let _ = reg.pages.push(page, GFP_KERNEL);
         }
         reg.size = new_size as u64;
+        let evictable = reg.evictable;
         self.note_extra_exclusion_if_needed(map_va, delta as u64);
-        self.kernel_pool_bytes
-            .fetch_add(delta as u64, Ordering::Relaxed);
+        self.account_pages_added(evictable, num_pages);
         Ok(())
     }
 

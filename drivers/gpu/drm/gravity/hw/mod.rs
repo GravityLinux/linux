@@ -982,6 +982,12 @@ pub(crate) struct ChipConfig {
     pub(crate) supports_soft_faults: bool,
     /// Accept shader helper programs on compute/render commands (`false` -> `EOPNOTSUPP`).
     pub(crate) supports_shader_helpers: bool,
+    /// Operand data buffers, cached render scratch (tilemap rings, TPC), and
+    /// idle native-mesh payloads are only accessed while a job of the VM is in
+    /// flight and carry no state across idle periods, so the shrinker may drop
+    /// their backing pages while the VM is idle (directories and descriptor
+    /// tables stay pinned). Defaults to `false` (pinned) until verified per chip.
+    pub(crate) evictable_backing: bool,
     /// Extra `DRM_ASAHI_RENDER_*` UAPI command flags supported beyond the common baseline.
     pub(crate) extra_render_flags: u32,
     pub(crate) accepted_fw_compats: &'static [[u32; 3]],

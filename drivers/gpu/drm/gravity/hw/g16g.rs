@@ -2602,6 +2602,7 @@ pub(crate) const CHIP_T8132_G16G: ChipConfig = ChipConfig {
     uses_asc_private_fw_pages: true,
     supports_soft_faults: true,
     supports_shader_helpers: false,
+    evictable_backing: true,
     extra_render_flags: 0,
     accepted_fw_compats: COMPAT_G16G,
     uat: UatConfig {

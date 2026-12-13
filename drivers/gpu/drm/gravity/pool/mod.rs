@@ -8,6 +8,7 @@
 
 pub(crate) mod operand;
 pub(crate) mod scratch;
+pub(crate) mod shrinker;
 pub(crate) mod tvb;
 
 use kernel::{
@@ -49,6 +50,9 @@ pub(crate) struct VmRenderPools {
     pub(crate) scratch: RenderScratchCache,
     /// Per-in-flight leased native-mesh `0x1ca48` object payload apertures.
     mesh_payloads: KVec<MeshPayloadSlot>,
+    /// [`crate::hw::ChipConfig::evictable_backing`]: the shrinker may drop the
+    /// backing of cached scratch and mesh payloads while the VM is idle.
+    evictable_backing: bool,
 }
 
 impl VmRenderPools {
@@ -70,7 +74,8 @@ impl VmRenderPools {
                 return Err(e);
             }
         };
-        let scratch = match RenderScratchCache::create(vm, fw.chip().scratch) {
+        let evictable_backing = fw.chip().evictable_backing;
+        let scratch = match RenderScratchCache::create(vm, fw.chip().scratch, evictable_backing) {
             Ok(s) => s,
             Err(e) => {
                 tvb.detach_from_vm(vm, slots, fw, Some(vm.sgx()));
@@ -84,6 +89,7 @@ impl VmRenderPools {
             tvb: Some(tvb),
             scratch,
             mesh_payloads: KVec::new(),
+            evictable_backing,
         })
     }
 
@@ -175,7 +181,12 @@ impl VmRenderPools {
         let idx = u16::try_from(self.mesh_payloads.len()).map_err(|_| ENOMEM)?;
         self.mesh_payloads.reserve(1, GFP_KERNEL)?;
         let va = vm.alloc_kernel_va(spec.payload_size as u64, spec.payload_align)?;
-        if let Err(e) = vm.alloc_and_map_kernel_region(dev, va, spec.payload_size, None) {
+        if let Err(e) = vm.alloc_and_map_zeroed_kernel_region(
+            dev,
+            va,
+            spec.payload_size,
+            self.evictable_backing,
+        ) {
             vm.free_kernel_va(va, spec.payload_size as u64);
             return Err(e);
         }
