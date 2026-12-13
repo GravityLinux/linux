@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T8142 "M5" SoC: Always-On Processor (AOP), second-host transport,
+ * LEAP microphone capture, and speaker ADMAC DMA.
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+/ {
+	aliases {
+		aop = &aop;
+		aop1 = &aop_second_host;
+	};
+};
+
+&soc {
+	aop_dart: iommu@390fc0000 {
+		compatible = "apple,t8142-dart", "apple,t8110-dart";
+		reg = <0x3 0x90fc0000 0x0 0xc000>;
+		#iommu-cells = <5>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 528 IRQ_TYPE_LEVEL_HIGH>;
+		status = "disabled";
+	};
+
+	aop_mbox: mailbox@390608000 {
+		compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0x90608000 0x0 0x4000>;
+		#mbox-cells = <0>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 490 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 493 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "recv-not-empty";
+		status = "disabled";
+	};
+
+	aop_second_host_mbox: mailbox@3d067c000 {
+		compatible = "apple,neo-aop-proxy-mailbox";
+		reg = <0x3 0xd067c000 0x0 0x4000>;
+		#mbox-cells = <0>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 494 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 497 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "recv-not-empty";
+		status = "disabled";
+	};
+
+	aop_second_host: aop-second-host {
+		phandle = <&aop_second_host>;
+		compatible = "apple,t8142-aop-second-host";
+		iommus = <&aop_dart 1 0x200 0x0 0x10 0x0>;
+		mboxes = <&aop_second_host_mbox>;
+		mbox-names = "mbox";
+		status = "disabled";
+	};
+
+	speaker_admac: dma-controller@393800000 {
+		compatible = "apple,t8142-admac", "apple,t8132-admac";
+		reg = <0x3 0x93800000 0x0 0x34000>;
+		#dma-cells = <1>;
+		dma-channels = <26>;
+		interrupts-extended = <&aic AIC_IRQ 549 IRQ_TYPE_LEVEL_HIGH>,
+				      <0>, <0>, <0>;
+		iommus = <&aop_dart 8 0x100 0x40000000 0x0 0xffff0000>;
+		power-domains = <&aop_audio 0>;
+		status = "disabled";
+	};
+
+	aop: aop@390600000 {
+		phandle = <&aop>;
+		compatible = "apple,t8142-aop";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		reg = <0x3 0x90600000 0x0 0x1000>;
+		apple,second-host = <&aop_second_host>;
+		apple,pmp = <&pmp>;
+		iommus = <&aop_dart 0 0x100 0x40000000 0x20 0x0>;
+		mboxes = <&aop_mbox>;
+		mbox-names = "mbox";
+		status = "disabled";
+
+		aop_audio: audio {
+			compatible = "apple,t8142-aop-audio";
+			#sound-dai-cells = <0>;
+			#power-domain-cells = <1>;
+			dmas = <&speaker_admac 0>;
+			dma-names = "speaker-tx";
+			apple,speaker-channels = <4>;
+			reg = <0x3 0x93200000 0x0 0x34000>,
+			      <0x3 0xd3200000 0x0 0x34000>;
+			reg-names = "rx", "rx-proxy";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 551 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "rx";
+			apple,mic-channels = <3>;
+
+			mic-dma {
+				iommus = <&aop_dart 11 0x100 0x40000000 0x0 0xffff0000>;
+			};
+		};
+	};
+};

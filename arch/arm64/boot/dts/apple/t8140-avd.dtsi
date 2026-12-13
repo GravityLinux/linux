@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/interrupt-controller/apple-aic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&soc {
+	avd_dart: iommu@381020000 {
+		compatible = "apple,t8140-dart", "apple,t8110-dart";
+		reg = <0x3 0x81020000 0x0 0x20000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 943 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_avd_sys>;
+	};
+
+	avd: video-codec@381070000 {
+		compatible = "apple,t8140-avd";
+		reg = <0x3 0x81070000 0x0 0x4000>,
+		      <0x3 0x81080000 0x0 0x10000>,
+		      <0x3 0x81090000 0x0 0x10000>,
+		      <0x3 0x810a0000 0x0 0x4000>,
+		      <0x3 0x81100000 0x0 0x10000>;
+		reg-names = "piodma", "code", "sram", "mbox", "ctrl";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 936 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 937 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "mbox0", "mbox1";
+		iommus = <&avd_dart 0>, <&avd_dart 1>;
+		power-domains = <&pmp_report_avd>;
+		resets = <&ps_avd_sys>;
+	};
+};

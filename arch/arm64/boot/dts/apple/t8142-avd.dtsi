@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T8142 "M5" SoC: Apple Video Decoder (AVD).
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+&soc {
+	avd_dart: iommu@501020000 {
+		compatible = "apple,t8142-dart", "apple,t8110-dart";
+		reg = <0x5 0x01020000 0x0 0x20000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1084 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_avd_sys>;
+		status = "disabled";
+	};
+
+	avd: video-codec@501070000 {
+		compatible = "apple,t8142-avd";
+		reg = <0x5 0x01070000 0x0 0x4000>,
+		      <0x5 0x01080000 0x0 0x14000>,
+		      <0x5 0x01094000 0x0 0x14000>,
+		      <0x5 0x010a8000 0x0 0x4000>,
+		      <0x5 0x01100000 0x0 0x10000>;
+		reg-names = "piodma", "code", "sram", "mbox", "ctrl";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1077 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1078 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "mbox0", "mbox1";
+		iommus = <&avd_dart 0>, <&avd_dart 1>;
+		power-domains = <&pmp_report_avd>;
+		resets = <&ps_avd_sys>;
+		status = "disabled";
+	};
+};

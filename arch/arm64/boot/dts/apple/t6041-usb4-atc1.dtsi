@@ -1,0 +1,190 @@
+#ifndef _T6041_USB4_ATC1_DTSI
+#define _T6041_USB4_ATC1_DTSI
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* T6040/T6041 ATC1 USB4v2 router, resources from the 26.6.2 IPSW ADTs. */
+
+&pmgr1 {
+	ps_atc1_cio: power-controller@3c0 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3c0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc1_cio";
+		power-domains = <&pmp_report_atc1>;
+	};
+	ps_atc1_pcie: power-controller@3c8 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3c8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc1_pcie";
+		power-domains = <&pmp_report_atc1>;
+	};
+	ps_atc1_cio_pcie: power-controller@3d0 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3d0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc1_cio_pcie";
+		power-domains = <&ps_atc1_cio>;
+	};
+	ps_atc1_cio_usb: power-controller@3d8 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3d8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc1_cio_usb";
+		power-domains = <&ps_atc1_cio>;
+	};
+};
+
+&{/soc} {
+	usb4_1_mbox: mailbox@389108000 {
+		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <3 0x89108000 0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 944 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 945 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 946 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 947 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+	};
+	usb4_1_acio: cio@389ac0000 {
+		compatible = "apple,t6041-usb4-acio", "apple,t8103-usb4-acio";
+		reg = <3 0x89ac0000 0 0xc000>, <3 0x89080000 0 0x20000>;
+		reg-names = "rc", "sram";
+		mboxes = <&usb4_1_mbox>;
+		resets = <&cio_reset 1>;
+		power-domains = <&ps_atc1_cio>, <&ps_atc1_cio_pcie>,
+				<&ps_atc1_cio_usb>, <&ps_atc1_pcie>;
+		pinctrl-0 = <&acio1_pins>;
+		pinctrl-names = "default";
+		thunderbolt-switch;
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		nonposted-mmio;
+
+		usb4_1_dart: iommu@389a80000 {
+			compatible = "apple,t6041-dart", "apple,t8110-dart";
+			reg = <3 0x89a80000 0 0xc000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1837 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			apple,dma-range = /bits/ 64 <0x10000000000 0x30000000000>;
+		};
+		usb4_1_nhi: nhi@389f00000 {
+			compatible = "apple,t6041-usb4-nhi", "apple,t6040-usb4-nhi", "apple,t8103-usb4-nhi";
+			/* CIO v2 has no separate PDF register aperture. */
+			reg = <3 0x89f00000 0 0x100000>;
+			reg-names = "nhi";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1810 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1811 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1812 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1813 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1814 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1815 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1816 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1817 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1818 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1819 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1820 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1821 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1822 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1823 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1824 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1825 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1826 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1827 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1828 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1829 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1830 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1831 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1832 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 1833 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "txring0",
+				"txring1",
+				"txring2",
+				"txring3",
+				"txring4",
+				"txring5",
+				"txring6",
+				"txring7",
+				"txring8",
+				"txring9",
+				"txring10",
+				"txring11",
+				"rxring0",
+				"rxring1",
+				"rxring2",
+				"rxring3",
+				"rxring4",
+				"rxring5",
+				"rxring6",
+				"rxring7",
+				"rxring8",
+				"rxring9",
+				"rxring10",
+				"rxring11";
+			iommus = <&usb4_1_dart 0>,
+				<&usb4_1_dart 1>,
+				<&usb4_1_dart 2>,
+				<&usb4_1_dart 3>,
+				<&usb4_1_dart 4>,
+				<&usb4_1_dart 5>,
+				<&usb4_1_dart 6>,
+				<&usb4_1_dart 7>,
+				<&usb4_1_dart 8>,
+				<&usb4_1_dart 9>,
+				<&usb4_1_dart 10>,
+				<&usb4_1_dart 11>,
+				<&usb4_1_dart 16>,
+				<&usb4_1_dart 17>,
+				<&usb4_1_dart 18>,
+				<&usb4_1_dart 19>,
+				<&usb4_1_dart 20>,
+				<&usb4_1_dart 21>,
+				<&usb4_1_dart 22>,
+				<&usb4_1_dart 23>,
+				<&usb4_1_dart 24>,
+				<&usb4_1_dart 25>,
+				<&usb4_1_dart 26>,
+				<&usb4_1_dart 27>;
+			apple,thunderbolt-drom = [00];
+		};
+	};
+};
+
+&pinctrl_aop {
+	acio1_pins: acio1-pins {
+		pinmux = <APPLE_PINMUX(51, 1)>;
+	};
+};
+
+&typec1 {
+	ports {
+		port@2 {
+			reg = <2>;
+			typec1_thunderbolt: endpoint {
+				remote-endpoint = <&usb4_1_typec>;
+			};
+		};
+	};
+};
+
+&usb4_1_acio {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		port@1 {
+			reg = <1>;
+			usb4_1_typec: endpoint {
+				remote-endpoint = <&typec1_thunderbolt>;
+			};
+		};
+	};
+};
+#endif
