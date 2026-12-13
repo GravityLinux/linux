@@ -36,13 +36,19 @@ use self::{
     tvb::TvbPool,
 };
 
+/// One lazily allocated per-flight native-mesh `0x1ca48` payload aperture.
+struct MeshPayloadSlot {
+    va: u64,
+    in_use: bool,
+}
+
 /// Bundle of all lazily initialized per-VM 3D render pools.
 pub(crate) struct VmRenderPools {
     pub(crate) operand: RenderOperandPool,
     pub(crate) tvb: Option<TvbPool>,
     pub(crate) scratch: RenderScratchCache,
-    /// Native-mesh object payload regions, one per render queue (keyed by TA grid).
-    pub(crate) mesh_payloads: KVec<(u8, u64)>,
+    /// Per-in-flight leased native-mesh `0x1ca48` object payload apertures.
+    mesh_payloads: KVec<MeshPayloadSlot>,
 }
 
 impl VmRenderPools {
@@ -147,22 +153,44 @@ impl VmRenderPools {
         self.operand.release(slots, fw);
     }
 
-    /// Object payload region for the render queue owning `ta_grid`, mapped zeroed
-    /// into `vm`'s kernel window on first use and kept for the VM's lifetime.
-    pub(crate) fn mesh_payload_va(
+    /// Exclusively lease a per-flight native-mesh `0x1ca48` payload aperture
+    /// inside `vm`'s kernel window. Fresh slots are allocated zeroed
+    /// (`__GFP_ZERO`) for cross-VM isolation and reused within the same VM once
+    /// both TA and fragment stages of the prior flight have retired.
+    pub(crate) fn acquire_mesh_payload(
         &mut self,
         dev: &Device<Bound>,
         vm: &Vm<'_>,
-        ta_grid: u8,
         spec: crate::hw::NativeMeshSpec,
-    ) -> Result<u64> {
-        if let Some(&(_, va)) = self.mesh_payloads.iter().find(|(g, _)| *g == ta_grid) {
-            return Ok(va);
+    ) -> Result<(u16, u64)> {
+        if let Some((idx, slot)) = self
+            .mesh_payloads
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| !s.in_use)
+        {
+            slot.in_use = true;
+            return Ok((idx as u16, slot.va));
         }
+        let idx = u16::try_from(self.mesh_payloads.len()).map_err(|_| ENOMEM)?;
+        self.mesh_payloads.reserve(1, GFP_KERNEL)?;
         let va = vm.alloc_kernel_va(spec.payload_size as u64, spec.payload_align)?;
-        vm.alloc_and_map_kernel_region(dev, va, spec.payload_size, None)?;
-        self.mesh_payloads.push((ta_grid, va), GFP_KERNEL)?;
-        Ok(va)
+        if let Err(e) = vm.alloc_and_map_kernel_region(dev, va, spec.payload_size, None) {
+            vm.free_kernel_va(va, spec.payload_size as u64);
+            return Err(e);
+        }
+        let _ = self
+            .mesh_payloads
+            .push_within_capacity(MeshPayloadSlot { va, in_use: true });
+        Ok((idx, va))
+    }
+
+    /// Release a previously leased per-flight native-mesh payload slot back to
+    /// the VM's idle reuse pool once its render flight retires or rolls back.
+    pub(crate) fn release_mesh_payload(&mut self, slot_idx: u16) {
+        if let Some(slot) = self.mesh_payloads.get_mut(usize::from(slot_idx)) {
+            slot.in_use = false;
+        }
     }
 
     /// Obtain the rotating tilemap/heapmeta/layermeta/TPC binding for `geom`.

@@ -445,6 +445,7 @@ pub(crate) struct RenderKickInput<'a, 'drm> {
     pub(crate) pinned_bos: kernel::sync::Arc<KVec<kernel::sync::aref::ARef<crate::gem::Bo>>>,
     /// Object payload region for `DRM_ASAHI_RENDER_NATIVE_MESH` renders.
     pub(crate) mesh_payload_va: Option<u64>,
+    pub(crate) mesh_payload_slot: Option<u16>,
 }
 
 /// Outcome of staging and kicking one 3D render command.
@@ -1332,6 +1333,7 @@ fn stage_and_kick_render_with_scratch(
         scratch_slot_idx: scratch.slot_idx,
         tvb_scene_idx: Some(scene_idx as u8),
         tvb_pool_a_idx: pool_a_idx.map(|i| i as u8),
+        mesh_payload_slot: input.mesh_payload_slot,
         event_grid_ta: input.ta_grid,
         event_grid_fr: input.fr_grid,
     };

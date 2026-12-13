@@ -511,6 +511,8 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
     native_mesh: Some(crate::hw::NativeMeshSpec {
         payload_size: 0x8_0000,
         payload_align: 0x2_0000,
+        flist_resource_class: 0,
+        flist_page_scale: 0,
     }),
     compute_unit_flags: crate::fw::compute::COMPUTE_FLAG_NEURAL | crate::fw::compute::COMPUTE_FLAG_RT,
     kick_mode: ScheduledKickMode::PlainDoorbell,

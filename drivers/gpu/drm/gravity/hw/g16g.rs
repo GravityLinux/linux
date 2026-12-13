@@ -2446,9 +2446,13 @@ pub(crate) const MICROSEQ_PROFILE_G16G: MicroseqProfile = MicroseqProfile {
     cdm_save_size: 0x2000,
     tiling_control: 0,
     has_fw_user_timestamp_ops: true,
+    // Per-cluster `0x1ca48` free-list DRAM aperture: 256 KiB (`0x4_0000`) per
+    // geometry cluster x 2 clusters on T8132 = 512 KiB (`0x8_0000`).
     native_mesh: Some(NativeMeshSpec {
-        payload_size: 0x4000,
+        payload_size: 0x8_0000,
         payload_align: 0x4000,
+        flist_resource_class: 2,
+        flist_page_scale: 4,
     }),
     close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
     uses_asc_cached_slots: true,

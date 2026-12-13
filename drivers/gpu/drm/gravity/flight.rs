@@ -244,6 +244,8 @@ pub(crate) struct RenderFlight {
     /// Compact TVB scene index (`0..80`) and Pool-A index (`0..36`) to release on retirement.
     pub(crate) tvb_scene_idx: Option<u8>,
     pub(crate) tvb_pool_a_idx: Option<u8>,
+    /// Leased native-mesh `0x1ca48` payload slot to release on retirement.
+    pub(crate) mesh_payload_slot: Option<u16>,
     /// TA and FR hardware EventGrids for matching OOM reports.
     pub(crate) event_grid_ta: u8,
     pub(crate) event_grid_fr: u8,
@@ -285,6 +287,8 @@ pub(crate) struct MicroseqFlight {
     pub(crate) scratch_slot_idx: u8,
     /// Compact TVB scene index (`0..80`) to release on retirement (`G16G`).
     pub(crate) tvb_scene_idx: Option<u8>,
+    /// Leased native-mesh `0x1ca48` payload slot to release on retirement (`G16G`).
+    pub(crate) mesh_payload_slot: Option<u16>,
     /// `true` for 3D render flights, `false` for compute flights (split lane caps).
     pub(crate) is_render: bool,
     /// `true` if this flight staged the VM's one-time `InitBM` prelude.

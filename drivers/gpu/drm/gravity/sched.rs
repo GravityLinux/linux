@@ -844,6 +844,7 @@ struct RetiredScratchEntry {
     slot_idx: u8,
     tvb_scene_idx: Option<u8>,
     tvb_pool_a_idx: Option<u8>,
+    mesh_payload_slot: Option<u16>,
     mark_tvb_init: bool,
 }
 
@@ -2519,13 +2520,13 @@ impl<'drm> GravityExecShared<'drm> {
                             return Err(EINVAL);
                         };
                         let mut pools = pools_arc.lock();
-                        let mesh_payload_va = if (parsed.cmd.flags
+                        let mesh_payload = if (parsed.cmd.flags
                             & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NATIVE_MESH)
                             != 0
                         {
                             let spec = fw.chip().scheduled_profile().and_then(|p| p.native_mesh);
-                            match spec.map(|s| pools.mesh_payload_va(dev, vm, ta_grid, s)) {
-                                Some(Ok(va)) => Some(va),
+                            match spec.map(|s| pools.acquire_mesh_payload(dev, vm, s)) {
+                                Some(Ok(slot)) => Some(slot),
                                 Some(Err(e)) => {
                                     drop(pools);
                                     r_lane.release_slot(slot_idx);
@@ -2574,9 +2575,15 @@ impl<'drm> GravityExecShared<'drm> {
                                 user_ts_frag_start: parsed.ts_frag_start.clone(),
                                 user_ts_frag_end: parsed.ts_frag_end.clone(),
                                 pinned_bos: job.pinned_bos.clone(),
-                                mesh_payload_va,
+                                mesh_payload_va: mesh_payload.map(|(_, va)| va),
+                                mesh_payload_slot: mesh_payload.map(|(idx, _)| idx),
                             },
                         );
+                        if kicked.is_err() {
+                            if let Some((mesh_idx, _)) = mesh_payload {
+                                pools.release_mesh_payload(mesh_idx);
+                            }
+                        }
                         drop(pools);
                         match kicked {
                             Ok(res) => {
@@ -2666,17 +2673,17 @@ impl<'drm> GravityExecShared<'drm> {
                         let ta_ch = ChannelIndex::for_work(job.queue.priority(), Stage::Tiling);
                         let fr_ch =
                             ChannelIndex::for_work(job.queue.priority(), Stage::Fragment);
-                        let mesh_payload_va = if (parsed.cmd.flags
+                        let mesh_payload = if (parsed.cmd.flags
                             & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NATIVE_MESH)
                             != 0
                         {
-                            let spec = fw
-                                .chip()
-                                .microseq_profile()
-                                .and_then(|p| p.native_mesh)
-                                .ok_or(EOPNOTSUPP)?;
-                            match pools.mesh_payload_va(dev, vm, ms_q.ta.event_slot as u8, spec) {
-                                Ok(va) => Some(va),
+                            let Some(spec) = fw.chip().microseq_profile().and_then(|p| p.native_mesh) else {
+                                drop(pools);
+                                ms_q.release_work_slot_unused(work_slot_idx, true);
+                                return Err(EOPNOTSUPP);
+                            };
+                            match pools.acquire_mesh_payload(dev, vm, spec) {
+                                Ok(slot) => Some(slot),
                                 Err(e) => {
                                     drop(pools);
                                     ms_q.release_work_slot_unused(work_slot_idx, true);
@@ -2709,16 +2716,23 @@ impl<'drm> GravityExecShared<'drm> {
                                 work_slot,
                                 work_slot_idx,
                                 pinned_bos: job.pinned_bos.clone(),
-                                mesh_payload_va,
+                                mesh_payload_va: mesh_payload.map(|(_, va)| va),
+                                mesh_payload_slot: mesh_payload.map(|(idx, _)| idx),
                             },
                         ) {
                             Ok(r) => r,
                             Err(e) if e == EAGAIN || e == EBUSY => {
+                                if let Some((mesh_idx, _)) = mesh_payload {
+                                    pools.release_mesh_payload(mesh_idx);
+                                }
                                 drop(pools);
                                 ms_q.release_work_slot_unused(work_slot_idx, true);
                                 return Ok(Some(ParsedCmd::Render(parsed)));
                             }
                             Err(e) => {
+                                if let Some((mesh_idx, _)) = mesh_payload {
+                                    pools.release_mesh_payload(mesh_idx);
+                                }
                                 drop(pools);
                                 ms_q.release_work_slot_unused(work_slot_idx, true);
                                 return Err(e);
@@ -3082,6 +3096,7 @@ impl<'drm> GravityExecShared<'drm> {
                                                     slot_idx: fl.scratch_slot_idx,
                                                     tvb_scene_idx: fl.tvb_scene_idx,
                                                     tvb_pool_a_idx: fl.tvb_pool_a_idx,
+                                                    mesh_payload_slot: fl.mesh_payload_slot,
                                                     mark_tvb_init: false,
                                                 },
                                             );
@@ -3125,6 +3140,7 @@ impl<'drm> GravityExecShared<'drm> {
                                     if let Ok(done_fl) = job.microseq_flights.remove(k) {
                                         if done_fl.scratch_ring_va != 0
                                             || done_fl.tvb_scene_idx.is_some()
+                                            || done_fl.mesh_payload_slot.is_some()
                                             || done_fl.is_init_bm
                                         {
                                             if let Some(ref pools_arc) = job.render_pools {
@@ -3135,6 +3151,7 @@ impl<'drm> GravityExecShared<'drm> {
                                                         slot_idx: done_fl.scratch_slot_idx,
                                                         tvb_scene_idx: done_fl.tvb_scene_idx,
                                                         tvb_pool_a_idx: None,
+                                                        mesh_payload_slot: done_fl.mesh_payload_slot,
                                                         mark_tvb_init: done_fl.is_init_bm,
                                                     },
                                                 );
@@ -3188,6 +3205,9 @@ impl<'drm> GravityExecShared<'drm> {
             let mut pools = ret.pools.lock();
             if ret.ring_va != 0 {
                 pools.release_scratch(ret.ring_va, ret.slot_idx);
+            }
+            if let Some(midx) = ret.mesh_payload_slot {
+                pools.release_mesh_payload(midx);
             }
             if let Some(ref mut tvb) = pools.tvb {
                 if let Some(sidx) = ret.tvb_scene_idx {
@@ -3533,6 +3553,9 @@ impl<'drm> GravityExecShared<'drm> {
             if let Some(ref pools_arc) = job.render_pools {
                 let mut pools = pools_arc.lock();
                 pools.release_scratch(fl.scratch_ring_va, fl.scratch_slot_idx);
+                if let Some(midx) = fl.mesh_payload_slot {
+                    pools.release_mesh_payload(midx);
+                }
                 if let Some(ref mut tvb) = pools.tvb {
                     if let Some(sidx) = fl.tvb_scene_idx {
                         tvb.release_scene_slot(usize::from(sidx));
@@ -3552,11 +3575,18 @@ impl<'drm> GravityExecShared<'drm> {
             }
         }
         while let Some(fl) = job.microseq_flights.pop() {
-            if fl.scratch_ring_va != 0 || fl.tvb_scene_idx.is_some() || fl.is_init_bm {
+            if fl.scratch_ring_va != 0
+                || fl.tvb_scene_idx.is_some()
+                || fl.mesh_payload_slot.is_some()
+                || fl.is_init_bm
+            {
                 if let Some(ref pools_arc) = job.render_pools {
                     let mut pools = pools_arc.lock();
                     if fl.scratch_ring_va != 0 {
                         pools.release_scratch(fl.scratch_ring_va, fl.scratch_slot_idx);
+                    }
+                    if let Some(midx) = fl.mesh_payload_slot {
+                        pools.release_mesh_payload(midx);
                     }
                     if let Some(ref mut tvb) = pools.tvb {
                         if let Some(sidx) = fl.tvb_scene_idx {
