@@ -60,6 +60,7 @@ use crate::{
         MmuManager,
         MmuSlots, //
     },
+    pool::shrinker::PoolShrinker,
     sched::GravityExecShared, //
 };
 
@@ -223,6 +224,8 @@ pub(crate) struct GravityRegistrationData<'drm> {
     pub(crate) sgx: Arc<SgxIoMem<'drm>>,
     pub(crate) asc_primary: Arc<AscIoMem<'drm>>,
     pub(crate) asc_secondary: Option<Arc<AscIoMem<'drm>>>,
+    /// Points at `mmu`; declared before it so that it is unregistered first.
+    pool_shrinker: PoolShrinker,
     #[pin]
     pub(crate) mmu: MmuManager<'drm>,
     /// Keeps `drm_device` alive until after `mmu` drops every remaining VM and BO.
@@ -456,6 +459,7 @@ impl GravityPlatformDriver {
             drm_dev.clone(),
         )?;
         let reap_key = kernel::static_lock_class!();
+        let pool_shrinker = PoolShrinker::new()?;
 
         let reg_data = pin_init!(GravityRegistrationData {
             exec,
@@ -467,6 +471,7 @@ impl GravityPlatformDriver {
             sgx,
             asc_primary,
             asc_secondary,
+            pool_shrinker,
             mmu <- MmuManager::new(slots),
             power,
             _drm_dev: drm_dev.clone(),
@@ -498,6 +503,9 @@ impl GravityPlatformDriver {
                 unsafe {
                     dev_ref.register_reap_work(data.reap_work.get());
                 }
+                // SAFETY: `data.mmu` is pinned, and `pool_shrinker` is declared
+                // before it, so the shrinker is freed before `mmu` drops.
+                unsafe { data.pool_shrinker.register(&data.mmu) };
                 data.power.enable_runtime_pm();
             });
         }

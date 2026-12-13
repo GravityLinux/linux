@@ -2451,6 +2451,7 @@ macro_rules! g13_g14_chip {
             uses_asc_private_fw_pages: false,
             supports_soft_faults: false,
             supports_shader_helpers: true,
+            evictable_backing: false,
             extra_render_flags: kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH
                 | kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING,
             accepted_fw_compats: $compat,

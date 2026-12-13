@@ -215,7 +215,12 @@ impl RenderOperandPool {
             vm.alloc_and_map_kernel_region(dev, table_va, table_size, Some(&table_bytes))?;
             for i in 0..(num_bufs as usize) {
                 let buf_va = first_buf_va + (i as u64) * buf_stride;
-                vm.alloc_and_map_kernel_region(dev, buf_va, buf_size, None)?;
+                vm.alloc_and_map_zeroed_kernel_region(
+                    dev,
+                    buf_va,
+                    buf_size,
+                    fw.chip().evictable_backing,
+                )?;
             }
         }
 

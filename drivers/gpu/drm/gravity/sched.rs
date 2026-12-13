@@ -4118,15 +4118,13 @@ impl<'drm> GravityJob<'drm> {
                 KVec::new(),
             )
         };
+        // From here until the job retires the VM counts as busy, so the pool
+        // shrinker leaves it alone. Give regions it evicted while the VM was
+        // idle fresh pages now, in sleepable context, before any fence exists.
+        let work_guard = VmWorkGuard::acquire(queue.vm().clone())?;
+        queue.vm().repopulate_evicted()?;
         shared.preprovision_for_submit(&queue, has_compute, has_render, batch_len, is_microseq)?;
         cmds.reverse();
-        let work_guard = match VmWorkGuard::acquire(queue.vm().clone()) {
-            Ok(v) => v,
-            Err(e) => {
-                shared.release_submit_reservation(batch_len);
-                return Err(e);
-            }
-        };
         let queue_ref = Queue::acquire_job_ref(&queue);
         Ok(Self {
             shared,

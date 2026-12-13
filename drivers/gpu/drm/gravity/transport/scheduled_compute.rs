@@ -452,7 +452,12 @@ pub(crate) fn ensure_vm_operand_pool(
             vm.alloc_and_map_kernel_region(dev, state_va, state_size, None)?;
             for i in 0..(num_buffers as usize) {
                 let buf_va = first_buf_va + (i as u64) * buf_stride;
-                vm.alloc_and_map_kernel_region(dev, buf_va, buf_size, None)?;
+                vm.alloc_and_map_zeroed_kernel_region(
+                    dev,
+                    buf_va,
+                    buf_size,
+                    chip.evictable_backing,
+                )?;
             }
 
             let max_slots = slot_end.saturating_sub(slot_start);
@@ -742,7 +747,7 @@ pub(crate) fn ensure_vm_operand_pool(
     vm.alloc_and_map_kernel_region(dev, state_va, state_size, None)?;
     for i in 0..(num_buffers as usize) {
         let buf_va = first_buf_va + (i as u64) * buf_stride;
-        vm.alloc_and_map_kernel_region(dev, buf_va, buf_size, None)?;
+        vm.alloc_and_map_zeroed_kernel_region(dev, buf_va, buf_size, chip.evictable_backing)?;
     }
 
     let total_4k_pages = num_buffers * (pages_per_buf as u32);
