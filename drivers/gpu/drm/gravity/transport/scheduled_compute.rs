@@ -443,7 +443,11 @@ pub(crate) fn ensure_vm_operand_pool(
                 }
             }
 
-            vm.alloc_and_map_kernel_region(dev, directory_va, dir_size, Some(&dir_bytes))?;
+            if compute.repeat_directory {
+                vm.alloc_and_map_kernel_region_tiled(dev, directory_va, dir_size, &dir_bytes)?;
+            } else {
+                vm.alloc_and_map_kernel_region(dev, directory_va, dir_size, Some(&dir_bytes))?;
+            }
             vm.alloc_and_map_kernel_region(dev, table_va, table_size, Some(&table_bytes))?;
             vm.alloc_and_map_kernel_region(dev, state_va, state_size, None)?;
             for i in 0..(num_buffers as usize) {
