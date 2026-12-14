@@ -64,7 +64,7 @@ properties:
 
   memory-region:
     minItems: 5
-    maxItems: 6
+    maxItems: 8
     description: |
       Reserved memory carveouts populated by the bootloader. All entries are
       matched exclusively by memory-region-names.
@@ -84,6 +84,15 @@ properties:
           - const: handoff
           - const: firmware
           - const: firmware-secondary
+      - items:
+          - const: ttbs
+          - const: pagetables
+          - const: l2
+          - const: handoff
+          - const: firmware
+          - const: firmware-secondary
+          - const: firmware-shared-ro
+          - const: firmware-secondary-shared-ro
 
   operating-points-v2:
     description: |
