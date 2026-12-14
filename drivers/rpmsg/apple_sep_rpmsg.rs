@@ -139,16 +139,6 @@ fn dma_barrier() {
     }
 }
 
-fn machine_is_compatible(compat: &[u8]) -> bool {
-    let Some(root) = of::root() else {
-        return false;
-    };
-    let Ok(prop) = root.get_property::<KVec<u8>>(c_str!("compatible")) else {
-        return false;
-    };
-    prop.split(|&b| b == 0).any(|entry| entry == compat)
-}
-
 struct RxRing {
     buf: [u64; SEP_RX_FIFO_SIZE],
     head: usize,
@@ -945,11 +935,6 @@ impl platform::Driver for SepDriver {
 
 impl SepDriver {
     fn probe_inner(pdev: &platform::Device<Core<'_>>) -> Result<Self> {
-        // Temporary safety gate while SEP bringup is validated on M5 (t8142) only.
-        if !machine_is_compatible(b"apple,t8142") {
-            return Err(ENODEV);
-        }
-
         // SAFETY: `pdev` is bound and supports 44-bit DART IOVAs (shifted right by 12 in 32-bit wire fields).
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<44>())? };
 
