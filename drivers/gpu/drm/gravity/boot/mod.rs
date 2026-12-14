@@ -14,6 +14,7 @@ mod g13_g14;
 mod g16_sched;
 mod g16g;
 mod g17_dual;
+mod rtkit_regions;
 
 use core::{
     marker::PhantomPinned,
@@ -347,6 +348,7 @@ pub(super) struct AscPeerData {
     pub(super) role: FirmwareRole,
     pub(super) name: &'static CStr,
     pub(super) firmware_region: MemoryRegion,
+    pub(super) firmware_shared_ro: Option<MemoryRegion>,
     pub(super) crashed: AtomicBool,
     pub(super) acknowledged: AtomicBool,
     pub(super) last_message: AtomicU64,
@@ -395,16 +397,14 @@ impl rtkit::Operations for AscRtkitOps {
         address: usize,
         size: usize,
     ) -> Result<Self::Buffer> {
-        let addr_u64 = address as u64;
-        let offset = addr_u64
-            .checked_sub(data.firmware_region.base)
-            .and_then(|v| usize::try_from(v).ok())
-            .ok_or(EINVAL)?;
-        let region_size = usize::try_from(data.firmware_region.size).map_err(|_| EINVAL)?;
-        if size == 0 || offset.checked_add(size).is_none_or(|e| e > region_size) {
-            return Err(EINVAL);
-        }
-        let mem = ReservedMem::map(data.firmware_region)?;
+        let (region, offset) = rtkit_regions::select_region(
+            data.firmware_region,
+            data.firmware_shared_ro,
+            address,
+            size,
+        )
+        .ok_or(EINVAL)?;
+        let mem = ReservedMem::map(region)?;
         dev_info!(
             data.dev.as_ref(),
             "gravity: {} mapped RTKit shmem {:#x}+{:#x}\n",

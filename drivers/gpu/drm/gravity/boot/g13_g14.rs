@@ -1410,6 +1410,7 @@ pub(super) fn boot_g13_g14(
             role: FirmwareRole::Primary,
             name: c"primary",
             firmware_region: dt.regions.firmware,
+            firmware_shared_ro: dt.regions.firmware_shared_ro,
             crashed: AtomicBool::new(false),
             acknowledged: AtomicBool::new(false),
             last_message: AtomicU64::new(0),

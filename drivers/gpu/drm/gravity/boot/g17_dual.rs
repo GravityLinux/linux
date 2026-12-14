@@ -326,6 +326,11 @@ pub(super) fn boot_g17p(
                 role,
                 name,
                 firmware_region: fw_region,
+                firmware_shared_ro: if mbox_idx == 0 {
+                    dt.regions.firmware_shared_ro
+                } else {
+                    dt.regions.firmware_secondary_shared_ro
+                },
                 crashed: AtomicBool::new(false),
                 acknowledged: AtomicBool::new(false),
                 last_message: AtomicU64::new(0),
@@ -1089,6 +1094,11 @@ pub(super) fn boot_g17g(
                 role,
                 name,
                 firmware_region: fw_region,
+                firmware_shared_ro: if mbox_idx == 0 {
+                    dt.regions.firmware_shared_ro
+                } else {
+                    dt.regions.firmware_secondary_shared_ro
+                },
                 crashed: AtomicBool::new(false),
                 acknowledged: AtomicBool::new(false),
                 last_message: AtomicU64::new(0),
