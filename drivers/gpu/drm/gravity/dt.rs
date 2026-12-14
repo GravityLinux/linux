@@ -48,6 +48,8 @@ pub(crate) struct ReservedRegions {
     pub(crate) handoff: MemoryRegion,
     pub(crate) firmware: MemoryRegion,
     pub(crate) firmware_secondary: Option<MemoryRegion>,
+    pub(crate) firmware_shared_ro: Option<MemoryRegion>,
+    pub(crate) firmware_secondary_shared_ro: Option<MemoryRegion>,
 }
 
 /// One core GPU operating performance point parsed from `operating-points-v2`.
@@ -312,6 +314,9 @@ fn parse_reserved_regions(
             .unwrap_or(empty);
     let firmware_secondary =
         parse_named_memory_region(dev, fwnode, c"firmware-secondary", chip.is_dual_asc())?;
+    let firmware_shared_ro = parse_named_memory_region(dev, fwnode, c"firmware-shared-ro", false)?;
+    let firmware_secondary_shared_ro =
+        parse_named_memory_region(dev, fwnode, c"firmware-secondary-shared-ro", false)?;
 
     Ok(ReservedRegions {
         ttbs,
@@ -320,6 +325,8 @@ fn parse_reserved_regions(
         handoff,
         firmware,
         firmware_secondary,
+        firmware_shared_ro,
+        firmware_secondary_shared_ro,
     })
 }
 
