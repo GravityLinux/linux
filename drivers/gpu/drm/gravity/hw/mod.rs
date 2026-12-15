@@ -305,6 +305,8 @@ pub(crate) struct SksmSpec {
     pub(crate) selector_grid_shift: u32,
     pub(crate) start_value: Option<u32>,
     pub(crate) send_control_kick: bool,
+    /// Only issue SKSM resume (skipping re-bind/re-arm) once a grid is already bound.
+    pub(crate) resume_only_after_bind: bool,
 }
 
 /// Hardware kick framing used by the Scheduled submission backend.

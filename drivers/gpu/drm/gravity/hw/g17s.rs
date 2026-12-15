@@ -774,6 +774,7 @@ pub(crate) const SKSM_SPEC_G17S: SksmSpec = SksmSpec {
     selector_grid_shift: 44,
     start_value: None,
     send_control_kick: false,
+    resume_only_after_bind: true,
 };
 
 /// M5 Pro (`G17S`) scheduled wrapped SKSM profile (macOS `27.3`, 2-cluster, native mesh + RT + neural).
