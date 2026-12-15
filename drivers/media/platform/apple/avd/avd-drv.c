@@ -631,6 +631,7 @@ static const struct of_device_id avd_of_match[] = {
 	{ .compatible = "apple,t6041-avd", .data = &avd_t8132_variant },
 	{ .compatible = "apple,t8140-avd", .data = &avd_t8140_variant },
 	{ .compatible = "apple,t8142-avd", .data = &avd_t8142_variant },
+	{ .compatible = "apple,t6050-avd", .data = &avd_t8142_variant },
 	{},
 };
 
