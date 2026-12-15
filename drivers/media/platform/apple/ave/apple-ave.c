@@ -2860,6 +2860,23 @@ static void apple_ave_remove(struct platform_device *pdev)
 	v4l2_device_put(&ave->v4l2);
 }
 
+static int apple_ave_suspend(struct device *dev)
+{
+	struct apple_ave *ave = dev_get_drvdata(dev);
+
+	mutex_lock(&ave->lock);
+	if (ave->owner) {
+		mutex_unlock(&ave->lock);
+		return -EBUSY;
+	}
+	if (ave->firmware_ready)
+		ave_power_down(ave);
+	mutex_unlock(&ave->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_ave_pm_ops, apple_ave_suspend, NULL);
+
 static const struct of_device_id apple_ave_match[] = {
 	{ .compatible = "apple,t8140-ave", .data = (void *)1 },
 	{ .compatible = "apple,t6041-ave", .data = (void *)1 },
@@ -2875,6 +2892,7 @@ static struct platform_driver apple_ave_driver = {
 	.driver = {
 		.name = "apple-ave",
 		.of_match_table = apple_ave_match,
+		.pm = pm_sleep_ptr(&apple_ave_pm_ops),
 	},
 };
 module_platform_driver(apple_ave_driver);
