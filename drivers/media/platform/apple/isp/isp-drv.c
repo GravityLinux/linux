@@ -236,6 +236,8 @@ static const char * isp_fw2str(enum isp_firmware_version version)
 		return "26.6.2";
 	case ISP_FIRMWARE_V_27_2:
 		return "27.2";
+	case ISP_FIRMWARE_V_27_3:
+		return "27.3";
 	default:
 		return "unknown";
 	}
@@ -268,6 +270,8 @@ static enum isp_firmware_version isp_read_fw_version(struct device *dev,
 			return ISP_FIRMWARE_V_26_6;
 		else if (ver[0] == 27 && ver[1] == 2)
 			return ISP_FIRMWARE_V_27_2;
+		else if (ver[0] == 27 && ver[1] == 3)
+			return ISP_FIRMWARE_V_27_3;
 
 		dev_warn(dev, "unknown %s: %d.%d.%d\n", name, ver[0], ver[1], ver[2]);
 		break;
