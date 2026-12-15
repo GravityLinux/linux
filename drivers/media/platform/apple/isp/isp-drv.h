@@ -51,6 +51,7 @@ enum isp_firmware_version {
 	ISP_FIRMWARE_V_26_6,
 	ISP_FIRMWARE_V_26_6_2,
 	ISP_FIRMWARE_V_27_2,
+	ISP_FIRMWARE_V_27_3,
 };
 
 struct isp_surf {
