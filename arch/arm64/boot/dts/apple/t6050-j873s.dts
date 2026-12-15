@@ -17,6 +17,7 @@
 	model = "Apple Mac mini (M5 Pro, 2026)";
 
 	aliases {
+		pmp = &pmp;
 		rtc1 = &wdt;
 		serial0 = &serial0;
 	};
@@ -49,5 +50,73 @@
 };
 
 &serial0 {
+	status = "okay";
+};
+
+&pmp_report_soc_ni0 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni1 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni2 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni3 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni4 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni5 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni6 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni7 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni8 {
+	apple,always-on;
+};
+
+&pmp_report_soc_ni9 {
+	apple,always-on;
+};
+
+&pmp_report_dispext0 {
+	apple,always-on;
+};
+
+&pmp_report_atc0 {
+	apple,always-on;
+};
+
+&pmp_report_atc1 {
+	apple,always-on;
+};
+
+&pmp_report_atc2 {
+	apple,always-on;
+};
+
+&pmp_report_atc3 {
+	apple,always-on;
+};
+
+&pmp_report_ans {
+	apple,always-on;
+};
+
+&pmp_report {
 	status = "okay";
 };
