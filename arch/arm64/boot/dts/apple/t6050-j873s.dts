@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple Mac mini (M5 Pro, 2026)
+ *
+ * target-type: J873s
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t6050.dtsi"
+#include "t6050-gpu.dtsi"
+
+/ {
+	compatible = "apple,j873s", "apple,t6050", "apple,arm-platform";
+	model = "Apple Mac mini (M5 Pro, 2026)";
+
+	aliases {
+		rtc1 = &wdt;
+		serial0 = &serial0;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		stdout-path = "serial0:1500000n8";
+		linux,pci-probe-only = <1>;
+
+		framebuffer0: framebuffer@0 {
+			compatible = "apple,simple-framebuffer", "simple-framebuffer";
+			reg = <0 0 0 0>; /* To be filled by loader */
+			status = "disabled";
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+	};
+
+	memory@10000000000 {
+		device_type = "memory";
+		reg = <0x100 0 0x6 0>; /* To be filled by loader */
+	};
+};
+
+&serial0 {
+	status = "okay";
+};
