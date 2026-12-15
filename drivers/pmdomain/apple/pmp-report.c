@@ -445,6 +445,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 };
 
 static const struct of_device_id apple_pmp_report_of_match[] = {
+	{ .compatible = "apple,t6050-pmp-v2-report" },
 	{ .compatible = "apple,t8142-pmp-v2-report" },
 	{ .compatible = "apple,t8132-pmp-v2-report", .data = &apple_pmp_offsets_t8132 },
 	{ .compatible = "apple,t8140-pmp-v2-report", .data = &apple_pmp_offsets_t8140 },

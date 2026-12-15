@@ -595,6 +595,7 @@ kernel::of_device_table!(
     OF_TABLE,
     <PmpDriver as platform::Driver>::IdInfo,
     [
+        (of::DeviceId::new(c"apple,t6050-pmp-v2"), &PMP_HW_T8142),
         (of::DeviceId::new(c"apple,t8142-pmp-v2"), &PMP_HW_T8142),
         (of::DeviceId::new(c"apple,t8132-pmp-v2"), &PMP_HW_T8132),
         (of::DeviceId::new(c"apple,t8140-pmp-v2"), &PMP_HW_T8140),
