@@ -685,6 +685,7 @@ pub(crate) const SCHEDULED_PROFILE_G16: ScheduledProfile = ScheduledProfile {
         selector_grid_shift: crate::hw::regs::sgx::SKSM_SELECTOR_GRID_SHIFT,
         start_value: Some(crate::hw::regs::sgx::SKSM_START_VALUE),
         send_control_kick: true,
+        resume_only_after_bind: false,
     }),
     framing: ScheduledFraming::WrappedWithEndMarker,
     completion_mode: ScheduledCompletionMode::DriverStampAndPhase,

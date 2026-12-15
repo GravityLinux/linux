@@ -408,7 +408,7 @@ pub(crate) fn sksm_kick_compute(
     sksm: &SksmSpec,
     event_grid: u32,
     work_record_low_va: u64,
-    _resume_only: bool,
+    resume_only: bool,
 ) -> Result {
     sksm_bind_arm_resume_one(
         sgx_io,
@@ -416,7 +416,7 @@ pub(crate) fn sksm_kick_compute(
         Stage::Compute,
         event_grid,
         work_record_low_va,
-        false,
+        sksm.resume_only_after_bind && resume_only,
     )?;
     if let Some(start_val) = sksm.start_value {
         sgx_io.try_write_reg(sgx::SKSM_START::zeroed().with_value(start_val))?;
@@ -434,15 +434,16 @@ pub(crate) fn sksm_kick_render(
     fr_scratch_low_va: u64,
     ta_grid: u32,
     ta_scratch_low_va: u64,
-    _resume_only: bool,
+    resume_only: bool,
 ) -> Result {
+    let skip_bind = sksm.resume_only_after_bind && resume_only;
     sksm_bind_arm_resume_one(
         sgx_io,
         sksm,
         Stage::Fragment,
         fr_grid,
         fr_scratch_low_va,
-        false,
+        skip_bind,
     )?;
     sksm_bind_arm_resume_one(
         sgx_io,
@@ -450,7 +451,7 @@ pub(crate) fn sksm_kick_render(
         Stage::Tiling,
         ta_grid,
         ta_scratch_low_va,
-        false,
+        skip_bind,
     )?;
     if let Some(start_val) = sksm.start_value {
         sgx_io.try_write_reg(sgx::SKSM_START::zeroed().with_value(start_val))?;
