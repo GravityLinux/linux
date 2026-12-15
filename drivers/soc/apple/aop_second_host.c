@@ -313,6 +313,7 @@ static int aop_sh_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id aop_sh_of_match[] = {
+	{ .compatible = "apple,t6050-aop-second-host", .data = &aop_sh_t8142_hw },
 	{ .compatible = "apple,t8142-aop-second-host", .data = &aop_sh_t8142_hw },
 	{ .compatible = "apple,t8140-aop-second-host", .data = &aop_sh_t8140_hw },
 	{ .compatible = "apple,t8140-neo-aop-second-host", .data = &aop_sh_t8140_hw },
