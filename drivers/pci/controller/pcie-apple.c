@@ -149,6 +149,9 @@ MODULE_PARM_DESC(link_up_timeout, "PCIe link training timeout in milliseconds");
 #define PORT_T602X_MSIADDR	0x016c
 #define PORT_T602X_MSIADDR_HI	0x0170
 #define PORT_T602X_PERST	0x082c
+#define PORT_T6050_PERST_PREP	BIT(16)
+#define PORT_T6050_RESET_STAT	0x00a8
+#define PORT_T6050_RESET_STAT_READY	BIT(0)
 #define PORT_T602X_RID2SID	0x3000
 #define PORT_T602X_MSIMAP	0x3800
 
@@ -183,6 +186,7 @@ struct hw_info {
 	u32 port_msimap;
 	u32 max_rid2sid;
 	bool preserve_link;
+	bool perst_handshake;
 	int (*reset_port)(struct apple_pcie_port *port, struct pci_dev *root);
 };
 
@@ -231,6 +235,17 @@ static const struct hw_info t8142_hw = {
 	.port_rid2sid		= PORT_T602X_RID2SID,
 	.port_msimap		= PORT_T602X_MSIMAP,
 	.max_rid2sid		= 512,
+	.reset_port		= apple_pcie_t8142_reset_port,
+};
+
+static const struct hw_info t6050_hw = {
+	.port_msiaddr		= PORT_T602X_MSIADDR,
+	.port_msiaddr_hi		= PORT_T602X_MSIADDR_HI,
+	.port_perst		= PORT_T602X_PERST,
+	.port_rid2sid		= PORT_T602X_RID2SID,
+	.port_msimap		= PORT_T602X_MSIMAP,
+	.max_rid2sid		= 512,
+	.perst_handshake	= true,
 	.reset_port		= apple_pcie_t8142_reset_port,
 };
 
@@ -317,6 +332,8 @@ static int apple_pcie_t8142_reset_port(struct apple_pcie_port *port,
 	if (ret)
 		goto out;
 	rmw_clear(PHY_LANE_CFG_T8142_CONTROL, phy);
+	if (port->pcie->hw->perst_handshake)
+		rmw_set(PORT_T6050_PERST_PREP, base + PORT_T602X_PERST);
 	rmw_clear(PORT_PERST_OFF, base + PORT_T602X_PERST);
 	rmw_clear(PHY_LANE_CFG_REFCLKEN, phy);
 	rmw_set(PHY_LANE_CFG_RESET, phy);
@@ -337,6 +354,14 @@ static int apple_pcie_t8142_reset_port(struct apple_pcie_port *port,
 		goto out;
 	rmw_set(PORT_APPCLK_EN, base + PORT_APPCLK);
 	rmw_set(PORT_PERST_OFF, base + PORT_T602X_PERST);
+	if (port->pcie->hw->perst_handshake) {
+		ret = readl_poll_timeout(base + PORT_T6050_RESET_STAT, stat,
+					 stat & PORT_T6050_RESET_STAT_READY,
+					 100, 250000);
+		if (ret)
+			goto out;
+		rmw_clear(PORT_T6050_PERST_PREP, base + PORT_T602X_PERST);
+	}
 	ret = readl_poll_timeout(base + PORT_STATUS, stat,
 				 stat & PORT_STATUS_READY, 100, 250000);
 	if (ret)
@@ -1599,6 +1624,7 @@ static void apple_pcie_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id apple_pcie_of_match[] = {
+	{ .compatible = "apple,t6050-pcie",	.data = &t6050_hw },
 	{ .compatible = "apple,t8142-pcie",	.data = &t8142_hw },
 	{ .compatible = "apple,t8132-pcie-tunnel", .data = &t8132_tunnel_hw },
 	{ .compatible = "apple,t6020-pcie",	.data = &t602x_hw },
