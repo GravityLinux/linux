@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T6050 "M5 Pro" SoC: Secure Enclave Processor (SEP), mailbox, and DART.
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+/ {
+	aliases {
+		sep = &sep;
+	};
+};
+
+&soc {
+	sep_dart: iommu@500b80000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x5 0x00b80000 0x0 0x20000>;
+		#iommu-cells = <5>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 543 IRQ_TYPE_LEVEL_HIGH>;
+		status = "disabled";
+	};
+
+	sep_mbox: mailbox@502608000 {
+		compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x5 0x02608000 0x0 0x4000>;
+		#mbox-cells = <0>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 533 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 534 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 535 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 536 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		status = "disabled";
+	};
+
+	sep: sep@502600000 {
+		compatible = "apple,t6050-sep", "apple,sep";
+		reg = <0x5 0x02600000 0x0 0x1000>;
+		iommus = <&sep_dart 0 0x100 0x00004000 0x0 0xffff0000>;
+		mboxes = <&sep_mbox>;
+		mbox-names = "mbox";
+		status = "disabled";
+	};
+};

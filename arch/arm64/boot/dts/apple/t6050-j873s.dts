@@ -10,7 +10,10 @@
 /dts-v1/;
 
 #include "t6050.dtsi"
+#include "t6050-cpufreq.dtsi"
 #include "t6050-gpu.dtsi"
+#include "t6050-aop.dtsi"
+#include "t6050-sep.dtsi"
 
 / {
 	compatible = "apple,j873s", "apple,t6050", "apple,arm-platform";
@@ -154,5 +157,37 @@
 };
 
 &pmp_report {
+	status = "okay";
+};
+
+&aop_dart {
+	status = "okay";
+};
+
+&aop_mbox {
+	status = "okay";
+};
+
+&aop_second_host_mbox {
+	status = "okay";
+};
+
+&aop_second_host {
+	status = "okay";
+};
+
+&aop {
+	status = "okay";
+};
+
+&sep_dart {
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
 	status = "okay";
 };

@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T6050 "M5 Pro" SoC: CPU cluster DVFS operating points and controllers.
+ *
+ * Three independent clusters: two Sawtooth M-core clusters (cluster 0 & 1,
+ * 15 states from voltage-states22/23-sram, hardware P-states 2..16) and one
+ * Everest P-core cluster (cluster 2, 20 states from voltage-states5-sram,
+ * hardware P-states 2..21).
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+/ {
+	t6050_m0_opp: opp-table-cpu-m0 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp02 { opp-hz = /bits/ 64 <1344000000>; opp-level = <2>; clock-latency-ns = <700000>; };
+		opp03 { opp-hz = /bits/ 64 <1644000000>; opp-level = <3>; clock-latency-ns = <700000>; };
+		opp04 { opp-hz = /bits/ 64 <1992000000>; opp-level = <4>; clock-latency-ns = <700000>; };
+		opp05 { opp-hz = /bits/ 64 <2304000000>; opp-level = <5>; clock-latency-ns = <700000>; };
+		opp06 { opp-hz = /bits/ 64 <2652000000>; opp-level = <6>; clock-latency-ns = <700000>; };
+		opp07 { opp-hz = /bits/ 64 <2964000000>; opp-level = <7>; clock-latency-ns = <700000>; };
+		opp08 { opp-hz = /bits/ 64 <3240000000>; opp-level = <8>; clock-latency-ns = <700000>; };
+		opp09 { opp-hz = /bits/ 64 <3504000000>; opp-level = <9>; clock-latency-ns = <700000>; };
+		opp10 { opp-hz = /bits/ 64 <3696000000>; opp-level = <10>; clock-latency-ns = <700000>; };
+		opp11 { opp-hz = /bits/ 64 <3876000000>; opp-level = <11>; clock-latency-ns = <700000>; };
+		opp12 { opp-hz = /bits/ 64 <4044000000>; opp-level = <12>; clock-latency-ns = <700000>; };
+		opp13 { opp-hz = /bits/ 64 <4176000000>; opp-level = <13>; clock-latency-ns = <700000>; };
+		opp14 { opp-hz = /bits/ 64 <4284000000>; opp-level = <14>; clock-latency-ns = <700000>; };
+		opp15 { opp-hz = /bits/ 64 <4308000000>; opp-level = <15>; clock-latency-ns = <700000>; };
+		opp16 { opp-hz = /bits/ 64 <4380000000>; opp-level = <16>; clock-latency-ns = <700000>; turbo-mode; };
+	};
+
+	t6050_m1_opp: opp-table-cpu-m1 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp02 { opp-hz = /bits/ 64 <1344000000>; opp-level = <2>; clock-latency-ns = <700000>; };
+		opp03 { opp-hz = /bits/ 64 <1644000000>; opp-level = <3>; clock-latency-ns = <700000>; };
+		opp04 { opp-hz = /bits/ 64 <1992000000>; opp-level = <4>; clock-latency-ns = <700000>; };
+		opp05 { opp-hz = /bits/ 64 <2304000000>; opp-level = <5>; clock-latency-ns = <700000>; };
+		opp06 { opp-hz = /bits/ 64 <2652000000>; opp-level = <6>; clock-latency-ns = <700000>; };
+		opp07 { opp-hz = /bits/ 64 <2964000000>; opp-level = <7>; clock-latency-ns = <700000>; };
+		opp08 { opp-hz = /bits/ 64 <3240000000>; opp-level = <8>; clock-latency-ns = <700000>; };
+		opp09 { opp-hz = /bits/ 64 <3504000000>; opp-level = <9>; clock-latency-ns = <700000>; };
+		opp10 { opp-hz = /bits/ 64 <3696000000>; opp-level = <10>; clock-latency-ns = <700000>; };
+		opp11 { opp-hz = /bits/ 64 <3876000000>; opp-level = <11>; clock-latency-ns = <700000>; };
+		opp12 { opp-hz = /bits/ 64 <4044000000>; opp-level = <12>; clock-latency-ns = <700000>; };
+		opp13 { opp-hz = /bits/ 64 <4176000000>; opp-level = <13>; clock-latency-ns = <700000>; };
+		opp14 { opp-hz = /bits/ 64 <4284000000>; opp-level = <14>; clock-latency-ns = <700000>; };
+		opp15 { opp-hz = /bits/ 64 <4308000000>; opp-level = <15>; clock-latency-ns = <700000>; };
+		opp16 { opp-hz = /bits/ 64 <4380000000>; opp-level = <16>; clock-latency-ns = <700000>; turbo-mode; };
+	};
+
+	t6050_p0_opp: opp-table-cpu-p0 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp02 { opp-hz = /bits/ 64 <1308000000>; opp-level = <2>; clock-latency-ns = <700000>; };
+		opp03 { opp-hz = /bits/ 64 <1620000000>; opp-level = <3>; clock-latency-ns = <700000>; };
+		opp04 { opp-hz = /bits/ 64 <1980000000>; opp-level = <4>; clock-latency-ns = <700000>; };
+		opp05 { opp-hz = /bits/ 64 <2292000000>; opp-level = <5>; clock-latency-ns = <700000>; };
+		opp06 { opp-hz = /bits/ 64 <2580000000>; opp-level = <6>; clock-latency-ns = <700000>; };
+		opp07 { opp-hz = /bits/ 64 <2880000000>; opp-level = <7>; clock-latency-ns = <700000>; };
+		opp08 { opp-hz = /bits/ 64 <3180000000>; opp-level = <8>; clock-latency-ns = <700000>; };
+		opp09 { opp-hz = /bits/ 64 <3432000000>; opp-level = <9>; clock-latency-ns = <700000>; };
+		opp10 { opp-hz = /bits/ 64 <3648000000>; opp-level = <10>; clock-latency-ns = <700000>; };
+		opp11 { opp-hz = /bits/ 64 <3828000000>; opp-level = <11>; clock-latency-ns = <700000>; };
+		opp12 { opp-hz = /bits/ 64 <3984000000>; opp-level = <12>; clock-latency-ns = <700000>; };
+		opp13 { opp-hz = /bits/ 64 <4104000000>; opp-level = <13>; clock-latency-ns = <700000>; };
+		opp14 { opp-hz = /bits/ 64 <4188000000>; opp-level = <14>; clock-latency-ns = <700000>; };
+		opp15 { opp-hz = /bits/ 64 <4236000000>; opp-level = <15>; clock-latency-ns = <700000>; };
+		opp16 { opp-hz = /bits/ 64 <4284000000>; opp-level = <16>; clock-latency-ns = <700000>; };
+		opp17 { opp-hz = /bits/ 64 <4308000000>; opp-level = <17>; clock-latency-ns = <700000>; };
+		opp18 { opp-hz = /bits/ 64 <4332000000>; opp-level = <18>; clock-latency-ns = <700000>; };
+		opp19 { opp-hz = /bits/ 64 <4428000000>; opp-level = <19>; clock-latency-ns = <700000>; };
+		opp20 { opp-hz = /bits/ 64 <4512000000>; opp-level = <20>; clock-latency-ns = <700000>; turbo-mode; };
+		opp21 { opp-hz = /bits/ 64 <4608000000>; opp-level = <21>; clock-latency-ns = <700000>; turbo-mode; };
+	};
+};
+
+&soc {
+	cpufreq_m0: performance-controller@210e20000 {
+		compatible = "apple,t6050-cluster-cpufreq", "apple,t8112-cluster-cpufreq";
+		reg = <0x2 0x10e20000 0x0 0x1000>;
+		#performance-domain-cells = <0>;
+	};
+
+	cpufreq_m1: performance-controller@211e20000 {
+		compatible = "apple,t6050-cluster-cpufreq", "apple,t8112-cluster-cpufreq";
+		reg = <0x2 0x11e20000 0x0 0x1000>;
+		#performance-domain-cells = <0>;
+	};
+
+	cpufreq_p0: performance-controller@212e20000 {
+		compatible = "apple,t6050-cluster-cpufreq", "apple,t8112-cluster-cpufreq";
+		reg = <0x2 0x12e20000 0x0 0x1000>;
+		#performance-domain-cells = <0>;
+	};
+};
+
+&cpu_m00 { operating-points-v2 = <&t6050_m0_opp>; performance-domains = <&cpufreq_m0>; };
+&cpu_m01 { operating-points-v2 = <&t6050_m0_opp>; performance-domains = <&cpufreq_m0>; };
+&cpu_m02 { operating-points-v2 = <&t6050_m0_opp>; performance-domains = <&cpufreq_m0>; };
+&cpu_m03 { operating-points-v2 = <&t6050_m0_opp>; performance-domains = <&cpufreq_m0>; };
+&cpu_m04 { operating-points-v2 = <&t6050_m0_opp>; performance-domains = <&cpufreq_m0>; };
+&cpu_m05 { operating-points-v2 = <&t6050_m0_opp>; performance-domains = <&cpufreq_m0>; };
+
+&cpu_m10 { operating-points-v2 = <&t6050_m1_opp>; performance-domains = <&cpufreq_m1>; };
+&cpu_m11 { operating-points-v2 = <&t6050_m1_opp>; performance-domains = <&cpufreq_m1>; };
+&cpu_m12 { operating-points-v2 = <&t6050_m1_opp>; performance-domains = <&cpufreq_m1>; };
+&cpu_m13 { operating-points-v2 = <&t6050_m1_opp>; performance-domains = <&cpufreq_m1>; };
+&cpu_m14 { operating-points-v2 = <&t6050_m1_opp>; performance-domains = <&cpufreq_m1>; };
+&cpu_m15 { operating-points-v2 = <&t6050_m1_opp>; performance-domains = <&cpufreq_m1>; };
+
+&cpu_p0 { operating-points-v2 = <&t6050_p0_opp>; performance-domains = <&cpufreq_p0>; };
+&cpu_p1 { operating-points-v2 = <&t6050_p0_opp>; performance-domains = <&cpufreq_p0>; };
+&cpu_p2 { operating-points-v2 = <&t6050_p0_opp>; performance-domains = <&cpufreq_p0>; };
+&cpu_p3 { operating-points-v2 = <&t6050_p0_opp>; performance-domains = <&cpufreq_p0>; };
+&cpu_p4 { operating-points-v2 = <&t6050_p0_opp>; performance-domains = <&cpufreq_p0>; };
+&cpu_p5 { operating-points-v2 = <&t6050_p0_opp>; performance-domains = <&cpufreq_p0>; };
