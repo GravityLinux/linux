@@ -35,6 +35,7 @@ enum apple_dptx_type {
 	DPTX_PHY_T8112,
 	DPTX_PHY_T6020,
 	DPTX_PHY_T8122,
+	DPTX_PHY_T8142,
 };
 
 struct apple_dptx_phy_hw {
@@ -229,6 +230,70 @@ static int dptx_phy_activate_t8122(struct apple_dptx_phy *phy, u32 dcp_index)
 	return 0;
 }
 
+/*
+ * M5-generation lpdptx-phy activation sequence.
+ * Note: only tested on T6050 (M5 Pro) so far; assumed to apply to base M5
+ * (T8142) as well.
+ */
+static int dptx_phy_activate_t8142(struct apple_dptx_phy *phy, u32 dcp_index)
+{
+	u32 cal;
+
+	phy->activation_complete = false;
+	dev_info(phy->dev, "T8142 PHY activation: begin (DCP %u)\n", dcp_index);
+
+	/* Firmware raises the private PHY gate immediately before this callback. */
+	usleep_range(5000, 6000);
+
+	readl(phy->regs.core + 0x10);
+	writel(dcp_index, phy->regs.core + 0x10);
+
+	set32(phy->regs.core + 0x48, 0x010);
+	set32(phy->regs.core + 0x48, 0x020);
+	clear32(phy->regs.core + 0x48, 0x040);
+	set32(phy->regs.core + 0x48, 0x100);
+	set32(phy->regs.core + 0x48, 0x200);
+	clear32(phy->regs.core + 0x48, 0x400);
+	set32(phy->regs.core + 0x48, 0x001);
+	set32(phy->regs.core + 0x48, 0x002);
+	clear32(phy->regs.core + 0x48, 0x004);
+
+	set32(phy->regs.dptx + 0x2230, 0x0000007);
+	set32(phy->regs.dptx + 0x2240, 0x0000008);
+	set32(phy->regs.dptx + 0x2240, 0x0000001);
+	set32(phy->regs.dptx + 0x2224, 0x0000800);
+	clear32(phy->regs.dptx + 0x22b0, 0x08000000);
+	set32(phy->regs.dptx + 0x2218, 0x0000001);
+	clear32(phy->regs.dptx + 0x2234, 0x00000001);
+	set32(phy->regs.dptx + 0x2200, 0x0000008);
+	set32(phy->regs.dptx + 0x2320, 0x0000002);
+	clear32(phy->regs.dptx + 0x1000, 0x00000002);
+	set32(phy->regs.dptx + 0x4004, 0x08);
+
+	for (int l = DPTX_MAX_LANES - 1; l >= 0; l--) {
+		u64 offset = DPTX_LANE0_OFFSET + DPTX_LANE_STRIDE * l;
+
+		readl(phy->regs.dptx + offset);
+		writel(0x100, phy->regs.dptx + offset);
+	}
+	phy->active_lanes = 0;
+
+	set32(phy->regs.dptx + 0xd000, 0);
+	set32(phy->regs.dptx + 0x4224, 0);
+	set32(phy->regs.dptx + 0x4224, 1);
+	set32(phy->regs.dptx + 0x4200, 0x3c0);
+	set32(phy->regs.dptx + 0x4200, 1);
+	readl(phy->regs.dptx + 0x4204);
+	clear32(phy->regs.dptx + 0x4200, 1);
+	cal = readl(phy->regs.dptx + 0x4210);
+	writel(cal >> 2, phy->regs.dptx + 0x4228);
+	set32(phy->regs.dptx + 0x4228, 0x8000);
+
+	phy->activation_complete = true;
+	dev_info(phy->dev, "T8142 PHY activation: complete (cal=0x%x)\n", cal);
+	return 0;
+}
+
 static int dptx_phy_activate(struct apple_dptx_phy *phy, u32 dcp_index)
 {
 	u32 val_2014;
@@ -236,6 +301,10 @@ static int dptx_phy_activate(struct apple_dptx_phy *phy, u32 dcp_index)
 	u32 val_4408;
 
 	dev_dbg(phy->dev, "activate(dcp:%u)\n", dcp_index);
+	if (phy->hw.type == DPTX_PHY_T8142) {
+		phy->active_dcp = dcp_index;
+		return dptx_phy_activate_t8142(phy, dcp_index);
+	}
 	if (phy->hw.type == DPTX_PHY_T8122) {
 		phy->active_dcp = dcp_index;
 		return dptx_phy_activate_t8122(phy, dcp_index);
@@ -463,7 +532,10 @@ static int dptx_phy_set_link_rate(struct apple_dptx_phy *phy, u32 link_rate)
 	// MMIO: W.4   0x23c542200 (dptx-phy[0], offset 0x2200) = 0x2000
 	/* TODO: what is this read checking for? */
 	readl(phy->regs.dptx + 0x2200);
-	clear32(phy->regs.dptx + 0x2200, 0x0002);
+	if (phy->hw.type == DPTX_PHY_T8142)
+		clear32(phy->regs.dptx + 0x2200, 0x0008);
+	else
+		clear32(phy->regs.dptx + 0x2200, 0x0002);
 
 	// MMIO: R.4   0x23c54100c (dptx-phy[0], offset 0x100c) = 0xf000
 	// MMIO: W.4   0x23c54100c (dptx-phy[0], offset 0x100c) = 0xf000
@@ -490,17 +562,22 @@ static int dptx_phy_set_link_rate(struct apple_dptx_phy *phy, u32 link_rate)
 
 	// MMIO: R.4   0x23c542220 (dptx-phy[0], offset 0x2220) = 0x11090a0
 	// MMIO: W.4   0x23c542220 (dptx-phy[0], offset 0x2220) = 0x1109020
-	if (phy->hw.type == DPTX_PHY_T8122)
+	if (phy->hw.type == DPTX_PHY_T8142) {
 		clear32(phy->regs.dptx + 0x222c, 0x0000002);
-	else
+		set32(phy->regs.dptx + 0x222c, 0x0000001);
+	} else if (phy->hw.type == DPTX_PHY_T8122) {
+		clear32(phy->regs.dptx + 0x222c, 0x0000002);
+	} else {
 		clear32(phy->regs.dptx + 0x2220, 0x0000080);
+	}
 
 	// MMIO: R.4   0x23c5420b0 (dptx-phy[0], offset 0x20b0) = 0x1e0e01c2
 	// MMIO: W.4   0x23c5420b0 (dptx-phy[0], offset 0x20b0) = 0x1e0e01c2
 	val_20b0 = readl(phy->regs.dptx + 0x20b0);
 	/* TODO: what happens on dptx-phy */
 	if (phy->hw.type == DPTX_PHY_T6020 ||
-	    phy->hw.type == DPTX_PHY_T8122)
+	    phy->hw.type == DPTX_PHY_T8122 ||
+	    phy->hw.type == DPTX_PHY_T8142)
 		val_20b0 = (val_20b0 & ~0x3ff) | 0x2a3;
 	writel(val_20b0, phy->regs.dptx + 0x20b0);
 
@@ -509,7 +586,8 @@ static int dptx_phy_set_link_rate(struct apple_dptx_phy *phy, u32 link_rate)
 	val_20b4 = readl(phy->regs.dptx + 0x20b4);
 	/* TODO: what happens on dptx-phy */
 	if (phy->hw.type == DPTX_PHY_T6020 ||
-	    phy->hw.type == DPTX_PHY_T8122)
+	    phy->hw.type == DPTX_PHY_T8122 ||
+	    phy->hw.type == DPTX_PHY_T8142)
 		val_20b4 = (val_20b4 | 0x4000000) & ~0x0008000;
 	writel(val_20b4, phy->regs.dptx + 0x20b4);
 
@@ -517,7 +595,8 @@ static int dptx_phy_set_link_rate(struct apple_dptx_phy *phy, u32 link_rate)
 	// MMIO: W.4   0x23c5420b4 (dptx-phy[0], offset 0x20b4) = 0x7fffffe
 	val_20b4 = readl(phy->regs.dptx + 0x20b4);
 	/* TODO: what happens on dptx-phy */
-	if (phy->hw.type == DPTX_PHY_T8122)
+	if (phy->hw.type == DPTX_PHY_T8122 ||
+	    phy->hw.type == DPTX_PHY_T8142)
 		val_20b4 &= ~0x0000002;
 	else if (phy->hw.type == DPTX_PHY_T6020)
 		val_20b4 = (val_20b4 | 0x0000001) & ~0x0000004;
@@ -534,14 +613,17 @@ static int dptx_phy_set_link_rate(struct apple_dptx_phy *phy, u32 link_rate)
 	// MMIO: R.4   0x23c5420b8 (dptx-phy[0], offset 0x20b8) = 0x654800
 	// MMIO: W.4   0x23c5420b8 (dptx-phy[0], offset 0x20b8) = 0x654800
 	/* TODO: unclear */
-	if (phy->hw.type == DPTX_PHY_T6020 ||
-	    phy->hw.type == DPTX_PHY_T8122)
+	if (phy->hw.type == DPTX_PHY_T8142)
+		set32(phy->regs.dptx + 0x20b8, 0x020000);
+	else if (phy->hw.type == DPTX_PHY_T6020 ||
+		 phy->hw.type == DPTX_PHY_T8122)
 		set32(phy->regs.dptx + 0x20b8, 0x010000);
 	else
 		set32(phy->regs.dptx + 0x20b8, 0);
 	// MMIO: R.4   0x23c5420b8 (dptx-phy[0], offset 0x20b8) = 0x654800
 	// MMIO: W.4   0x23c5420b8 (dptx-phy[0], offset 0x20b8) = 0x454800
-	if (phy->hw.type != DPTX_PHY_T8122)
+	if (phy->hw.type != DPTX_PHY_T8122 &&
+	    phy->hw.type != DPTX_PHY_T8142)
 		clear32(phy->regs.dptx + 0x20b8, 0x200000);
 
 	// MMIO: R.4   0x23c5420b8 (dptx-phy[0], offset 0x20b8) = 0x454800
@@ -606,17 +688,15 @@ static int dptx_phy_set_link_rate(struct apple_dptx_phy *phy, u32 link_rate)
 
 	// MMIO: R.4   0x23c542200 (dptx-phy[0], offset 0x2200) = 0x2000
 	// MMIO: W.4   0x23c542200 (dptx-phy[0], offset 0x2200) = 0x2002
-	set32(phy->regs.dptx + 0x2200, 0x0002);
+	if (phy->hw.type == DPTX_PHY_T8142) {
+		set32(phy->regs.dptx + 0x2200, 0x0008);
+		set32(phy->regs.dptx + 0x4004, 0x08);
+	} else {
+		set32(phy->regs.dptx + 0x2200, 0x0002);
+	}
 
-	// MMIO: R.4   0x23c545010 (dptx-phy[0], offset 0x5010) = 0x18003000
-	// MMIO: W.4   0x23c545010 (dptx-phy[0], offset 0x5010) = 0x18003000
-	// MMIO: R.4   0x23c546010 (dptx-phy[0], offset 0x6010) = 0x18003000
-	// MMIO: W.4   0x23c546010 (dptx-phy[0], offset 0x6010) = 0x18003000
-	// MMIO: R.4   0x23c547010 (dptx-phy[0], offset 0x7010) = 0x18003000
-	// MMIO: W.4   0x23c547010 (dptx-phy[0], offset 0x7010) = 0x18003000
-	// MMIO: R.4   0x23c548010 (dptx-phy[0], offset 0x8010) = 0x18003000
-	// MMIO: W.4   0x23c548010 (dptx-phy[0], offset 0x8010) = 0x18003000
-	writel(0x18003000, phy->regs.dptx + 0x8010);
+	if (phy->hw.type != DPTX_PHY_T8142)
+		writel(0x18003000, phy->regs.dptx + 0x8010);
 	for (u32 loff = DPTX_LANE0_OFFSET; loff < DPTX_LANE_END; loff += DPTX_LANE_STRIDE) {
 		u32 val_l010 = readl(phy->regs.dptx + loff + 0x10);
 		writel(val_l010, phy->regs.dptx + loff + 0x10);
@@ -650,7 +730,8 @@ static int dptx_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 
 	switch (mode) {
 	case PHY_MODE_INVALID:
-		if (dptx_phy->hw.type == DPTX_PHY_T8122 &&
+		if ((dptx_phy->hw.type == DPTX_PHY_T8122 ||
+		     dptx_phy->hw.type == DPTX_PHY_T8142) &&
 		    !dptx_phy->activation_complete)
 			return 0;
 		return dptx_phy_deactivate(dptx_phy);
@@ -698,7 +779,8 @@ static int dptx_phy_configure(struct phy *phy, union phy_configure_opts *opts_)
 	enum dptx_phy_link_rate link_rate;
 	int ret = 0;
 
-	if (dptx_phy->hw.type == DPTX_PHY_T8122 &&
+	if ((dptx_phy->hw.type == DPTX_PHY_T8122 ||
+	     dptx_phy->hw.type == DPTX_PHY_T8142) &&
 	    !dptx_phy->activation_complete)
 		return 0;
 
@@ -810,14 +892,15 @@ static int dptx_phy_resume_noirq(struct device *dev)
 	struct apple_dptx_phy *dptx_phy = dev_get_drvdata(dev);
 	int ret = 0;
 
-	if (dptx_phy->hw.type != DPTX_PHY_T8122)
+	if (dptx_phy->hw.type != DPTX_PHY_T8122 &&
+	    dptx_phy->hw.type != DPTX_PHY_T8142)
 		return 0;
 
 	mutex_lock(&dptx_phy->lock);
 	if (dptx_phy->active_dcp >= 0 && dptx_phy->activation_complete) {
 		dev_info(dev, "restoring activation for DCP %d\n",
 			 dptx_phy->active_dcp);
-		ret = dptx_phy_activate_t8122(dptx_phy, dptx_phy->active_dcp);
+		ret = dptx_phy_activate(dptx_phy, dptx_phy->active_dcp);
 	}
 	mutex_unlock(&dptx_phy->lock);
 
@@ -840,9 +923,14 @@ static const struct apple_dptx_phy_hw apple_dptx_hw_t8122 = {
 	.type = DPTX_PHY_T8122,
 };
 
+static const struct apple_dptx_phy_hw apple_dptx_hw_t8142 = {
+	.type = DPTX_PHY_T8142,
+};
+
 static const struct of_device_id dptx_phy_match[] = {
 	{ .compatible = "apple,t6020-dptx-phy", .data = &apple_dptx_hw_t6020 },
 	{ .compatible = "apple,t8112-dptx-phy", .data = &apple_dptx_hw_t8112 },
+	{ .compatible = "apple,t8142-dptx-phy", .data = &apple_dptx_hw_t8142 },
 	{ .compatible = "apple,t8122-dptx-phy", .data = &apple_dptx_hw_t8122 },
 	{},
 };
