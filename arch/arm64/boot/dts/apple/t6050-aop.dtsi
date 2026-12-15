@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T6050 "M5 Pro" SoC: Always-On Processor (AOP) and second-host transport.
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+/ {
+	aliases {
+		aop = &aop;
+		aop1 = &aop_second_host;
+	};
+};
+
+&soc {
+	aop_dart: iommu@290fc0000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x2 0x90fc0000 0x0 0xc000>;
+		#iommu-cells = <5>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 616 IRQ_TYPE_LEVEL_HIGH>;
+		status = "disabled";
+	};
+
+	aop_mbox: mailbox@290608000 {
+		compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x2 0x90608000 0x0 0x4000>;
+		#mbox-cells = <0>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 578 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 581 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "recv-not-empty";
+		status = "disabled";
+	};
+
+	aop_second_host_mbox: mailbox@2d067c000 {
+		compatible = "apple,neo-aop-proxy-mailbox";
+		reg = <0x2 0xd067c000 0x0 0x4000>;
+		#mbox-cells = <0>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 582 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 585 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "recv-not-empty";
+		status = "disabled";
+	};
+
+	aop_second_host: aop-second-host {
+		phandle = <&aop_second_host>;
+		compatible = "apple,t6050-aop-second-host";
+		iommus = <&aop_dart 1 0x200 0x0 0x20 0x0>;
+		mboxes = <&aop_second_host_mbox>;
+		mbox-names = "mbox";
+		status = "disabled";
+	};
+
+	aop: aop@290600000 {
+		phandle = <&aop>;
+		compatible = "apple,t6050-aop";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		reg = <0x2 0x90600000 0x0 0x1000>;
+		apple,pmp = <&pmp>;
+		iommus = <&aop_dart 0 0x100 0x40000000 0x20 0x0>;
+		mboxes = <&aop_mbox>;
+		mbox-names = "mbox";
+		status = "disabled";
+	};
+};
