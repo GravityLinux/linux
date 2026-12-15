@@ -29,6 +29,17 @@
 		pmp = &pmp;
 		rtc1 = &wdt;
 		serial0 = &serial0;
+		wifi-control = &centauri_control;
+		bluetooth0 = &bluetooth0;
+		wifi0 = &wifi0;
+	};
+
+	vreg_pcie0_port0: regulator-pcie0-port0 {
+		compatible = "regulator-fixed";
+		regulator-name = "pwren-pcie0-port0";
+		gpio = <&smc_gpio 19 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <100000>;
 	};
 
 	chosen {
@@ -241,4 +252,31 @@
 
 &dwc3_1 {
 	wakeup-source;
+};
+
+/* Centauri N1 wireless (Wi-Fi + Bluetooth) on PCIe0 port 0 */
+&port00 {
+	power-supply = <&vreg_pcie0_port0>;
+	bus-range = <1 1>;
+
+	centauri_control: control@0 {
+		compatible = "apple,t2026-centauri-control", "pci106b,1900",
+			     "pci106b,1901";
+		reg = <0x10000 0 0 0 0>;
+		firmware-name = "apple/centauri/experimental-prepared.ftab";
+	};
+
+	wifi0: wifi@0,1 {
+		compatible = "apple,t2026-centauri-wifi", "pci106b,1902";
+		reg = <0x10100 0 0 0 0>;
+		apple,control = <&centauri_control>;
+		local-mac-address = [00 00 00 00 00 00];
+	};
+
+	bluetooth0: bluetooth@0,2 {
+		compatible = "apple,t2026-centauri-bluetooth", "pci106b,1903";
+		reg = <0x10200 0 0 0 0>;
+		apple,control = <&centauri_control>;
+		local-bd-address = [00 00 00 00 00 00];
+	};
 };
