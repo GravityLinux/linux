@@ -655,6 +655,77 @@
 			};
 		};
 
+		pinctrl_ap: pinctrl@29c000000 {
+			compatible = "apple,t6050-pinctrl", "apple,t8103-pinctrl";
+			reg = <0x2 0x9c000000 0x0 0x44000>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl_ap 0 0 221>;
+			apple,npins = <221>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 486 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 487 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 488 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 489 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 490 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 491 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 492 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		pcie0_dart: iommu@410000000 {
+			compatible = "apple,t6050-dart", "apple,t8142-dart", "apple,t8110-dart";
+			reg = <0x4 0x10000000 0x0 0x20000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1524 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_apcie_sys_gp>;
+		};
+
+		pcie0: pcie@1cb0000000 {
+			compatible = "apple,t6050-pcie", "apple,t8142-pcie";
+			device_type = "pci";
+			reg = <0x1c 0xb0000000 0x0 0x10000000>,
+			      <0x4 0x14000000 0x0 0x4000>,
+			      <0x4 0x10028000 0x0 0x8000>,
+			      <0x4 0x17010000 0x0 0x4000>;
+			reg-names = "config", "rc", "port0", "phy0";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1523 IRQ_TYPE_LEVEL_HIGH>;
+			msi-controller;
+			msi-parent = <&pcie0>;
+			msi-ranges = <&aic AIC_IRQ 1824 IRQ_TYPE_EDGE_RISING 32>;
+			bus-range = <0 8>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges = <0x43000000 0xb 0xc0000000 0xb 0xc0000000 0x0 0x20000000>,
+				 <0x02000000 0x0 0x80000000 0xb 0x80000000 0x0 0x40000000>;
+			iommu-map = <0x100 &pcie0_dart 1 3>;
+			iommu-map-mask = <0xffff>;
+			power-domains = <&ps_aphy_gp_aus5>;
+
+			port00: pci@0,0 {
+				compatible = "pciclass,0604";
+				device_type = "pci";
+				reg = <0 0 0 0 0>;
+				reset-gpios = <&pinctrl_ap 80 GPIO_ACTIVE_LOW>;
+				bus-range = <1 1>;
+				#address-cells = <3>;
+				#size-cells = <2>;
+				ranges;
+				interrupt-controller;
+				#interrupt-cells = <1>;
+				interrupt-map-mask = <0 0 0 7>;
+				interrupt-map = <0 0 0 1 &port00 0 0 0 0>,
+						<0 0 0 2 &port00 0 0 0 1>,
+						<0 0 0 3 &port00 0 0 0 2>,
+						<0 0 0 4 &port00 0 0 0 3>;
+			};
+		};
+
 		pinctrl_aop: pinctrl@290824000 {
 			compatible = "apple,t6050-pinctrl", "apple,t8103-pinctrl";
 			reg = <0x2 0x90824000 0x0 0x4000>;
