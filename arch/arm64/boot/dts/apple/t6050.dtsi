@@ -439,6 +439,205 @@
 			power-domains = <&ps_atc1_usb>;
 		};
 
+		/* Power Management Processor (PMP) and PTD power-report controller */
+		pmp_dart: iommu@2841a0000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0x2 0x841a0000 0x0 0xc000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 371 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_pmp>;
+		};
+
+		pmp_mbox: mailbox@284e08000 {
+			compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
+			reg = <0x2 0x84e08000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 396 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 397 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 398 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 399 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_pmp>, <&ps_pms_sram>;
+		};
+
+		pmp: pmp@284500000 {
+			compatible = "apple,t6050-pmp-v2", "apple,t8142-pmp-v2", "apple,t6000-pmp-v2";
+			reg = <0x2 0x84500000 0x0 0x100000>,
+			      <0x2 0x84e00000 0x0 0x4000>;
+			reg-names = "pmp", "asc";
+			mboxes = <&pmp_mbox>;
+			mbox-names = "mbox";
+			iommus = <&pmp_dart 0>;
+			power-domains = <&ps_pmp>;
+			/* Loader populates tunables and enables when ready. */
+			status = "disabled";
+		};
+
+		/*
+		 * PMP PTD report indices match the ADT /arm-io/pmp0/iop-pmp0-nub
+		 * soc-device table (37 x 124-byte entries, 1-based IDs).
+		 */
+		pmp_report: pmp-report@284240000 {
+			compatible = "apple,t6050-pmp-v2-report", "apple,t8142-pmp-v2-report";
+			reg = <0x2 0x84240000 0x0 0x20000>;
+			apple,pmp = <&pmp>;
+			power-domains = <&ps_pms_sram>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+
+			pmp_report_soc_ni0: report@2 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <2>;
+				label = "pmp-soc-ni0";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni1: report@3 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <3>;
+				label = "pmp-soc-ni1";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni2: report@4 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <4>;
+				label = "pmp-soc-ni2";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni3: report@5 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <5>;
+				label = "pmp-soc-ni3";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni4: report@6 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <6>;
+				label = "pmp-soc-ni4";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni5: report@7 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <7>;
+				label = "pmp-soc-ni5";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni6: report@8 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <8>;
+				label = "pmp-soc-ni6";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni7: report@9 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <9>;
+				label = "pmp-soc-ni7";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni8: report@a {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <10>;
+				label = "pmp-soc-ni8";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_soc_ni9: report@b {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <11>;
+				label = "pmp-soc-ni9";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_agx: report@f {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <15>;
+				label = "pmp-agx";
+				#power-domain-cells = <0>;
+				power-domains = <&ps_gfx>;
+			};
+
+			pmp_report_ane: report@10 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <16>;
+				label = "pmp-ane";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_dispext0: report@13 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <19>;
+				label = "pmp-dispext0";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_ave0: report@17 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <23>;
+				label = "pmp-ave0";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_ave1: report@18 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <24>;
+				label = "pmp-ave1";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_avd: report@19 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <25>;
+				label = "pmp-avd";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_atc0: report@1f {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <31>;
+				label = "pmp-atc0";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_atc1: report@20 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <32>;
+				label = "pmp-atc1";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_atc2: report@21 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <33>;
+				label = "pmp-atc2";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_atc3: report@22 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <34>;
+				label = "pmp-atc3";
+				#power-domain-cells = <0>;
+			};
+
+			pmp_report_ans: report@24 {
+				compatible = "apple,t6000-pmp-v2-report-entry";
+				reg = <36>;
+				label = "pmp-ans";
+				#power-domain-cells = <0>;
+			};
+		};
+
 		serial0: serial@505200000 {
 			compatible = "apple,s5l-uart";
 			reg = <0x5 0x05200000 0x0 0x4000>;
