@@ -2453,6 +2453,7 @@ pub(crate) const MICROSEQ_PROFILE_G16G: MicroseqProfile = MicroseqProfile {
         payload_align: 0x4000,
         flist_resource_class: 2,
         flist_page_scale: 4,
+        use_compact_va: false,
     }),
     close_context_opcode: Some(crate::fw::proto::ControlOpcode::CloseContext),
     uses_asc_cached_slots: true,
@@ -2550,6 +2551,8 @@ pub(crate) const SCRATCH_SPEC_G16G: ScratchSpec = ScratchSpec::Compact(CompactSc
     layered_heapmeta_offset: 0x100,
     layered_layermeta_after_heapmeta: 0,
     uses_upper_root: false,
+    dual_tilemap: false,
+    cluster_scratch: None,
 });
 
 pub(crate) const BOOT_PROFILE_G16G: BootProfile = BootProfile {

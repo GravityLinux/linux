@@ -613,6 +613,8 @@ pub(crate) const SCRATCH_SPEC_G17P: ScratchSpec = ScratchSpec::Compact(CompactSc
     layered_heapmeta_offset: 0,
     layered_layermeta_after_heapmeta: 0,
     uses_upper_root: false,
+    dual_tilemap: false,
+    cluster_scratch: None,
 });
 
 /// Boot & DVFS/PMP profile for A18 Pro / MacBook Neo (`T8140` / `G17P`).

@@ -180,16 +180,28 @@ impl VmRenderPools {
         }
         let idx = u16::try_from(self.mesh_payloads.len()).map_err(|_| ENOMEM)?;
         self.mesh_payloads.reserve(1, GFP_KERNEL)?;
-        let va = vm.alloc_kernel_va(spec.payload_size as u64, spec.payload_align)?;
-        if let Err(e) = vm.alloc_and_map_zeroed_kernel_region(
-            dev,
-            va,
-            spec.payload_size,
-            self.evictable_backing,
-        ) {
-            vm.free_kernel_va(va, spec.payload_size as u64);
-            return Err(e);
-        }
+        let va = if spec.use_compact_va {
+            let v = vm.alloc_compact_va(spec.payload_size as u64, spec.payload_align)?;
+            if let Err(e) =
+                vm.alloc_and_map_zeroed_render_region(v, spec.payload_size, self.evictable_backing)
+            {
+                vm.free_compact_va(v, spec.payload_size as u64);
+                return Err(e);
+            }
+            v
+        } else {
+            let v = vm.alloc_kernel_va(spec.payload_size as u64, spec.payload_align)?;
+            if let Err(e) = vm.alloc_and_map_zeroed_kernel_region(
+                dev,
+                v,
+                spec.payload_size,
+                self.evictable_backing,
+            ) {
+                vm.free_kernel_va(v, spec.payload_size as u64);
+                return Err(e);
+            }
+            v
+        };
         let _ = self
             .mesh_payloads
             .push_within_capacity(MeshPayloadSlot { va, in_use: true });

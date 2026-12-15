@@ -22,7 +22,10 @@ use crate::{
             Stage, //
         }, //
     },
-    hw::regs::sgx,
+    hw::{
+        regs::sgx,
+        SksmSpec, //
+    },
     mem::{
         dsb_sy,
         CachedFwPtr,
@@ -343,6 +346,7 @@ impl OuterTxChannel {
 
 fn sksm_bind_arm_resume_one(
     sgx_io: &SgxIoMem<'_>,
+    sksm: &SksmSpec,
     stage: Stage,
     event_grid: u32,
     work_record_low_va: u64,
@@ -352,7 +356,7 @@ fn sksm_bind_arm_resume_one(
         return Err(EINVAL);
     }
     let selector =
-        sgx::SKSM_SELECTOR_BASE + (u64::from(event_grid) << sgx::SKSM_SELECTOR_GRID_SHIFT);
+        sksm.selector_base + (u64::from(event_grid) << sksm.selector_grid_shift);
 
     if sgx_io.try_read(sgx::SKSM_GATE)?.value() != sgx::SKSM_GATE_CLOSED {
         return Err(EBUSY);
@@ -401,29 +405,31 @@ fn sksm_bind_arm_resume_one(
 /// across concurrent VMs and high-bank grids `>= 64`).
 pub(crate) fn sksm_kick_compute(
     sgx_io: &SgxIoMem<'_>,
+    sksm: &SksmSpec,
     event_grid: u32,
     work_record_low_va: u64,
     _resume_only: bool,
 ) -> Result {
     sksm_bind_arm_resume_one(
         sgx_io,
+        sksm,
         Stage::Compute,
         event_grid,
         work_record_low_va,
         false,
     )?;
-    sgx_io.try_write_reg(sgx::SKSM_START::zeroed().with_value(sgx::SKSM_START_VALUE))?;
-    dsb_sy();
+    if let Some(start_val) = sksm.start_value {
+        sgx_io.try_write_reg(sgx::SKSM_START::zeroed().with_value(start_val))?;
+        dsb_sy();
+    }
     Ok(())
 }
 
 /// Issue the paired SKSM bind/arm/resume sequence for a 3D render submission:
-/// Fragment (`FR`) first, then Tiling (`TA`) second, followed by `SKSM_START`.
-///
-/// Always performs the full bind/arm/resume + `SKSM_START` sequence (matching
-/// `scheduled_render_submit.rs` `configure_g16c_engines(..., false, true)`).
+/// Fragment (`FR`) first, then Tiling (`TA`) second, followed by optional `SKSM_START`.
 pub(crate) fn sksm_kick_render(
     sgx_io: &SgxIoMem<'_>,
+    sksm: &SksmSpec,
     fr_grid: u32,
     fr_scratch_low_va: u64,
     ta_grid: u32,
@@ -432,6 +438,7 @@ pub(crate) fn sksm_kick_render(
 ) -> Result {
     sksm_bind_arm_resume_one(
         sgx_io,
+        sksm,
         Stage::Fragment,
         fr_grid,
         fr_scratch_low_va,
@@ -439,12 +446,15 @@ pub(crate) fn sksm_kick_render(
     )?;
     sksm_bind_arm_resume_one(
         sgx_io,
+        sksm,
         Stage::Tiling,
         ta_grid,
         ta_scratch_low_va,
         false,
     )?;
-    sgx_io.try_write_reg(sgx::SKSM_START::zeroed().with_value(sgx::SKSM_START_VALUE))?;
-    dsb_sy();
+    if let Some(start_val) = sksm.start_value {
+        sgx_io.try_write_reg(sgx::SKSM_START::zeroed().with_value(start_val))?;
+        dsb_sy();
+    }
     Ok(())
 }

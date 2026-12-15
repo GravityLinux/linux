@@ -232,6 +232,9 @@ pub(crate) enum ControlOpcode {
     TvbOomReply = 0x09,
     /// Close and retire a firmware UAT context / ASID slot cleanly.
     CloseContext = 0x14,
+    /// Opening handshake message posted on the primary ASC control ring at boot
+    /// on macOS 27.3 `G17S` (M5 Pro).
+    OpeningPrimaryG17S = 0x15,
     /// Opening handshake message posted on the primary ASC control ring at boot.
     OpeningPrimary = 0x16,
     /// Per-engine maintenance / post-cleanup synchronization message.

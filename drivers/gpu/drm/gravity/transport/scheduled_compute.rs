@@ -694,6 +694,23 @@ pub(crate) fn ensure_vm_operand_pool(
             vm.set_operand_pool(pool);
             return Ok(pool);
         }
+        OperandPoolSpec::DeviceSharedUnified { .. } => {
+            let backing = ensure_device_shared_operand_backing(dev, slots, vm, asid, fw)?;
+            let pool = VmOperandPool {
+                directory_va: backing.directory_va,
+                table_va: backing.table_va,
+                state_va: backing.state_va,
+                support_va: backing.support_va,
+                aux_va: backing.aux_va,
+                num_buffers: backing.num_buffers,
+                operand_bank: 0,
+                owns_operand_bank: false,
+                owns_support_pages: false,
+                registered_asid: Some(asid),
+            };
+            vm.set_operand_pool(pool);
+            return Ok(pool);
+        }
         OperandPoolSpec::None => return Err(EINVAL),
     };
 
@@ -1056,8 +1073,22 @@ pub(crate) fn stage_and_kick_compute(
                     wrapped_namespace,
                     input.priority as u16,
                 ),
+                ComputeWrapperMode::WrappedG17Priority => (
+                    (ordinal & 0xff) as u16,
+                    (ordinal.wrapping_add(1) & 0xffff) as u16,
+                    0u16,
+                    2u16,
+                ),
             };
-        let wrapper = WorkWrapper::for_compute(&WorkWrapperParams {
+        let (tag_52, tag_5e, tag_62) = match prof.compute_wrapper_mode {
+            ComputeWrapperMode::WrappedG17Priority => (1u16, 3u16.saturating_sub(input.priority as u16), 1u16),
+            _ => (
+                u16::from(input.first_on_queue),
+                2u16,
+                u16::from(input.first_on_queue),
+            ),
+        };
+        let mut wrapper = WorkWrapper::for_compute(&WorkWrapperParams {
             scratch_low_va: input.storage.scratch_low_va,
             scratch_high_va: input.storage.scratch_high_va,
             support_va: input.pool.support_va,
@@ -1071,11 +1102,14 @@ pub(crate) fn stage_and_kick_compute(
             scheduler_id: wrap_sched_id,
             scheduler_hint: 0,
             first_on_queue: input.first_on_queue,
-            sched_tag_52: u16::from(input.first_on_queue),
-            sched_tag_5e: 2,
-            sched_tag_62: u16::from(input.first_on_queue),
+            sched_tag_52: tag_52,
+            sched_tag_5e: tag_5e,
+            sched_tag_62: tag_62,
         })
         .map_err(|_| EINVAL)?;
+        if matches!(prof.compute_wrapper_mode, ComputeWrapperMode::WrappedG17Priority) {
+            wrapper = wrapper.with_cursor(ordinal);
+        }
         fw.write_fw_bytes(prelude_va, wrapper.as_bytes())?;
     }
 
@@ -1149,9 +1183,10 @@ pub(crate) fn stage_and_kick_compute(
     // Ensure all descriptor, wrapper, end-marker, WorkRecord, and inner-ring
     // writes are globally visible before arming/starting SKSM via MMIO.
     dsb_sy();
-    if matches!(prof.kick_mode, ScheduledKickMode::SksmAndDoorbell) {
+    if let ScheduledKickMode::SksmAndDoorbell(ref sksm) = prof.kick_mode {
         sksm_kick_compute(
             sgx_io,
+            sksm,
             u32::from(input.event_grid),
             input.storage.scratch_low_va,
             input.sksm_bound,
@@ -1176,12 +1211,14 @@ pub(crate) fn stage_and_kick_compute(
     dsb_sy();
 
     fw.ring_work_doorbell(input.priority, Stage::Compute)?;
-    if matches!(prof.kick_mode, ScheduledKickMode::SksmAndDoorbell) {
-        fw.send_rtkit(
-            0,
-            RtkitEndpoint::Doorbell as u8,
-            chip.doorbells.control_kick_msg,
-        )?;
+    if let ScheduledKickMode::SksmAndDoorbell(ref sksm) = prof.kick_mode {
+        if sksm.send_control_kick {
+            fw.send_rtkit(
+                0,
+                RtkitEndpoint::Doorbell as u8,
+                chip.doorbells.control_kick_msg,
+            )?;
+        }
     }
 
     let flight = ComputeFlight {
@@ -1309,4 +1346,176 @@ pub(crate) fn poll_compute_flight_no_rx(
     }
 
     Ok(flight.quiescent)
+}
+
+/// Snapshot of the device-wide unified operand pool handles returned by
+/// [`ensure_device_shared_operand_backing`].
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct DeviceSharedOperandHandles {
+    pub(crate) directory_va: u64,
+    pub(crate) table_va: u64,
+    pub(crate) state_va: u64,
+    pub(crate) support_va: u64,
+    pub(crate) aux_va: u64,
+    pub(crate) render_support_va: u64,
+    pub(crate) render_aux_va: u64,
+    pub(crate) num_buffers: u32,
+}
+
+/// Lazily allocate the single device-wide unified operand pool (`OperandPoolSpec::DeviceSharedUnified`),
+/// initialize its global firmware bank header once, and map its identical physical pages
+/// into `vm`'s `ttb0` at `pool_base_va`.
+pub(crate) fn ensure_device_shared_operand_backing(
+    dev: &Device<Bound>,
+    slots: &MmuSlots,
+    vm: &Vm<'_>,
+    asid: u16,
+    fw: &mut FirmwareSession,
+) -> Result<DeviceSharedOperandHandles> {
+    let chip = fw.chip();
+    let prof = chip.scheduled_profile().ok_or(EINVAL)?;
+    let OperandPoolSpec::DeviceSharedUnified {
+        global_bank_va,
+        pool_base_va,
+        state_size,
+        stage,
+    } = chip.operand_pool
+    else {
+        return Err(EINVAL);
+    };
+
+    let page = uat::PAGE_SIZE;
+    let num_buffers = stage.alloc_buffers;
+    let buf_size = stage.buffer_size;
+    let buf_stride = stage.buffer_stride;
+    let dir_size = stage.directory_size;
+    let table_size = page;
+
+    let mut shared_guard = slots.shared_compute().lock();
+    if shared_guard.is_none() {
+        let directory_va = pool_base_va;
+        let table_va = pool_base_va + (dir_size as u64) + 0x8000;
+        let state_va = pool_base_va + (dir_size as u64) + 0x1_0000;
+        let first_buf_va = pool_base_va + (dir_size as u64) + 0x5_8000;
+
+        let pages_per_buf = buf_size / 0x1000;
+        let dir_populated_bytes =
+            ((num_buffers as usize) * pages_per_buf * 8 + (page - 1)) & !(page - 1);
+        let mut dir_bytes = KVVec::new();
+        dir_bytes.extend_with(dir_populated_bytes, 0, GFP_KERNEL)?;
+
+        let mut table_bytes = KVVec::new();
+        table_bytes.extend_with(page, 0, GFP_KERNEL)?;
+
+        for i in 0..(num_buffers as usize) {
+            let buf_va = first_buf_va + (i as u64) * buf_stride;
+            put_u64(&mut table_bytes, i * 8, buf_va | stage.table_flag);
+            for pg in 0..pages_per_buf {
+                let entry_off = (i * pages_per_buf + pg) * 8;
+                put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);
+            }
+        }
+
+        let mut pages_store = KVec::new();
+        let mut spans = KVec::new();
+
+        let dir_phys = if stage.repeat_directory {
+            SharedComputeBacking::alloc_span_tiled(&mut pages_store, dir_size, &dir_bytes)?
+        } else {
+            SharedComputeBacking::alloc_span(&mut pages_store, dir_size, Some(&dir_bytes))?
+        };
+        let tbl_phys =
+            SharedComputeBacking::alloc_span(&mut pages_store, table_size, Some(&table_bytes))?;
+        let state_phys = SharedComputeBacking::alloc_span(&mut pages_store, state_size, None)?;
+
+        spans.push((directory_va, dir_phys, true), GFP_KERNEL)?;
+        spans.push((table_va, tbl_phys, true), GFP_KERNEL)?;
+        spans.push((state_va, state_phys, true), GFP_KERNEL)?;
+
+        for i in 0..(num_buffers as usize) {
+            let buf_va = first_buf_va + (i as u64) * buf_stride;
+            let bphys = SharedComputeBacking::alloc_span(&mut pages_store, buf_size, None)?;
+            spans.push((buf_va, bphys, true), GFP_KERNEL)?;
+        }
+
+        let cp_support_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let cp_aux_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let rn_support_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        let rn_aux_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        for va in [cp_support_va, cp_aux_va, rn_support_va, rn_aux_va] {
+            fw.alloc_and_map_fw(dev, va, page, uat::PTE_FW_SHARED_RW)?;
+        }
+
+        let cp_sup = (prof.codec.encode_compute_operand_support)(
+            u32::from(asid),
+            0,
+            directory_va,
+            table_va,
+            cp_aux_va,
+            num_buffers,
+            buf_size,
+            dir_size,
+        )
+        .map_err(|_| EINVAL)?;
+        let rn_sup = (prof.codec.encode_render_operand_support)(
+            0,
+            directory_va,
+            table_va,
+            rn_aux_va,
+            num_buffers,
+            num_buffers,
+        )
+        .map_err(|_| EINVAL)?;
+        fw.write_fw_bytes(cp_support_va, &cp_sup)?;
+        fw.write_fw_bytes(rn_support_va, &rn_sup)?;
+        fw.write_fw_u32(cp_aux_va, 1)?;
+        fw.write_fw_u32(rn_aux_va, 2)?;
+
+        // Seed the single global firmware operand bank header ONCE at `global_bank_va`.
+        let total_4k_pages = num_buffers * (pages_per_buf as u32);
+        let dir_shifted = (directory_va >> 7) as u32;
+        let mut glob_op = [0u8; 0x40];
+        crate::fw::put_u32(&mut glob_op, 0x00, dir_shifted);
+        crate::fw::put_u32(&mut glob_op, 0x0c, total_4k_pages);
+        crate::fw::put_u32(&mut glob_op, 0x10, total_4k_pages);
+        crate::fw::put_u32(&mut glob_op, 0x14, 0x0010_0000);
+        crate::fw::put_u32(&mut glob_op, 0x20, 0xc802_0200);
+        crate::fw::put_u32(&mut glob_op, 0x24, 0x0040_0001);
+        crate::fw::put_u32(&mut glob_op, 0x28, num_buffers);
+        crate::fw::put_u32(&mut glob_op, 0x38, num_buffers);
+        fw.write_fw_bytes(global_bank_va, &glob_op)?;
+        dsb_sy();
+
+        *shared_guard = Some(
+            SharedComputeBacking::new(
+                directory_va,
+                table_va,
+                state_va,
+                cp_support_va,
+                cp_aux_va,
+                num_buffers,
+                spans,
+                KVec::new(),
+                pages_store,
+            )
+            .with_render_support(rn_support_va, rn_aux_va),
+        );
+    }
+
+    let backing = shared_guard.as_ref().ok_or(ENOMEM)?;
+    if vm.claim_device_shared_operand_map() {
+        for (va, phys, writable) in backing.spans.iter() {
+            vm.map_existing_kernel_pages(*va, phys, *writable)?;
+        }
+    }
+    Ok(DeviceSharedOperandHandles {
+        directory_va: backing.directory_va,
+        table_va: backing.table_va,
+        state_va: backing.state_va,
+        support_va: backing.support_va,
+        aux_va: backing.aux_va,
+        render_support_va: backing.render_support_va,
+        render_aux_va: backing.render_aux_va,
+        num_buffers: backing.num_buffers,
+    })
 }

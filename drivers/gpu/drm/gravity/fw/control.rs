@@ -46,15 +46,19 @@ pub(crate) struct OpeningMsg {
 impl OpeningMsg {
     pub(crate) const SIZE: usize = core::mem::size_of::<Self>();
 
+    pub(crate) const fn from_opcode(op: ControlOpcode) -> Self {
+        Self {
+            opcode: (op as u32).to_le_bytes(),
+            pad: [0; 0x3c],
+        }
+    }
+
     pub(crate) const fn for_role(role: FirmwareRole) -> Self {
         let op = match role {
             FirmwareRole::Primary => ControlOpcode::OpeningPrimary,
             FirmwareRole::Secondary => ControlOpcode::OpeningSecondary,
         };
-        Self {
-            opcode: (op as u32).to_le_bytes(),
-            pad: [0; 0x3c],
-        }
+        Self::from_opcode(op)
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8; layout::CONTROL_ENTRY_SIZE] {

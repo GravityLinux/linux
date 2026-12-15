@@ -390,20 +390,44 @@ impl rtkit::Operations for AscRtkitOps {
         false
     }
 
+    fn shmem_alloc(
+        data: <Self::Data as ForeignOwnable>::Borrowed<'_>,
+        size: usize,
+    ) -> Result<Self::Buffer> {
+        dev_warn!(
+            data.dev.as_ref(),
+            "gravity: {} unexpected RTKit shmem_alloc request size={:#x}\n",
+            data.name,
+            size
+        );
+        Err(EINVAL)
+    }
+
     fn shmem_map(
         data: <Self::Data as ForeignOwnable>::Borrowed<'_>,
         address: usize,
         size: usize,
     ) -> Result<Self::Buffer> {
         let addr_u64 = address as u64;
-        let offset = addr_u64
+        let region_size = usize::try_from(data.firmware_region.size).map_err(|_| EINVAL)?;
+        let offset = match addr_u64
             .checked_sub(data.firmware_region.base)
             .and_then(|v| usize::try_from(v).ok())
-            .ok_or(EINVAL)?;
-        let region_size = usize::try_from(data.firmware_region.size).map_err(|_| EINVAL)?;
-        if size == 0 || offset.checked_add(size).is_none_or(|e| e > region_size) {
-            return Err(EINVAL);
-        }
+        {
+            Some(off) if size > 0 && off.checked_add(size).is_some_and(|e| e <= region_size) => off,
+            _ => {
+                dev_warn!(
+                    data.dev.as_ref(),
+                    "gravity: {} RTKit shmem_map out of range: addr={:#x} size={:#x} region={:#x}+{:#x}\n",
+                    data.name,
+                    address,
+                    size,
+                    data.firmware_region.base,
+                    data.firmware_region.size
+                );
+                return Err(EINVAL);
+            }
+        };
         let mem = ReservedMem::map(data.firmware_region)?;
         dev_info!(
             data.dev.as_ref(),
@@ -647,6 +671,7 @@ pub(crate) struct FirmwareSession {
     outer_last_read: [u8; ChannelIndex::WORK_TX_COUNT],
     outer_last_done: [u8; ChannelIndex::WORK_TX_COUNT],
     compute_aux_counter: u32,
+    render_aux_counter: u32,
     pending_work_reports: KVec<RxReport>,
     ts_aperture: TimestampAperture,
     ts_retire_queue: Arc<TimestampRetireQueue>,
@@ -689,6 +714,15 @@ impl FirmwareSession {
                 asc_secondary.ok_or(ENODEV)?,
             )?,
             ChipAbi::G17G => g17_dual::boot_g17g(
+                pdev,
+                chip,
+                dt,
+                hw_id,
+                sgx_io,
+                asc_primary,
+                asc_secondary.ok_or(ENODEV)?,
+            )?,
+            ChipAbi::G17S => g17_dual::boot_g17s(
                 pdev,
                 chip,
                 dt,
@@ -1821,6 +1855,13 @@ impl FirmwareSession {
         self.compute_aux_counter
     }
 
+    #[inline]
+    pub(crate) fn next_render_aux_ordinal(&mut self) -> u32 {
+        let ord = self.render_aux_counter;
+        self.render_aux_counter = ord.wrapping_add(1).max(1);
+        ord
+    }
+
     /// Take any RX work reports (`TvbGrowth`/`Oom`/`Timeout`) buffered while a
     /// synchronous control-channel operation was polling RX.
     pub(crate) fn take_pending_work_reports(&mut self) -> KVec<RxReport> {
@@ -2012,6 +2053,7 @@ impl FirmwareSession {
                 outer_last_read: [0; ChannelIndex::WORK_TX_COUNT],
                 outer_last_done: [0; ChannelIndex::WORK_TX_COUNT],
                 compute_aux_counter: 1,
+                render_aux_counter: 1,
                 pending_work_reports: KVec::with_capacity(128, GFP_KERNEL)?,
                 ts_aperture,
                 ts_retire_queue,

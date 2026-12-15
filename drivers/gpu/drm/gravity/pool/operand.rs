@@ -50,6 +50,7 @@ pub(crate) struct RenderOperandPool {
     pub(crate) operand_bank: u32,
     pub(crate) bank_format: Option<OperandBankFormat>,
     pub(crate) owns_operand_bank: bool,
+    pub(crate) owns_support_pages: bool,
     pub(crate) is_upper_render: bool,
     pub(crate) last_asid: u16,
     pub(crate) aux_ordinal: u32,
@@ -80,6 +81,7 @@ impl RenderOperandPool {
                     operand_bank: 0,
                     bank_format: None,
                     owns_operand_bank: false,
+                    owns_support_pages: false,
                     is_upper_render: false,
                     last_asid: asid,
                     aux_ordinal: 0,
@@ -101,6 +103,25 @@ impl RenderOperandPool {
                 render,
                 ..
             } => (render, Some(bank_format), None, true),
+            OperandPoolSpec::DeviceSharedUnified { .. } => {
+                let backing = crate::transport::scheduled_compute::ensure_device_shared_operand_backing(
+                    dev, slots, vm, asid, fw,
+                )?;
+                return Ok(Self {
+                    directory_va: backing.directory_va,
+                    table_va: backing.table_va,
+                    support_va: backing.render_support_va,
+                    aux_va: backing.render_aux_va,
+                    num_buffers: backing.num_buffers,
+                    operand_bank: 0,
+                    bank_format: None,
+                    owns_operand_bank: false,
+                    owns_support_pages: false,
+                    is_upper_render: false,
+                    last_asid: asid,
+                    aux_ordinal: 0,
+                });
+            }
         };
 
         let page = uat::PAGE_SIZE;
@@ -169,6 +190,7 @@ impl RenderOperandPool {
                 operand_bank: 0,
                 bank_format: bank_fmt,
                 owns_operand_bank: false,
+                owns_support_pages: false,
                 is_upper_render: true,
                 last_asid: 0,
                 aux_ordinal: 0,
@@ -318,6 +340,7 @@ impl RenderOperandPool {
                 operand_bank,
                 bank_format: bank_fmt,
                 owns_operand_bank,
+                owns_support_pages: true,
                 is_upper_render: false,
                 last_asid: asid,
                 aux_ordinal: 0,
@@ -406,6 +429,7 @@ impl RenderOperandPool {
             operand_bank,
             bank_format: bank_fmt,
             owns_operand_bank,
+            owns_support_pages: true,
             is_upper_render: upper_render,
             last_asid: asid,
             aux_ordinal: 0,
@@ -584,16 +608,19 @@ impl RenderOperandPool {
             self.detach_for_asid(slots);
             return;
         }
-        if self.support_va != 0 {
-            fw.unmap_and_free_fw(self.support_va, uat::PAGE_SIZE);
-            let _ = slots.free_fw_va(self.support_va, uat::PAGE_SIZE as u64);
-            self.support_va = 0;
+        if self.owns_support_pages {
+            if self.support_va != 0 {
+                fw.unmap_and_free_fw(self.support_va, uat::PAGE_SIZE);
+                let _ = slots.free_fw_va(self.support_va, uat::PAGE_SIZE as u64);
+            }
+            if self.aux_va != 0 {
+                fw.unmap_and_free_fw(self.aux_va, uat::PAGE_SIZE);
+                let _ = slots.free_fw_va(self.aux_va, uat::PAGE_SIZE as u64);
+            }
+            self.owns_support_pages = false;
         }
-        if self.aux_va != 0 {
-            fw.unmap_and_free_fw(self.aux_va, uat::PAGE_SIZE);
-            let _ = slots.free_fw_va(self.aux_va, uat::PAGE_SIZE as u64);
-            self.aux_va = 0;
-        }
+        self.support_va = 0;
+        self.aux_va = 0;
         if self.owns_operand_bank {
             let _ = slots.operand_banks().lock().free(self.operand_bank);
             self.owns_operand_bank = false;

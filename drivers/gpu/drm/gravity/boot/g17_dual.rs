@@ -75,6 +75,7 @@ use crate::{
             encode_start_control,
             layout,
             ChannelIndex,
+            ControlOpcode,
             QueuePriority,
             RtkitEndpoint, //
         },
@@ -90,6 +91,10 @@ use crate::{
             boot_tables as g17g_data, //
         },
         g17p,
+        g17s::{
+            self,
+            boot_tables as g17s_data, //
+        },
         regs::{
             asc,
             sgx,
@@ -1651,4 +1656,390 @@ fn populate_g17p_graph(
     pt.publish_boot_context(mem, 0)?;
     pt.publish_boot_context(mem, 1)?;
     Ok(all_channels)
+}
+
+// ============================================================================
+// M5 Pro (`T6050` / `G17S`) dual-ASC wrapped SKSM cold boot (macOS 27.3 ABI)
+// ============================================================================
+
+fn g17s_main_config(role: FirmwareRole, channels: &[ChannelDesc; 17]) -> MainConfigG17G {
+    let mut main = MainConfigG17G::for_role(role);
+    main.hwdata = g17s::init_layout::HWDATA_VA.to_le_bytes();
+    main.repeated_0 = 0xffff_fc20_c07b_8340u64.to_le_bytes();
+    main.repeated_1 = main.repeated_0;
+    for (dst, src) in main.channels.iter_mut().zip(channels.iter()) {
+        *dst = ChannelEntry::new(src.states, src.ring);
+    }
+    let is_primary = role == FirmwareRole::Primary;
+    if is_primary {
+        main.auxiliary = [
+            0xffff_fc20_c07a_2880u64,
+            0xffff_fc20_c07a_34c0,
+            0xffff_fc20_c07a_4540,
+            0xffff_fc20_c07b_7ac0,
+            0xffff_fc20_c07b_7b40,
+        ]
+        .map(u64::to_le_bytes);
+        main.regions[2].address = g17s::GLOBAL_OPERAND_BANK_VA.to_le_bytes();
+    } else {
+        main.unaligned_ptr = 0xffff_fc20_c07a_5380u64.to_le_bytes();
+    }
+    for (region, offset) in main.regions.iter_mut().zip([0x183_8000u32, 0x184_0000]) {
+        *region = RegionTriple {
+            address: if !is_primary {
+                [0; 8]
+            } else if offset == 0x183_8000 {
+                0xffff_fc20_c07f_0000u64.to_le_bytes()
+            } else {
+                (layout::FW_VA_BASE + g17s::init_layout::PB_TABLE_OFFSET).to_le_bytes()
+            },
+            value: offset.to_le_bytes(),
+            kind: 0x72u32.to_le_bytes(),
+        };
+    }
+    main
+}
+
+fn populate_g17s_graph(
+    dev: &Device<Bound>,
+    dt: &DeviceTreeConfig,
+    mem: &mut FirmwareMemory,
+    pt: &FirmwarePageTables,
+) -> Result {
+    let page = uat::PAGE_SIZE;
+
+    // 1. Allocate and map all 40 firmware RAM spans with exact leaf attributes.
+    for &(va_base, pages, flags) in g17s_data::BOOT_RAM {
+        for i in 0..pages {
+            let va = va_base + (i * page) as u64;
+            let pa = mem.alloc_dma(dev, page)?;
+            pt.map_fw_range(dev, mem, va, pa, page, flags, false)?;
+        }
+    }
+
+    // 2. Map all 35 firmware MMIO apertures into TTBR1.
+    for &(va_base, pa_base, pages, flags) in g17s_data::BOOT_IO {
+        pt.map_fw_range(dev, mem, va_base, pa_base, pages * page, flags, true)?;
+    }
+
+    // 3. Alias the 10 `0x72_xxxx_xxxx` spans into context 0 low-VA space.
+    for &(low_base, high_base, pages, flags) in g17s_data::BOOT_ALIASES {
+        pt.alias_fw_to_ctx(dev, mem, 0, low_base, high_base, pages * page, flags)?;
+    }
+
+    // 4. Write all pre-init calibration, HwData, DVFS/PMP, and status seed pages.
+    let mut page_buf = KVVec::new();
+    page_buf.extend_with(page, 0u8, GFP_KERNEL)?;
+    for seed in g17s_data::BOOT_PAGE_SEEDS {
+        page_buf.fill(0);
+        for &(off, val) in seed.u32s {
+            crate::fw::put_u32(&mut page_buf, off, val);
+        }
+        pt.write_fw_bytes(mem, seed.va, &page_buf)?;
+    }
+
+    // Overlay board DT power budget if provided (`apple,max-power-milliwatt`).
+    if let Some(max_mw) = dt.power.max_power_mw.filter(|&v| v != 0) {
+        pt.write_fw_u32(mem, g17s::init_layout::REGION_C_VA + 0x9c, max_mw)?;
+        pt.write_fw_u32(mem, g17s::init_layout::HWDATA_VA + 0x5d98, max_mw)?;
+        pt.write_fw_u32(mem, g17s::init_layout::HWDATA_VA + 0x5e50, max_mw)?;
+    }
+
+    // 5. Write primary (`0xb8` B) and secondary (`0xc8` B) `InitRoot` records.
+    let ver27 = encode_version_words(g17s::init_layout::INITDATA_VERSION_27_3);
+    let mut primary = InitRoot::for_role(FirmwareRole::Primary);
+    primary.version = ver27;
+    primary.region_a = g17s::init_layout::REGION_A_VA.to_le_bytes();
+    primary.main_config = g17s::init_layout::MAIN_PRIMARY_VA.to_le_bytes();
+    primary.region_c = g17s::init_layout::REGION_C_VA.to_le_bytes();
+    primary.status_a = g17s::init_layout::STATUS_A_PRIMARY_VA.to_le_bytes();
+    primary.status_b = g17s::init_layout::STATUS_B_VA.to_le_bytes();
+    pt.write_fw_bytes(mem, g17s::init_layout::ROOT_PRIMARY_VA, primary.as_bytes(false))?;
+
+    let mut secondary = InitRoot::for_role(FirmwareRole::Secondary);
+    secondary.version = ver27;
+    secondary.region_a = g17s::init_layout::REGION_A_VA.to_le_bytes();
+    secondary.main_config = g17s::init_layout::MAIN_SECONDARY_VA.to_le_bytes();
+    secondary.region_c = g17s::init_layout::REGION_C_VA.to_le_bytes();
+    secondary.status_a = g17s::init_layout::STATUS_A_SECONDARY_VA.to_le_bytes();
+    secondary.status_b = 0u64.to_le_bytes();
+    secondary.extra_0 = (layout::FW_VA_BASE + 0x2_ea80).to_le_bytes();
+    secondary.extra_1 = (layout::FW_VA_BASE + 0x19_7800).to_le_bytes();
+    pt.write_fw_bytes(
+        mem,
+        g17s::init_layout::ROOT_SECONDARY_VA,
+        secondary.as_bytes(true),
+    )?;
+
+    // 6. Write primary & secondary `MainConfigG17G`, opening control messages (`0x15` / `0x2a`),
+    //    and seed channel 12 producer=1.
+    for (role, main_va, channels, op) in [
+        (
+            FirmwareRole::Primary,
+            g17s::init_layout::MAIN_PRIMARY_VA,
+            &g17s_data::PRIMARY_CHANNELS,
+            ControlOpcode::OpeningPrimaryG17S,
+        ),
+        (
+            FirmwareRole::Secondary,
+            g17s::init_layout::MAIN_SECONDARY_VA,
+            &g17s_data::SECONDARY_CHANNELS,
+            ControlOpcode::OpeningSecondary,
+        ),
+    ] {
+        let mc = g17s_main_config(role, channels);
+        pt.write_fw_bytes(mem, main_va, mc.as_bytes())?;
+        let msg = OpeningMsg::from_opcode(op);
+        let ctrl_ch = channels[ChannelIndex::Control as usize];
+        pt.write_fw_bytes(mem, ctrl_ch.ring, msg.as_bytes())?;
+        pt.write_fw_u32(mem, ctrl_ch.states[2], 1)?;
+    }
+
+    Ok(())
+}
+
+/// Cold-boot Apple M5 Pro (`T6050` / `G17S`, macOS `27.3` dual-ASC wrapped SKSM ABI).
+pub(super) fn boot_g17s(
+    pdev: &platform::Device<Bound>,
+    chip: &'static ChipConfig,
+    dt: &DeviceTreeConfig,
+    hw_id: &HardwareId,
+    sgx_io: &SgxIoMem<'_>,
+    asc_primary: &AscIoMem<'_>,
+    asc_secondary: &AscIoMem<'_>,
+) -> Result<KBox<FirmwareSession>> {
+    let dev = pdev.as_ref();
+    let fw_sec = dt.regions.firmware_secondary.ok_or(ENODEV)?;
+    let asc_ios = [asc_primary, asc_secondary];
+    let mut asc_ctrls = [asc::CPU_CONTROL::zeroed(); 2];
+    for (i, (io, name)) in asc_ios.iter().zip([c"primary", c"secondary"]).enumerate() {
+        let ctrl = io.read(asc::CPU_CONTROL);
+        let status = io.read(asc::CPU_STATUS);
+        dev_info!(
+            dev,
+            "gravity: {} {} cold ASC control={:#x} status={:#x}\n",
+            chip.name,
+            name,
+            ctrl.into_raw(),
+            status.into_raw()
+        );
+        if ctrl.run() {
+            dev_err!(dev, "gravity: {} {} ASC already running\n", chip.name, name);
+            return Err(EBUSY);
+        }
+        asc_ctrls[i] = ctrl;
+    }
+
+    // Enable SGX power blocks and initialize SKSM gate to closed (`0`).
+    let p0 = sgx_io.try_read(sgx::POWER_ENABLE_0)?;
+    sgx_io.try_write_reg(p0.with_enable(true))?;
+    let p1 = sgx_io.try_read(sgx::POWER_ENABLE_1)?;
+    sgx_io.try_write_reg(p1.with_enable(true))?;
+    sgx_io.try_write_reg(sgx::SKSM_GATE::zeroed().with_value(sgx::SKSM_GATE_CLOSED))?;
+    dsb_sy();
+
+    let mut session = FirmwareSession::make_empty_session(
+        chip,
+        true,
+        g17s::init_layout::HWDATA_VA,
+        layout::FW_VA_BASE + g17s::init_layout::PB_TABLE_OFFSET,
+        BootState::ScheduledG17 {
+            render_ordinal: 0,
+            lifetime_tick_seq: 0,
+        },
+    )?;
+
+    let mut mem = FirmwareMemory::new(&dt.regions)?;
+    let pt = FirmwarePageTables::new_g17g(dev, &mut mem)?;
+    {
+        let handoff = mem.handoff_base();
+        mem.zero_phys(handoff, uat::PAGE_SIZE)?;
+        {
+            let hdr = mem.phys_struct_mut::<crate::fw::initdata::G17ColdHandoffHeader>(handoff)?;
+            hdr.host_magic = HANDOFF_COLD_MAGIC.into();
+            hdr.context_value = u32::MAX.into();
+            hdr.flag = 0;
+        }
+        mem.clean_phys(handoff, uat::PAGE_SIZE)?;
+        mem.zero_phys(mem.ttbs_base(), uat::MAX_CONTEXTS * uat::TTBAT_ENTRY_SIZE)?;
+        mem.clean_phys(mem.ttbs_base(), uat::MAX_CONTEXTS * uat::TTBAT_ENTRY_SIZE)?;
+    }
+    populate_g17s_graph(dev, dt, &mut mem, &pt)?;
+    pt.publish_boot_context(&mut mem, 0)?;
+
+    for i in 0..ChannelIndex::WORK_TX_COUNT {
+        session.work_tx[i] = OuterTxChannel::new(
+            g17s_data::PRIMARY_CHANNELS[i],
+            layout::OUTER_TX_ENTRY_SIZE,
+        );
+    }
+    session.control =
+        ControlChannel::new(g17s_data::PRIMARY_CHANNELS[ChannelIndex::Control as usize]);
+    session.control_secondary = Some(ControlChannel::new(
+        g17s_data::SECONDARY_CHANNELS[ChannelIndex::Control as usize],
+    ));
+    session.rx = RxDrainer::new_dual(
+        PeerRxChannels {
+            event: g17s_data::PRIMARY_CHANNELS[ChannelIndex::EventRx as usize],
+            trace: g17s_data::PRIMARY_CHANNELS[ChannelIndex::TraceRx as usize],
+        },
+        PeerRxChannels {
+            event: g17s_data::SECONDARY_CHANNELS[ChannelIndex::EventRx as usize],
+            trace: g17s_data::SECONDARY_CHANNELS[ChannelIndex::TraceRx as usize],
+        },
+    );
+
+    let specs = [
+        (FirmwareRole::Primary, c"primary", 0usize, dt.regions.firmware),
+        (FirmwareRole::Secondary, c"secondary", 1usize, fw_sec),
+    ];
+    for (role, name, mbox_idx, fw_region) in specs {
+        let peer_data = Arc::new(
+            AscPeerData {
+                dev: pdev.into(),
+                role,
+                name,
+                firmware_region: fw_region,
+                crashed: AtomicBool::new(false),
+                acknowledged: AtomicBool::new(false),
+                last_message: AtomicU64::new(0),
+                notify_count: AtomicU64::new(0),
+                notify_hub: session.notify_hub.clone(),
+            },
+            GFP_KERNEL,
+        )?;
+        let rtkit = KBox::pin(
+            rtkit::RtKit::<AscRtkitOps>::new(dev, Some(name), mbox_idx, peer_data.clone())?,
+            GFP_KERNEL,
+        )?;
+        session.peers.push(
+            AscPeer {
+                rtkit,
+                data: peer_data,
+                started: false,
+            },
+            GFP_KERNEL,
+        )?;
+    }
+    session.mem = Some(mem);
+    session.pt = Some(pt);
+
+    for (i, peer) in session.peers.iter_mut().enumerate() {
+        peer.started = true;
+        asc_ios[i].write_reg(asc_ctrls[i].with_run(true));
+        dsb_sy();
+        peer.rtkit.as_mut().boot()?;
+        if peer.data.crashed.load(Ordering::Acquire) {
+            return Err(EIO);
+        }
+        dev_info!(
+            dev,
+            "gravity: {} {} RTKit management boot complete\n",
+            chip.name,
+            peer.data.name
+        );
+    }
+
+    {
+        let mem = session.mem.as_ref().ok_or(EINVAL)?;
+        let pt = session.pt.as_ref().ok_or(EINVAL)?;
+        pt.validate_g17g_roots(mem)?;
+    }
+
+    dsb_sy();
+    let roots = [
+        g17s::init_layout::ROOT_PRIMARY_VA,
+        g17s::init_layout::ROOT_SECONDARY_VA,
+    ];
+    for (i, peer) in session.peers.iter_mut().enumerate() {
+        peer.rtkit
+            .as_mut()
+            .start_endpoint(RtkitEndpoint::Firmware as u8)?;
+        peer.rtkit
+            .as_mut()
+            .start_endpoint(RtkitEndpoint::Doorbell as u8)?;
+        let msg = encode_publish_initdata(roots[i]);
+        dev_info!(
+            dev,
+            "gravity: {} publishing {} InitRoot {:#018x}\n",
+            chip.name,
+            peer.data.name,
+            roots[i]
+        );
+        peer.rtkit
+            .as_mut()
+            .send_message(RtkitEndpoint::Firmware as u8, msg)?;
+    }
+
+    let start = Instant::<Monotonic>::now();
+    loop {
+        if session.has_crashed() {
+            return Err(EIO);
+        }
+        if session
+            .peers
+            .iter()
+            .all(|p| p.data.acknowledged.load(Ordering::Acquire))
+        {
+            break;
+        }
+        if start.elapsed().as_millis() >= BOOT_TIMEOUT_MS {
+            dev_err!(
+                dev,
+                "gravity: {} dual-ASC InitDataAck timeout (primary={} secondary={})\n",
+                chip.name,
+                session.peers[0].data.acknowledged.load(Ordering::Acquire),
+                session.peers[1].data.acknowledged.load(Ordering::Acquire),
+            );
+            return Err(ETIMEDOUT);
+        }
+        fsleep(Delta::from_millis(5));
+    }
+    dev_info!(
+        dev,
+        "gravity: {} both ASCs acknowledged InitData (0x0009)\n",
+        chip.name
+    );
+
+    session.send_rtkit(0, RtkitEndpoint::Doorbell as u8, encode_start_control())?;
+    fsleep(Delta::from_millis(12));
+    session.send_rtkit(1, RtkitEndpoint::Doorbell as u8, encode_start_control())?;
+
+    let mut retired = false;
+    for _ in 0..50 {
+        if session.has_crashed() {
+            return Err(EIO);
+        }
+        let (c0, c1) = {
+            let mem = session.mem.as_ref().ok_or(EINVAL)?;
+            let pt = session.pt.as_ref().ok_or(EINVAL)?;
+            (
+                session.control.cursors(mem, pt)?,
+                session.control_secondary.ok_or(EINVAL)?.cursors(mem, pt)?,
+            )
+        };
+        if c0.read == 1
+            && c0.done == 1
+            && c0.producer == 1
+            && c1.read == 1
+            && c1.done == 1
+            && c1.producer == 1
+        {
+            retired = true;
+            break;
+        }
+        fsleep(Delta::from_millis(10));
+    }
+    if !retired {
+        dev_err!(dev, "gravity: {} opening control timed out\n", chip.name);
+        return Err(ETIMEDOUT);
+    }
+
+    let _ = hw_id;
+    dev_info!(
+        dev,
+        "gravity: {} dual-ASC macOS 27.3 boot complete\n",
+        chip.name
+    );
+    Ok(session)
 }
