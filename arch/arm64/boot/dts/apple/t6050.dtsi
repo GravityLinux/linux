@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T6050 "M5 Pro" SoC
+ *
+ * Extracted from the J873s (Mac mini M5 Pro, 2026) ADT.
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/apple-aic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	compatible = "apple,t6050", "apple,arm-platform";
+
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	cpus {
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu_m00>;
+				};
+				core1 {
+					cpu = <&cpu_m01>;
+				};
+				core2 {
+					cpu = <&cpu_m02>;
+				};
+				core3 {
+					cpu = <&cpu_m03>;
+				};
+				core4 {
+					cpu = <&cpu_m04>;
+				};
+				core5 {
+					cpu = <&cpu_m05>;
+				};
+			};
+			cluster1 {
+				core0 {
+					cpu = <&cpu_m10>;
+				};
+				core1 {
+					cpu = <&cpu_m11>;
+				};
+				core2 {
+					cpu = <&cpu_m12>;
+				};
+				core3 {
+					cpu = <&cpu_m13>;
+				};
+				core4 {
+					cpu = <&cpu_m14>;
+				};
+				core5 {
+					cpu = <&cpu_m15>;
+				};
+			};
+			cluster2 {
+				core0 {
+					cpu = <&cpu_p0>;
+				};
+				core1 {
+					cpu = <&cpu_p1>;
+				};
+				core2 {
+					cpu = <&cpu_p2>;
+				};
+				core3 {
+					cpu = <&cpu_p3>;
+				};
+				core4 {
+					cpu = <&cpu_p4>;
+				};
+				core5 {
+					cpu = <&cpu_p5>;
+				};
+			};
+		};
+
+		cpu_m00: cpu@40000 {
+			compatible = "apple,t6050-m", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x40000>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <750>;
+			next-level-cache = <&l2_cache_0>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+		cpu_m01: cpu@40001 {
+			compatible = "apple,t6050-m", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x40001>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <750>;
+			next-level-cache = <&l2_cache_0>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+		cpu_m02: cpu@40002 {
+			compatible = "apple,t6050-m", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x40002>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <750>;
+			next-level-cache = <&l2_cache_0>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+		cpu_m03: cpu@40003 {
+			compatible = "apple,t6050-m", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x40003>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <750>;
+			next-level-cache = <&l2_cache_0>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+		cpu_m04: cpu@40004 {
+			compatible = "apple,t6050-m", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x40004>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <750>;
+			next-level-cache = <&l2_cache_0>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+		cpu_m05: cpu@40005 {
+			compatible = "apple,t6050-m", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x40005>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <750>;
+			next-level-cache = <&l2_cache_0>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+		cpu_m10: cpu@40100 {
+			compatible = "apple,t6050-m", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x40100>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <750>;
+			next-level-cache = <&l2_cache_1>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+		cpu_m11: cpu@40101 {
+			compatible = "apple,t6050-m", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x40101>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <750>;
+			next-level-cache = <&l2_cache_1>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+		cpu_m12: cpu@40102 {
+			compatible = "apple,t6050-m", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x40102>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <750>;
+			next-level-cache = <&l2_cache_1>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+		cpu_m13: cpu@40103 {
+			compatible = "apple,t6050-m", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x40103>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <750>;
+			next-level-cache = <&l2_cache_1>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+		cpu_m14: cpu@40104 {
+			compatible = "apple,t6050-m", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x40104>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <750>;
+			next-level-cache = <&l2_cache_1>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+		cpu_m15: cpu@40105 {
+			compatible = "apple,t6050-m", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x40105>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <750>;
+			next-level-cache = <&l2_cache_1>;
+			i-cache-size = <0x20000>;
+			d-cache-size = <0x10000>;
+		};
+		cpu_p0: cpu@10200 {
+			compatible = "apple,t6050-p", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x10200>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <1024>;
+			next-level-cache = <&l2_cache_2>;
+			i-cache-size = <0x30000>;
+			d-cache-size = <0x20000>;
+		};
+		cpu_p1: cpu@10201 {
+			compatible = "apple,t6050-p", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x10201>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <1024>;
+			next-level-cache = <&l2_cache_2>;
+			i-cache-size = <0x30000>;
+			d-cache-size = <0x20000>;
+		};
+		cpu_p2: cpu@10202 {
+			compatible = "apple,t6050-p", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x10202>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <1024>;
+			next-level-cache = <&l2_cache_2>;
+			i-cache-size = <0x30000>;
+			d-cache-size = <0x20000>;
+		};
+		cpu_p3: cpu@10203 {
+			compatible = "apple,t6050-p", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x10203>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <1024>;
+			next-level-cache = <&l2_cache_2>;
+			i-cache-size = <0x30000>;
+			d-cache-size = <0x20000>;
+		};
+		cpu_p4: cpu@10204 {
+			compatible = "apple,t6050-p", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x10204>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <1024>;
+			next-level-cache = <&l2_cache_2>;
+			i-cache-size = <0x30000>;
+			d-cache-size = <0x20000>;
+		};
+		cpu_p5: cpu@10205 {
+			compatible = "apple,t6050-p", "arm,armv8";
+			device_type = "cpu";
+			reg = <0x0 0x10205>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0 0>; /* To be filled by loader */
+			capacity-dmips-mhz = <1024>;
+			next-level-cache = <&l2_cache_2>;
+			i-cache-size = <0x30000>;
+			d-cache-size = <0x20000>;
+		};
+
+		l2_cache_0: l2-cache-0 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-unified;
+			cache-size = <0x800000>;
+		};
+
+		l2_cache_1: l2-cache-1 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-unified;
+			cache-size = <0x800000>;
+		};
+
+		l2_cache_2: l2-cache-2 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-unified;
+			cache-size = <0x1000000>;
+		};
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupt-parent = <&aic>;
+		interrupt-names = "phys", "virt", "hyp-phys", "hyp-virt";
+		interrupts = <AIC_FIQ AIC_TMR_GUEST_PHYS IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_GUEST_VIRT IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_HV_PHYS IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	clkref: clock-ref {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+		clock-output-names = "clkref";
+	};
+
+	soc: soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+
+		ranges;
+		nonposted-mmio;
+
+		pmgr: power-management@280600000 {
+			compatible = "apple,t6050-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x2 0x80600000 0x0 0x1fc000>;
+		};
+
+		pmgr1: power-management@280900000 {
+			compatible = "apple,t6050-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x2 0x80900000 0x0 0x58000>;
+		};
+
+		pmgr_mini: power-management@288300000 {
+			compatible = "apple,t6050-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x2 0x88300000 0x0 0x84000>;
+		};
+
+		pmgr_gfx: power-management@2300e80000 {
+			compatible = "apple,t6050-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x23 0x00e80000 0x0 0x30000>;
+		};
+
+		aic: interrupt-controller@280400000 {
+			compatible = "apple,t6050-aic3", "apple,t8122-aic3";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			reg = <0x2 0x80400000 0x0 0x1cc000>,
+			      <0x2 0x80440000 0x0 0x4>;
+			reg-names = "core", "event";
+			power-domains = <&ps_aic>;
+		};
+
+		wdt: watchdog@28836c000 {
+			compatible = "apple,t6050-wdt", "apple,t8103-wdt";
+			reg = <0x2 0x8836c000 0x0 0x4000>;
+			clocks = <&clkref>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 721 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		dwc3_0_dart_0: iommu@2a2f00000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0x2 0xa2f00000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1423 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc0_usb>;
+			#iommu-cells = <1>;
+		};
+
+		dwc3_0_dart_1: iommu@2a2f80000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0x2 0xa2f80000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1423 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc0_usb>;
+			#iommu-cells = <1>;
+		};
+
+		dwc3_0: usb@2a2280000 {
+			compatible = "snps,dwc3";
+			reg = <0x2 0xa2280000 0x0 0xcd00>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1419 IRQ_TYPE_LEVEL_HIGH>;
+			dr_mode = "peripheral";
+			maximum-speed = "high-speed";
+			snps,dis_u2_susphy_quirk;
+			snps,dis_u3_susphy_quirk;
+			iommus = <&dwc3_0_dart_0 0>, <&dwc3_0_dart_1 1>;
+			power-domains = <&ps_atc0_usb>;
+			status = "disabled";
+		};
+
+		dwc3_1_dart_0: iommu@2aaf00000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0x2 0xaaf00000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1455 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc1_usb>;
+			#iommu-cells = <1>;
+		};
+
+		dwc3_1_dart_1: iommu@2aaf80000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0x2 0xaaf80000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1455 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc1_usb>;
+			#iommu-cells = <1>;
+		};
+
+		dwc3_1: usb@2aa280000 {
+			compatible = "snps,dwc3";
+			reg = <0x2 0xaa280000 0x0 0xcd00>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1451 IRQ_TYPE_LEVEL_HIGH>;
+			dr_mode = "peripheral";
+			maximum-speed = "high-speed";
+			snps,dis_u2_susphy_quirk;
+			snps,dis_u3_susphy_quirk;
+			iommus = <&dwc3_1_dart_0 0>, <&dwc3_1_dart_1 1>;
+			power-domains = <&ps_atc1_usb>;
+		};
+
+		serial0: serial@505200000 {
+			compatible = "apple,s5l-uart";
+			reg = <0x5 0x05200000 0x0 0x4000>;
+			reg-io-width = <4>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1359 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>, <&clkref>;
+			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart0>;
+			status = "disabled";
+		};
+	};
+};
+
+#include "t6050-pmgr.dtsi"
