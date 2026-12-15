@@ -230,3 +230,15 @@
 &ave0 {
 	status = "okay";
 };
+
+/*
+ * Desktop Mac mini: allow connected USB keyboards/devices on USB-C
+ * controllers to wake the system from s2idle.
+ */
+&dwc3_0 {
+	wakeup-source;
+};
+
+&dwc3_1 {
+	wakeup-source;
+};
