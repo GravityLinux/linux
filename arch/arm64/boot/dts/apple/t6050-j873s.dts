@@ -17,6 +17,9 @@
 	model = "Apple Mac mini (M5 Pro, 2026)";
 
 	aliases {
+		dcpext0 = &dcpext0;
+		disp0 = &display;
+		dispext0_piodma = &dispext0_piodma;
 		pmp = &pmp;
 		rtc1 = &wdt;
 		serial0 = &serial0;
@@ -93,8 +96,41 @@
 	apple,always-on;
 };
 
-&pmp_report_dispext0 {
-	apple,always-on;
+&framebuffer0 {
+	power-domains = <&ps_dispext0_fe>, <&ps_dptx_phy>;
+};
+
+&dispext0_dart {
+	status = "okay";
+};
+
+&dcpext0_dart {
+	status = "okay";
+};
+
+&dcpext0_mbox {
+	status = "okay";
+};
+
+&dptxphy {
+	status = "okay";
+};
+
+&display {
+	status = "okay";
+};
+
+&dcpext0 {
+	apple,iomfb-surfaces = <1 1 0 0>;
+	apple,iomfb-surface-order = <0 1>;
+	apple,iomfb-primary-surface = <0>;
+	apple,connector-type = "HDMI-A";
+	phys = <&dptxphy>;
+	phy-names = "dp-phy";
+	apple,dptx-phy = <4>;
+	hdmi-hpd-gpios = <&pinctrl_aop 14 GPIO_ACTIVE_HIGH>;
+	hdmi-pwren-gpios = <&smc_pcio_gpio 15 GPIO_ACTIVE_HIGH>;
+	dp2hdmi-pwren-gpios = <&smc_pcio_gpio 26 GPIO_ACTIVE_HIGH>;
 };
 
 &pmp_report_atc0 {
