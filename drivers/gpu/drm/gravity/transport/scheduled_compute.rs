@@ -703,7 +703,7 @@ pub(crate) fn ensure_vm_operand_pool(
                 support_va: backing.support_va,
                 aux_va: backing.aux_va,
                 num_buffers: backing.num_buffers,
-                operand_bank: 0,
+                operand_bank: 1,
                 owns_operand_bank: false,
                 owns_support_pages: false,
                 registered_asid: Some(asid),
@@ -1357,6 +1357,8 @@ pub(crate) struct DeviceSharedOperandHandles {
     pub(crate) state_va: u64,
     pub(crate) support_va: u64,
     pub(crate) aux_va: u64,
+    pub(crate) render_directory_va: u64,
+    pub(crate) render_table_va: u64,
     pub(crate) render_support_va: u64,
     pub(crate) render_aux_va: u64,
     pub(crate) num_buffers: u32,
@@ -1393,50 +1395,69 @@ pub(crate) fn ensure_device_shared_operand_backing(
 
     let mut shared_guard = slots.shared_compute().lock();
     if shared_guard.is_none() {
-        let directory_va = pool_base_va;
-        let table_va = pool_base_va + (dir_size as u64) + 0x8000;
-        let state_va = pool_base_va + (dir_size as u64) + 0x1_0000;
-        let first_buf_va = pool_base_va + (dir_size as u64) + 0x5_8000;
-
         let pages_per_buf = buf_size / 0x1000;
         let dir_populated_bytes =
             ((num_buffers as usize) * pages_per_buf * 8 + (page - 1)) & !(page - 1);
-        let mut dir_bytes = KVVec::new();
-        dir_bytes.extend_with(dir_populated_bytes, 0, GFP_KERNEL)?;
-
-        let mut table_bytes = KVVec::new();
-        table_bytes.extend_with(page, 0, GFP_KERNEL)?;
-
-        for i in 0..(num_buffers as usize) {
-            let buf_va = first_buf_va + (i as u64) * buf_stride;
-            put_u64(&mut table_bytes, i * 8, buf_va | stage.table_flag);
-            for pg in 0..pages_per_buf {
-                let entry_off = (i * pages_per_buf + pg) * 8;
-                put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);
-            }
-        }
+        let bank_stride = ((dir_size as u64)
+            + 0x5_8000
+            + (num_buffers as u64) * buf_stride
+            + 0x00ff_ffff)
+            & !0x00ff_ffff;
 
         let mut pages_store = KVec::new();
         let mut spans = KVec::new();
 
-        let dir_phys = if stage.repeat_directory {
-            SharedComputeBacking::alloc_span_tiled(&mut pages_store, dir_size, &dir_bytes)?
-        } else {
-            SharedComputeBacking::alloc_span(&mut pages_store, dir_size, Some(&dir_bytes))?
+        let alloc_bank = |base_va: u64,
+                          with_state: bool,
+                          pages_store: &mut KVec<KVVec<crate::mmu::KernelPage>>,
+                          spans: &mut KVec<(u64, KVVec<u64>, bool)>|
+         -> Result<(u64, u64, u64)> {
+            let dir_va = base_va;
+            let tbl_va = base_va + (dir_size as u64) + 0x8000;
+            let st_va = base_va + (dir_size as u64) + 0x1_0000;
+            let first_buf = base_va + (dir_size as u64) + 0x5_8000;
+
+            let mut dir_bytes = KVVec::new();
+            dir_bytes.extend_with(dir_populated_bytes, 0, GFP_KERNEL)?;
+            let mut tbl_bytes = KVVec::new();
+            tbl_bytes.extend_with(page, 0, GFP_KERNEL)?;
+
+            for i in 0..(num_buffers as usize) {
+                let buf_va = first_buf + (i as u64) * buf_stride;
+                put_u64(&mut tbl_bytes, i * 8, buf_va | stage.table_flag);
+                for pg in 0..pages_per_buf {
+                    let entry_off = (i * pages_per_buf + pg) * 8;
+                    put_u64(&mut dir_bytes, entry_off, buf_va + (pg as u64) * 0x1000);
+                }
+            }
+
+            let dir_phys = if stage.repeat_directory {
+                SharedComputeBacking::alloc_span_tiled(pages_store, dir_size, &dir_bytes)?
+            } else {
+                SharedComputeBacking::alloc_span(pages_store, dir_size, Some(&dir_bytes))?
+            };
+            let tbl_phys =
+                SharedComputeBacking::alloc_span(pages_store, table_size, Some(&tbl_bytes))?;
+            spans.push((dir_va, dir_phys, true), GFP_KERNEL)?;
+            spans.push((tbl_va, tbl_phys, true), GFP_KERNEL)?;
+            if with_state {
+                let st_phys = SharedComputeBacking::alloc_span(pages_store, state_size, None)?;
+                spans.push((st_va, st_phys, true), GFP_KERNEL)?;
+            }
+            for i in 0..(num_buffers as usize) {
+                let buf_va = first_buf + (i as u64) * buf_stride;
+                let bphys = SharedComputeBacking::alloc_span(pages_store, buf_size, None)?;
+                spans.push((buf_va, bphys, true), GFP_KERNEL)?;
+            }
+            Ok((dir_va, tbl_va, if with_state { st_va } else { 0 }))
         };
-        let tbl_phys =
-            SharedComputeBacking::alloc_span(&mut pages_store, table_size, Some(&table_bytes))?;
-        let state_phys = SharedComputeBacking::alloc_span(&mut pages_store, state_size, None)?;
 
-        spans.push((directory_va, dir_phys, true), GFP_KERNEL)?;
-        spans.push((table_va, tbl_phys, true), GFP_KERNEL)?;
-        spans.push((state_va, state_phys, true), GFP_KERNEL)?;
-
-        for i in 0..(num_buffers as usize) {
-            let buf_va = first_buf_va + (i as u64) * buf_stride;
-            let bphys = SharedComputeBacking::alloc_span(&mut pages_store, buf_size, None)?;
-            spans.push((buf_va, bphys, true), GFP_KERNEL)?;
-        }
+        // Allocate completely disjoint operand pools for Bank 0 (render) and Bank 1 (compute)
+        // so concurrent render and compute submissions never alias the same free-list ring or pages.
+        let (rn_dir_va, rn_tbl_va, _) =
+            alloc_bank(pool_base_va, false, &mut pages_store, &mut spans)?;
+        let (cp_dir_va, cp_tbl_va, cp_state_va) =
+            alloc_bank(pool_base_va + bank_stride, true, &mut pages_store, &mut spans)?;
 
         let cp_support_va = slots.alloc_fw_va(page as u64, page as u64)?;
         let cp_aux_va = slots.alloc_fw_va(page as u64, page as u64)?;
@@ -1448,9 +1469,9 @@ pub(crate) fn ensure_device_shared_operand_backing(
 
         let cp_sup = (prof.codec.encode_compute_operand_support)(
             u32::from(asid),
-            0,
-            directory_va,
-            table_va,
+            1,
+            cp_dir_va,
+            cp_tbl_va,
             cp_aux_va,
             num_buffers,
             buf_size,
@@ -1459,8 +1480,8 @@ pub(crate) fn ensure_device_shared_operand_backing(
         .map_err(|_| EINVAL)?;
         let rn_sup = (prof.codec.encode_render_operand_support)(
             0,
-            directory_va,
-            table_va,
+            rn_dir_va,
+            rn_tbl_va,
             rn_aux_va,
             num_buffers,
             num_buffers,
@@ -1471,26 +1492,31 @@ pub(crate) fn ensure_device_shared_operand_backing(
         fw.write_fw_u32(cp_aux_va, 1)?;
         fw.write_fw_u32(rn_aux_va, 2)?;
 
-        // Seed the single global firmware operand bank header ONCE at `global_bank_va`.
+        // Seed GlobalBank[0] (render) at `+0x00` and GlobalBank[1] (compute) at `+0x40`.
         let total_4k_pages = num_buffers * (pages_per_buf as u32);
-        let dir_shifted = (directory_va >> 7) as u32;
-        let mut glob_op = [0u8; 0x40];
-        crate::fw::put_u32(&mut glob_op, 0x00, dir_shifted);
-        crate::fw::put_u32(&mut glob_op, 0x0c, total_4k_pages);
-        crate::fw::put_u32(&mut glob_op, 0x10, total_4k_pages);
-        crate::fw::put_u32(&mut glob_op, 0x14, 0x0010_0000);
-        crate::fw::put_u32(&mut glob_op, 0x20, 0xc802_0200);
-        crate::fw::put_u32(&mut glob_op, 0x24, 0x0040_0001);
-        crate::fw::put_u32(&mut glob_op, 0x28, num_buffers);
-        crate::fw::put_u32(&mut glob_op, 0x38, num_buffers);
-        fw.write_fw_bytes(global_bank_va, &glob_op)?;
+        let encode_global_bank = |dir_va: u64, tbl_va: u64| -> [u8; 0x40] {
+            let mut b = [0u8; 0x40];
+            crate::fw::put_u32(&mut b, 0x00, (dir_va >> 7) as u32);
+            crate::fw::put_u32(&mut b, 0x0c, total_4k_pages);
+            crate::fw::put_u32(&mut b, 0x10, total_4k_pages);
+            crate::fw::put_u32(&mut b, 0x14, 0x0010_0000);
+            crate::fw::put_u32(&mut b, 0x20, (tbl_va >> 6) as u32);
+            crate::fw::put_u32(&mut b, 0x24, 0x0040_0000 | ((tbl_va >> 38) as u32));
+            crate::fw::put_u32(&mut b, 0x28, num_buffers);
+            crate::fw::put_u32(&mut b, 0x38, num_buffers);
+            b
+        };
+        let rn_bank = encode_global_bank(rn_dir_va, rn_tbl_va);
+        let cp_bank = encode_global_bank(cp_dir_va, cp_tbl_va);
+        fw.write_fw_bytes(global_bank_va, &rn_bank)?;
+        fw.write_fw_bytes(global_bank_va + 0x40, &cp_bank)?;
         dsb_sy();
 
         *shared_guard = Some(
             SharedComputeBacking::new(
-                directory_va,
-                table_va,
-                state_va,
+                cp_dir_va,
+                cp_tbl_va,
+                cp_state_va,
                 cp_support_va,
                 cp_aux_va,
                 num_buffers,
@@ -1498,7 +1524,7 @@ pub(crate) fn ensure_device_shared_operand_backing(
                 KVec::new(),
                 pages_store,
             )
-            .with_render_support(rn_support_va, rn_aux_va),
+            .with_render_bank(rn_dir_va, rn_tbl_va, rn_support_va, rn_aux_va),
         );
     }
 
@@ -1514,6 +1540,8 @@ pub(crate) fn ensure_device_shared_operand_backing(
         state_va: backing.state_va,
         support_va: backing.support_va,
         aux_va: backing.aux_va,
+        render_directory_va: backing.render_directory_va,
+        render_table_va: backing.render_table_va,
         render_support_va: backing.render_support_va,
         render_aux_va: backing.render_aux_va,
         num_buffers: backing.num_buffers,

@@ -660,8 +660,8 @@ pub(crate) const SCRATCH_SPEC_G17G: ScratchSpec = ScratchSpec::Compact(CompactSc
     layered_heapmeta_offset: 0,
     layered_layermeta_after_heapmeta: 0x200,
     uses_upper_root: true,
-    dual_tilemap: false,
-    cluster_scratch: None,
+    cluster_tilemap_splits: 0,
+    cluster_meta_size: 0,
 });
 
 pub(crate) const DOORBELLS_G17G: DoorbellMap = DoorbellMap {

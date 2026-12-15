@@ -2551,8 +2551,8 @@ pub(crate) const SCRATCH_SPEC_G16G: ScratchSpec = ScratchSpec::Compact(CompactSc
     layered_heapmeta_offset: 0x100,
     layered_layermeta_after_heapmeta: 0,
     uses_upper_root: false,
-    dual_tilemap: false,
-    cluster_scratch: None,
+    cluster_tilemap_splits: 0,
+    cluster_meta_size: 0,
 });
 
 pub(crate) const BOOT_PROFILE_G16G: BootProfile = BootProfile {

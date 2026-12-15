@@ -778,6 +778,7 @@ fn stage_and_kick_render_with_scratch(
             tiling_control,
             tilemap_c1_va: scratch.tilemap_c1_va,
             cluster_buf_va: scratch.cluster_buf_va,
+            cluster_layermeta_va: scratch.cluster_layermeta_va,
             mesh_payload_va: input.mesh_payload_va,
         },
     )

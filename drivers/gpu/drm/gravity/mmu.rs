@@ -115,6 +115,8 @@ pub(crate) struct SharedComputeBacking {
     pub(crate) state_va: u64,
     pub(crate) support_va: u64,
     pub(crate) aux_va: u64,
+    pub(crate) render_directory_va: u64,
+    pub(crate) render_table_va: u64,
     pub(crate) render_support_va: u64,
     pub(crate) render_aux_va: u64,
     pub(crate) num_buffers: u32,
@@ -1085,6 +1087,8 @@ impl SharedComputeBacking {
             state_va,
             support_va,
             aux_va,
+            render_directory_va: directory_va,
+            render_table_va: table_va,
             render_support_va: 0,
             render_aux_va: 0,
             num_buffers,
@@ -1094,7 +1098,15 @@ impl SharedComputeBacking {
         }
     }
 
-    pub(crate) fn with_render_support(mut self, render_support_va: u64, render_aux_va: u64) -> Self {
+    pub(crate) fn with_render_bank(
+        mut self,
+        render_directory_va: u64,
+        render_table_va: u64,
+        render_support_va: u64,
+        render_aux_va: u64,
+    ) -> Self {
+        self.render_directory_va = render_directory_va;
+        self.render_table_va = render_table_va;
         self.render_support_va = render_support_va;
         self.render_aux_va = render_aux_va;
         self

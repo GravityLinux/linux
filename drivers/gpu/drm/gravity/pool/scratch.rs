@@ -56,7 +56,11 @@ struct CachedGeometry {
     mapped_slots: usize,
     max_slots: usize,
     scratch_stride: usize,
-    tilemap_c1_offset: usize,
+    cluster_tilemaps_offset: usize,
+    cluster_meta_offset: usize,
+    cluster_meta_size: usize,
+    cluster_layermeta_offset: usize,
+    cluster_layermeta_size: usize,
     heap_offset: usize,
     tpc_size_reg: u64,
     sequence: u64,
@@ -83,6 +87,7 @@ pub(crate) struct ScratchBinding {
     pub(crate) fr_status_va: u64,
     pub(crate) aux_fb_va: u64,
     pub(crate) cluster_buf_va: u64,
+    pub(crate) cluster_layermeta_va: u64,
 }
 
 /// Per-VM render scratch buffer owner and geometry LRU cache.
@@ -96,7 +101,6 @@ pub(crate) struct RenderScratchCache {
     ta_status_va: u64,
     fr_status_va: u64,
     aux_fb_va: u64,
-    cluster_buf_va: u64,
     entries: KVec<CachedGeometry>,
     tick: u64,
 }
@@ -125,7 +129,6 @@ impl RenderScratchCache {
                     ta_status_va: 0,
                     fr_status_va: 0,
                     aux_fb_va,
-                    cluster_buf_va: 0,
                     entries: KVec::new(),
                     tick: 0,
                 })
@@ -148,12 +151,6 @@ impl RenderScratchCache {
                 } else {
                     vm.alloc_and_map_render_region(c.aux_fb_va, c.aux_fb_size, None)?;
                 }
-                let cluster_buf_va = if let Some((cva, csz)) = c.cluster_scratch {
-                    vm.alloc_and_map_render_region(cva, csz, None)?;
-                    cva
-                } else {
-                    0
-                };
                 Ok(Self {
                     spec,
                     evictable,
@@ -163,7 +160,6 @@ impl RenderScratchCache {
                     ta_status_va: c.ta_status_va,
                     fr_status_va: c.fr_status_va,
                     aux_fb_va: c.aux_fb_va,
-                    cluster_buf_va,
                     entries: KVec::new(),
                     tick: 0,
                 })
@@ -173,15 +169,17 @@ impl RenderScratchCache {
 
     /// Look up or allocate the rotating tilemap ring + persistent TPC buffer for `geom`.
     pub(crate) fn acquire(&mut self, vm: &Vm<'_>, geom: &RenderGeometry) -> Result<ScratchBinding> {
-        let (tpc_mult, layered_heap_off, layermeta_after, dual_tilemap) = match self.spec {
-            ScratchSpec::PerScene { .. } => (1u64, 0u64, 0u64, false),
-            ScratchSpec::Compact(c) => (
-                c.tpc_multiplier,
-                c.layered_heapmeta_offset,
-                c.layered_layermeta_after_heapmeta,
-                c.dual_tilemap,
-            ),
-        };
+        let (tpc_mult, layered_heap_off, layermeta_after, cluster_splits, cluster_meta_sz) =
+            match self.spec {
+                ScratchSpec::PerScene { .. } => (1u64, 0u64, 0u64, 0usize, 0usize),
+                ScratchSpec::Compact(c) => (
+                    c.tpc_multiplier,
+                    c.layered_heapmeta_offset,
+                    c.layered_layermeta_after_heapmeta,
+                    c.cluster_tilemap_splits,
+                    c.cluster_meta_size,
+                ),
+            };
         let key = GeometryKey {
             tiles_x: geom.tiles_x,
             tiles_y: geom.tiles_y,
@@ -219,8 +217,44 @@ impl RenderScratchCache {
             let tpc_size_reg = (geom.tpc_bytes as u64)
                 .checked_mul(tpc_mult)
                 .ok_or(ENOMEM)?;
-            let tpc_stride =
-                ((tpc_size_reg as usize).checked_add(page - 1).ok_or(ENOMEM)?) & !(page - 1);
+            let tpc_bytes_aligned =
+                ((tpc_size_reg as usize).checked_add(0xfff).ok_or(ENOMEM)?) & !0xfff;
+            let (
+                cluster_tilemaps_offset,
+                cluster_meta_offset,
+                cluster_meta_size,
+                cluster_layermeta_offset,
+                cluster_layermeta_size,
+                tpc_raw_bytes,
+            ) = if cluster_splits > 0 {
+                let ctmp_bytes = (geom
+                    .tilemap_bytes
+                    .checked_mul(cluster_splits)
+                    .ok_or(ENOMEM)?
+                    .checked_add(0xfff)
+                    .ok_or(ENOMEM)?)
+                    & !0xfff;
+                let cm_off = tpc_bytes_aligned.checked_add(ctmp_bytes).ok_or(ENOMEM)?;
+                let cm_sz = (cluster_meta_sz.checked_add(0xfff).ok_or(ENOMEM)?) & !0xfff;
+                let clm_off = cm_off.checked_add(cm_sz).ok_or(ENOMEM)?;
+                let clm_sz = if geom.layers > 1 {
+                    let per_split = usize::try_from(layered_heap_off.max(0x100))
+                        .map_err(|_| ENOMEM)?;
+                    (per_split
+                        .checked_mul(cluster_splits)
+                        .ok_or(ENOMEM)?
+                        .checked_add(0xfff)
+                        .ok_or(ENOMEM)?)
+                        & !0xfff
+                } else {
+                    0
+                };
+                let tot = clm_off.checked_add(clm_sz).ok_or(ENOMEM)?;
+                (tpc_bytes_aligned, cm_off, cm_sz, clm_off, clm_sz, tot)
+            } else {
+                (0, 0, 0, 0, 0, tpc_size_reg as usize)
+            };
+            let tpc_stride = (tpc_raw_bytes.checked_add(page - 1).ok_or(ENOMEM)?) & !(page - 1);
             const TARGET_SCRATCH_RING_BYTES: usize = 32 * 1024 * 1024;
             const MAX_SCRATCH_BYTES_PER_GEOM: usize = 128 * 1024 * 1024;
             let extra_meta = if geom.layers > 1 {
@@ -233,15 +267,7 @@ impl RenderScratchCache {
             } else {
                 0
             };
-            let (tilemap_c1_offset, heap_offset, base_stride) = if dual_tilemap {
-                let c1_off = (geom.heap_offset + 0x1ff) & !0x1ff;
-                let h_off = c1_off.checked_add(c1_off).ok_or(ENOMEM)?;
-                let meta_sz = geom.scratch_stride.saturating_sub(geom.heap_offset);
-                let tot = h_off.checked_add(meta_sz).ok_or(ENOMEM)?;
-                (c1_off, h_off, tot)
-            } else {
-                (0usize, geom.heap_offset, geom.scratch_stride)
-            };
+            let (heap_offset, base_stride) = (geom.heap_offset, geom.scratch_stride);
             let scratch_stride = base_stride
                 .checked_add(extra_meta)
                 .and_then(|s| s.checked_add(0x1ff))
@@ -313,7 +339,11 @@ impl RenderScratchCache {
                 mapped_slots,
                 max_slots,
                 scratch_stride,
-                tilemap_c1_offset,
+                cluster_tilemaps_offset,
+                cluster_meta_offset,
+                cluster_meta_size,
+                cluster_layermeta_offset,
+                cluster_layermeta_size,
                 heap_offset,
                 tpc_size_reg,
                 sequence: 0,
@@ -366,6 +396,10 @@ impl RenderScratchCache {
             if meta_len > 0 {
                 vm.zero_kernel_region(tilemap_va + entry.heap_offset as u64, meta_len)?;
             }
+            let cmeta_zero = entry.cluster_meta_size + entry.cluster_layermeta_size;
+            if cmeta_zero > 0 {
+                vm.zero_kernel_region(tpc_slot_va + entry.cluster_meta_offset as u64, cmeta_zero)?;
+            }
         }
         entry.in_use_mask |= slot_bit;
         entry.dirty_mask |= slot_bit;
@@ -380,8 +414,18 @@ impl RenderScratchCache {
             (base_meta_va, base_meta_va)
         };
 
-        let tilemap_c1_va = if entry.tilemap_c1_offset != 0 {
-            tilemap_va + (entry.tilemap_c1_offset as u64)
+        let tilemap_c1_va = if entry.cluster_tilemaps_offset != 0 {
+            tpc_slot_va + (entry.cluster_tilemaps_offset as u64)
+        } else {
+            0
+        };
+        let cluster_buf_va = if entry.cluster_meta_size != 0 {
+            tpc_slot_va + (entry.cluster_meta_offset as u64)
+        } else {
+            0
+        };
+        let cluster_layermeta_va = if entry.cluster_layermeta_size != 0 {
+            tpc_slot_va + (entry.cluster_layermeta_offset as u64)
         } else {
             0
         };
@@ -400,7 +444,8 @@ impl RenderScratchCache {
             ta_status_va: self.ta_status_va,
             fr_status_va: self.fr_status_va,
             aux_fb_va: self.aux_fb_va,
-            cluster_buf_va: self.cluster_buf_va,
+            cluster_buf_va,
+            cluster_layermeta_va,
         };
         // The slot just acquired keeps its own geometry out of the trim.
         self.reclaim_idle(vm);
