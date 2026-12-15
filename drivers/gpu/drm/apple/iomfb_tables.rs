@@ -1241,6 +1241,7 @@ static CB_M5_V27_3: &[CallbackEntry<IomfbEngine>] = &[
     raw_cb(126, "IOMFB_AP::prop_start", cb_prop_start),
     raw_cb(127, "IOMFB_AP::prop_chunk", cb_prop_chunk),
     raw_cb(128, "IOMFB_AP::prop_end", cb_prop_end),
+    const_cb_nop(130, "IOMFB_AP::unk_130"),
     const_cb_zero(133, "IOMFB_AP::unk_133"),
     raw_cb(201, "IOMFB_AP::map_piodma", cb_map_piodma),
     raw_cb(202, "IOMFB_AP::unmap_piodma", cb_unmap_piodma_v26),
