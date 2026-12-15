@@ -63,12 +63,12 @@ pub(crate) const OPERAND_PAGES_PER_BUFFER: u32 = 2048;
 /// Default auxiliary framebuffer page count programmed into FR register `0x15049`.
 pub(crate) const AUX_FB_PAGE_COUNT_DEFAULT: u64 = 0x10_0000;
 
-/// Maximum length of a Tiling (`TA`) primary register program (`87` on G16C, `73` on G17P/G17G).
-pub(crate) const MAX_TILING_PROGRAM_REGS: usize = 87;
+/// Maximum length of a Tiling (`TA`) primary register program (`87` on G16C, `73` on G17P/G17G, `93` on G17S).
+pub(crate) const MAX_TILING_PROGRAM_REGS: usize = 100;
 /// Maximum length of a Tiling (`TA`) secondary register program (`9` on G17G).
 pub(crate) const MAX_TILING_SECONDARY_REGS: usize = 9;
-/// Maximum length of a Fragment (`FR`) primary register program (`95` on G16C, `89` on G17P/G17G).
-pub(crate) const MAX_FRAGMENT_PROGRAM_REGS: usize = 95;
+/// Maximum length of a Fragment (`FR`) primary register program (`95` on G16C, `89` on G17P/G17G, `96` on G17S).
+pub(crate) const MAX_FRAGMENT_PROGRAM_REGS: usize = 96;
 /// Maximum lengths of the three partial-render fragment programs (`16/23/10` on G16C/G17P, `17/24/12` on G17G).
 pub(crate) const MAX_PARTIAL_STORE_REGS: usize = 17;
 pub(crate) const MAX_PARTIAL_RESUME_REGS: usize = 24;
@@ -87,17 +87,17 @@ pub(crate) enum OperandPoolKind {
 /// held inline without heap allocation.
 #[derive(Copy, Clone)]
 pub(crate) struct EncodedOperandSupport {
-    buf: [u8; 0x70],
+    buf: [u8; 0x80],
     len: usize,
 }
 
 impl EncodedOperandSupport {
-    /// Construct an inline [`EncodedOperandSupport`] from a `<= 0x70`-byte slice.
+    /// Construct an inline [`EncodedOperandSupport`] from a `<= 0x80`-byte slice.
     pub(crate) fn from_slice(src: &[u8]) -> Result<Self, WireError> {
-        if src.len() > 0x70 {
+        if src.len() > 0x80 {
             return Err(WireError::InvalidSize);
         }
-        let mut buf = [0u8; 0x70];
+        let mut buf = [0u8; 0x80];
         buf[..src.len()].copy_from_slice(src);
         Ok(Self {
             buf,
@@ -966,6 +966,10 @@ pub(crate) struct TilingProgramParams {
     pub(crate) completion_control: u64,
     pub(crate) ta_status_va: u64,
     pub(crate) tiling_control: u64,
+    /// Optional cluster-1 secondary tilemap VA (2-cluster vertex clustering).
+    pub(crate) tilemap_c1_va: u64,
+    /// Optional 2-cluster tiling scratch buffer base VA (`0` when unused).
+    pub(crate) cluster_buf_va: u64,
     /// Object payload region for `DRM_ASAHI_RENDER_NATIVE_MESH` renders.
     pub(crate) mesh_payload_va: Option<u64>,
 }

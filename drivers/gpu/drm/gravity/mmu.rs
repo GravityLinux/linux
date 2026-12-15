@@ -115,6 +115,8 @@ pub(crate) struct SharedComputeBacking {
     pub(crate) state_va: u64,
     pub(crate) support_va: u64,
     pub(crate) aux_va: u64,
+    pub(crate) render_support_va: u64,
+    pub(crate) render_aux_va: u64,
     pub(crate) num_buffers: u32,
     pub(crate) spans: KVec<(u64, KVVec<u64>, bool)>,
     pub(crate) upper_aliases: KVec<(u64, KVVec<u64>)>,
@@ -982,7 +984,7 @@ struct KernelRegion {
 /// Leaves `[0x10_0000_0000, 0x10_0006_0000)` available to userspace for Mesa's
 /// fixed `LIBAGX_PRINTF_BUFFER_ADDRESS` (`1 << 36`, 16 KiB) while covering all
 /// chip-specific fixed compact render state (`deflake_va >= +0x06_0000`).
-const COMPACT_RESERVED_START: u64 = TVB_CONTEXT_BASE + 0x06_0000;
+const COMPACT_RESERVED_START: u64 = TVB_CONTEXT_BASE + uat::PAGE_SIZE as u64;
 /// Base of the dynamic compact render VA sub-arena (`+16 MiB` above `0x10_0000_0000`,
 /// safely above fixed metadata & initial TVB blocks, below Mesa's `context_heap`).
 pub(crate) const COMPACT_DYNAMIC_BASE: u64 = TVB_CONTEXT_BASE + 0x0100_0000;
@@ -1083,11 +1085,19 @@ impl SharedComputeBacking {
             state_va,
             support_va,
             aux_va,
+            render_support_va: 0,
+            render_aux_va: 0,
             num_buffers,
             spans,
             upper_aliases,
             _pages: pages,
         }
+    }
+
+    pub(crate) fn with_render_support(mut self, render_support_va: u64, render_aux_va: u64) -> Self {
+        self.render_support_va = render_support_va;
+        self.render_aux_va = render_aux_va;
+        self
     }
 }
 
@@ -1535,6 +1545,8 @@ pub(crate) struct Vm<'drm> {
     /// Set once any kernel/alias/overflow allocation falls outside the static
     /// excluded windows checked locklessly in [`Self::is_valid_user_va`].
     has_extra_user_exclusions: AtomicBool,
+    /// Set once the device-wide unified operand pool spans have been mapped into this VM.
+    device_shared_operand_mapped: AtomicBool,
     /// Resident bytes backed by driver-owned `KernelPage` regions in this VM.
     kernel_pool_bytes: AtomicU64,
     /// Resident pages in evictable regions (what the shrinker could free).
@@ -1627,6 +1639,7 @@ impl<'drm> Vm<'drm> {
                 sgx,
                 power,
                 has_extra_user_exclusions: AtomicBool::new(false),
+            device_shared_operand_mapped: AtomicBool::new(false),
                 kernel_pool_bytes: AtomicU64::new(dummy_bytes),
                 evictable_pages: AtomicU64::new(0),
                 has_evicted: AtomicBool::new(false),
@@ -1687,6 +1700,14 @@ impl<'drm> Vm<'drm> {
     #[inline]
     pub(crate) const fn kernel_end(&self) -> u64 {
         self.kernel_end
+    }
+
+    /// Atomically claim one-time mapping of the device-wide unified operand pool into this VM.
+    #[inline]
+    pub(crate) fn claim_device_shared_operand_map(&self) -> bool {
+        !self
+            .device_shared_operand_mapped
+            .swap(true, Ordering::AcqRel)
     }
 
     /// Reserve an exact VA range `[va, va + size)` inside this VM's kernel window.

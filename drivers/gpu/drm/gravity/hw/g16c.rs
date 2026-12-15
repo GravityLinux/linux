@@ -680,7 +680,12 @@ pub(crate) const SCHEDULED_PROFILE_G16: ScheduledProfile = ScheduledProfile {
     codec: CODEC_G16_SCHED,
     native_mesh: None,
     compute_unit_flags: 0,
-    kick_mode: ScheduledKickMode::SksmAndDoorbell,
+    kick_mode: ScheduledKickMode::SksmAndDoorbell(crate::hw::SksmSpec {
+        selector_base: crate::hw::regs::sgx::SKSM_SELECTOR_BASE,
+        selector_grid_shift: crate::hw::regs::sgx::SKSM_SELECTOR_GRID_SHIFT,
+        start_value: Some(crate::hw::regs::sgx::SKSM_START_VALUE),
+        send_control_kick: true,
+    }),
     framing: ScheduledFraming::WrappedWithEndMarker,
     completion_mode: ScheduledCompletionMode::DriverStampAndPhase,
     grid_alloc: GridAllocSpec {
@@ -816,6 +821,8 @@ pub(crate) const SCRATCH_SPEC_G16S: ScratchSpec = ScratchSpec::Compact(CompactSc
     layered_heapmeta_offset: 0x100,
     layered_layermeta_after_heapmeta: 0,
     uses_upper_root: false,
+    dual_tilemap: false,
+    cluster_scratch: None,
 });
 
 pub(crate) const SCRATCH_SPEC_G16: ScratchSpec = ScratchSpec::Compact(CompactScratchSpec {
@@ -832,6 +839,8 @@ pub(crate) const SCRATCH_SPEC_G16: ScratchSpec = ScratchSpec::Compact(CompactScr
     layered_heapmeta_offset: 0x100,
     layered_layermeta_after_heapmeta: 0,
     uses_upper_root: false,
+    dual_tilemap: false,
+    cluster_scratch: None,
 });
 
 const UAT_CONFIG_G16_SCHED: UatConfig = UatConfig {
@@ -1138,7 +1147,7 @@ fn build_tiling_program_g16(p: &TilingProgramParams) -> Result<TilingProgram, Wi
         0x8000u64
     };
 
-    let regs: [RegisterWrite; MAX_TILING_PROGRAM_REGS] = [
+    let list: [RegisterWrite; 87] = [
         (0x10141, 0x200),
         (0x1c039, tilemap_off),
         (0x1c9c8, tilemap_off),
@@ -1227,7 +1236,9 @@ fn build_tiling_program_g16(p: &TilingProgramParams) -> Result<TilingProgram, Wi
         (0x1c880, d1),
         (0x1c898, 0x1),
     ];
-    Ok(TilingProgram::from_parts(regs, regs.len(), [(0, 0); 9], 0))
+    let mut regs = [(0u32, 0u64); MAX_TILING_PROGRAM_REGS];
+    regs[..list.len()].copy_from_slice(&list);
+    Ok(TilingProgram::from_parts(regs, list.len(), [(0, 0); 9], 0))
 }
 
 fn build_fragment_programs_g16(p: &FragmentProgramParams) -> FragmentPrograms {
@@ -1236,7 +1247,7 @@ fn build_fragment_programs_g16(p: &FragmentProgramParams) -> FragmentPrograms {
     let partial_depth_flags = p.zls_ctrl | ((p.zls_ctrl & (3u64 << 18)) >> 4);
     let tile_state_reg = (p.geom.tile_state_base & !0x1_ffff) | 0x1_6011;
 
-    let primary: [RegisterWrite; MAX_FRAGMENT_PROGRAM_REGS] = [
+    let list: [RegisterWrite; 95] = [
         (0x01739, 0x1),
         (0x10009, p.geom.utile_config),
         (0x15379, p.store_pipeline_bind),
@@ -1398,9 +1409,11 @@ fn build_fragment_programs_g16(p: &FragmentProgramParams) -> FragmentPrograms {
         (0x15349, 0x0404_0404),
     ]);
 
+    let mut primary = [(0u32, 0u64); MAX_FRAGMENT_PROGRAM_REGS];
+    primary[..list.len()].copy_from_slice(&list);
     FragmentPrograms::from_parts(
         primary,
-        primary.len(),
+        list.len(),
         partial_store,
         16,
         partial_resume,

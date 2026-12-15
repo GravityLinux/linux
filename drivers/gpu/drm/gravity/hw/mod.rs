@@ -20,6 +20,7 @@ pub(crate) mod g16c;
 pub(crate) mod g16g;
 pub(crate) mod g17g;
 pub(crate) mod g17p;
+pub(crate) mod g17s;
 pub(crate) mod regs;
 
 /// Apple AGX GPU architecture generation.
@@ -104,6 +105,8 @@ pub(crate) enum ChipAbi {
     G17P,
     /// M5 (`T8142` / `G17G`) dual-ASC direct scheduled ABI (macOS `27.3`).
     G17G,
+    /// M5 Pro (`T6050` / `G17S`) dual-ASC wrapped SKSM scheduled ABI (macOS `27.3`).
+    G17S,
 }
 
 impl ChipAbi {
@@ -123,10 +126,13 @@ impl ChipAbi {
         )
     }
 
-    /// Returns `true` for scheduled-family ABIs (`G16S`/`G16C`/`G17P`/`G17G`).
+    /// Returns `true` for scheduled-family ABIs (`G16S`/`G16C`/`G17P`/`G17G`/`G17S`).
     #[inline]
     pub(crate) const fn is_scheduled(self) -> bool {
-        matches!(self, Self::G16S | Self::G16C | Self::G17P | Self::G17G)
+        matches!(
+            self,
+            Self::G16S | Self::G16C | Self::G17P | Self::G17G | Self::G17S
+        )
     }
 }
 
@@ -292,11 +298,20 @@ pub(crate) enum TimestampSpec {
     HostTickWriteback { tick_hz: u64 },
 }
 
+/// Per-generation SKSM indirect MMIO selector encoding parameters.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SksmSpec {
+    pub(crate) selector_base: u64,
+    pub(crate) selector_grid_shift: u32,
+    pub(crate) start_value: Option<u32>,
+    pub(crate) send_control_kick: bool,
+}
+
 /// Hardware kick framing used by the Scheduled submission backend.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ScheduledKickMode {
-    /// SKSM indirect MMIO bind/arm/resume + RTKit doorbell (`G16S`/`G16C`).
-    SksmAndDoorbell,
+    /// SKSM indirect MMIO bind/arm/resume + RTKit doorbell (`G16S`/`G16C`/`G17S`).
+    SksmAndDoorbell(SksmSpec),
     /// Plain RTKit doorbell only (`G17P`/`G17G`).
     PlainDoorbell,
 }
@@ -310,11 +325,13 @@ pub(crate) enum ScheduledFraming {
     DirectWithEventSignal,
 }
 
-/// Header-tuple encoding for `WorkWrapper::for_compute`.
+/// Header-tuple encoding for `WorkWrapper` on scheduled chips.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ComputeWrapperMode {
     /// `G16S`/`G16C`: `(ordinal & 0xff, ordinal & 0xffff, asid - 1, priority)`.
     WrappedNamespaceAndPriority,
+    /// `G17S`: 1-based ordinal, `scheduler_id = 2`, `sched_tag_52/62 = 1`, `sched_tag_5e = priority`.
+    WrappedG17Priority,
     /// `G17P`: `(ordinal & 0xff, 0x29, 2, 2)`.
     DirectFixedOrdinal,
     /// `G17G`: `(0, (ordinal % 0xffff) + 1, 0, 2)`.
@@ -471,6 +488,9 @@ pub(crate) struct NativeMeshSpec {
     pub(crate) flist_resource_class: u32,
     /// `OperandSupportDirectFList::page_scale` (`+0x40`) on `DirectFList` chips.
     pub(crate) flist_page_scale: u32,
+    /// Allocate mesh payload inside the compact render aperture (`TVB_CONTEXT_BASE`)
+    /// rather than the high kernel VA window (required on 2-cluster `G17S` `0x1ca48`).
+    pub(crate) use_compact_va: bool,
 }
 
 /// Complete data-driven profile for the Scheduled submission backend (`G16S`/`G16C`/`G17P`/`G17G`).
@@ -703,13 +723,21 @@ pub(crate) enum OperandPoolSpec {
         compute: OperandStageSpec,
         render: OperandStageSpec,
     },
+    /// M5 Pro (`G17S`): single device-wide unified operand pool shared across both
+    /// compute and render and mapped at identical `ttb0` VAs in every VM.
+    DeviceSharedUnified {
+        global_bank_va: u64,
+        pool_base_va: u64,
+        state_size: usize,
+        stage: OperandStageSpec,
+    },
 }
 
 impl OperandPoolSpec {
     #[inline]
     pub(crate) const fn reserved_boot_banks(&self) -> u32 {
         match *self {
-            Self::None | Self::DirectFList { .. } => 0,
+            Self::None | Self::DirectFList { .. } | Self::DeviceSharedUnified { .. } => 0,
             Self::BankedFList {
                 reserved_boot_banks,
                 ..
@@ -813,6 +841,10 @@ pub(crate) struct CompactScratchSpec {
     pub(crate) layered_heapmeta_offset: u64,
     pub(crate) layered_layermeta_after_heapmeta: u64,
     pub(crate) uses_upper_root: bool,
+    /// Allocate a second per-slot tilemap buffer (`tilemap_c1_va`) for 2-cluster vertex clustering.
+    pub(crate) dual_tilemap: bool,
+    /// Optional fixed per-VM multi-cluster tiling scratch buffer `(va, size)`.
+    pub(crate) cluster_scratch: Option<(u64, usize)>,
 }
 
 /// Render scratch pool selection.
@@ -1202,3 +1234,4 @@ pub(crate) use g16c::{
 pub(crate) use g16g::CHIP_T8132_G16G;
 pub(crate) use g17g::CHIP_T8142_G17G;
 pub(crate) use g17p::CHIP_T8140_G17P;
+pub(crate) use g17s::CHIP_T6050_G17S;

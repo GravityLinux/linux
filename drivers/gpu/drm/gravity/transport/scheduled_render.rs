@@ -606,7 +606,11 @@ fn stage_and_kick_render_with_scratch(
     };
     let support_va = input.pools.operand.support_va;
     let aux_va = input.pools.operand.aux_va;
-    let aux_ordinal = input.pools.operand.next_aux_ordinal();
+    let aux_ordinal = if input.pools.operand.owns_support_pages {
+        input.pools.operand.next_aux_ordinal()
+    } else {
+        fw.next_render_aux_ordinal()
+    };
 
     // Generation-agnostic cold first-render activation hook.
     fw.lifecycle_hook(FwLifecycleHook::BeforeFirstRender)?;
@@ -772,6 +776,8 @@ fn stage_and_kick_render_with_scratch(
             completion_control: render_flist_select,
             ta_status_va: ta_status_low_va,
             tiling_control,
+            tilemap_c1_va: scratch.tilemap_c1_va,
+            cluster_buf_va: scratch.cluster_buf_va,
             mesh_payload_va: input.mesh_payload_va,
         },
     )
@@ -1018,18 +1024,46 @@ fn stage_and_kick_render_with_scratch(
             u16::from(ordinal == 0),
             (ordinal & 0xffff) as u16,
         ),
-        ScheduledFraming::WrappedWithEndMarker => (
-            0u16,
-            input.asid.checked_sub(1).ok_or(EINVAL)?,
-            input.priority as u16,
-            input.priority as u16,
-            ordinal,
-            0x300u16.wrapping_add(u16::from(input.ta_grid)),
-            0x300u16.wrapping_add(u16::from(input.fr_grid)),
-            input.first_on_queue,
-            u16::from(input.first_on_queue),
-            (global_ordinal & 0xffff) as u16,
-        ),
+        ScheduledFraming::WrappedWithEndMarker => {
+            if matches!(
+                prof.compute_wrapper_mode,
+                crate::hw::ComputeWrapperMode::WrappedG17Priority
+            ) {
+                (
+                    0u16,
+                    0u16,
+                    2u16,
+                    3u16.saturating_sub(input.priority as u16),
+                    ordinal,
+                    0x300u16.wrapping_add(u16::from(input.ta_grid)),
+                    0x300u16.wrapping_add(u16::from(input.fr_grid)),
+                    input.first_on_queue,
+                    1u16,
+                    input.asid.checked_sub(1).ok_or(EINVAL)?,
+                )
+            } else {
+                (
+                    0u16,
+                    input.asid.checked_sub(1).ok_or(EINVAL)?,
+                    input.priority as u16,
+                    input.priority as u16,
+                    ordinal,
+                    0x300u16.wrapping_add(u16::from(input.ta_grid)),
+                    0x300u16.wrapping_add(u16::from(input.fr_grid)),
+                    input.first_on_queue,
+                    u16::from(input.first_on_queue),
+                    (global_ordinal & 0xffff) as u16,
+                )
+            }
+        }
+    };
+    let wrap_ordinal = if matches!(
+        prof.compute_wrapper_mode,
+        crate::hw::ComputeWrapperMode::WrappedG17Priority
+    ) {
+        (ordinal.wrapping_add(1) & 0xffff) as u16
+    } else {
+        (ordinal & 0xffff) as u16
     };
 
     let ta_wrapper = WorkWrapper::for_render(&RenderWrapperParams {
@@ -1040,7 +1074,7 @@ fn stage_and_kick_render_with_scratch(
             queue_control_va: input.storage.context_va,
             event_grid: u16::from(input.ta_grid),
             item_index: wrap_item_idx,
-            ordinal: (ordinal & 0xffff) as u16,
+            ordinal: wrap_ordinal,
             asid: input.asid,
             support_id: wrap_support_id,
             uuid: wrap_ta_uuid,
@@ -1056,7 +1090,14 @@ fn stage_and_kick_render_with_scratch(
         lifecycle_id: wrap_lifecycle_id,
         namespace_id: pb_slot as u16,
         item_id: wrap_item_id,
-        item_control: ((ordinal & 0xff) as u16) << 8,
+        item_control: if matches!(
+            prof.compute_wrapper_mode,
+            crate::hw::ComputeWrapperMode::WrappedG17Priority
+        ) {
+            0
+        } else {
+            ((ordinal & 0xff) as u16) << 8
+        },
     })
     .map_err(|_| EINVAL)?;
 
@@ -1068,7 +1109,7 @@ fn stage_and_kick_render_with_scratch(
             queue_control_va: input.storage.context_va,
             event_grid: u16::from(input.fr_grid),
             item_index: wrap_item_idx,
-            ordinal: (ordinal & 0xffff) as u16,
+            ordinal: wrap_ordinal,
             asid: input.asid,
             support_id: wrap_support_id,
             uuid: wrap_fr_uuid,
@@ -1084,7 +1125,14 @@ fn stage_and_kick_render_with_scratch(
         lifecycle_id: 0,
         namespace_id: 0,
         item_id: wrap_item_id,
-        item_control: ((ordinal & 0xff) as u16) << 8,
+        item_control: if matches!(
+            prof.compute_wrapper_mode,
+            crate::hw::ComputeWrapperMode::WrappedG17Priority
+        ) {
+            0
+        } else {
+            ((ordinal & 0xff) as u16) << 8
+        },
     })
     .map_err(|_| EINVAL)?;
 
@@ -1221,9 +1269,10 @@ fn stage_and_kick_render_with_scratch(
     // Ensure all descriptor, wrapper, end-marker, WorkRecord, and inner-ring
     // writes are globally visible before arming/starting SKSM via MMIO.
     dsb_sy();
-    if matches!(prof.kick_mode, ScheduledKickMode::SksmAndDoorbell) {
+    if let ScheduledKickMode::SksmAndDoorbell(ref sksm) = prof.kick_mode {
         sksm_kick_render(
             sgx_io,
+            sksm,
             u32::from(input.fr_grid),
             input.storage.fr_scratch_low_va,
             u32::from(input.ta_grid),
@@ -1270,14 +1319,16 @@ fn stage_and_kick_render_with_scratch(
         ScheduledKickMode::PlainDoorbell => {
             fw.ring_work_doorbell(input.priority, Stage::Tiling)?;
         }
-        ScheduledKickMode::SksmAndDoorbell => {
+        ScheduledKickMode::SksmAndDoorbell(ref sksm) => {
             fw.ring_work_doorbell(input.priority, Stage::Fragment)?;
             fw.ring_work_doorbell(input.priority, Stage::Tiling)?;
-            fw.send_rtkit(
-                0,
-                RtkitEndpoint::Doorbell as u8,
-                chip.doorbells.control_kick_msg,
-            )?;
+            if sksm.send_control_kick {
+                fw.send_rtkit(
+                    0,
+                    RtkitEndpoint::Doorbell as u8,
+                    chip.doorbells.control_kick_msg,
+                )?;
+            }
         }
     }
 

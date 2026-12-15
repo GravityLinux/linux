@@ -310,9 +310,10 @@ kernel::of_device_table!(
         // M4 Pro / Max (G16S / G16C)
         (of::DeviceId::new(c"apple,agx-t6040"), &hw::CHIP_T6040_G16S),
         (of::DeviceId::new(c"apple,agx-t6041"), &hw::CHIP_T6041_G16C),
-        // A18 Pro / MacBook Neo (G17P) & M5 (G17G)
+        // A18 Pro / MacBook Neo (G17P), M5 (G17G), & M5 Pro (G17S)
         (of::DeviceId::new(c"apple,agx-t8140"), &hw::CHIP_T8140_G17P),
         (of::DeviceId::new(c"apple,agx-t8142"), &hw::CHIP_T8142_G17G),
+        (of::DeviceId::new(c"apple,agx-t6050"), &hw::CHIP_T6050_G17S),
     ]
 );
 

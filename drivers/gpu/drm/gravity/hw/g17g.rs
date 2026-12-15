@@ -513,6 +513,7 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
         payload_align: 0x2_0000,
         flist_resource_class: 0,
         flist_page_scale: 0,
+        use_compact_va: false,
     }),
     compute_unit_flags: crate::fw::compute::COMPUTE_FLAG_NEURAL | crate::fw::compute::COMPUTE_FLAG_RT,
     kick_mode: ScheduledKickMode::PlainDoorbell,
@@ -659,6 +660,8 @@ pub(crate) const SCRATCH_SPEC_G17G: ScratchSpec = ScratchSpec::Compact(CompactSc
     layered_heapmeta_offset: 0,
     layered_layermeta_after_heapmeta: 0x200,
     uses_upper_root: true,
+    dual_tilemap: false,
+    cluster_scratch: None,
 });
 
 pub(crate) const DOORBELLS_G17G: DoorbellMap = DoorbellMap {

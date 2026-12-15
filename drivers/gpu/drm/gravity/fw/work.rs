@@ -294,6 +294,14 @@ impl WorkWrapper {
         Ok(raw)
     }
 
+    /// Override the 32-bit work-record cursor (`+0x2a`) and clear `+0x2e`
+    /// (`item_shifted`) for G17 wrapped-priority rings where cursors exceed 255.
+    pub(crate) fn with_cursor(mut self, cursor: u32) -> Self {
+        self.item = cursor.to_le_bytes();
+        self.item_shifted = [0; 2];
+        self
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8] {
         // SAFETY: All fields are initialized byte arrays (`align == 1`).
         unsafe { core::slice::from_raw_parts(core::ptr::from_ref(self).cast(), Self::SIZE) }

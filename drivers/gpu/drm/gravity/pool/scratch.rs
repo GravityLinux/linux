@@ -56,6 +56,7 @@ struct CachedGeometry {
     mapped_slots: usize,
     max_slots: usize,
     scratch_stride: usize,
+    tilemap_c1_offset: usize,
     heap_offset: usize,
     tpc_size_reg: u64,
     sequence: u64,
@@ -70,6 +71,7 @@ pub(crate) struct ScratchBinding {
     pub(crate) ring_va: u64,
     pub(crate) slot_idx: u8,
     pub(crate) tilemap_va: u64,
+    pub(crate) tilemap_c1_va: u64,
     pub(crate) heapmeta_va: u64,
     pub(crate) layermeta_va: u64,
     pub(crate) tpc_va: u64,
@@ -80,6 +82,7 @@ pub(crate) struct ScratchBinding {
     pub(crate) ta_status_va: u64,
     pub(crate) fr_status_va: u64,
     pub(crate) aux_fb_va: u64,
+    pub(crate) cluster_buf_va: u64,
 }
 
 /// Per-VM render scratch buffer owner and geometry LRU cache.
@@ -93,6 +96,7 @@ pub(crate) struct RenderScratchCache {
     ta_status_va: u64,
     fr_status_va: u64,
     aux_fb_va: u64,
+    cluster_buf_va: u64,
     entries: KVec<CachedGeometry>,
     tick: u64,
 }
@@ -121,6 +125,7 @@ impl RenderScratchCache {
                     ta_status_va: 0,
                     fr_status_va: 0,
                     aux_fb_va,
+                    cluster_buf_va: 0,
                     entries: KVec::new(),
                     tick: 0,
                 })
@@ -143,6 +148,12 @@ impl RenderScratchCache {
                 } else {
                     vm.alloc_and_map_render_region(c.aux_fb_va, c.aux_fb_size, None)?;
                 }
+                let cluster_buf_va = if let Some((cva, csz)) = c.cluster_scratch {
+                    vm.alloc_and_map_render_region(cva, csz, None)?;
+                    cva
+                } else {
+                    0
+                };
                 Ok(Self {
                     spec,
                     evictable,
@@ -152,6 +163,7 @@ impl RenderScratchCache {
                     ta_status_va: c.ta_status_va,
                     fr_status_va: c.fr_status_va,
                     aux_fb_va: c.aux_fb_va,
+                    cluster_buf_va,
                     entries: KVec::new(),
                     tick: 0,
                 })
@@ -161,12 +173,13 @@ impl RenderScratchCache {
 
     /// Look up or allocate the rotating tilemap ring + persistent TPC buffer for `geom`.
     pub(crate) fn acquire(&mut self, vm: &Vm<'_>, geom: &RenderGeometry) -> Result<ScratchBinding> {
-        let (tpc_mult, layered_heap_off, layermeta_after) = match self.spec {
-            ScratchSpec::PerScene { .. } => (1u64, 0u64, 0u64),
+        let (tpc_mult, layered_heap_off, layermeta_after, dual_tilemap) = match self.spec {
+            ScratchSpec::PerScene { .. } => (1u64, 0u64, 0u64, false),
             ScratchSpec::Compact(c) => (
                 c.tpc_multiplier,
                 c.layered_heapmeta_offset,
                 c.layered_layermeta_after_heapmeta,
+                c.dual_tilemap,
             ),
         };
         let key = GeometryKey {
@@ -220,8 +233,16 @@ impl RenderScratchCache {
             } else {
                 0
             };
-            let scratch_stride = geom
-                .scratch_stride
+            let (tilemap_c1_offset, heap_offset, base_stride) = if dual_tilemap {
+                let c1_off = (geom.heap_offset + 0x1ff) & !0x1ff;
+                let h_off = c1_off.checked_add(c1_off).ok_or(ENOMEM)?;
+                let meta_sz = geom.scratch_stride.saturating_sub(geom.heap_offset);
+                let tot = h_off.checked_add(meta_sz).ok_or(ENOMEM)?;
+                (c1_off, h_off, tot)
+            } else {
+                (0usize, geom.heap_offset, geom.scratch_stride)
+            };
+            let scratch_stride = base_stride
                 .checked_add(extra_meta)
                 .and_then(|s| s.checked_add(0x1ff))
                 .map(|s| s & !0x1ff)
@@ -292,7 +313,8 @@ impl RenderScratchCache {
                 mapped_slots,
                 max_slots,
                 scratch_stride,
-                heap_offset: geom.heap_offset,
+                tilemap_c1_offset,
+                heap_offset,
                 tpc_size_reg,
                 sequence: 0,
                 in_use_mask: 0,
@@ -358,10 +380,16 @@ impl RenderScratchCache {
             (base_meta_va, base_meta_va)
         };
 
+        let tilemap_c1_va = if entry.tilemap_c1_offset != 0 {
+            tilemap_va + (entry.tilemap_c1_offset as u64)
+        } else {
+            0
+        };
         let binding = ScratchBinding {
             ring_va: entry.ring_va,
             slot_idx: slot as u8,
             tilemap_va,
+            tilemap_c1_va,
             heapmeta_va,
             layermeta_va,
             tpc_va: tpc_slot_va,
@@ -372,6 +400,7 @@ impl RenderScratchCache {
             ta_status_va: self.ta_status_va,
             fr_status_va: self.fr_status_va,
             aux_fb_va: self.aux_fb_va,
+            cluster_buf_va: self.cluster_buf_va,
         };
         // The slot just acquired keeps its own geometry out of the trim.
         self.reclaim_idle(vm);
