@@ -86,6 +86,17 @@ const T8142: Hardware = Hardware {
     local_access_offsets: Some(&[0x18a4000, 0x18a4008]),
     data_offset: 0xec000,
 };
+const T6050: Hardware = Hardware {
+    chip_id: 0x6050,
+    pwgate_regs: None,
+    gpio_base: 0x1880028,
+    bindings: 0,
+    num_dies: 1,
+    num_engines_total: 1,
+    num_cores_total: 16,
+    local_access_offsets: Some(&[0x18a4000, 0x18a4008]),
+    data_offset: 0xc0000,
+};
 
 pub(crate) struct RegistrationData<'bound> {
     pub(crate) hardware: &'static Hardware,
@@ -109,6 +120,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,t6041-ane"), &T6041),
         (of::DeviceId::new(c"apple,t8140-ane"), &T8140),
         (of::DeviceId::new(c"apple,t8142-ane"), &T8142),
+        (of::DeviceId::new(c"apple,t6050-ane"), &T6050),
     ]
 );
 
