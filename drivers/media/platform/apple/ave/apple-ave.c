@@ -2864,6 +2864,7 @@ static const struct of_device_id apple_ave_match[] = {
 	{ .compatible = "apple,t8140-ave", .data = (void *)1 },
 	{ .compatible = "apple,t6041-ave", .data = (void *)1 },
 	{ .compatible = "apple,t8142-ave" },
+	{ .compatible = "apple,t6050-ave" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_ave_match);
