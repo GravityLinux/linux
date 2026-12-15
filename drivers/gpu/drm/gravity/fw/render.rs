@@ -970,6 +970,8 @@ pub(crate) struct TilingProgramParams {
     pub(crate) tilemap_c1_va: u64,
     /// Optional 2-cluster tiling scratch buffer base VA (`0` when unused).
     pub(crate) cluster_buf_va: u64,
+    /// Optional 2-cluster layered metadata VA (`0` when single-layer or single-cluster).
+    pub(crate) cluster_layermeta_va: u64,
     /// Object payload region for `DRM_ASAHI_RENDER_NATIVE_MESH` renders.
     pub(crate) mesh_payload_va: Option<u64>,
 }

@@ -843,10 +843,13 @@ pub(crate) struct CompactScratchSpec {
     pub(crate) layered_heapmeta_offset: u64,
     pub(crate) layered_layermeta_after_heapmeta: u64,
     pub(crate) uses_upper_root: bool,
-    /// Allocate a second per-slot tilemap buffer (`tilemap_c1_va`) for 2-cluster vertex clustering.
-    pub(crate) dual_tilemap: bool,
-    /// Optional fixed per-VM multi-cluster tiling scratch buffer `(va, size)`.
-    pub(crate) cluster_scratch: Option<(u64, usize)>,
+    /// Per-cluster tilemap split count (`0` for single-cluster; `64` on 2-cluster `G17S`).
+    /// When non-zero, each scratch slot allocates `cluster_tilemap_splits * tilemap_bytes`
+    /// (4 KiB aligned) for `0x1c041`/`0x1c9d0` (`tvb_cluster_tilemaps`), plus per-slot
+    /// `cluster_meta_size` bytes for `0x1c948`/`0x1c888`/`0x16c41`/`0x1c920`.
+    pub(crate) cluster_tilemap_splits: usize,
+    /// Per-slot multi-cluster tiling metadata bytes (`0` on single-cluster; `0x4000` on `G17S`).
+    pub(crate) cluster_meta_size: usize,
 }
 
 /// Render scratch pool selection.

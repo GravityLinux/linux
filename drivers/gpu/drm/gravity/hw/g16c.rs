@@ -822,8 +822,8 @@ pub(crate) const SCRATCH_SPEC_G16S: ScratchSpec = ScratchSpec::Compact(CompactSc
     layered_heapmeta_offset: 0x100,
     layered_layermeta_after_heapmeta: 0,
     uses_upper_root: false,
-    dual_tilemap: false,
-    cluster_scratch: None,
+    cluster_tilemap_splits: 0,
+    cluster_meta_size: 0,
 });
 
 pub(crate) const SCRATCH_SPEC_G16: ScratchSpec = ScratchSpec::Compact(CompactScratchSpec {
@@ -840,8 +840,8 @@ pub(crate) const SCRATCH_SPEC_G16: ScratchSpec = ScratchSpec::Compact(CompactScr
     layered_heapmeta_offset: 0x100,
     layered_layermeta_after_heapmeta: 0,
     uses_upper_root: false,
-    dual_tilemap: false,
-    cluster_scratch: None,
+    cluster_tilemap_splits: 0,
+    cluster_meta_size: 0,
 });
 
 const UAT_CONFIG_G16_SCHED: UatConfig = UatConfig {

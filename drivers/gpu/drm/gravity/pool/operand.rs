@@ -108,8 +108,8 @@ impl RenderOperandPool {
                     dev, slots, vm, asid, fw,
                 )?;
                 return Ok(Self {
-                    directory_va: backing.directory_va,
-                    table_va: backing.table_va,
+                    directory_va: backing.render_directory_va,
+                    table_va: backing.render_table_va,
                     support_va: backing.render_support_va,
                     aux_va: backing.render_aux_va,
                     num_buffers: backing.num_buffers,

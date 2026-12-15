@@ -815,7 +815,7 @@ pub(crate) const SCHEDULED_PROFILE_G17S: ScheduledProfile = ScheduledProfile {
     compute_queue_sub_from_ordinal: false,
     compute_identity_base: 0,
     compute_identity_step: 0,
-    compute_gate_zero: true,
+    compute_gate_zero: false,
     render_timeout_word: 0xffff,
     render_fr_primary_trim: 4,
     render_work_record_ready: true,
@@ -843,8 +843,8 @@ pub(crate) const OPERAND_SPEC_G17S: OperandPoolSpec = OperandPoolSpec::DeviceSha
     pool_base_va: SHARED_OPERAND_BASE_VA,
     state_size: 0x4_0000,
     stage: OperandStageSpec {
-        alloc_buffers: 64,
-        initial_registered: 64,
+        alloc_buffers: 32,
+        initial_registered: 32,
         buffer_size: 0x40_0000,
         buffer_stride: 0x40_8000,
         directory_size: 0x80_0000,
@@ -919,8 +919,8 @@ pub(crate) const SCRATCH_SPEC_G17S: ScratchSpec = ScratchSpec::Compact(CompactSc
     layered_heapmeta_offset: 0x100,
     layered_layermeta_after_heapmeta: 0,
     uses_upper_root: false,
-    dual_tilemap: true,
-    cluster_scratch: Some((TVB_CONTEXT_BASE + 0x35_8000, 4 * uat::PAGE_SIZE)),
+    cluster_tilemap_splits: 64,
+    cluster_meta_size: 0x4000,
 });
 
 pub(crate) const DOORBELLS_G17S: DoorbellMap = DoorbellMap {
@@ -943,7 +943,7 @@ pub(crate) const BOOT_PROFILE_G17S: BootProfile = BootProfile {
     operand_state_bytes: 0x4_0000,
     operand_buffer_size: 0x40_0000,
     operand_buffer_stride: 0x40_8000,
-    operand_initial_buffers: 64,
+    operand_initial_buffers: 32,
     default_max_power_mw: boot_tables::DEFAULT_MAX_POWER_MW,
     fast_die0_limit_temp: 110,
     fast_die0_release_temp: 80,
@@ -1048,9 +1048,23 @@ const NEURAL_UNIT_WATERMARK_BIT: u64 = 1 << 25;
 const MESH_TA_TILE_CTRL_BIT: u64 = 0x40_0000;
 const TA_MESH_PAYLOAD_REG: u32 = 0x1ca48;
 
-const WORK_RECORD_RETIRE_TA_G17S: u64 = 1;
-const WORK_RECORD_RETIRE_CP_G17S: u64 = 2;
-const WORK_RECORD_RETIRE_FR_G17S: u64 = 0xd;
+/// Encode G17S `WorkRecord::word_180`: 2-bit stage tag per wait slot (`waits[0..count]`):
+/// `1` = Tiling (`grid < 64`, even), `2` = Compute (`grid >= 64`), `3` = Fragment (`grid < 64`, odd).
+#[inline]
+fn encode_wait_word_180_g17s(deps: &[GridDependency]) -> u64 {
+    let mut word = 0u64;
+    for (i, dep) in deps.iter().take(layout::MAX_WORK_DEPS).enumerate() {
+        let kind: u64 = if dep.grid >= 64 {
+            2
+        } else if (dep.grid & 1) == 0 {
+            1
+        } else {
+            3
+        };
+        word |= kind << (i * 2);
+    }
+    word
+}
 
 fn encode_queue_record_g17s(
     p: crate::fw::queue::QueueParameters,
@@ -1370,7 +1384,7 @@ fn build_work_record_g17s(
     grid: u8,
     desc_va: u64,
     queue_va: u64,
-    retire_mode: u64,
+    is_compute: bool,
     ctrl: u16,
     locators: &[u64],
     deps: &[GridDependency],
@@ -1395,7 +1409,7 @@ fn build_work_record_g17s(
         rec.waits[i] = dep.encode()?.to_le_bytes();
     }
     rec.control_130 = [0; 8];
-    rec.retire_control = if retire_mode == WORK_RECORD_RETIRE_CP_G17S {
+    rec.retire_control = if is_compute {
         2u64.to_le_bytes()
     } else {
         [0; 8]
@@ -1405,7 +1419,7 @@ fn build_work_record_g17s(
         rec.arrays[i] = loc.to_le_bytes();
     }
     rec.execution_mask = 0x003f_ffff_ffff_ffffu64.to_le_bytes();
-    rec.word_180 = retire_mode.to_le_bytes();
+    rec.word_180 = encode_wait_word_180_g17s(&deps[..count]).to_le_bytes();
     Ok(rec)
 }
 
@@ -1417,12 +1431,20 @@ fn encode_compute_work_record_g17s(
     let loc0 = encode_low_va_register_locator(p.desc_low_va, 0x40, active_pri)?;
     let loc1 = encode_low_va_register_locator(p.desc_low_va, 0x760, 4)?;
 
+    let own_grid = p.event_grid;
+    let mut own_milestone = p.item_milestone;
     let mut all_deps = [GridDependency {
         grid: 0,
         milestone: 0,
     }; layout::MAX_WORK_DEPS];
     let mut count = 0usize;
     for &dep in p.extra_deps {
+        if dep.grid == own_grid {
+            if dep.milestone > own_milestone {
+                own_milestone = dep.milestone;
+            }
+            continue;
+        }
         if let Some(existing) = all_deps[..count].iter_mut().find(|d| d.grid == dep.grid) {
             if dep.milestone > existing.milestone {
                 existing.milestone = dep.milestone;
@@ -1432,26 +1454,19 @@ fn encode_compute_work_record_g17s(
             count += 1;
         }
     }
-    // Own-grid wait on previous milestone goes last (verified on M5 Pro hardware).
-    let own = GridDependency {
-        grid: p.event_grid,
-        milestone: p.item_milestone,
+    // Own-grid wait always goes last (verified on M5 Pro hardware).
+    all_deps[count] = GridDependency {
+        grid: own_grid,
+        milestone: own_milestone,
     };
-    if let Some(existing) = all_deps[..count].iter_mut().find(|d| d.grid == own.grid) {
-        if own.milestone > existing.milestone {
-            existing.milestone = own.milestone;
-        }
-    } else {
-        all_deps[count] = own;
-        count += 1;
-    }
+    count += 1;
 
     build_work_record_g17s(
         u64::from(p.item_milestone) + 1,
         p.event_grid,
         p.descriptor_va,
         p.queue_va,
-        WORK_RECORD_RETIRE_CP_G17S,
+        true,
         0x0800,
         &[loc0, loc1],
         &all_deps[..count],
@@ -1474,9 +1489,9 @@ fn encode_render_work_record_g17s(
         return Err(WireError::Invalid);
     }
 
-    let (retire_mode, ctrl): (u64, u16) = match p.stage {
-        Stage::Tiling => (WORK_RECORD_RETIRE_TA_G17S, 0x0c00 | (pb_slot & 0x3ff)),
-        Stage::Fragment => (WORK_RECORD_RETIRE_FR_G17S, 0x1800 | (pb_slot & 0x3ff)),
+    let ctrl: u16 = match p.stage {
+        Stage::Tiling => 0x0c00 | (pb_slot & 0x3ff),
+        Stage::Fragment => 0x1800 | (pb_slot & 0x3ff),
         Stage::Compute => return Err(WireError::Invalid),
     };
 
@@ -1492,57 +1507,57 @@ fn encode_render_work_record_g17s(
     }
     let loc_count = p.register_arrays.len();
 
+    // Place paired TA wait first (for Fragment), then external waits, and ALWAYS place
+    // the receiver's own-grid wait last so `waits[..]` matches macOS 27.3 ordering and
+    // `word_180` 2-bit per-slot stage tags.
+    let own_grid = p.event_grid;
+    let mut own_milestone = p.item_milestone;
     let mut all_deps = [GridDependency {
         grid: 0,
         milestone: 0,
     }; layout::MAX_WORK_DEPS];
     let mut count = 0usize;
-    let push_dep = |deps: &mut [GridDependency; layout::MAX_WORK_DEPS],
-                    cnt: &mut usize,
-                    dep: GridDependency| {
-        if let Some(existing) = deps[..*cnt].iter_mut().find(|d| d.grid == dep.grid) {
+    let mut push_other = |dep: GridDependency| {
+        if dep.grid == own_grid {
+            if dep.milestone > own_milestone {
+                own_milestone = dep.milestone;
+            }
+            return;
+        }
+        if let Some(existing) = all_deps[..count].iter_mut().find(|d| d.grid == dep.grid) {
             if dep.milestone > existing.milestone {
                 existing.milestone = dep.milestone;
             }
-        } else if *cnt < layout::MAX_WORK_DEPS {
-            deps[*cnt] = dep;
-            *cnt += 1;
+        } else if count < layout::MAX_WORK_DEPS - 1 {
+            all_deps[count] = dep;
+            count += 1;
         }
     };
-    for &dep in extra_deps {
-        if count < layout::MAX_WORK_DEPS - 2 {
-            push_dep(&mut all_deps, &mut count, dep);
-        }
-    }
-    if let Some(ew) = p.extra_wait {
-        push_dep(&mut all_deps, &mut count, ew);
-    }
     if matches!(p.stage, Stage::Fragment) {
         let ta_grid = p.event_grid.checked_sub(1).ok_or(WireError::Invalid)?;
-        push_dep(
-            &mut all_deps,
-            &mut count,
-            GridDependency {
-                grid: ta_grid,
-                milestone: p.item_milestone + 1,
-            },
-        );
+        push_other(GridDependency {
+            grid: ta_grid,
+            milestone: p.item_milestone + 1,
+        });
     }
-    push_dep(
-        &mut all_deps,
-        &mut count,
-        GridDependency {
-            grid: p.event_grid,
-            milestone: p.item_milestone,
-        },
-    );
+    if let Some(ew) = p.extra_wait {
+        push_other(ew);
+    }
+    for &dep in extra_deps {
+        push_other(dep);
+    }
+    all_deps[count] = GridDependency {
+        grid: own_grid,
+        milestone: own_milestone,
+    };
+    count += 1;
 
     build_work_record_g17s(
         u64::from(p.item_milestone) + 1,
         p.event_grid,
         p.descriptor_va,
         p.queue_va,
-        retire_mode,
+        false,
         ctrl,
         &locators_arr[..loc_count],
         &all_deps[..count],
@@ -1569,6 +1584,11 @@ fn build_tiling_program_g17s(p: &TilingProgramParams) -> Result<TilingProgram, W
     };
     let c948_off = if use_2c {
         compact_offset(p.cluster_buf_va)?
+    } else {
+        0
+    };
+    let cl_layermeta_off = if use_2c && p.cluster_layermeta_va != 0 {
+        compact_offset(p.cluster_layermeta_va)?
     } else {
         0
     };
@@ -1630,8 +1650,8 @@ fn build_tiling_program_g17s(p: &TilingProgramParams) -> Result<TilingProgram, W
         (0x1c918, r_1c918),
         (0x1c079, layermeta_off),
         (0x1c9d8, layermeta_off),
-        (0x1c089, 0x0),
-        (0x1c9e0, 0x0),
+        (0x1c089, cl_layermeta_off),
+        (0x1c9e0, cl_layermeta_off),
         (0x16c41, r_16c41),
         (0x1ca40, r_16c41),
         (0x1c9a8, 0x40),
