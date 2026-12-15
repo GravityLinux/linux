@@ -15,6 +15,7 @@
 #include <linux/atomic.h>
 #include <linux/bits.h>
 #include <linux/bitfield.h>
+#include <linux/bitmap.h>
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -23,7 +24,8 @@
 #include <linux/platform_device.h>
 #include <linux/types.h>
 
-#define APPLE_SART_MAX_ENTRIES 16
+#define APPLE_SART_MAX_ENTRIES  16
+#define APPLE_SART4_MAX_ENTRIES 24
 
 /* SARTv0 registers */
 #define APPLE_SART0_CONFIG(idx)       (0x00 + 4 * (idx))
@@ -61,6 +63,11 @@
 
 #define APPLE_SART3_FLAGS_ALLOW 0xff
 
+/* SARTv4 registers (24 entries: config @ 0x00, paddr @ 0x60, size @ 0xc0) */
+#define APPLE_SART4_CONFIG(idx) (0x00 + 4 * (idx))
+#define APPLE_SART4_PADDR(idx)  (0x60 + 4 * (idx))
+#define APPLE_SART4_SIZE(idx)   (0xc0 + 4 * (idx))
+
 struct apple_sart_ops {
 	void (*get_entry)(struct apple_sart *sart, int index, u8 *flags,
 			  phys_addr_t *paddr, size_t *size);
@@ -70,7 +77,9 @@ struct apple_sart_ops {
 	unsigned int flags_allow;
 	unsigned int size_shift;
 	unsigned int paddr_shift;
+	unsigned int max_entries;
 	size_t size_max;
+	bool inclusive_size;
 };
 
 struct apple_sart {
@@ -79,8 +88,8 @@ struct apple_sart {
 
 	const struct apple_sart_ops *ops;
 
-	unsigned long protected_entries;
-	unsigned long used_entries;
+	DECLARE_BITMAP(protected_entries, APPLE_SART4_MAX_ENTRIES);
+	DECLARE_BITMAP(used_entries, APPLE_SART4_MAX_ENTRIES);
 };
 
 static void sart0_get_entry(struct apple_sart *sart, int index, u8 *flags,
@@ -113,6 +122,7 @@ static struct apple_sart_ops sart_ops_v0 = {
 	.flags_allow = APPLE_SART0_FLAGS_ALLOW,
 	.size_shift = APPLE_SART0_CONFIG_SIZE_SHIFT,
 	.paddr_shift = APPLE_SART0_PADDR_SHIFT,
+	.max_entries = APPLE_SART_MAX_ENTRIES,
 	.size_max = APPLE_SART0_CONFIG_SIZE_MAX,
 };
 
@@ -146,6 +156,7 @@ static struct apple_sart_ops sart_ops_v2 = {
 	.flags_allow = APPLE_SART2_FLAGS_ALLOW,
 	.size_shift = APPLE_SART2_CONFIG_SIZE_SHIFT,
 	.paddr_shift = APPLE_SART2_PADDR_SHIFT,
+	.max_entries = APPLE_SART_MAX_ENTRIES,
 	.size_max = APPLE_SART2_CONFIG_SIZE_MAX,
 };
 
@@ -174,7 +185,41 @@ static struct apple_sart_ops sart_ops_v3 = {
 	.flags_allow = APPLE_SART3_FLAGS_ALLOW,
 	.size_shift = APPLE_SART3_SIZE_SHIFT,
 	.paddr_shift = APPLE_SART3_PADDR_SHIFT,
+	.max_entries = APPLE_SART_MAX_ENTRIES,
 	.size_max = APPLE_SART3_SIZE_MAX,
+};
+
+static void sart4_get_entry(struct apple_sart *sart, int index, u8 *flags,
+			    phys_addr_t *paddr, size_t *size)
+{
+	phys_addr_t paddr_ = readl(sart->regs + APPLE_SART4_PADDR(index));
+	size_t size_ = readl(sart->regs + APPLE_SART4_SIZE(index)) &
+		       APPLE_SART3_SIZE_MAX;
+
+	*flags = readl(sart->regs + APPLE_SART4_CONFIG(index));
+	if (*flags)
+		size_++;
+	*size = size_ << APPLE_SART3_SIZE_SHIFT;
+	*paddr = paddr_ << APPLE_SART3_PADDR_SHIFT;
+}
+
+static void sart4_set_entry(struct apple_sart *sart, int index, u8 flags,
+			    phys_addr_t paddr_shifted, size_t size_shifted)
+{
+	writel(paddr_shifted, sart->regs + APPLE_SART4_PADDR(index));
+	writel(size_shifted, sart->regs + APPLE_SART4_SIZE(index));
+	writel(flags, sart->regs + APPLE_SART4_CONFIG(index));
+}
+
+static struct apple_sart_ops sart_ops_v4 = {
+	.get_entry = sart4_get_entry,
+	.set_entry = sart4_set_entry,
+	.flags_allow = APPLE_SART3_FLAGS_ALLOW,
+	.size_shift = APPLE_SART3_SIZE_SHIFT,
+	.paddr_shift = APPLE_SART3_PADDR_SHIFT,
+	.max_entries = APPLE_SART4_MAX_ENTRIES,
+	.size_max = APPLE_SART3_SIZE_MAX,
+	.inclusive_size = true,
 };
 
 static int apple_sart_probe(struct platform_device *pdev)
@@ -194,7 +239,7 @@ static int apple_sart_probe(struct platform_device *pdev)
 	if (IS_ERR(sart->regs))
 		return PTR_ERR(sart->regs);
 
-	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
+	for (i = 0; i < sart->ops->max_entries; ++i) {
 		u8 flags;
 		size_t size;
 		phys_addr_t paddr;
@@ -207,7 +252,7 @@ static int apple_sart_probe(struct platform_device *pdev)
 		dev_dbg(sart->dev,
 			"SART bootloader entry: index %02d; flags: 0x%02x; paddr: %pa; size: 0x%zx\n",
 			i, flags, &paddr, size);
-		set_bit(i, &sart->protected_entries);
+		set_bit(i, sart->protected_entries);
 	}
 
 	platform_set_drvdata(pdev, sart);
@@ -258,8 +303,14 @@ static int sart_set_entry(struct apple_sart *sart, int index, u8 flags,
 	if (paddr & ((1 << sart->ops->paddr_shift) - 1))
 		return -EINVAL;
 
-	paddr >>= sart->ops->size_shift;
-	size >>= sart->ops->paddr_shift;
+	paddr >>= sart->ops->paddr_shift;
+	size >>= sart->ops->size_shift;
+
+	if (flags && sart->ops->inclusive_size) {
+		if (!size)
+			return -EINVAL;
+		size--;
+	}
 
 	if (size > sart->ops->size_max)
 		return -EINVAL;
@@ -273,10 +324,10 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 {
 	int i, ret;
 
-	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
-		if (test_bit(i, &sart->protected_entries))
+	for (i = 0; i < sart->ops->max_entries; ++i) {
+		if (test_bit(i, sart->protected_entries))
 			continue;
-		if (test_and_set_bit(i, &sart->used_entries))
+		if (test_and_set_bit(i, sart->used_entries))
 			continue;
 
 		ret = sart_set_entry(sart, i, sart->ops->flags_allow, paddr,
@@ -285,7 +336,7 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 			dev_dbg(sart->dev,
 				"unable to set entry %d to [%pa, 0x%zx]\n",
 				i, &paddr, size);
-			clear_bit(i, &sart->used_entries);
+			clear_bit(i, sart->used_entries);
 			return ret;
 		}
 
@@ -311,12 +362,12 @@ int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 		"will remove [paddr: %pa, size: 0x%zx] from allowed regions\n",
 		&paddr, size);
 
-	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
+	for (i = 0; i < sart->ops->max_entries; ++i) {
 		u8 eflags;
 		size_t esize;
 		phys_addr_t epaddr;
 
-		if (test_bit(i, &sart->protected_entries))
+		if (test_bit(i, sart->protected_entries))
 			continue;
 
 		sart->ops->get_entry(sart, i, &eflags, &epaddr, &esize);
@@ -326,7 +377,7 @@ int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 
 		sart->ops->set_entry(sart, i, 0, 0, 0);
 
-		clear_bit(i, &sart->used_entries);
+		clear_bit(i, sart->used_entries);
 		dev_dbg(sart->dev, "cleared entry %d\n", i);
 		return 0;
 	}
@@ -343,8 +394,8 @@ static void apple_sart_shutdown(struct platform_device *pdev)
 	struct apple_sart *sart = dev_get_drvdata(&pdev->dev);
 	int i;
 
-	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
-		if (test_bit(i, &sart->protected_entries))
+	for (i = 0; i < sart->ops->max_entries; ++i) {
+		if (test_bit(i, sart->protected_entries))
 			continue;
 
 		sart->ops->set_entry(sart, i, 0, 0, 0);
@@ -352,6 +403,10 @@ static void apple_sart_shutdown(struct platform_device *pdev)
 }
 
 static const struct of_device_id apple_sart_of_match[] = {
+	{
+		.compatible = "apple,t6050-sart",
+		.data = &sart_ops_v4,
+	},
 	{
 		.compatible = "apple,t6000-sart",
 		.data = &sart_ops_v3,
