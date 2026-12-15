@@ -365,6 +365,13 @@
 			reg = <0x23 0x00e80000 0x0 0x30000>;
 		};
 
+		pmgr_media: power-management@2380600000 {
+			compatible = "apple,t6050-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x23 0x80600000 0x0 0x1e8000>;
+		};
+
 		aic: interrupt-controller@280400000 {
 			compatible = "apple,t6050-aic3", "apple,t8122-aic3";
 			#interrupt-cells = <3>;
@@ -594,6 +601,7 @@
 				reg = <23>;
 				label = "pmp-ave0";
 				#power-domain-cells = <0>;
+				power-domains = <&ps_venc0_sys>;
 			};
 
 			pmp_report_ave1: report@18 {
@@ -608,6 +616,7 @@
 				reg = <25>;
 				label = "pmp-avd";
 				#power-domain-cells = <0>;
+				power-domains = <&ps_avd_sys>;
 			};
 
 			pmp_report_atc0: report@1f {

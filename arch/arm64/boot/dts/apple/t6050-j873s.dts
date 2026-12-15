@@ -14,6 +14,9 @@
 #include "t6050-gpu.dtsi"
 #include "t6050-aop.dtsi"
 #include "t6050-sep.dtsi"
+#include "t6050-ane.dtsi"
+#include "t6050-avd.dtsi"
+#include "t6050-ave.dtsi"
 
 / {
 	compatible = "apple,j873s", "apple,t6050", "apple,arm-platform";
@@ -189,5 +192,41 @@
 };
 
 &sep {
+	status = "okay";
+};
+
+&ane_dart0 {
+	status = "okay";
+};
+
+&ane_dart1 {
+	status = "okay";
+};
+
+&ane_dart2 {
+	status = "okay";
+};
+
+&ane {
+	status = "okay";
+};
+
+&avd_dart {
+	status = "okay";
+};
+
+&avd {
+	status = "okay";
+};
+
+&ave0_dart0 {
+	status = "okay";
+};
+
+&ave0_dart1 {
+	status = "okay";
+};
+
+&ave0 {
 	status = "okay";
 };
