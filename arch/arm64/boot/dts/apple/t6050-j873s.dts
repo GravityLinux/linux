@@ -280,3 +280,23 @@
 		local-bd-address = [00 00 00 00 00 00];
 	};
 };
+
+&spi3 {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+	};
+};
+
+#include "hwmon-common.dtsi"
+#include "hwmon-mini.dtsi"
+
+&smc_hwmon {
+	/* M5 Pro SMC uses lowercase F0md instead of F0Md for fan mode control. */
+	fan-F0Ac {
+		apple,fan-mode = "F0md";
+	};
+};

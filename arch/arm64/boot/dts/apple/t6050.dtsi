@@ -10,6 +10,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/spmi/spmi.h>
 
 / {
 	compatible = "apple,t6050", "apple,arm-platform";
@@ -784,13 +785,98 @@
 				#reset-cells = <1>;
 			};
 
+			smc_rtc: rtc {
+				compatible = "apple,smc-rtc";
+				nvmem-cells = <&rtc_offset>;
+				nvmem-cell-names = "rtc_offset";
+			};
+
 			smc_hwmon: hwmon {
 				compatible = "apple,smc-hwmon";
 			};
 
 			smc_reboot: reboot {
 				compatible = "apple,smc-reboot";
+				nvmem-cells = <&shutdown_flag>, <&boot_stage>,
+					      <&boot_error_count>, <&panic_count>;
+				nvmem-cell-names = "shutdown_flag", "boot_stage",
+						   "boot_error_count", "panic_count";
 			};
+		};
+
+		/* SPMI controllers & main Abbey PMIC */
+		nub_spmi_a0: spmi@28a188000 {
+			compatible = "apple,t6050-spmi", "apple,t8142-spmi";
+			reg = <0x2 0x8a188000 0x0 0x4000>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			#interrupt-cells = <2>;
+			interrupt-controller;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 761 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_nub_spmi_a0>;
+		};
+
+		nub_spmi0: spmi@28a014000 {
+			compatible = "apple,t6050-spmi", "apple,t8142-spmi";
+			reg = <0x2 0x8a014000 0x0 0x4000>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			power-domains = <&ps_nub_spmi0>;
+
+			pmic1: pmic@e {
+				compatible = "apple,abbey-pmic", "apple,spmi-nvmem";
+				reg = <0xe SPMI_USID>;
+
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					pm_setting: pm-setting@2001 {
+						reg = <0x2001 0x1>;
+					};
+
+					rtc_offset: rtc-offset@2100 {
+						reg = <0x2100 0x6>;
+					};
+
+					boot_stage: boot-stage@f801 {
+						reg = <0xf801 0x1>;
+					};
+
+					boot_error_count: boot-error-count@f802,0 {
+						reg = <0xf802 0x1>;
+						bits = <0 4>;
+					};
+
+					panic_count: panic-count@f802,4 {
+						reg = <0xf802 0x1>;
+						bits = <4 4>;
+					};
+
+					shutdown_flag: shutdown-flag@f80f,3 {
+						reg = <0xf80f 0x1>;
+						bits = <3 1>;
+					};
+				};
+			};
+		};
+
+		nub_spmi2: spmi@28a094000 {
+			compatible = "apple,t6050-spmi", "apple,t8142-spmi";
+			reg = <0x2 0x8a094000 0x0 0x4000>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			power-domains = <&ps_nub_spmi2>;
+		};
+
+		nub_spmi3: spmi@28a0d4000 {
+			compatible = "apple,t6050-spmi", "apple,t8142-spmi";
+			reg = <0x2 0x8a0d4000 0x0 0x4000>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			power-domains = <&ps_nub_spmi3>;
 		};
 
 		dcp_bw: bandwidth-registers@286700000 {
@@ -890,6 +976,54 @@
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
 			power-domains = <&ps_uart0>;
+			status = "disabled";
+		};
+
+		/* Internal NVMe storage (ANS2 + SARTv4) */
+		ans_mbox: mbox@419608000 {
+			compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
+			reg = <0x4 0x19608000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1347 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1348 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1349 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1350 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_ans>;
+		};
+
+		sart: sart@41dc50000 {
+			compatible = "apple,t6050-sart";
+			reg = <0x4 0x1dc50000 0x0 0xc000>;
+			power-domains = <&ps_ans>;
+		};
+
+		nvme: nvme@45dcc0000 {
+			compatible = "apple,t6050-nvme-ans2", "apple,t8132-nvme-ans2";
+			reg = <0x4 0x5dcc0000 0x0 0x60000>,
+			      <0x4 0x19600000 0x0 0x4000>,
+			      <0x4 0x1b000000 0x0 0x4000>;
+			reg-names = "nvme", "ans", "idle";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 2338 IRQ_TYPE_LEVEL_HIGH>;
+			mboxes = <&ans_mbox>;
+			power-domains = <&ps_ans>, <&ps_apcie_sys_st0>, <&ps_apcie_sys_st1>;
+			power-domain-names = "ans", "apcie0", "apcie1";
+			resets = <&ps_ans>;
+			apple,sart = <&sart>;
+		};
+
+		spi3: spi@50510c000 {
+			compatible = "apple,t6050-spi", "apple,t8103-spi";
+			reg = <0x5 0x0510c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1370 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			power-domains = <&ps_spi3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 			status = "disabled";
 		};
 	};

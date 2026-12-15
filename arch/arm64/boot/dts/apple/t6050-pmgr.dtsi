@@ -96,12 +96,31 @@
 		label = "dispext0_cpu";
 		power-domains = <&ps_dispext0_fe>;
 	};
+};
+
+&pmgr1 {
 	ps_apcie_gp: power-controller@118 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x118 4>;
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "apcie_gp";
+	};
+
+	ps_apcie_st0: power-controller@128 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x128 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "apcie_st0";
+	};
+
+	ps_apcie_st1: power-controller@130 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x130 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "apcie_st1";
 	};
 
 	ps_fab6_soc: power-controller@138 {
@@ -113,6 +132,16 @@
 		apple,always-on;
 	};
 
+	ps_ans: power-controller@140 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x140 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ans";
+		power-domains = <&ps_fab6_soc>;
+		apple,always-on;
+	};
+
 	ps_apcie_sys_gp: power-controller@148 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x148 4>;
@@ -120,6 +149,24 @@
 		#reset-cells = <0>;
 		label = "apcie_sys_gp";
 		power-domains = <&ps_apcie_gp>, <&ps_fab6_soc>;
+	};
+
+	ps_apcie_sys_st0: power-controller@150 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x150 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "apcie_sys_st0";
+		power-domains = <&ps_apcie_st0>, <&ps_ans>;
+	};
+
+	ps_apcie_sys_st1: power-controller@158 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x158 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "apcie_sys_st1";
+		power-domains = <&ps_apcie_st1>, <&ps_ans>;
 	};
 
 	ps_apcie_phy_sw: power-controller@1b0 {
@@ -149,9 +196,6 @@
 		power-domains = <&ps_aphy_gp_aus5_a>;
 	};
 
-};
-
-&pmgr1 {
 	ps_fab8_soc: power-controller@288 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x288 4>;
@@ -169,6 +213,33 @@
 		label = "sio";
 		power-domains = <&ps_fab8_soc>;
 		apple,always-on;
+	};
+
+	ps_spi_p: power-controller@308 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x308 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "spi_p";
+		power-domains = <&ps_sio>;
+	};
+
+	ps_spi3: power-controller@338 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x338 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "spi3";
+		power-domains = <&ps_spi_p>;
+	};
+
+	ps_qspi: power-controller@350 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x350 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "qspi";
+		power-domains = <&ps_spi_p>;
 	};
 
 	ps_uart_p: power-controller@310 {
@@ -245,6 +316,54 @@
 };
 
 &pmgr_mini {
+	ps_nub_spmi_a0: power-controller@60 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x60 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "nub_spmi_a0";
+		apple,always-on;
+	};
+
+	ps_nub_spmi_ahb: power-controller@118 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x118 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "nub_spmi_ahb";
+		apple,always-on;
+	};
+
+	ps_nub_spmi0: power-controller@120 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x120 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "nub_spmi0";
+		power-domains = <&ps_nub_spmi_ahb>;
+		apple,always-on;
+	};
+
+	ps_nub_spmi2: power-controller@130 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x130 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "nub_spmi2";
+		power-domains = <&ps_nub_spmi_ahb>;
+		apple,always-on;
+	};
+
+	ps_nub_spmi3: power-controller@138 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x138 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "nub_spmi3";
+		power-domains = <&ps_nub_spmi_ahb>;
+		apple,always-on;
+	};
+
 	ps_atc0_usb_aon: power-controller@148 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x148 4>;
