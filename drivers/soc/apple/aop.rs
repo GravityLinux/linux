@@ -1167,6 +1167,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c_str!("apple,t6020-aop")), &HW_CFG_T6020),
         (of::DeviceId::new(c_str!("apple,t8140-aop")), &HW_CFG_T8140),
         (of::DeviceId::new(c_str!("apple,t8142-aop")), &HW_CFG_T8142),
+        (of::DeviceId::new(c_str!("apple,t6050-aop")), &HW_CFG_T8142),
     ]
 );
 
