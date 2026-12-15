@@ -374,7 +374,8 @@ static int __init apple_soc_cpufreq_module_init(void)
 	apple_soc_cpufreq_driver.boost_enabled =
 		of_machine_is_compatible("apple,t8132") ||
 		of_machine_is_compatible("apple,t6040") ||
-		of_machine_is_compatible("apple,t6041");
+		of_machine_is_compatible("apple,t6041") ||
+		of_machine_is_compatible("apple,t6050");
 
 	return cpufreq_register_driver(&apple_soc_cpufreq_driver);
 }
