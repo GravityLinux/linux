@@ -1398,8 +1398,11 @@ pub(crate) fn ensure_device_shared_operand_backing(
         let pages_per_buf = buf_size / 0x1000;
         let dir_populated_bytes =
             ((num_buffers as usize) * pages_per_buf * 8 + (page - 1)) & !(page - 1);
-        let bank_stride = ((dir_size as u64)
-            + 0x5_8000
+        // Place the first operand buffer past the state region plus a 32 KiB guard
+        // (`+0x5_8000` for `0x4_0000` state on G17S; `+0x9_8000` for `0x8_0000` on G17C).
+        let state_offset = (dir_size as u64) + 0x1_0000;
+        let first_buf_offset = state_offset + (state_size as u64) + 0x8000;
+        let bank_stride = (first_buf_offset
             + (num_buffers as u64) * buf_stride
             + 0x00ff_ffff)
             & !0x00ff_ffff;
@@ -1414,8 +1417,8 @@ pub(crate) fn ensure_device_shared_operand_backing(
          -> Result<(u64, u64, u64)> {
             let dir_va = base_va;
             let tbl_va = base_va + (dir_size as u64) + 0x8000;
-            let st_va = base_va + (dir_size as u64) + 0x1_0000;
-            let first_buf = base_va + (dir_size as u64) + 0x5_8000;
+            let st_va = base_va + state_offset;
+            let first_buf = base_va + first_buf_offset;
 
             let mut dir_bytes = KVVec::new();
             dir_bytes.extend_with(dir_populated_bytes, 0, GFP_KERNEL)?;
