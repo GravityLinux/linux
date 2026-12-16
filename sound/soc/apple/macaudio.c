@@ -1085,6 +1085,13 @@ static const struct macaudio_platform_cfg macaudio_j773g_cfg = {
 	.amp_gain = 0,
 };
 
+static const struct macaudio_platform_cfg macaudio_j873s_cfg = {
+	.amp = AMP_SN012776,
+	.speakers = SPKR_1W,
+	.stereo = false,
+	.amp_gain = 15,
+};
+
 static const struct macaudio_platform_cfg macaudio_t8142_cfg = {
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W1T,
@@ -1176,6 +1183,8 @@ static const struct of_device_id macaudio_snd_device_id[] = {
 	{ .compatible = "apple,j773g-macaudio", .data = &macaudio_j773g_cfg },
 	/* j773s   AID36   sn012776    0       1x 1W    (T6040 AOP speakers) */
 	{ .compatible = "apple,j773s-macaudio", .data = &macaudio_j773g_cfg },
+	/* j873s   AID48   sn012776    15      1x 1W    (T6050 AOP speakers) */
+	{ .compatible = "apple,j873s-macaudio", .data = &macaudio_j873s_cfg },
 	/* t8142   M5      sn012776    15      2x 1W+1T (T8142 AOP speakers) */
 	{ .compatible = "apple,t8142-macaudio", .data = &macaudio_t8142_cfg },
 	{ }
