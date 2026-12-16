@@ -84,7 +84,7 @@ pub(crate) struct PowerConfig {
     pub(crate) power_sample_period_ms: Option<u32>,
     pub(crate) power_sample_period_aic_clks: Option<u32>,
     pub(crate) gpc_enabled: bool,
-    pub(crate) core_mask: Option<u32>,
+    pub(crate) core_mask: Option<u64>,
     pub(crate) active_mcc_mask: Option<u32>,
     pub(crate) csafr_min_sram_uv: Option<u32>,
     pub(crate) firmware_sw_interrupt: Option<u64>,
@@ -208,9 +208,20 @@ impl DeviceTreeConfig {
                 .or_else(|| read_le_u32(c"apple,sgx-gpu-pwr-sample-period-aic-clks")),
             gpc_enabled,
             core_mask: fwnode
-                .property_read::<u32>(c"apple,core-mask")
+                .property_read::<u64>(c"apple,core-mask")
                 .optional()
-                .or_else(|| fwnode.property_read::<u32>(c"apple,m4-core-mask").optional()),
+                .or_else(|| {
+                    fwnode
+                        .property_read::<u32>(c"apple,core-mask")
+                        .optional()
+                        .map(u64::from)
+                })
+                .or_else(|| {
+                    fwnode
+                        .property_read::<u32>(c"apple,m4-core-mask")
+                        .optional()
+                        .map(u64::from)
+                }),
             active_mcc_mask: fwnode
                 .property_read::<u32>(c"apple,active-mcc-mask")
                 .optional()

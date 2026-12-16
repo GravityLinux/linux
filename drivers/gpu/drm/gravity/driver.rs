@@ -310,10 +310,11 @@ kernel::of_device_table!(
         // M4 Pro / Max (G16S / G16C)
         (of::DeviceId::new(c"apple,agx-t6040"), &hw::CHIP_T6040_G16S),
         (of::DeviceId::new(c"apple,agx-t6041"), &hw::CHIP_T6041_G16C),
-        // A18 Pro / MacBook Neo (G17P), M5 (G17G), & M5 Pro (G17S)
+        // A18 Pro / MacBook Neo (G17P), M5 (G17G), & M5 Pro / Max (G17S / G17C)
         (of::DeviceId::new(c"apple,agx-t8140"), &hw::CHIP_T8140_G17P),
         (of::DeviceId::new(c"apple,agx-t8142"), &hw::CHIP_T8142_G17G),
         (of::DeviceId::new(c"apple,agx-t6050"), &hw::CHIP_T6050_G17S),
+        (of::DeviceId::new(c"apple,agx-t6051"), &hw::CHIP_T6050_G17C),
     ]
 );
 
@@ -401,7 +402,15 @@ impl GravityPlatformDriver {
         };
 
         let hw_id = HardwareId::read_from_mmio(&sgx, chip);
-        if !hw_id.matches_chip(chip) {
+        let chip = if hw_id.matches_chip(chip) {
+            chip
+        } else if let Some(&alt) = chip
+            .alternate_variants
+            .iter()
+            .find(|c| hw_id.matches_chip(c))
+        {
+            alt
+        } else {
             dev_err!(
                 dev,
                 "GPU hardware ID mismatch for {}: ID_VERSION={:#010x} (gen={:#x} variant={:#x}, expected gen={:#x} variant={:#x})\n",
@@ -413,7 +422,7 @@ impl GravityPlatformDriver {
                 chip.expected_hw_variant,
             );
             return Err(ENODEV);
-        }
+        };
 
         dev_info!(
             dev,

@@ -1032,6 +1032,7 @@ pub(crate) const CHIP_T6050_G17S: ChipConfig = ChipConfig {
     scheduled: Some(&SCHEDULED_PROFILE_G17S),
     microseq: None,
     boot_profile: &BOOT_PROFILE_G17S,
+    alternate_variants: &[&super::CHIP_T6050_G17C],
 };
 
 // ============================================================================
@@ -1066,7 +1067,7 @@ fn encode_wait_word_180_g17s(deps: &[GridDependency]) -> u64 {
     word
 }
 
-fn encode_queue_record_g17s(
+pub(super) fn encode_queue_record_g17s(
     p: crate::fw::queue::QueueParameters,
     out: &mut [u8],
 ) -> Result<usize, WireError> {
@@ -1079,7 +1080,7 @@ fn encode_queue_record_g17s(
     Ok(src.len())
 }
 
-fn encode_queue_pointers_g17s(out: &mut [u8]) -> Result<usize, WireError> {
+pub(super) fn encode_queue_pointers_g17s(out: &mut [u8]) -> Result<usize, WireError> {
     let ptrs = crate::fw::queue::QueuePointersG17G::default();
     let src = ptrs.as_bytes();
     if out.len() < src.len() {
@@ -1089,7 +1090,7 @@ fn encode_queue_pointers_g17s(out: &mut [u8]) -> Result<usize, WireError> {
     Ok(src.len())
 }
 
-fn encode_compute_scheduler_g17s(
+pub(super) fn encode_compute_scheduler_g17s(
     slot_va: u64,
     work_id: u32,
     _phase: u32,
@@ -1100,25 +1101,26 @@ fn encode_compute_scheduler_g17s(
     ComputeScheduler::minimal(slot_va, work_id)
 }
 
-fn encode_tib_config_g17s(g: &RenderGeometry) -> u64 {
+pub(super) fn encode_tib_config_g17s(g: &RenderGeometry) -> u64 {
     u64::from(g.tib_blocks)
 }
 
-fn encode_operand_support_g17s(
+pub(super) fn encode_operand_support_g17x(
     is_render: bool,
+    clusters: u32,
+    pages_per_buffer: u32,
     directory_va: u64,
     table_va: u64,
     aux_va: u64,
     num_buffers: u32,
 ) -> Result<EncodedOperandSupport, WireError> {
-    const PAGES_PER_BUFFER: u32 = 0x400; // 4 MiB / 4 KiB
-    let pages = num_buffers.checked_mul(PAGES_PER_BUFFER).ok_or(WireError::Overflow)?;
+    let pages = num_buffers.checked_mul(pages_per_buffer).ok_or(WireError::Overflow)?;
     let mut buf = [0u8; 0x80];
     put_u32(&mut buf, 0x00, if is_render { 2 } else { 3 });
     if !is_render {
         put_u32(&mut buf, 0x08, 1);
     }
-    put_u32(&mut buf, 0x0c, 2); // 2 clusters
+    put_u32(&mut buf, 0x0c, clusters);
     put_u32(&mut buf, 0x10, 2); // resource_class
     put_u64(&mut buf, 0x14, directory_va); // unaligned u64
     put_u32(&mut buf, 0x1c, 0x0010_0000); // directory capacity
@@ -1127,7 +1129,7 @@ fn encode_operand_support_g17s(
     put_u64(&mut buf, 0x30, table_va);
     put_u32(&mut buf, 0x38, num_buffers);
     put_u32(&mut buf, 0x3c, num_buffers);
-    put_u32(&mut buf, 0x40, PAGES_PER_BUFFER);
+    put_u32(&mut buf, 0x40, pages_per_buffer);
     put_u64(&mut buf, 0x50, table_va);
     put_u32(&mut buf, 0x68, num_buffers);
     put_u64(&mut buf, 0x6c, aux_va); // unaligned u64
@@ -1147,7 +1149,7 @@ fn encode_compute_operand_support_g17s(
     _buf_size: usize,
     _dir_size: usize,
 ) -> Result<EncodedOperandSupport, WireError> {
-    encode_operand_support_g17s(false, directory_va, table_va, aux_va, num_buffers)
+    encode_operand_support_g17x(false, 2, 0x400, directory_va, table_va, aux_va, num_buffers)
 }
 
 fn encode_render_operand_support_g17s(
@@ -1158,10 +1160,10 @@ fn encode_render_operand_support_g17s(
     allocated_buffers: u32,
     _initial_registered: u32,
 ) -> Result<EncodedOperandSupport, WireError> {
-    encode_operand_support_g17s(true, directory_va, table_va, aux_va, allocated_buffers)
+    encode_operand_support_g17x(true, 2, 0x400, directory_va, table_va, aux_va, allocated_buffers)
 }
 
-fn build_compute_program_g17s(
+pub(super) fn build_compute_program_g17s(
     profile: &BootProfile,
     p: &ComputeProgramParams,
 ) -> Result<ComputeProgram, WireError> {
@@ -1340,7 +1342,7 @@ fn build_compute_program_g17s(
     Ok(ComputeProgram::from_parts(out, n))
 }
 
-fn encode_compute_descriptor_g17s(
+pub(super) fn encode_compute_descriptor_g17s(
     out: &mut [u8],
     p: &ComputeDescriptorParams,
     registers: &[RegisterWrite],
@@ -1423,7 +1425,7 @@ fn build_work_record_g17s(
     Ok(rec)
 }
 
-fn encode_compute_work_record_g17s(
+pub(super) fn encode_compute_work_record_g17s(
     p: &ScheduledComputeRecordParams<'_>,
 ) -> Result<WorkRecord, WireError> {
     // Primary active count = (n - 3); caller passes `primary_reg_count = n - 2`, so subtract 1.
@@ -1473,7 +1475,7 @@ fn encode_compute_work_record_g17s(
     )
 }
 
-fn encode_render_work_record_g17s(
+pub(super) fn encode_render_work_record_g17s(
     p: &RenderRecordParams<'_>,
     pb_slot: u16,
     extra_deps: &[GridDependency],
@@ -1565,6 +1567,16 @@ fn encode_render_work_record_g17s(
 }
 
 fn build_tiling_program_g17s(p: &TilingProgramParams) -> Result<TilingProgram, WireError> {
+    build_tiling_program_g17x(p, 0x20_0440, 0x0c80, 0x1800, 0x2800)
+}
+
+pub(super) fn build_tiling_program_g17x(
+    p: &TilingProgramParams,
+    reg_1c890_clustered: u64,
+    off_1c888: u64,
+    off_16c41: u64,
+    off_1c920: u64,
+) -> Result<TilingProgram, WireError> {
     let tilemap_off = compact_offset(p.tilemap_va)?;
     let tpc_off = compact_offset(p.tpc_va)?;
     let heapmeta_off = compact_offset(p.heapmeta_va)?;
@@ -1574,34 +1586,34 @@ fn build_tiling_program_g17s(p: &TilingProgramParams) -> Result<TilingProgram, W
     let d3 = compact_offset(p.deflake_3_va)?;
     let enc_off = compact_offset(p.vdm_ctrl_stream_va)?;
 
-    // Enable 2-cluster vertex clustering whenever clustering is enabled (`p.tiling_control != 0`)
+    // Enable multi-cluster vertex clustering whenever clustering is enabled (`p.tiling_control != 0`)
     // and both `tilemap_c1_va` and `cluster_buf_va` are provided by `CompactScratch`.
-    let use_2c = p.tiling_control != 0 && p.tilemap_c1_va != 0 && p.cluster_buf_va != 0;
-    let tm1_off = if use_2c {
+    let use_mc = p.tiling_control != 0 && p.tilemap_c1_va != 0 && p.cluster_buf_va != 0;
+    let tm1_off = if use_mc {
         compact_offset(p.tilemap_c1_va)?
     } else {
         0
     };
-    let c948_off = if use_2c {
+    let c948_off = if use_mc {
         compact_offset(p.cluster_buf_va)?
     } else {
         0
     };
-    let cl_layermeta_off = if use_2c && p.cluster_layermeta_va != 0 {
+    let cl_layermeta_off = if use_mc && p.cluster_layermeta_va != 0 {
         compact_offset(p.cluster_layermeta_va)?
     } else {
         0
     };
-    let (r_1c890, r_1c918) = if use_2c {
-        (0x20_0440u64, 0x4u64)
+    let (r_1c890, r_1c918) = if use_mc {
+        (reg_1c890_clustered, 0x4u64)
     } else {
         (0x1u64, 0x0u64)
     };
-    let (r_1c888, r_16c41, r_1c920) = if use_2c {
+    let (r_1c888, r_16c41, r_1c920) = if use_mc {
         (
-            c948_off + 0x0c80,
-            c948_off + 0x1800,
-            c948_off + 0x2800,
+            c948_off + off_1c888,
+            c948_off + off_16c41,
+            c948_off + off_1c920,
         )
     } else {
         (0, 0, 0)
@@ -1751,7 +1763,7 @@ fn build_tiling_program_g17s(p: &TilingProgramParams) -> Result<TilingProgram, W
     Ok(TilingProgram::from_parts(regs, n, [(0, 0); 9], 0))
 }
 
-fn build_fragment_programs_g17s(p: &FragmentProgramParams) -> FragmentPrograms {
+pub(super) fn build_fragment_programs_g17s(p: &FragmentProgramParams) -> FragmentPrograms {
     let g = &p.geom;
     let stencil_clear = u64::from(p.isp_bgobjvals) | 0x300;
     let fr_tile_ctrl: u64 = 0x4_054b
@@ -1943,7 +1955,7 @@ fn build_fragment_programs_g17s(p: &FragmentProgramParams) -> FragmentPrograms {
     FragmentPrograms::from_parts(primary, n, partial_store, 17, partial_resume, 24, partial_load, 12)
 }
 
-fn encode_tiling_descriptor_g17s(
+pub(super) fn encode_tiling_descriptor_g17s(
     out: &mut [u8],
     p: &TilingDescriptorParams,
     program: &TilingProgram,
@@ -1971,7 +1983,7 @@ fn encode_tiling_descriptor_g17s(
     Ok(())
 }
 
-fn encode_fragment_descriptor_g17s(
+pub(super) fn encode_fragment_descriptor_g17s(
     out: &mut [u8],
     p: &FragmentDescriptorParams,
     progs: &FragmentPrograms,

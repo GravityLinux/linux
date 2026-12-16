@@ -20,6 +20,7 @@ pub(crate) mod g16c;
 pub(crate) mod g16g;
 pub(crate) mod g17g;
 pub(crate) mod g17p;
+pub(crate) mod g17c;
 pub(crate) mod g17s;
 pub(crate) mod regs;
 
@@ -107,6 +108,8 @@ pub(crate) enum ChipAbi {
     G17G,
     /// M5 Pro (`T6050` / `G17S`) dual-ASC wrapped SKSM scheduled ABI (macOS `27.3`).
     G17S,
+    /// M5 Max (`T6050` / `G17C`, 100% UNTESTED) dual-ASC wrapped SKSM scheduled ABI (macOS `27.3`).
+    G17C,
 }
 
 impl ChipAbi {
@@ -131,7 +134,7 @@ impl ChipAbi {
     pub(crate) const fn is_scheduled(self) -> bool {
         matches!(
             self,
-            Self::G16S | Self::G16C | Self::G17P | Self::G17G | Self::G17S
+            Self::G16S | Self::G16C | Self::G17P | Self::G17G | Self::G17S | Self::G17C
         )
     }
 }
@@ -1037,6 +1040,8 @@ pub(crate) struct ChipConfig {
     pub(crate) scheduled: Option<&'static ScheduledProfile>,
     pub(crate) microseq: Option<&'static MicroseqProfile>,
     pub(crate) boot_profile: &'static BootProfile,
+    /// Alternate chip variants sharing the same DT compatible (resolved via `HardwareId`).
+    pub(crate) alternate_variants: &'static [&'static ChipConfig],
 }
 
 impl ChipConfig {
@@ -1103,6 +1108,7 @@ pub(crate) struct HardwareId {
     pub(crate) id_version: u32,
     pub(crate) id_counts_1: u32,
     pub(crate) id_counts_2: u32,
+    pub(crate) id_features_1: u32,
     pub(crate) id_clusters: u32,
     pub(crate) hw_gen: u8,
     pub(crate) hw_variant: u8,
@@ -1112,6 +1118,8 @@ pub(crate) struct HardwareId {
     pub(crate) clusters_per_die: u8,
     pub(crate) num_dies: u8,
     pub(crate) core_masks: [u32; 8],
+    /// Raw 64-bit active-core fuse mask (`0xe01500..0xe01507` on G14X+, `CORE_MASK_0..1` on DualWord).
+    pub(crate) raw_core_mask_lo: u64,
 }
 
 impl HardwareId {
@@ -1126,6 +1134,9 @@ impl HardwareId {
         let counts_2 = sgx
             .try_read(regs::sgx::ID_COUNTS_2)
             .unwrap_or_else(|_| regs::sgx::ID_COUNTS_2::from_raw(0));
+        let features_1 = sgx
+            .try_read(regs::sgx::ID_FEATURES_1)
+            .unwrap_or_else(|_| regs::sgx::ID_FEATURES_1::from_raw(0));
         let clusters = sgx
             .try_read(regs::sgx::ID_CLUSTERS)
             .unwrap_or_else(|_| regs::sgx::ID_CLUSTERS::from_raw(0));
@@ -1144,6 +1155,7 @@ impl HardwareId {
         };
 
         let mut core_masks = [0u32; 8];
+        let raw_core_mask_lo: u64;
         let total_clusters = (usize::from(clusters_per_die) * usize::from(num_dies)).min(8);
         match chip.core_mask_layout {
             CoreMaskLayout::DualWord => {
@@ -1154,6 +1166,7 @@ impl HardwareId {
                     .try_read(regs::sgx::CORE_MASK_1)
                     .map_or(0u32, |r| r.mask().get());
                 let combined = u64::from(m0) | (u64::from(m1) << 32);
+                raw_core_mask_lo = combined;
                 let per_cluster = usize::from(cores_per_cluster).max(1);
                 let mask_bits = if per_cluster >= 32 {
                     u32::MAX
@@ -1184,6 +1197,7 @@ impl HardwareId {
                 } else {
                     (1u32 << per_cluster) - 1
                 };
+                raw_core_mask_lo = u64::from(w0) | (u64::from(w1) << 32);
                 let words = [w0, w1, w2];
                 for (i, slot) in core_masks.iter_mut().enumerate().take(total_clusters) {
                     let bit = i * per_cluster;
@@ -1205,6 +1219,7 @@ impl HardwareId {
             id_version: ver.into_raw(),
             id_counts_1: counts_1.into_raw(),
             id_counts_2: counts_2.into_raw(),
+            id_features_1: features_1.into_raw(),
             id_clusters: clusters.into_raw(),
             hw_gen: ver.generation().get() as u8,
             hw_variant: ver.variant().get() as u8,
@@ -1214,6 +1229,7 @@ impl HardwareId {
             clusters_per_die,
             num_dies,
             core_masks,
+            raw_core_mask_lo,
         }
     }
 
@@ -1239,4 +1255,5 @@ pub(crate) use g16c::{
 pub(crate) use g16g::CHIP_T8132_G16G;
 pub(crate) use g17g::CHIP_T8142_G17G;
 pub(crate) use g17p::CHIP_T8140_G17P;
+pub(crate) use g17c::CHIP_T6050_G17C;
 pub(crate) use g17s::CHIP_T6050_G17S;

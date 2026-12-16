@@ -716,6 +716,7 @@ pub(crate) const CHIP_T8140_G17P: ChipConfig = ChipConfig {
     scheduled: Some(&SCHEDULED_PROFILE_G17P),
     microseq: None,
     boot_profile: &BOOT_PROFILE_G17P,
+    alternate_variants: &[],
 };
 
 // ============================================================================

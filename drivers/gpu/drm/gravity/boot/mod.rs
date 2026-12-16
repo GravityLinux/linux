@@ -731,6 +731,15 @@ impl FirmwareSession {
                 asc_primary,
                 asc_secondary.ok_or(ENODEV)?,
             )?,
+            ChipAbi::G17C => g17_dual::boot_g17c(
+                pdev,
+                chip,
+                dt,
+                hw_id,
+                sgx_io,
+                asc_primary,
+                asc_secondary.ok_or(ENODEV)?,
+            )?,
         };
         session.cache_channel_ptrs();
         Ok(session)
