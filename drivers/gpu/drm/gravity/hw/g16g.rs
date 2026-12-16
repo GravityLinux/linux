@@ -2642,4 +2642,5 @@ pub(crate) const CHIP_T8132_G16G: ChipConfig = ChipConfig {
     scheduled: None,
     microseq: Some(&MICROSEQ_PROFILE_G16G),
     boot_profile: &BOOT_PROFILE_G16G,
+    alternate_variants: &[],
 };

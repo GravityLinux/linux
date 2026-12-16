@@ -2467,6 +2467,7 @@ macro_rules! g13_g14_chip {
             scheduled: None,
             microseq: Some(&$profile),
             boot_profile: &$boot,
+            alternate_variants: &[],
         };
     };
 }

@@ -1009,6 +1009,7 @@ pub(crate) const CHIP_T6040_G16S: ChipConfig = ChipConfig {
     scheduled: Some(&SCHEDULED_PROFILE_G16),
     microseq: None,
     boot_profile: &BOOT_PROFILE_G16S,
+    alternate_variants: &[],
 };
 
 /// M4 Max (`T6041` / `G16C`) static configuration.
@@ -1045,6 +1046,7 @@ pub(crate) const CHIP_T6041_G16C: ChipConfig = ChipConfig {
     scheduled: Some(&SCHEDULED_PROFILE_G16),
     microseq: None,
     boot_profile: &BOOT_PROFILE_G16C,
+    alternate_variants: &[],
 };
 
 // ============================================================================

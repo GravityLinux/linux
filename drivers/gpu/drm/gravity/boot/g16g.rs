@@ -135,13 +135,13 @@ pub(super) fn boot_g16g(
         bundle_va + 0x32c8,
         COMPUTE_STATS_VA,
     ];
-    session.core_mask = u64::from(dt.power.core_mask.filter(|&m| m != 0).unwrap_or_else(|| {
+    session.core_mask = dt.power.core_mask.filter(|&m| m != 0).unwrap_or_else(|| {
         if hw_id.core_masks[0] != 0 {
-            hw_id.core_masks[0]
+            u64::from(hw_id.core_masks[0])
         } else {
             0x3ff
         }
-    }));
+    });
 
     let mut mem = FirmwareMemory::new(&dt.regions)?;
     let pt = FirmwarePageTables::new(dev, &mut mem, chip.uat.ias, false)?;

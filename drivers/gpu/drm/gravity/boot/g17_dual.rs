@@ -91,6 +91,7 @@ use crate::{
             boot_tables as g17g_data, //
         },
         g17p,
+        g17c,
         g17s::{
             self,
             boot_tables as g17s_data, //
@@ -482,7 +483,7 @@ pub(super) fn boot_g17p(
         let hw_core_mask = sgx_io
             .try_read(sgx::CORE_MASK_0)
             .map_or(0, |r| r.into_raw());
-        let core_mask = dt.power.core_mask.unwrap_or_else(|| {
+        let core_mask = dt.power.core_mask.map(|m| m as u32).unwrap_or_else(|| {
             let full = (1u32 << cores_per_cl) - 1;
             if hw_core_mask != 0 && (hw_core_mask & !full) == 0 {
                 hw_core_mask
@@ -1798,6 +1799,332 @@ fn populate_g17s_graph(
     Ok(())
 }
 
+/// Populate the firmware graph for Apple M5 Max (`T6050` / `G17C`, 100% UNTESTED).
+///
+/// Reuses the `G17S` RAM/alias/seed layout and applies all `G17S -> G17C` deltas:
+/// - Dynamic PIO TTBR1 mapping & `hwdata + 0x0640..+0x0fa0` VA shifts for
+///   8-MCC / 6-MCC (`active-mcc-bit-vector`), 4 AFR banks, and 4 cluster DVFM banks
+///   (keeping dual-die Slots 13 and 59 strictly zero).
+/// - 64-bit active-core mask (`hwdata + 0x267c`), popcount (`+0x10a4`, `+0x268c`),
+///   `core_id = 0x19` (`+0x10d4`), `max_cores = 40` (`+0x10dc`), and `SGX + 0xd04018`
+///   block masks (`+0x2668`, `+0x266c`, `+0x2670`).
+/// - 4-cluster / 4-AFR 320-bit thermal sensor masks (`+0x76a4`, `+0x807c`, `+0x9f54`, `+0xd60c`).
+/// - Power-controller tunable `3000 -> 2000` (`hwdata + 0x9ca8` and `status_a_aux + 0x608`),
+///   4-cluster GPU/SRAM leakage floats (`+0x17560..+0x1756f`, `+0x175e0..+0x175ef`), and
+///   full 4-cluster power budget propagation.
+fn populate_g17c_graph(
+    dev: &Device<Bound>,
+    chip: &ChipConfig,
+    dt: &DeviceTreeConfig,
+    hw_id: &HardwareId,
+    mem: &mut FirmwareMemory,
+    pt: &FirmwarePageTables,
+) -> Result<u64> {
+    let page = uat::PAGE_SIZE;
+
+    // 1. Allocate and map all 40 firmware RAM spans with exact leaf attributes.
+    for &(va_base, pages, flags) in g17s_data::BOOT_RAM {
+        for i in 0..pages {
+            let va = va_base + (i * page) as u64;
+            let pa = mem.alloc_dma(dev, page)?;
+            pt.map_fw_range(dev, mem, va, pa, page, flags, false)?;
+        }
+    }
+
+    // 2. Dynamically map firmware MMIO apertures into TTBR1 (expanding PIO Slots 3, 20, 24).
+    let active_mcc_mask = dt
+        .power
+        .active_mcc_mask
+        .filter(|&m| m != 0)
+        .unwrap_or(chip.boot_profile.default_active_mcc_mask)
+        & 0xff;
+    let mcc_banks = active_mcc_mask.count_ones();
+    if mcc_banks == 0 {
+        return Err(EINVAL);
+    }
+    let delta_mcc = (i64::from(mcc_banks) - 4) * 0x1_8000;
+    let delta_afr = 0x8_0000i64; // 2 extra AFR banks * 0x4_0000
+    let delta_dvfm = 0x2_0000i64; // 2 extra DVFM banks * 0x1_0000
+    let pio_rw_flags: u64 = 0x00c0_0000_0000_0447;
+
+    // Dedicated non-PIO mapping (`0xffff_fc20_001c_8000`) and Slot 0 (`0xffff_fc21_8000_0000`).
+    for &(va_base, pa_base, pages, flags) in &g17s_data::BOOT_IO[..2] {
+        pt.map_fw_range(dev, mem, va_base, pa_base, pages * page, flags, true)?;
+    }
+
+    // Slot 3 (`MCache`): one 6-page (96 KiB) bank per set bit in `active-mcc-bit-vector`.
+    let mut first_mcc_pa = 0u64;
+    let mut mcc_idx = 0u64;
+    for bit in 0..8u32 {
+        if (active_mcc_mask & (1u32 << bit)) != 0 {
+            let pa = g17c::g17c_mcc_bank_pa(bit);
+            if mcc_idx == 0 {
+                first_mcc_pa = pa;
+            }
+            let va = 0xffff_fc21_8000_8000u64 + mcc_idx * 0x1_8000;
+            pt.map_fw_range(dev, mem, va, pa, 6 * page, pio_rw_flags, true)?;
+            mcc_idx += 1;
+        }
+    }
+
+    // Slots 4..19 (shifted by `delta_mcc`).
+    for &(va_base, pa_base, pages, flags) in g17s_data::BOOT_IO {
+        if (0xffff_fc21_8007_0000..0xffff_fc21_8010_0000).contains(&va_base) {
+            pt.map_fw_range(
+                dev,
+                mem,
+                va_base.wrapping_add_signed(delta_mcc),
+                pa_base,
+                pages * page,
+                flags,
+                true,
+            )?;
+        }
+    }
+
+    // Slot 20 (`AFR`): 4 banks × 16 pages (`0x4_0000` each = `0x10_0000` total).
+    let afr_va_base = 0xffff_fc21_8010_0000u64.wrapping_add_signed(delta_mcc);
+    for (idx, &pa) in g17c::G17C_AFR_BANKS_PA.iter().enumerate() {
+        let va = afr_va_base + (idx as u64) * 0x4_0000;
+        pt.map_fw_range(dev, mem, va, pa, 16 * page, pio_rw_flags, true)?;
+    }
+
+    // Slots 21..23 (shifted by `delta_mcc + delta_afr`).
+    for &(va_base, pa_base, pages, flags) in g17s_data::BOOT_IO {
+        if (0xffff_fc21_8018_8000..0xffff_fc21_801b_0000).contains(&va_base) {
+            pt.map_fw_range(
+                dev,
+                mem,
+                va_base.wrapping_add_signed(delta_mcc + delta_afr),
+                pa_base,
+                pages * page,
+                flags,
+                true,
+            )?;
+        }
+    }
+
+    // Slot 24 (`DVFM`): 4 contiguous cluster banks (`0x23_00ec_0000..0x23_00ef_ffff`, 16 pages).
+    let dvfm_va_base = 0xffff_fc21_801b_0000u64.wrapping_add_signed(delta_mcc + delta_afr);
+    pt.map_fw_range(
+        dev,
+        mem,
+        dvfm_va_base,
+        g17c::G17C_DVFM_BASE_PA,
+        16 * page,
+        pio_rw_flags,
+        true,
+    )?;
+
+    // Slots 25..58 (shifted by `delta_mcc + delta_afr + delta_dvfm`).
+    for &(va_base, pa_base, pages, flags) in g17s_data::BOOT_IO {
+        if va_base >= 0xffff_fc21_801d_8000 {
+            pt.map_fw_range(
+                dev,
+                mem,
+                va_base.wrapping_add_signed(delta_mcc + delta_afr + delta_dvfm),
+                pa_base,
+                pages * page,
+                flags,
+                true,
+            )?;
+        }
+    }
+
+    // 3. Alias the 10 `0x72_xxxx_xxxx` spans into context 0 low-VA space.
+    for &(low_base, high_base, pages, flags) in g17s_data::BOOT_ALIASES {
+        pt.alias_fw_to_ctx(dev, mem, 0, low_base, high_base, pages * page, flags)?;
+    }
+
+    // 4. Write all pre-init calibration, HwData, DVFS/PMP, and status seed pages,
+    //    patching the PIO descriptor table inside `hwdata + 0x0640..+0x0fa0` in memory.
+    let mut page_buf = KVVec::new();
+    page_buf.extend_with(page, 0u8, GFP_KERNEL)?;
+    for seed in g17s_data::BOOT_PAGE_SEEDS {
+        page_buf.fill(0);
+        for &(off, val) in seed.u32s {
+            crate::fw::put_u32(&mut page_buf, off, val);
+        }
+        if seed.va == g17s::init_layout::HWDATA_VA {
+            // Update Slot 3 (`MCache`) physical base and total mapped size.
+            crate::fw::put_u64(&mut page_buf, 0x06b8, first_mcc_pa);
+            crate::fw::put_u32(&mut page_buf, 0x06c8, mcc_banks * 0x1_8000);
+            // Shift all subsequent populated PIO slot VAs (leaving Slots 13 & 59 null).
+            for slot in 4..60usize {
+                let base = 0x0640 + slot * 0x28;
+                let va = crate::fw::get_u64(&page_buf, base + 0x08);
+                if va != 0 {
+                    let shift = if slot <= 20 {
+                        delta_mcc
+                    } else if slot <= 24 {
+                        delta_mcc + delta_afr
+                    } else {
+                        delta_mcc + delta_afr + delta_dvfm
+                    };
+                    crate::fw::put_u64(&mut page_buf, base + 0x08, va.wrapping_add_signed(shift));
+                    if slot == 20 {
+                        crate::fw::put_u32(&mut page_buf, base + 0x10, 0x10_0000);
+                    } else if slot == 24 {
+                        crate::fw::put_u32(&mut page_buf, base + 0x10, 0x04_0000);
+                    }
+                }
+            }
+        }
+        pt.write_fw_bytes(mem, seed.va, &page_buf)?;
+    }
+
+    // 5. Patch G17C topology, 64-bit active-core mask, thermal masks, tunable, leakage, and power budget.
+    let hwdata = g17s::init_layout::HWDATA_VA;
+    let status_a_aux_page = layout::FW_VA_BASE + 0x2_c000;
+    let full_mask = (1u64 << g17c::G17C_MAX_CORES) - 1;
+    let core_mask = dt
+        .power
+        .core_mask
+        .filter(|&m| m != 0)
+        .map(|m| m & full_mask)
+        .unwrap_or_else(|| {
+            let hw = hw_id.raw_core_mask_lo & full_mask;
+            if hw != 0 {
+                hw
+            } else {
+                full_mask
+            }
+        });
+    let active_cores = core_mask.count_ones();
+    let cfg2 = hw_id.id_features_1;
+    let block_mask = |hi_shift: u32, lo_shift: u32, fallback: u32| -> u32 {
+        let cnt = ((cfg2 >> hi_shift) & 0xf) * ((cfg2 >> lo_shift) & 0xf);
+        if cnt > 0 && cnt < 32 {
+            (1u32 << cnt) - 1
+        } else {
+            fallback
+        }
+    };
+
+    pt.write_fw_u32(mem, hwdata + 0x10a4, active_cores)?;
+    pt.write_fw_u64(mem, hwdata + 0x10a8, u64::from(active_mcc_mask))?;
+    pt.write_fw_u32(mem, hwdata + 0x10d4, g17c::G17C_CORE_ID)?;
+    pt.write_fw_u32(mem, hwdata + 0x10dc, g17c::G17C_MAX_CORES)?;
+    pt.write_fw_u32(mem, hwdata + 0x2668, block_mask(16, 0, 0x0f))?;
+    pt.write_fw_u32(mem, hwdata + 0x266c, block_mask(20, 4, 0x07))?;
+    pt.write_fw_u32(mem, hwdata + 0x2670, block_mask(24, 8, 0x07))?;
+    pt.write_fw_u64(mem, hwdata + 0x267c, core_mask)?;
+    pt.write_fw_u64(mem, hwdata + 0x2684, 0)?;
+    pt.write_fw_u32(mem, hwdata + 0x268c, active_cores)?;
+
+    // 320-bit thermal telemetry sensor masks (4 clusters × 0x6fcc_3fcc, 4 AFRs = 0x303).
+    for off in [0x76b0u64, 0x76b4, 0x9f60, 0x9f64, 0xd618, 0xd61c] {
+        pt.write_fw_u32(mem, hwdata + off, 0x6fcc_3fcc)?;
+    }
+    pt.write_fw_u64(mem, hwdata + 0x807c, 0x0000_0303)?;
+    pt.write_fw_u32(mem, hwdata + 0x9f54, 0x0000_0303)?;
+    pt.write_fw_u32(mem, hwdata + 0xd60c, 0x0000_0303)?;
+
+    // Power-controller tunable (`3000 -> 2000` on `core_id == 0x19`).
+    pt.write_fw_u32(mem, hwdata + 0x9ca8, g17c::G17C_POWER_CTRL_TUNABLE)?;
+    pt.write_fw_u32(
+        mem,
+        status_a_aux_page + 0x3088,
+        g17c::G17C_POWER_CTRL_TUNABLE,
+    )?;
+
+    // 4-cluster per-cluster GPU & SRAM leakage arrays (`+0x17560..+0x1756f`, `+0x175e0..+0x175ef`).
+    for i in 0..4usize {
+        pt.write_fw_u32(
+            mem,
+            hwdata + 0x17560 + (i as u64) * 4,
+            g17c::G17C_DEFAULT_GPU_LEAKAGE_F32[i],
+        )?;
+        pt.write_fw_u32(
+            mem,
+            hwdata + 0x175e0 + (i as u64) * 4,
+            g17c::G17C_DEFAULT_SRAM_LEAKAGE_F32[i],
+        )?;
+    }
+
+    // 4-cluster GPU power budget (prefer DT `apple,max-power-milliwatt`).
+    let max_mw = dt
+        .power
+        .max_power_mw
+        .filter(|&v| v != 0)
+        .unwrap_or(chip.boot_profile.default_max_power_mw);
+    for va in [
+        g17s::init_layout::REGION_C_VA + 0x9c,
+        status_a_aux_page + 0x2bd4,
+        hwdata + 0x5d98,
+        hwdata + 0x5e50,
+        hwdata + 0x9824,
+        hwdata + 0x9828,
+        hwdata + 0x982c,
+        hwdata + 0x9964,
+    ] {
+        pt.write_fw_u32(mem, va, max_mw)?;
+    }
+
+    dev_info!(
+        dev,
+        "gravity: {} (UNTESTED) topology core_mask={:#012x} ({} cores) mcc={:#x} ({} banks) max_power={}mW\n",
+        chip.name,
+        core_mask,
+        active_cores,
+        active_mcc_mask,
+        mcc_banks,
+        max_mw,
+    );
+
+    // 6. Write primary (`0xb8` B) and secondary (`0xc8` B) `InitRoot` records.
+    let ver27 = encode_version_words(g17s::init_layout::INITDATA_VERSION_27_3);
+    let mut primary = InitRoot::for_role(FirmwareRole::Primary);
+    primary.version = ver27;
+    primary.region_a = g17s::init_layout::REGION_A_VA.to_le_bytes();
+    primary.main_config = g17s::init_layout::MAIN_PRIMARY_VA.to_le_bytes();
+    primary.region_c = g17s::init_layout::REGION_C_VA.to_le_bytes();
+    primary.status_a = g17s::init_layout::STATUS_A_PRIMARY_VA.to_le_bytes();
+    primary.status_b = g17s::init_layout::STATUS_B_VA.to_le_bytes();
+    pt.write_fw_bytes(mem, g17s::init_layout::ROOT_PRIMARY_VA, primary.as_bytes(false))?;
+
+    let mut secondary = InitRoot::for_role(FirmwareRole::Secondary);
+    secondary.version = ver27;
+    secondary.region_a = g17s::init_layout::REGION_A_VA.to_le_bytes();
+    secondary.main_config = g17s::init_layout::MAIN_SECONDARY_VA.to_le_bytes();
+    secondary.region_c = g17s::init_layout::REGION_C_VA.to_le_bytes();
+    secondary.status_a = g17s::init_layout::STATUS_A_SECONDARY_VA.to_le_bytes();
+    secondary.status_b = 0u64.to_le_bytes();
+    secondary.extra_0 = (layout::FW_VA_BASE + 0x2_ea80).to_le_bytes();
+    secondary.extra_1 = (layout::FW_VA_BASE + 0x19_7800).to_le_bytes();
+    pt.write_fw_bytes(
+        mem,
+        g17s::init_layout::ROOT_SECONDARY_VA,
+        secondary.as_bytes(true),
+    )?;
+
+    // 7. Write primary & secondary `MainConfigG17G`, opening control messages (`0x15` / `0x2a`),
+    //    and seed channel 12 producer=1.
+    for (role, main_va, channels, op) in [
+        (
+            FirmwareRole::Primary,
+            g17s::init_layout::MAIN_PRIMARY_VA,
+            &g17s_data::PRIMARY_CHANNELS,
+            ControlOpcode::OpeningPrimaryG17S,
+        ),
+        (
+            FirmwareRole::Secondary,
+            g17s::init_layout::MAIN_SECONDARY_VA,
+            &g17s_data::SECONDARY_CHANNELS,
+            ControlOpcode::OpeningSecondary,
+        ),
+    ] {
+        let mc = g17s_main_config(role, channels);
+        pt.write_fw_bytes(mem, main_va, mc.as_bytes())?;
+        let msg = OpeningMsg::from_opcode(op);
+        let ctrl_ch = channels[ChannelIndex::Control as usize];
+        pt.write_fw_bytes(mem, ctrl_ch.ring, msg.as_bytes())?;
+        pt.write_fw_u32(mem, ctrl_ch.states[2], 1)?;
+    }
+
+    Ok(core_mask)
+}
+
 /// Cold-boot Apple M5 Pro (`T6050` / `G17S`, macOS `27.3` dual-ASC wrapped SKSM ABI).
 pub(super) fn boot_g17s(
     pdev: &platform::Device<Bound>,
@@ -1807,6 +2134,34 @@ pub(super) fn boot_g17s(
     sgx_io: &SgxIoMem<'_>,
     asc_primary: &AscIoMem<'_>,
     asc_secondary: &AscIoMem<'_>,
+) -> Result<KBox<FirmwareSession>> {
+    boot_g17_wrapped(pdev, chip, dt, hw_id, sgx_io, asc_primary, asc_secondary, false)
+}
+
+/// Cold-boot Apple M5 Max (`T6050` / `G17C`, macOS `27.3` dual-ASC wrapped SKSM ABI).
+///
+/// **WARNING: 100% UNTESTED on real M5 Max hardware.**
+pub(super) fn boot_g17c(
+    pdev: &platform::Device<Bound>,
+    chip: &'static ChipConfig,
+    dt: &DeviceTreeConfig,
+    hw_id: &HardwareId,
+    sgx_io: &SgxIoMem<'_>,
+    asc_primary: &AscIoMem<'_>,
+    asc_secondary: &AscIoMem<'_>,
+) -> Result<KBox<FirmwareSession>> {
+    boot_g17_wrapped(pdev, chip, dt, hw_id, sgx_io, asc_primary, asc_secondary, true)
+}
+
+fn boot_g17_wrapped(
+    pdev: &platform::Device<Bound>,
+    chip: &'static ChipConfig,
+    dt: &DeviceTreeConfig,
+    hw_id: &HardwareId,
+    sgx_io: &SgxIoMem<'_>,
+    asc_primary: &AscIoMem<'_>,
+    asc_secondary: &AscIoMem<'_>,
+    is_g17c: bool,
 ) -> Result<KBox<FirmwareSession>> {
     let dev = pdev.as_ref();
     let fw_sec = dt.regions.firmware_secondary.ok_or(ENODEV)?;
@@ -1864,7 +2219,11 @@ pub(super) fn boot_g17s(
         mem.zero_phys(mem.ttbs_base(), uat::MAX_CONTEXTS * uat::TTBAT_ENTRY_SIZE)?;
         mem.clean_phys(mem.ttbs_base(), uat::MAX_CONTEXTS * uat::TTBAT_ENTRY_SIZE)?;
     }
-    populate_g17s_graph(dev, dt, &mut mem, &pt)?;
+    if is_g17c {
+        session.core_mask = populate_g17c_graph(dev, chip, dt, hw_id, &mut mem, &pt)?;
+    } else {
+        populate_g17s_graph(dev, dt, &mut mem, &pt)?;
+    }
     pt.publish_boot_context(&mut mem, 0)?;
 
     for i in 0..ChannelIndex::WORK_TX_COUNT {

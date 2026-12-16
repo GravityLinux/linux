@@ -175,7 +175,7 @@ impl GravityFile {
         let count = (num_clusters as usize).min(core_masks.len());
         if count == 1 {
             core_masks[0] = match dt.power.core_mask {
-                Some(mask) if mask != 0 => u64::from(mask),
+                Some(mask) if mask != 0 => mask,
                 _ if hw_id.core_masks[0] != 0 => u64::from(hw_id.core_masks[0]),
                 _ => default_cluster_mask,
             };
