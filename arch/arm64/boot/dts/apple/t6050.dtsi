@@ -918,7 +918,7 @@
 		};
 
 		dptxphy: phy@29c200000 {
-			compatible = "apple,t6050-dptx-phy", "apple,dptx-phy";
+			compatible = "apple,t6050-dptx-phy", "apple,t8142-dptx-phy", "apple,dptx-phy";
 			reg = <0x2 0x9c200000 0x0 0x4000>,
 			      <0x2 0x9c240000 0x0 0x10000>;
 			reg-names = "core", "dptx";
