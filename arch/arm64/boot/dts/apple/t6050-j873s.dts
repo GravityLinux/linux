@@ -21,18 +21,56 @@
 / {
 	compatible = "apple,j873s", "apple,t6050", "apple,arm-platform";
 	model = "Apple Mac mini (M5 Pro, 2026)";
+	chassis-type = "desktop";
 
 	aliases {
+		atcphy0 = &atcphy0;
+		atcphy1 = &atcphy1;
+		atcphy2 = &atcphy2;
+		atcphy3 = &atcphy3;
 		dcpext0 = &dcpext0;
+		dcpext1 = &dcpext1;
+		dcpext2 = &dcpext2;
+		dcpext3 = &dcpext3;
 		disp0 = &display;
 		dispext0_piodma = &dispext0_piodma;
+		dispext1_piodma = &dispext1_piodma;
+		dispext2_piodma = &dispext2_piodma;
+		dispext3_piodma = &dispext3_piodma;
 		ethernet0 = &ethernet0;
+		i2c1 = &i2c1;
+		i2c2 = &i2c2;
 		pmp = &pmp;
 		rtc1 = &wdt;
 		serial0 = &serial0;
 		wifi-control = &centauri_control;
 		bluetooth0 = &bluetooth0;
 		wifi0 = &wifi0;
+	};
+
+	speaker_sdz_supply: regulator-speaker-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "Speaker SDZ reference";
+		/* Shared SDZ (AP GPIO 107) is owned by macaudio lease safety. */
+	};
+
+	sound {
+		compatible = "apple,j873s-macaudio", "apple,macaudio";
+		model = "Mac mini J873s";
+		speaker-enable-gpios = <&pinctrl_ap 107 GPIO_ACTIVE_HIGH>;
+		apple,shared-aop-enable-gpio;
+
+		dai-link@0 {
+			link-name = "Speaker";
+
+			cpu {
+				sound-dai = <&aop_audio>;
+			};
+
+			codec {
+				sound-dai = <&speaker_amp>;
+			};
+		};
 	};
 
 	vreg_pcie0_port0: regulator-pcie0-port0 {
@@ -151,6 +189,84 @@
 	dp2hdmi-pwren-gpios = <&smc_pcio_gpio 26 GPIO_ACTIVE_HIGH>;
 };
 
+&dispext1_dart {
+	status = "okay";
+};
+
+&dcpext1_dart {
+	status = "okay";
+};
+
+&dcpext1_mbox {
+	status = "okay";
+};
+
+&dispext2_dart {
+	status = "okay";
+};
+
+&dcpext2_dart {
+	status = "okay";
+};
+
+&dcpext2_mbox {
+	status = "okay";
+};
+
+&dispext3_dart {
+	status = "okay";
+};
+
+&dcpext3_dart {
+	status = "okay";
+};
+
+&dcpext3_mbox {
+	status = "okay";
+};
+
+&atcphy0_dpxbar {
+	status = "okay";
+};
+
+&atcphy1_dpxbar {
+	status = "okay";
+};
+
+&atcphy2_dpxbar {
+	status = "okay";
+};
+
+&dp_altmode0 {
+	status = "okay";
+
+	port {
+		dp_altmode0_hpd: endpoint {
+			remote-endpoint = <&typec0_dp_hpd>;
+		};
+	};
+};
+
+&dp_altmode1 {
+	status = "okay";
+
+	port {
+		dp_altmode1_hpd: endpoint {
+			remote-endpoint = <&typec1_dp_hpd>;
+		};
+	};
+};
+
+&dp_altmode2 {
+	status = "okay";
+
+	port {
+		dp_altmode2_hpd: endpoint {
+			remote-endpoint = <&typec2_dp_hpd>;
+		};
+	};
+};
+
 &pmp_report_atc0 {
 	apple,always-on;
 };
@@ -191,8 +307,48 @@
 	status = "okay";
 };
 
+&speaker_admac {
+	status = "okay";
+};
+
 &aop {
 	status = "okay";
+};
+
+&aop_audio {
+	apple,chassis-name = "J873s";
+	apple,machine-kind = "Mac mini";
+	apple,no-mic;
+	apple,speaker-channels = <1>;
+	apple,headphone-codec = <&jack_codec>;
+};
+
+/* Internal mono SN012776 speaker amplifier on i2c1 */
+&i2c1 {
+	status = "okay";
+
+	speaker_amp: amplifier@38 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x38>;
+		#sound-dai-cells = <0>;
+		SDZ-supply = <&speaker_sdz_supply>;
+		ti,vmon-slot-no = <0>;
+		ti,imon-slot-no = <2>;
+	};
+};
+
+/* 3.5mm headphone jack CS42L84 codec on i2c2 */
+&i2c2 {
+	status = "okay";
+
+	jack_codec: codec@4b {
+		compatible = "cirrus,cs42l84";
+		reg = <0x4b>;
+		reset-gpios = <&pinctrl_ap 139 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 134 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Jack";
+	};
 };
 
 &sep_dart {
@@ -244,15 +400,306 @@
 };
 
 /*
- * Desktop Mac mini: allow connected USB keyboards/devices on USB-C
- * controllers to wake the system from s2idle.
+ * Rear Thunderbolt 5 / USB-C HPM controllers on nub-spmi-a0 (USID 0xc, 0xa, 0x8)
+ * and front USB-C VIA VL822 hub permanently attached to ATC3.
  */
+&nub_spmi_a0 {
+	hpm0: usb-pd@c {
+		compatible = "apple,sn201202x";
+		reg = <0xc SPMI_USID>;
+		interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+			     <13 IRQ_TYPE_EDGE_RISING>,
+			     <17 IRQ_TYPE_EDGE_RISING>,
+			     <19 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "irq", "select", "sleep", "wake";
+
+		typec0: connector {
+			label = "USB-C Back-middle";
+			compatible = "usb-c-connector";
+			power-role = "dual";
+			data-role = "dual";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					typec0_connector_hs: endpoint {
+						remote-endpoint = <&dwc3_0_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					typec0_connector_ss: endpoint {
+						remote-endpoint = <&atcphy0_typec_lanes>;
+					};
+				};
+
+				port@3 {
+					reg = <3>;
+					typec0_dp_hpd: endpoint {
+						remote-endpoint = <&dp_altmode0_hpd>;
+					};
+				};
+			};
+		};
+	};
+
+	hpm1: usb-pd@a {
+		compatible = "apple,sn201202x";
+		reg = <0xa SPMI_USID>;
+		interrupts = <37 IRQ_TYPE_EDGE_RISING>,
+			     <39 IRQ_TYPE_EDGE_RISING>,
+			     <43 IRQ_TYPE_EDGE_RISING>,
+			     <45 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "irq", "select", "sleep", "wake";
+
+		typec1: connector {
+			label = "USB-C Back-left";
+			compatible = "usb-c-connector";
+			power-role = "dual";
+			data-role = "dual";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					typec1_connector_hs: endpoint {
+						remote-endpoint = <&dwc3_1_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					typec1_connector_ss: endpoint {
+						remote-endpoint = <&atcphy1_typec_lanes>;
+					};
+				};
+
+				port@3 {
+					reg = <3>;
+					typec1_dp_hpd: endpoint {
+						remote-endpoint = <&dp_altmode1_hpd>;
+					};
+				};
+			};
+		};
+	};
+
+	hpm2: usb-pd@8 {
+		compatible = "apple,sn201202x";
+		reg = <0x8 SPMI_USID>;
+		interrupts = <63 IRQ_TYPE_EDGE_RISING>,
+			     <65 IRQ_TYPE_EDGE_RISING>,
+			     <69 IRQ_TYPE_EDGE_RISING>,
+			     <71 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "irq", "select", "sleep", "wake";
+
+		typec2: connector {
+			label = "USB-C Back-right";
+			compatible = "usb-c-connector";
+			power-role = "dual";
+			data-role = "dual";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					typec2_connector_hs: endpoint {
+						remote-endpoint = <&dwc3_2_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					typec2_connector_ss: endpoint {
+						remote-endpoint = <&atcphy2_typec_lanes>;
+					};
+				};
+
+				port@3 {
+					reg = <3>;
+					typec2_dp_hpd: endpoint {
+						remote-endpoint = <&dp_altmode2_hpd>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&acio_phy0_mbox {
+	status = "okay";
+};
+
+&atcphy0 {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			atcphy0_typec_lanes: endpoint {
+				remote-endpoint = <&typec0_connector_ss>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			atcphy0_usb3: endpoint {
+				remote-endpoint = <&dwc3_0_ss>;
+			};
+		};
+	};
+};
+
 &dwc3_0 {
 	wakeup-source;
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dwc3_0_hs: endpoint {
+				remote-endpoint = <&typec0_connector_hs>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			dwc3_0_ss: endpoint {
+				remote-endpoint = <&atcphy0_usb3>;
+			};
+		};
+	};
+};
+
+&acio_phy1_mbox {
+	status = "okay";
+};
+
+&atcphy1 {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			atcphy1_typec_lanes: endpoint {
+				remote-endpoint = <&typec1_connector_ss>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			atcphy1_usb3: endpoint {
+				remote-endpoint = <&dwc3_1_ss>;
+			};
+		};
+	};
 };
 
 &dwc3_1 {
 	wakeup-source;
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dwc3_1_hs: endpoint {
+				remote-endpoint = <&typec1_connector_hs>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			dwc3_1_ss: endpoint {
+				remote-endpoint = <&atcphy1_usb3>;
+			};
+		};
+	};
+};
+
+&acio_phy2_mbox {
+	status = "okay";
+};
+
+&atcphy2 {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			atcphy2_typec_lanes: endpoint {
+				remote-endpoint = <&typec2_connector_ss>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			atcphy2_usb3: endpoint {
+				remote-endpoint = <&dwc3_2_ss>;
+			};
+		};
+	};
+};
+
+&dwc3_2 {
+	wakeup-source;
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dwc3_2_hs: endpoint {
+				remote-endpoint = <&typec2_connector_hs>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			dwc3_2_ss: endpoint {
+				remote-endpoint = <&atcphy2_usb3>;
+			};
+		};
+	};
+};
+
+/* Front two USB-C ports are behind a permanently attached VIA VL822 hub on ATC3. */
+&acio_phy3_mbox {
+	status = "okay";
+};
+
+&atcphy3 {
+	apple,fixed-usb3;
+	status = "okay";
+};
+
+&dwc3_3 {
+	wakeup-source;
+	status = "okay";
 };
 
 /* Centauri N1 wireless (Wi-Fi + Bluetooth) on PCIe0 port 0 */
@@ -293,13 +740,12 @@
 	};
 };
 
-&spi3 {
-	status = "okay";
-
-	flash@0 {
-		compatible = "jedec,spi-nor";
-		reg = <0>;
-		spi-max-frequency = <25000000>;
+&pinctrl_nub {
+	usb3hub-reset-hog {
+		gpio-hog;
+		gpios = <14 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "usb3hub-reset";
 	};
 };
 

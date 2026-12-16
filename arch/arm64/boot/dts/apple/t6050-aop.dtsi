@@ -53,6 +53,18 @@
 		status = "disabled";
 	};
 
+	speaker_admac: dma-controller@293800000 {
+		compatible = "apple,t6050-admac", "apple,t8142-admac", "apple,t8132-admac";
+		reg = <0x2 0x93800000 0x0 0x34000>;
+		#dma-cells = <1>;
+		dma-channels = <26>;
+		interrupts-extended = <&aic AIC_IRQ 637 IRQ_TYPE_LEVEL_HIGH>,
+				      <0>, <0>, <0>;
+		iommus = <&aop_dart 8 0x100 0x40000000 0x0 0xffff0000>;
+		power-domains = <&aop_audio 0>;
+		status = "disabled";
+	};
+
 	aop: aop@290600000 {
 		phandle = <&aop>;
 		compatible = "apple,t6050-aop";
@@ -65,5 +77,14 @@
 		mboxes = <&aop_mbox>;
 		mbox-names = "mbox";
 		status = "disabled";
+
+		aop_audio: audio {
+			compatible = "apple,t6050-aop-audio", "apple,t8142-aop-audio";
+			#sound-dai-cells = <0>;
+			#power-domain-cells = <1>;
+			dmas = <&speaker_admac 0>, <&speaker_admac 4>;
+			dma-names = "speaker-tx", "headphone-tx";
+			apple,speaker-channels = <1>;
+		};
 	};
 };
