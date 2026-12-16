@@ -262,21 +262,29 @@ static bool dcp_typec_hpd(struct apple_dcp *dcp)
 
 static bool dcp_has_fixed_output(struct apple_dcp *dcp)
 {
-	return dcp->fixed_dp || dcp->hdmi_hpd || dcp->typec_hpd_mux;
+	return dcp->fixed_dp || dcp_is_floating_dp(dcp) ||
+	       dcp->hdmi_hpd || dcp->typec_hpd_mux;
 }
 
 static bool dcp_fixed_output_hpd(struct apple_dcp *dcp)
 {
-	return dcp_fixed_dp_hpd(dcp) || dcp_hdmi_hpd(dcp) || dcp_typec_hpd(dcp);
+	return dcp_fixed_dp_hpd(dcp) || dcp_floating_dp_hpd(dcp) ||
+	       dcp_hdmi_hpd(dcp) || dcp_typec_hpd(dcp);
 }
 
 static bool idle_eligible(struct apple_dcp *dcp)
 {
 	struct dcp_retirement *idle = dcp->retirement;
 
-	/* A fixed-port engine is unused only once its port says no sink is there. */
-	if (idle && idle->expects_port && !dcp_fixed_dp_settled(dcp))
-		return false;
+	/* A Type-C engine is unused only once its port(s) say no sink is there. */
+	if (idle && idle->expects_port) {
+		if (dcp_is_floating_dp(dcp)) {
+			if (!dcp_floating_dp_settled(dcp))
+				return false;
+		} else if (!dcp_fixed_dp_settled(dcp)) {
+			return false;
+		}
+	}
 	return idle && !idle->stopping &&
 		(idle->primary ? (READ_ONCE(idle->logical_off) &&
 		 idle_crtc_inactive(dcp)) :
@@ -611,6 +619,7 @@ static int idle_retire_locked(struct apple_dcp *dcp)
 	idle_stage(idle, "off");
 	idle->retire_count++;
 	dev_info(dcp->dev, "retirement: powered off engine (%u)\n", idle->retire_count);
+	dcp_typec_engine_retired_locked(dcp);
 	return 0;
 abort_quiesce:
 	idle->error = ret;

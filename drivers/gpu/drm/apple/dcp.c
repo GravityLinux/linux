@@ -290,9 +290,10 @@ static void dcp_recv_msg(void *cookie, u8 endpoint, u64 message)
 		afk_receive_message(dcp->remoteallocep, message);
 		return;
 	case EPIC2C_ENDPOINT:
-		/* Neo and T6041 external firmware expose DPTX on 0x2c. */
-		if (dcp->phy && (dcp->hw.dptx_endpoint == EPIC2C_ENDPOINT ||
-				dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140))
+		/* Neo and T6041/T6050 external firmware expose DPTX on 0x2c. */
+		if ((dcp->phy || dcp_typec_managed(dcp)) &&
+		    (dcp->hw.dptx_endpoint == EPIC2C_ENDPOINT ||
+		     dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140))
 			afk_receive_message(dcp->dptxep, message);
 		else
 			afk_receive_message(dcp->epicep2c, message);
@@ -655,7 +656,7 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 
 	reinit_completion(&dcp->dptxport[port].linkcfg_completion);
 	dcp->dptxport[port].atcphy = dcp->phy;
-	if (dcp->fixed_dp) {
+	if (dcp->fixed_dp || dcp->floating_port) {
 		union phy_configure_opts limits = {};
 
 		ret = phy_validate(dcp->phy, PHY_MODE_DP, 0, &limits);
@@ -962,6 +963,7 @@ static irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 			dcp_dptx_connect(dcp, 0);
 	} else {
 		dcp_retirement_unplug_locked(dcp);
+		dcp_typec_kick_waiters_locked();
 	}
 	dcp_lifecycle_unlock();
 
@@ -3069,10 +3071,12 @@ static int dcp_platform_resume(struct device *dev)
 		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 
 		dcp_lifecycle_lock();
-		if (connected)
+		if (connected) {
 			dcp_dptx_connect(dcp, 0);
-		else
+		} else {
 			dcp_retirement_unplug_locked(dcp);
+			dcp_typec_kick_waiters_locked();
+		}
 		dcp_lifecycle_unlock();
 	}
 
