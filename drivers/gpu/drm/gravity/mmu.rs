@@ -982,10 +982,10 @@ struct KernelRegion {
     evictable: bool,
 }
 
-/// Start of the kernel-reserved low compact render aperture (`0x10_0006_0000`).
-/// Leaves `[0x10_0000_0000, 0x10_0006_0000)` available to userspace for Mesa's
+/// Start of the kernel-reserved low compact render aperture (`0x10_0000_4000`).
+/// Leaves `[0x10_0000_0000, 0x10_0000_4000)` available to userspace for Mesa's
 /// fixed `LIBAGX_PRINTF_BUFFER_ADDRESS` (`1 << 36`, 16 KiB) while covering all
-/// chip-specific fixed compact render state (`deflake_va >= +0x06_0000`).
+/// chip-specific fixed compact render state (`extra_control_regions >= +0x4000`).
 const COMPACT_RESERVED_START: u64 = TVB_CONTEXT_BASE + uat::PAGE_SIZE as u64;
 /// Base of the dynamic compact render VA sub-arena (`+16 MiB` above `0x10_0000_0000`,
 /// safely above fixed metadata & initial TVB blocks, below Mesa's `context_heap`).

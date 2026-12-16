@@ -606,10 +606,10 @@ fn stage_and_kick_render_with_scratch(
     };
     let support_va = input.pools.operand.support_va;
     let aux_va = input.pools.operand.aux_va;
-    let aux_ordinal = if input.pools.operand.owns_support_pages {
-        input.pools.operand.next_aux_ordinal()
-    } else {
+    let aux_ordinal = if matches!(chip.operand_pool, crate::hw::OperandPoolSpec::DeviceSharedUnified { .. }) {
         fw.next_render_aux_ordinal()
+    } else {
+        input.pools.operand.next_aux_ordinal()
     };
 
     // Generation-agnostic cold first-render activation hook.
