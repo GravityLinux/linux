@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+#include <dt-bindings/thermal/thermal.h>
+
+/*
+ * Verified load-responsive SMC die temperature keys on J873s (M5 Pro / T6050),
+ * covering the hottest sensors observed across all three CPU clusters under
+ * per-cluster load:
+ *   - Cluster 0 (M0): Tm00, Tm0C, Tm0O, Tm0X, Tm0g
+ *   - Cluster 1 (M1): Tm1M, Tm1Y, Tm1k, Tm1x, Tm2L
+ *   - Cluster 2 (P0): Tp00, Tp0C, Tp0O, Tp0X, Tp0g
+ */
+&smc_hwmon {
+	#thermal-sensor-cells = <0>;
+	apple,thermal-sensor-keys = "Tm00", "Tm0C", "Tm0O", "Tm0X", "Tm0g",
+				    "Tm1M", "Tm1Y", "Tm1k", "Tm1x", "Tm2L",
+				    "Tp00", "Tp0C", "Tp0O", "Tp0X", "Tp0g";
+
+	temperature-Tm00 {
+		apple,key-id = "Tm00";
+		label = "CPU M0 Hotspot Tm00";
+	};
+	temperature-Tm0C {
+		apple,key-id = "Tm0C";
+		label = "CPU M0 Hotspot Tm0C";
+	};
+	temperature-Tm0O {
+		apple,key-id = "Tm0O";
+		label = "CPU M0 Hotspot Tm0O";
+	};
+	temperature-Tm0X {
+		apple,key-id = "Tm0X";
+		label = "CPU M0 Hotspot Tm0X";
+	};
+	temperature-Tm0g {
+		apple,key-id = "Tm0g";
+		label = "CPU M0 Hotspot Tm0g";
+	};
+
+	temperature-Tm1M {
+		apple,key-id = "Tm1M";
+		label = "CPU M1 Hotspot Tm1M";
+	};
+	temperature-Tm1Y {
+		apple,key-id = "Tm1Y";
+		label = "CPU M1 Hotspot Tm1Y";
+	};
+	temperature-Tm1k {
+		apple,key-id = "Tm1k";
+		label = "CPU M1 Hotspot Tm1k";
+	};
+	temperature-Tm1x {
+		apple,key-id = "Tm1x";
+		label = "CPU M1 Hotspot Tm1x";
+	};
+	temperature-Tm2L {
+		apple,key-id = "Tm2L";
+		label = "CPU M1 Hotspot Tm2L";
+	};
+
+	temperature-Tp00 {
+		apple,key-id = "Tp00";
+		label = "CPU P0 Hotspot Tp00";
+	};
+	temperature-Tp0C {
+		apple,key-id = "Tp0C";
+		label = "CPU P0 Hotspot Tp0C";
+	};
+	temperature-Tp0O {
+		apple,key-id = "Tp0O";
+		label = "CPU P0 Hotspot Tp0O";
+	};
+	temperature-Tp0X {
+		apple,key-id = "Tp0X";
+		label = "CPU P0 Hotspot Tp0X";
+	};
+	temperature-Tp0g {
+		apple,key-id = "Tp0g";
+		label = "CPU P0 Hotspot Tp0g";
+	};
+};
+
+/* The policy representative can be any online CPU in its cluster. */
+&cpu_m00 { #cooling-cells = <2>; };
+&cpu_m01 { #cooling-cells = <2>; };
+&cpu_m02 { #cooling-cells = <2>; };
+&cpu_m03 { #cooling-cells = <2>; };
+&cpu_m04 { #cooling-cells = <2>; };
+&cpu_m05 { #cooling-cells = <2>; };
+&cpu_m10 { #cooling-cells = <2>; };
+&cpu_m11 { #cooling-cells = <2>; };
+&cpu_m12 { #cooling-cells = <2>; };
+&cpu_m13 { #cooling-cells = <2>; };
+&cpu_m14 { #cooling-cells = <2>; };
+&cpu_m15 { #cooling-cells = <2>; };
+&cpu_p0 { #cooling-cells = <2>; };
+&cpu_p1 { #cooling-cells = <2>; };
+&cpu_p2 { #cooling-cells = <2>; };
+&cpu_p3 { #cooling-cells = <2>; };
+&cpu_p4 { #cooling-cells = <2>; };
+&cpu_p5 { #cooling-cells = <2>; };
+
+/ {
+	thermal-zones {
+		cpu-thermal {
+			polling-delay = <1000>;
+			polling-delay-passive = <500>;
+			thermal-sensors = <&smc_hwmon>;
+
+			trips {
+				cpu_warm: cpu-warm {
+					temperature = <102000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+				cpu_hot: cpu-hot {
+					temperature = <106000>;
+					hysteresis = <4000>;
+					type = "passive";
+				};
+				cpu_very_hot: cpu-very-hot {
+					temperature = <110000>;
+					hysteresis = <4000>;
+					type = "passive";
+				};
+				cpu_max: cpu-max {
+					temperature = <113000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu_critical: cpu-critical {
+					temperature = <120000>;
+					hysteresis = <5000>;
+					type = "critical";
+				};
+			};
+
+			/*
+			 * Reference only non-fused cores (0..3 per cluster) so m1n1
+			 * CPU pruning on binned 15-core SKUs never leaves a dangling
+			 * phandle in cooling-device.
+			 */
+			cooling-maps {
+				map-warm {
+					trip = <&cpu_warm>;
+					cooling-device = <&cpu_p0 2 8>,
+							 <&cpu_p1 2 8>,
+							 <&cpu_p2 2 8>,
+							 <&cpu_p3 2 8>;
+				};
+				map-hot {
+					trip = <&cpu_hot>;
+					cooling-device = <&cpu_p0 7 12>,
+							 <&cpu_p1 7 12>,
+							 <&cpu_p2 7 12>,
+							 <&cpu_p3 7 12>,
+							 <&cpu_m00 2 6>,
+							 <&cpu_m01 2 6>,
+							 <&cpu_m02 2 6>,
+							 <&cpu_m03 2 6>,
+							 <&cpu_m10 2 6>,
+							 <&cpu_m11 2 6>,
+							 <&cpu_m12 2 6>,
+							 <&cpu_m13 2 6>;
+				};
+				map-very-hot {
+					trip = <&cpu_very_hot>;
+					cooling-device = <&cpu_p0 12 16>,
+							 <&cpu_p1 12 16>,
+							 <&cpu_p2 12 16>,
+							 <&cpu_p3 12 16>,
+							 <&cpu_m00 6 10>,
+							 <&cpu_m01 6 10>,
+							 <&cpu_m02 6 10>,
+							 <&cpu_m03 6 10>,
+							 <&cpu_m10 6 10>,
+							 <&cpu_m11 6 10>,
+							 <&cpu_m12 6 10>,
+							 <&cpu_m13 6 10>;
+				};
+				map-max {
+					trip = <&cpu_max>;
+					cooling-device = <&cpu_p0 16 THERMAL_NO_LIMIT>,
+							 <&cpu_p1 16 THERMAL_NO_LIMIT>,
+							 <&cpu_p2 16 THERMAL_NO_LIMIT>,
+							 <&cpu_p3 16 THERMAL_NO_LIMIT>,
+							 <&cpu_m00 10 THERMAL_NO_LIMIT>,
+							 <&cpu_m01 10 THERMAL_NO_LIMIT>,
+							 <&cpu_m02 10 THERMAL_NO_LIMIT>,
+							 <&cpu_m03 10 THERMAL_NO_LIMIT>,
+							 <&cpu_m10 10 THERMAL_NO_LIMIT>,
+							 <&cpu_m11 10 THERMAL_NO_LIMIT>,
+							 <&cpu_m12 10 THERMAL_NO_LIMIT>,
+							 <&cpu_m13 10 THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
