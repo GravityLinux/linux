@@ -670,6 +670,13 @@ pub(crate) struct FirmwareSession {
     outer_done_total: [u64; ChannelIndex::WORK_TX_COUNT],
     outer_last_read: [u8; ChannelIndex::WORK_TX_COUNT],
     outer_last_done: [u8; ChannelIndex::WORK_TX_COUNT],
+    control_totals_init: bool,
+    control_last_read: u8,
+    control_last_done: u8,
+    control_last_prod: u8,
+    control_read_total: u64,
+    control_done_total: u64,
+    control_prod_total: u64,
     compute_aux_counter: u32,
     render_aux_counter: u32,
     pending_work_reports: KVec<RxReport>,
@@ -1661,6 +1668,136 @@ impl FirmwareSession {
         self.rx.drain(mem, pt, None, Some(handler))
     }
 
+    #[inline]
+    fn record_control_cursors(&mut self, cur: RingCursors) {
+        let r = (cur.read & 0xff) as u8;
+        let d = (cur.done & 0xff) as u8;
+        let p = (cur.producer & 0xff) as u8;
+        if !self.control_totals_init {
+            self.control_totals_init = true;
+            self.control_last_read = r;
+            self.control_last_done = d;
+            self.control_last_prod = p;
+            let in_flight_r = u64::from(p.wrapping_sub(r));
+            let in_flight_d = u64::from(p.wrapping_sub(d));
+            let base = in_flight_r.max(in_flight_d);
+            self.control_prod_total = base;
+            self.control_read_total = base - in_flight_r;
+            self.control_done_total = base - in_flight_d;
+            return;
+        }
+        let dr = u64::from(r.wrapping_sub(self.control_last_read));
+        let dd = u64::from(d.wrapping_sub(self.control_last_done));
+        let dp = u64::from(p.wrapping_sub(self.control_last_prod));
+        self.control_last_read = r;
+        self.control_last_done = d;
+        self.control_last_prod = p;
+        self.control_read_total = self.control_read_total.wrapping_add(dr);
+        self.control_done_total = self.control_done_total.wrapping_add(dd);
+        self.control_prod_total = self.control_prod_total.wrapping_add(dp);
+    }
+
+    /// Publish one 64-byte control message with optional SGX MMIO cursor backing
+    /// and return its monotonic 64-bit cumulative producer sequence without waiting.
+    pub(crate) fn publish_control_with_sgx(
+        &mut self,
+        sgx_io: Option<&SgxIoMem<'_>>,
+        record: &[u8; layout::CONTROL_ENTRY_SIZE],
+        kick_control: bool,
+    ) -> Result<u64> {
+        let ctrl = self.control;
+        let (next, cur_before) = {
+            let mem = self.mem.as_mut().ok_or(ENODEV)?;
+            let pt = self.pt.as_ref().ok_or(ENODEV)?;
+            ctrl.publish_with_cursors(mem, pt, sgx_io, record)?
+        };
+        self.record_control_cursors(cur_before);
+        self.control_last_prod = (next & 0xff) as u8;
+        self.control_prod_total = self.control_prod_total.wrapping_add(1);
+        let target = self.control_prod_total;
+        if let Some(enable_msg) = self.chip.doorbells.enable_proc_msg {
+            self.send_rtkit(0, RtkitEndpoint::Doorbell as u8, enable_msg)?;
+        }
+        if kick_control {
+            self.send_rtkit(
+                0,
+                RtkitEndpoint::Doorbell as u8,
+                self.chip.doorbells.control_kick_msg,
+            )?;
+        }
+        Ok(target)
+    }
+
+    /// Non-blocking single poll checking whether control-ring sequence `target`
+    /// has retired (read & done >= `target`), draining RX and preserving any
+    /// work reports for the outer scheduler poll loop.
+    pub(crate) fn poll_control_retired_with_sgx(
+        &mut self,
+        sgx_io: Option<&SgxIoMem<'_>>,
+        target: u64,
+    ) -> Result<bool> {
+        if self.has_crashed() {
+            return Err(EIO);
+        }
+        if self.control_totals_init
+            && self.control_read_total >= target
+            && self.control_done_total >= target
+        {
+            return Ok(true);
+        }
+        let ctrl = self.control;
+        let cur = {
+            let mem = self.mem.as_mut().ok_or(ENODEV)?;
+            let pt = self.pt.as_ref().ok_or(ENODEV)?;
+            let buffered = &mut self.pending_work_reports;
+            let mut defer = |report: RxReport| -> Result<bool> {
+                if matches!(
+                    report,
+                    RxReport::TvbGrowth(_)
+                        | RxReport::TvbOutOfMemory(_)
+                        | RxReport::Timeout { .. }
+                ) {
+                    if buffered.push(report, GFP_KERNEL).is_err() {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            };
+            self.rx.drain(mem, pt, None, Some(&mut defer))?;
+            ctrl.cursors_with_sgx(mem, pt, sgx_io)?
+        };
+        self.record_control_cursors(cur);
+        if !self.pending_work_reports.is_empty() {
+            self.notify_hub.signal();
+        }
+        Ok(self.control_read_total >= target && self.control_done_total >= target)
+    }
+
+    /// Wait synchronously until a previously published control-ring sequence
+    /// `target` retires.
+    pub(crate) fn wait_control_retired_with_sgx(
+        &mut self,
+        sgx_io: Option<&SgxIoMem<'_>>,
+        target: u64,
+    ) -> Result {
+        let start = Instant::<Monotonic>::now();
+        let mut fast_polls = 0u32;
+        loop {
+            if self.poll_control_retired_with_sgx(sgx_io, target)? {
+                return Ok(());
+            }
+            if start.elapsed().as_millis() >= BOOT_TIMEOUT_MS {
+                return Err(ETIMEDOUT);
+            }
+            if fast_polls < 32 {
+                fast_polls += 1;
+                fsleep(Delta::from_micros(2));
+            } else {
+                fsleep(Delta::from_micros(200));
+            }
+        }
+    }
+
     /// Publish one 64-byte control message and wait synchronously for control-ring
     /// retirement while preserving any pending RX work events for the outer poll loop.
     pub(crate) fn send_control_sync(
@@ -1679,64 +1816,26 @@ impl FirmwareSession {
         record: &[u8; layout::CONTROL_ENTRY_SIZE],
         kick_control: bool,
     ) -> Result {
-        let ctrl = self.control;
-        let target = {
-            let mem = self.mem.as_mut().ok_or(ENODEV)?;
-            let pt = self.pt.as_ref().ok_or(ENODEV)?;
-            ctrl.publish_with_sgx(mem, pt, sgx_io, record)?
-        };
-        if let Some(enable_msg) = self.chip.doorbells.enable_proc_msg {
-            self.send_rtkit(0, RtkitEndpoint::Doorbell as u8, enable_msg)?;
+        let target = self.publish_control_with_sgx(sgx_io, record, kick_control)?;
+        self.wait_control_retired_with_sgx(sgx_io, target)
+    }
+
+    /// Publish an asynchronous ASC data-cache flush (`CloseContext` cache-flush)
+    /// without spinning or sleeping, returning the monotonic control-ring target
+    /// sequence (or `Ok(None)` when the chip does not use ASC-private FW pages).
+    pub(crate) fn publish_fw_cache_flush_async_with_sgx(
+        &mut self,
+        sgx_io: Option<&SgxIoMem<'_>>,
+    ) -> Result<Option<u64>> {
+        if !self.chip.uses_asc_private_fw_pages {
+            return Ok(None);
         }
-        if kick_control {
-            self.send_rtkit(
-                0,
-                RtkitEndpoint::Doorbell as u8,
-                self.chip.doorbells.control_kick_msg,
-            )?;
+        if self.mem.is_none() || sgx_io.is_none() || self.has_crashed() {
+            return Err(EIO);
         }
-        let start = Instant::<Monotonic>::now();
-        let mut fast_polls = 0u32;
-        loop {
-            if self.has_crashed() {
-                return Err(EIO);
-            }
-            let retired = {
-                let mem = self.mem.as_mut().ok_or(ENODEV)?;
-                let pt = self.pt.as_ref().ok_or(ENODEV)?;
-                let buffered = &mut self.pending_work_reports;
-                let mut defer = |report: RxReport| -> Result<bool> {
-                    if matches!(
-                        report,
-                        RxReport::TvbGrowth(_)
-                            | RxReport::TvbOutOfMemory(_)
-                            | RxReport::Timeout { .. }
-                    ) {
-                        if buffered.push(report, GFP_KERNEL).is_err() {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                };
-                self.rx.drain(mem, pt, None, Some(&mut defer))?;
-                ctrl.is_retired_with_sgx(mem, pt, sgx_io, target)?
-            };
-            if retired {
-                if !self.pending_work_reports.is_empty() {
-                    self.notify_hub.signal();
-                }
-                return Ok(());
-            }
-            if start.elapsed().as_millis() >= BOOT_TIMEOUT_MS {
-                return Err(ETIMEDOUT);
-            }
-            if fast_polls < 32 {
-                fast_polls += 1;
-                fsleep(Delta::from_micros(2));
-            } else {
-                fsleep(Delta::from_micros(200));
-            }
-        }
+        let msg = CloseContextMsg::cache_flush();
+        let target = self.publish_control_with_sgx(sgx_io, msg.as_bytes(), false)?;
+        Ok(Some(target))
     }
 
     /// Flush the ASC data cache on `G16G` via a contextless `CloseContext`
@@ -1746,14 +1845,10 @@ impl FirmwareSession {
         &mut self,
         sgx_io: Option<&SgxIoMem<'_>>,
     ) -> Result {
-        if !self.chip.uses_asc_private_fw_pages {
-            return Ok(());
+        if let Some(target) = self.publish_fw_cache_flush_async_with_sgx(sgx_io)? {
+            self.wait_control_retired_with_sgx(sgx_io, target)?;
         }
-        if self.mem.is_none() || sgx_io.is_none() || self.has_crashed() {
-            return Err(EIO);
-        }
-        let msg = CloseContextMsg::cache_flush();
-        self.send_control_sync_with_sgx(sgx_io, msg.as_bytes(), false)
+        Ok(())
     }
 
     /// Retire a firmware queue context (`CloseContext`, `0x14`) on scheduled-family
@@ -2061,6 +2156,13 @@ impl FirmwareSession {
                 outer_done_total: [0; ChannelIndex::WORK_TX_COUNT],
                 outer_last_read: [0; ChannelIndex::WORK_TX_COUNT],
                 outer_last_done: [0; ChannelIndex::WORK_TX_COUNT],
+                control_totals_init: false,
+                control_last_read: 0,
+                control_last_done: 0,
+                control_last_prod: 0,
+                control_read_total: 0,
+                control_done_total: 0,
+                control_prod_total: 0,
                 compute_aux_counter: 1,
                 render_aux_counter: 1,
                 pending_work_reports: KVec::with_capacity(128, GFP_KERNEL)?,

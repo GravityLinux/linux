@@ -523,7 +523,9 @@ pub(crate) struct MicroseqQueueStorage {
     pub(crate) host_ts_size: usize,
     pub(crate) work_slots: KVec<MicroseqWorkSlot>,
     pub(crate) clean_slots: KVec<usize>,
+    pub(crate) flushing_slots: KVec<usize>,
     pub(crate) dirty_slots: KVec<usize>,
+    pub(crate) flushing_target: Option<u64>,
     pub(crate) next_slot_id: usize,
     pub(crate) cl_in_flight: usize,
     pub(crate) rd_in_flight: usize,
@@ -539,6 +541,7 @@ pub(crate) struct MicroseqQueueStorage {
     pub(crate) cl_scratch_va: u64,
     pub(crate) cl_marker_va: u64,
     pub(crate) cl_trampoline_va: u64,
+    pub(crate) cl_trampoline_size: usize,
     pub(crate) cl_vm_scratch_init: bool,
     pub(crate) base_uuid: u32,
     pub(crate) work_stage: KVVec<u8>,
@@ -622,11 +625,12 @@ impl MicroseqQueueStorage {
         )?;
 
         // Hardware ring holds `ring_capacity` items (up to 3-4 items per render
-        // and 1-3 per compute); split render and compute in-flight limits up to
-        // 112 each when ring capacity permits, allocating work slots lazily.
-        let max_cl_inflight = ((prof.codec.ring_capacity / 3) as usize).clamp(1, 112);
-        let max_rd_inflight = ((prof.codec.ring_capacity / 4) as usize).clamp(1, 112);
-        let slot_pool = (max_cl_inflight + max_rd_inflight + 8).min(240);
+        // and 1-3 per compute); scale render/compute in-flight limits and slot
+        // pool to ring capacity (42/32/82 on 128-entry rings; 256/256/384 on
+        // 1280-entry rings), allocating work slots lazily.
+        let max_cl_inflight = ((prof.codec.ring_capacity / 3) as usize).clamp(1, 256);
+        let max_rd_inflight = ((prof.codec.ring_capacity / 4) as usize).clamp(1, 256);
+        let slot_pool = (max_cl_inflight + max_rd_inflight + 8).min(384);
         let notifier_pool = match prof.notifier_active_links_offset {
             Some(off) => Some(MicroseqNotifierPool::create(
                 dev,
@@ -667,7 +671,9 @@ impl MicroseqQueueStorage {
         work_slots.push(slot0, GFP_KERNEL)?;
         let mut clean_slots = KVec::with_capacity(slot_pool, GFP_KERNEL)?;
         clean_slots.push(0usize, GFP_KERNEL)?;
-        let dirty_slots = KVec::with_capacity(slot_pool, GFP_KERNEL)?;
+        let cached_cap = if asc_cached_slots { slot_pool } else { 0 };
+        let flushing_slots = KVec::with_capacity(cached_cap, GFP_KERNEL)?;
+        let dirty_slots = KVec::with_capacity(cached_cap, GFP_KERNEL)?;
 
         let shared_tail_ta_va = slots.alloc_fw_va(page as u64, page as u64)?;
         let shared_tail_fr_va = slots.alloc_fw_va(page as u64, page as u64)?;
@@ -694,7 +700,9 @@ impl MicroseqQueueStorage {
             host_ts_size,
             work_slots,
             clean_slots,
+            flushing_slots,
             dirty_slots,
+            flushing_target: None,
             next_slot_id: 1,
             cl_in_flight: 0,
             rd_in_flight: 0,
@@ -710,6 +718,7 @@ impl MicroseqQueueStorage {
             cl_scratch_va: 0,
             cl_marker_va: 0,
             cl_trampoline_va: 0,
+            cl_trampoline_size: 0,
             cl_vm_scratch_init: false,
             base_uuid,
             work_stage,
@@ -889,8 +898,78 @@ impl MicroseqQueueStorage {
         Ok(())
     }
 
-    /// Acquire a reusable per-flight work VA slot with batched ASC cache-flush
-    /// rotation and independent render vs compute in-flight caps.
+    /// Non-blocking poll of any in-flight asynchronous ASC data-cache flush;
+    /// promotes `flushing_slots` into `clean_slots` once retired on the control ring.
+    pub(crate) fn poll_async_flush(
+        &mut self,
+        fw: &mut FirmwareSession,
+        sgx_io: &SgxIoMem<'_>,
+    ) -> Result<bool> {
+        let Some(target) = self.flushing_target else {
+            return Ok(false);
+        };
+        if fw.poll_control_retired_with_sgx(Some(sgx_io), target)? {
+            while let Some(idx) = self.flushing_slots.pop() {
+                let _ = self.clean_slots.push_within_capacity(idx);
+            }
+            self.flushing_target = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn start_async_flush(
+        &mut self,
+        fw: &mut FirmwareSession,
+        sgx_io: &SgxIoMem<'_>,
+    ) -> Result<bool> {
+        if !self.asc_cached_slots || self.flushing_target.is_some() || self.dirty_slots.is_empty() {
+            return Ok(false);
+        }
+        match fw.publish_fw_cache_flush_async_with_sgx(Some(sgx_io)) {
+            Ok(Some(target)) => {
+                while let Some(idx) = self.dirty_slots.pop() {
+                    let _ = self.flushing_slots.push_within_capacity(idx);
+                }
+                self.flushing_target = Some(target);
+                Ok(true)
+            }
+            Ok(None) => {
+                while let Some(idx) = self.dirty_slots.pop() {
+                    let _ = self.clean_slots.push_within_capacity(idx);
+                }
+                Ok(false)
+            }
+            Err(e) if e == EBUSY => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Proactively start an asynchronous ASC cache flush while clean/unallocated
+    /// reserve slots remain, so `acquire_work_slot()` never stalls waiting on
+    /// control-ring retirement in steady state.
+    pub(crate) fn maybe_start_async_flush(
+        &mut self,
+        fw: &mut FirmwareSession,
+        sgx_io: &SgxIoMem<'_>,
+    ) -> Result {
+        if !self.asc_cached_slots || self.flushing_target.is_some() || self.dirty_slots.is_empty() {
+            return Ok(());
+        }
+        let available_clean =
+            self.clean_slots.len() + self.slot_pool.saturating_sub(self.next_slot_id);
+        let should_flush = self.dirty_slots.len() >= self.slot_pool / 2
+            || (available_clean <= self.slot_pool / 4
+                && self.dirty_slots.len() >= (self.slot_pool / 8).max(1));
+        if should_flush {
+            let _ = self.start_async_flush(fw, sgx_io)?;
+        }
+        Ok(())
+    }
+
+    /// Acquire a reusable per-flight work VA slot with non-blocking 3-bucket
+    /// ASC cache-flush rotation (`clean_slots` / `flushing_slots` / `dirty_slots`)
+    /// and independent render vs compute in-flight caps.
     /// When `exclusive` is true (first `InitBM` render), requires zero in-flight
     /// work across both lanes.
     #[expect(clippy::too_many_arguments)]
@@ -919,9 +998,9 @@ impl MicroseqQueueStorage {
                 s.cl_in_flight += 1;
             }
         };
-        // Pop LIFO on ASC-cached queues (the dirty/clean rotation already
-        // provides full-pool cool-down) and FIFO on uncached queues to preserve
-        // cool-down spacing when firmware does not expose `active_links`.
+        // Pop LIFO on ASC-cached queues (the 3-bucket dirty/flushing/clean
+        // rotation already provides full-batch cool-down) and FIFO on uncached
+        // queues to preserve cool-down spacing without `active_links`.
         let pop_clean = |clean: &mut KVec<usize>, asc_cached: bool| -> Option<usize> {
             if asc_cached {
                 clean.pop()
@@ -929,9 +1008,15 @@ impl MicroseqQueueStorage {
                 clean.remove(0).ok()
             }
         };
+        if self.asc_cached_slots {
+            let _ = self.poll_async_flush(fw, sgx_io)?;
+        }
         if let Some(idx) = pop_clean(&mut self.clean_slots, self.asc_cached_slots) {
             let slot = self.work_slots[idx];
             inc(self);
+            if self.asc_cached_slots {
+                let _ = self.maybe_start_async_flush(fw, sgx_io);
+            }
             return Ok((idx, slot));
         }
         if self.next_slot_id < self.slot_pool {
@@ -948,20 +1033,48 @@ impl MicroseqQueueStorage {
             self.work_slots.push(slot, GFP_KERNEL)?;
             self.next_slot_id += 1;
             inc(self);
+            if self.asc_cached_slots {
+                let _ = self.maybe_start_async_flush(fw, sgx_io);
+            }
             return Ok((idx, slot));
         }
-        if !self.dirty_slots.is_empty() {
-            if self.asc_cached_slots {
-                fw.flush_fw_cache_with_sgx(Some(sgx_io))?;
+        let in_flight = self.cl_in_flight + self.rd_in_flight;
+        if self.asc_cached_slots {
+            if let Some(target) = self.flushing_target {
+                if in_flight == 0 {
+                    // No GPU flight is active to deliver a completion IRQ;
+                    // finish waiting on the already-published flush directly.
+                    fw.wait_control_retired_with_sgx(Some(sgx_io), target)?;
+                    while let Some(idx) = self.flushing_slots.pop() {
+                        let _ = self.clean_slots.push_within_capacity(idx);
+                    }
+                    self.flushing_target = None;
+                } else {
+                    return Err(EBUSY);
+                }
+            } else if !self.dirty_slots.is_empty() {
+                if in_flight == 0 {
+                    fw.flush_fw_cache_with_sgx(Some(sgx_io))?;
+                    while let Some(idx) = self.dirty_slots.pop() {
+                        let _ = self.clean_slots.push_within_capacity(idx);
+                    }
+                } else {
+                    let _ = self.start_async_flush(fw, sgx_io)?;
+                    return Err(EBUSY);
+                }
             }
+        } else if !self.dirty_slots.is_empty() {
             while let Some(idx) = self.dirty_slots.pop() {
                 let _ = self.clean_slots.push_within_capacity(idx);
             }
-            if let Some(idx) = pop_clean(&mut self.clean_slots, self.asc_cached_slots) {
-                let slot = self.work_slots[idx];
-                inc(self);
-                return Ok((idx, slot));
+        }
+        if let Some(idx) = pop_clean(&mut self.clean_slots, self.asc_cached_slots) {
+            let slot = self.work_slots[idx];
+            inc(self);
+            if self.asc_cached_slots {
+                let _ = self.maybe_start_async_flush(fw, sgx_io);
             }
+            return Ok((idx, slot));
         }
         Err(EBUSY)
     }
@@ -1102,9 +1215,9 @@ impl MicroseqQueueStorage {
             vm.unmap_and_free_kernel_region(self.cl_marker_va, page);
             vm.free_kernel_va(self.cl_marker_va, page as u64);
         }
-        if self.cl_trampoline_va != 0 {
-            vm.unmap_and_free_kernel_region(self.cl_trampoline_va, page);
-            vm.free_kernel_va(self.cl_trampoline_va, page as u64);
+        if self.cl_trampoline_va != 0 && self.cl_trampoline_size != 0 {
+            vm.unmap_and_free_kernel_region(self.cl_trampoline_va, self.cl_trampoline_size);
+            vm.free_kernel_va(self.cl_trampoline_va, self.cl_trampoline_size as u64);
         }
     }
 
@@ -1130,12 +1243,13 @@ impl MicroseqQueueStorage {
         let marker_va = vm.alloc_kernel_va(page as u64, page as u64)?;
         vm.alloc_and_map_kernel_region(dev, marker_va, page, None)?;
 
-        let trampoline_va = if prof.has_cdm_trampoline {
-            let va = vm.alloc_kernel_va(page as u64, page as u64)?;
-            vm.alloc_and_map_kernel_region(dev, va, page, None)?;
-            va
+        let (trampoline_va, trampoline_sz) = if prof.has_cdm_trampoline {
+            let sz = (self.slot_pool * 0x40 + page - 1) & !(page - 1);
+            let va = vm.alloc_kernel_va(sz as u64, page as u64)?;
+            vm.alloc_and_map_kernel_region(dev, va, sz, None)?;
+            (va, sz)
         } else {
-            0
+            (0, 0)
         };
 
         self.cl_save_va = save_va;
@@ -1143,6 +1257,7 @@ impl MicroseqQueueStorage {
         self.cl_scratch_va = scratch_va;
         self.cl_marker_va = marker_va;
         self.cl_trampoline_va = trampoline_va;
+        self.cl_trampoline_size = trampoline_sz;
         self.cl_vm_scratch_init = true;
         Ok(())
     }

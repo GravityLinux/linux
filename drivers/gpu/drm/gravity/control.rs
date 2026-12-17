@@ -125,6 +125,18 @@ impl ControlChannel {
         self.tx.push_entry_with_sgx(mem, pt, sgx_io, record)
     }
 
+    /// Publish one 64-byte control message using optional SGX MMIO cursor backing,
+    /// returning `(next_producer, cursors_before)`.
+    pub(crate) fn publish_with_cursors(
+        &self,
+        mem: &mut FirmwareMemory,
+        pt: &FirmwarePageTables,
+        sgx_io: Option<&SgxIoMem<'_>>,
+        record: &[u8; layout::CONTROL_ENTRY_SIZE],
+    ) -> Result<(u32, RingCursors)> {
+        self.tx.push_entry_with_cursors(mem, pt, sgx_io, record)
+    }
+
     /// Publish the 6 opening `EngineMaintenance` (`0x1b`) synchronization
     /// commands (3 stages × phases `1..=2`) required during `G16S`/`G16C` boot.
     pub(crate) fn publish_opening_maintenance(
