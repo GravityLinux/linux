@@ -55,6 +55,13 @@
 #undef pud_index
 #define pud_index(addr)		(((addr) >> PUD_SHIFT) & (PTRS_PER_PUD - 1))
 
+/*
+ * pte_table_clamped_end() is a header inline built with the native page
+ * table geometry. Clamp to the PTE table of the current mm instead.
+ */
+#define pte_table_clamped_end(addr, end) \
+	mm_pmd_addr_end(p3s_current_mm(), (addr), (end))
+
 #undef pmd_offset
 #define pmd_offset(pud, addr)	(pud_pgtable(*(pud)) + pmd_index(addr))
 
