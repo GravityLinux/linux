@@ -245,6 +245,8 @@ pub(crate) struct RenderFlight {
 pub(crate) struct MicroseqFlight {
     /// Index of the reusable firmware [`crate::transport::MicroseqWorkSlot`] in the queue.
     pub(crate) work_slot_idx: usize,
+    /// Decoupled [`crate::transport::microseq::MicroseqNotifierPool`] slot index held by this flight.
+    pub(crate) notifier_slot_idx: Option<u16>,
     #[expect(dead_code)]
     pub(crate) fw_stamp_va: u64,
     pub(crate) driver_stamp_va: u64,

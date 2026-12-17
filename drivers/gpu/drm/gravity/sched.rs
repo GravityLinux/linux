@@ -866,7 +866,7 @@ struct CompletionState<'drm> {
     /// `handle_timeout` so job retirement and quarantining are OOM-infallible.
     retired_cl_slots: KVec<(usize, usize, bool, Option<(Arc<crate::mmu::Vm<'drm>>, u8)>)>,
     retired_rd_slots: KVec<(usize, usize)>,
-    retired_ms_slots: KVec<(Arc<Queue<'drm>>, usize, bool)>,
+    retired_ms_slots: KVec<(Arc<Queue<'drm>>, usize, bool, Option<u16>)>,
     retired_scratch: KVec<RetiredScratchEntry>,
     job_errors: KVec<(u64, Error)>,
     blocked_queues: KVec<u32>,
@@ -2222,8 +2222,8 @@ impl<'drm> GravityExecShared<'drm> {
                                 channel_idx: job.queue.channel_idx(),
                                 usc_exec_base: job.queue.usc_exec_base(),
                                 deps: &dep_slice[..dep_n],
-                                user_ts_start: parsed.ts_start,
-                                user_ts_end: parsed.ts_end,
+                                user_ts_start: parsed.ts_start.clone(),
+                                user_ts_end: parsed.ts_end.clone(),
                                 work_slot,
                                 work_slot_idx,
                             },
@@ -2236,6 +2236,10 @@ impl<'drm> GravityExecShared<'drm> {
                                     .push_within_capacity(fl)
                                     .map_err(|_| ENOMEM)?;
                                 Ok(None)
+                            }
+                            Err(e) if e == EAGAIN || e == EBUSY => {
+                                ms_q.release_work_slot_unused(work_slot_idx, false);
+                                Ok(Some(ParsedCmd::Compute(parsed)))
                             }
                             Err(e) => {
                                 ms_q.release_work_slot_unused(work_slot_idx, false);
@@ -3137,6 +3141,7 @@ impl<'drm> GravityExecShared<'drm> {
                                             job.queue.clone_arc(),
                                             done_fl.work_slot_idx,
                                             done_fl.is_render,
+                                            done_fl.notifier_slot_idx,
                                         ));
                                         record_queue_progress(&mut progressed_queues, qid, job_id);
                                         if done_fl.is_render {
@@ -3210,10 +3215,10 @@ impl<'drm> GravityExecShared<'drm> {
                 lane_pool.release_render_slot(lane_idx, slot_idx);
             }
         }
-        while let Some((queue, slot_idx, is_render)) = retired_ms_slots.pop() {
+        while let Some((queue, slot_idx, is_render, notifier_slot_idx)) = retired_ms_slots.pop() {
             let mut q_inner = queue.lock_inner();
             if let QueueBackend::Microsequence(ref mut ms_q) = q_inner.backend {
-                ms_q.release_work_slot(slot_idx, is_render);
+                ms_q.release_work_slot(slot_idx, is_render, notifier_slot_idx);
             }
         }
 
@@ -3579,7 +3584,7 @@ impl<'drm> GravityExecShared<'drm> {
             if fl.quiescent {
                 let mut q_inner = job.queue.lock_inner();
                 if let QueueBackend::Microsequence(ref mut ms_q) = q_inner.backend {
-                    ms_q.release_work_slot(fl.work_slot_idx, fl.is_render);
+                    ms_q.release_work_slot(fl.work_slot_idx, fl.is_render, fl.notifier_slot_idx);
                 }
             }
         }

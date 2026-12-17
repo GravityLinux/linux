@@ -12,6 +12,12 @@ use kernel::{
     },
     prelude::*,
     sync::Arc,
+    time::{
+        delay::fsleep,
+        Delta,
+        Instant,
+        Monotonic, //
+    },
     uapi, //
 };
 
@@ -54,7 +60,10 @@ use crate::{
         render::RenderGeometry, //
     },
     hw::regs::uat,
-    mem::dsb_sy,
+    mem::{
+        dsb_sy,
+        CachedFwPtr, //
+    },
     mmu::{
         MmuSlots,
         Vm,
@@ -174,7 +183,206 @@ impl MicroseqLane {
     }
 }
 
-/// One reusable 4-page firmware work/microseq/barrier/notifier/timestamp staging slot.
+/// Number of decoupled `0x100`-byte notifier slots per queue (`64 * 0x100 == 16 KiB`).
+const NOTIFIER_POOL_SLOTS: usize = 64;
+const NOTIFIER_SLOT_STRIDE: usize = 0x100;
+const NOTIFIER_THRESHOLD_STRIDE: usize = 8;
+/// Bounded wait for firmware to unlink any remaining notifiers during teardown.
+const NOTIFIER_UNLINK_TIMEOUT_MS: i64 = 500;
+/// Stride in bytes per work slot in the per-queue shared fallback host-timestamp page
+/// (`4 * u64`: TA start/end + FR start/end, or CL start/end).
+const HOST_TS_SLOT_STRIDE: usize = 32;
+
+/// One slot in [`MicroseqNotifierPool`].
+struct MicroseqNotifierSlot {
+    notifier_va: u64,
+    threshold_va: u64,
+    ptr_active_links: CachedFwPtr,
+    active_flights: u32,
+}
+
+/// Decoupled per-queue shared notifier + threshold pool used on microsequence
+/// profiles that expose `active_links` (`prof.notifier_active_links_offset.is_some()`).
+///
+/// Decoupling the notifier from [`MicroseqWorkSlot`] lets individual flights
+/// retire their work, TVB scene, and scratch slots immediately upon stamp
+/// completion while keeping each notifier slot pinned until both
+/// `active_flights == 0` and firmware's `active_links == 0` (with zero ASC
+/// cache flush needed because both pages are mapped `PTE_FW_SHARED_RW`).
+pub(crate) struct MicroseqNotifierPool {
+    notifiers_va: u64,
+    thresholds_va: u64,
+    active_links_offset: u64,
+    slots: KVec<MicroseqNotifierSlot>,
+    next_cursor: usize,
+}
+
+impl MicroseqNotifierPool {
+    fn create(
+        dev: &Device<Bound>,
+        slots: &MmuSlots,
+        fw: &mut FirmwareSession,
+        active_links_offset: u64,
+        notifier_size: usize,
+    ) -> Result<Self> {
+        let page = uat::PAGE_SIZE;
+        if notifier_size > NOTIFIER_SLOT_STRIDE
+            || NOTIFIER_POOL_SLOTS * NOTIFIER_SLOT_STRIDE > page
+            || NOTIFIER_POOL_SLOTS * NOTIFIER_THRESHOLD_STRIDE > page
+        {
+            return Err(EINVAL);
+        }
+        let notifiers_va = slots.alloc_fw_va(page as u64, page as u64)?;
+        if let Err(e) = fw.alloc_and_map_fw(dev, notifiers_va, page, uat::PTE_FW_SHARED_RW) {
+            let _ = slots.free_fw_va(notifiers_va, page as u64);
+            return Err(e);
+        }
+        let thresholds_va = match slots.alloc_fw_va(page as u64, page as u64) {
+            Ok(va) => va,
+            Err(e) => {
+                fw.unmap_and_free_fw(notifiers_va, page);
+                let _ = slots.free_fw_va(notifiers_va, page as u64);
+                return Err(e);
+            }
+        };
+        if let Err(e) = fw.alloc_and_map_fw(dev, thresholds_va, page, uat::PTE_FW_SHARED_RW) {
+            let _ = slots.free_fw_va(thresholds_va, page as u64);
+            fw.unmap_and_free_fw(notifiers_va, page);
+            let _ = slots.free_fw_va(notifiers_va, page as u64);
+            return Err(e);
+        }
+        let mut pool_slots = match KVec::with_capacity(NOTIFIER_POOL_SLOTS, GFP_KERNEL) {
+            Ok(v) => v,
+            Err(e) => {
+                fw.unmap_and_free_fw(thresholds_va, page);
+                let _ = slots.free_fw_va(thresholds_va, page as u64);
+                fw.unmap_and_free_fw(notifiers_va, page);
+                let _ = slots.free_fw_va(notifiers_va, page as u64);
+                return Err(e.into());
+            }
+        };
+        for i in 0..NOTIFIER_POOL_SLOTS {
+            let notifier_va = notifiers_va + (i * NOTIFIER_SLOT_STRIDE) as u64;
+            let threshold_va = thresholds_va + (i * NOTIFIER_THRESHOLD_STRIDE) as u64;
+            let ptr_active_links = fw.cache_fw_u32(notifier_va + active_links_offset);
+            let _ = pool_slots.push_within_capacity(MicroseqNotifierSlot {
+                notifier_va,
+                threshold_va,
+                ptr_active_links,
+                active_flights: 0,
+            });
+        }
+        Ok(Self {
+            notifiers_va,
+            thresholds_va,
+            active_links_offset,
+            slots: pool_slots,
+            next_cursor: 0,
+        })
+    }
+
+    /// Acquire a free notifier slot with `active_flights == 0 && active_links == 0`
+    /// in round-robin order, marking `active_flights = 1`.
+    fn acquire(&mut self, fw: &FirmwareSession) -> Result<(u16, u64, u64)> {
+        let n = self.slots.len();
+        for step in 0..n {
+            let idx = (self.next_cursor + step) % n;
+            let slot = &mut self.slots[idx];
+            if slot.active_flights != 0 {
+                continue;
+            }
+            let active_links = match slot.ptr_active_links.read_u32_fast() {
+                Some(v) => v,
+                None => fw.read_fw_u32(slot.notifier_va + self.active_links_offset)?,
+            };
+            if active_links == 0 {
+                slot.active_flights = 1;
+                self.next_cursor = (idx + 1) % n;
+                return Ok((idx as u16, slot.notifier_va, slot.threshold_va));
+            }
+        }
+        Err(EBUSY)
+    }
+
+    #[inline]
+    fn add_flight(&mut self, slot_idx: u16) {
+        if let Some(slot) = self.slots.get_mut(usize::from(slot_idx)) {
+            slot.active_flights = slot.active_flights.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn release_flight(&mut self, slot_idx: u16) {
+        if let Some(slot) = self.slots.get_mut(usize::from(slot_idx)) {
+            slot.active_flights = slot.active_flights.saturating_sub(1);
+        }
+    }
+
+    fn all_unlinked(&self, fw: &FirmwareSession) -> Result<bool> {
+        for slot in self.slots.iter() {
+            let active_links = match slot.ptr_active_links.read_u32_fast() {
+                Some(v) => v,
+                None => fw.read_fw_u32(slot.notifier_va + self.active_links_offset)?,
+            };
+            if active_links != 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn wait_all_unlinked(&self, fw: &FirmwareSession) -> bool {
+        let start = Instant::<Monotonic>::now();
+        let mut fast_polls = 0u32;
+        loop {
+            if fw.has_crashed() {
+                return false;
+            }
+            match self.all_unlinked(fw) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => return false,
+            }
+            if start.elapsed().as_millis() >= NOTIFIER_UNLINK_TIMEOUT_MS {
+                return false;
+            }
+            if fast_polls < 50 {
+                fast_polls += 1;
+                fsleep(Delta::from_micros(10));
+            } else {
+                fsleep(Delta::from_micros(200));
+            }
+        }
+    }
+
+    fn unmap_deferred(
+        &self,
+        slots: &MmuSlots,
+        fw: &mut FirmwareSession,
+        batch: &mut crate::boot::FwUnmapBatch,
+    ) {
+        let page = uat::PAGE_SIZE;
+        for va in [self.notifiers_va, self.thresholds_va] {
+            fw.unmap_fw_deferred(va, page, batch);
+            let _ = slots.free_fw_va(va, page as u64);
+        }
+    }
+}
+
+/// Firmware VA span of one [`MicroseqWorkSlot`]: 4 pages (`64 KiB`) on uncached
+/// queues and on ASC-cached queues with a decoupled [`MicroseqNotifierPool`];
+/// 5 pages (`80 KiB`) only when an ASC-cached queue embeds a shared notifier page.
+#[inline]
+const fn work_slot_span(asc_cached: bool, has_notifier_pool: bool) -> usize {
+    if asc_cached && !has_notifier_pool {
+        5 * uat::PAGE_SIZE
+    } else {
+        4 * uat::PAGE_SIZE
+    }
+}
+
+/// One reusable 4-page (or 5-page without decoupled notifier pool) firmware
+/// work/microseq/barrier/timestamp staging slot.
 #[derive(Copy, Clone)]
 pub(crate) struct MicroseqWorkSlot {
     pub(crate) work_va: u64,
@@ -189,36 +397,43 @@ impl MicroseqWorkSlot {
         fw: &mut FirmwareSession,
         dual_alias: bool,
         asc_cached: bool,
+        has_notifier_pool: bool,
     ) -> Result<Self> {
         let page = uat::PAGE_SIZE;
         let alias_span = 3 * page;
-        let shared_off = alias_span;
-        let extra_priv_off = alias_span + page;
-        let work_span = if asc_cached { 5 * page } else { 4 * page };
+        let work_span = work_slot_span(asc_cached, has_notifier_pool);
         let work_va = slots.alloc_fw_va(work_span as u64, page as u64)?;
-        let priv_flags = if asc_cached {
-            uat::PTE_FW_PRIVATE_RW
+        if asc_cached && has_notifier_pool {
+            // Decoupled notifier + fallback host-timestamp pages live outside
+            // the work slot, so all 4 slot pages (TA/FR/CL work + microseq on
+            // pages 0..3 and non-aliased ASC-only barriers/InitBM/timestamps on
+            // page 3) are uniformly `PTE_FW_PRIVATE_RW`.
+            if let Err(e) = fw.alloc_and_map_fw(dev, work_va, work_span, uat::PTE_FW_PRIVATE_RW) {
+                let _ = slots.free_fw_va(work_va, work_span as u64);
+                return Err(e);
+            }
+        } else if !asc_cached {
+            if let Err(e) = fw.alloc_and_map_fw(dev, work_va, work_span, uat::PTE_FW_SHARED_RW) {
+                let _ = slots.free_fw_va(work_va, work_span as u64);
+                return Err(e);
+            }
         } else {
-            uat::PTE_FW_SHARED_RW
-        };
-        // On G16G, map pages 0..3 (TA/FR/CL Work + Microseq descriptors) and
-        // non-aliased page 4 (`+0x10000`, holding WaitBarrier/InitBM/threshold/
-        // non-host-polled timestamps with firmware VAs) as ASC-cached
-        // (`PTE_FW_PRIVATE_RW`), batch-flushed via `flush_fw_cache_with_sgx`
-        // once per pool wrap (~232 commands) and on teardown. Page 3 (`+0xc000`)
-        // holds host-polled NotifierG16G / fallback timestamps (`PTE_FW_SHARED_RW`).
-        if let Err(e) = fw.alloc_and_map_fw(dev, work_va, alias_span, priv_flags) {
-            let _ = slots.free_fw_va(work_va, work_span as u64);
-            return Err(e);
-        }
-        if let Err(e) =
-            fw.alloc_and_map_fw(dev, work_va + shared_off as u64, page, uat::PTE_FW_SHARED_RW)
-        {
-            fw.unmap_and_free_fw(work_va, alias_span);
-            let _ = slots.free_fw_va(work_va, work_span as u64);
-            return Err(e);
-        }
-        if asc_cached {
+            let shared_off = alias_span;
+            let extra_priv_off = alias_span + page;
+            if let Err(e) = fw.alloc_and_map_fw(dev, work_va, alias_span, uat::PTE_FW_PRIVATE_RW) {
+                let _ = slots.free_fw_va(work_va, work_span as u64);
+                return Err(e);
+            }
+            if let Err(e) = fw.alloc_and_map_fw(
+                dev,
+                work_va + shared_off as u64,
+                page,
+                uat::PTE_FW_SHARED_RW,
+            ) {
+                fw.unmap_and_free_fw(work_va, alias_span);
+                let _ = slots.free_fw_va(work_va, work_span as u64);
+                return Err(e);
+            }
             if let Err(e) = fw.alloc_and_map_fw(
                 dev,
                 work_va + extra_priv_off as u64,
@@ -232,8 +447,8 @@ impl MicroseqWorkSlot {
         }
         let work_alias_va = if dual_alias {
             // Only alias pages 0..3 (TA/FR/CL work descriptors read by the GPU
-            // register loader) RO into `ctx0`/user VM; never expose pages 3..5
-            // (notifiers, thresholds, timestamps, barriers with firmware VAs).
+            // register loader) RO into `ctx0`/user VM; never expose page 3+
+            // (barriers, InitBM, timestamps, or embedded notifiers with FW VAs).
             match fw_va_to_ctx0_alias(fw, work_va) {
                 Ok(alias) => {
                     if let Err(e) = fw.alias_fw_to_ctx0(
@@ -284,9 +499,10 @@ impl MicroseqWorkSlot {
 }
 
 /// Shared per-batch render notifier state (`threshold = 2 * count`) spanning
-/// consecutive G16G renders staged before a single [`MicroseqQueueStorage::flush_staged`].
+/// consecutive renders staged before a single [`MicroseqQueueStorage::flush_staged`].
 #[derive(Copy, Clone)]
 struct StagedRenderNotifier {
+    notifier_slot_idx: Option<u16>,
     notifier_va: u64,
     threshold_va: u64,
     count: u32,
@@ -302,6 +518,9 @@ pub(crate) struct MicroseqQueueStorage {
     pub(crate) fr: MicroseqLane,
     pub(crate) shared_jobs_va: u64,
     pub(crate) shared_context_va: u64,
+    pub(crate) notifier_pool: Option<MicroseqNotifierPool>,
+    pub(crate) host_ts_va: u64,
+    pub(crate) host_ts_size: usize,
     pub(crate) work_slots: KVec<MicroseqWorkSlot>,
     pub(crate) clean_slots: KVec<usize>,
     pub(crate) dirty_slots: KVec<usize>,
@@ -408,6 +627,33 @@ impl MicroseqQueueStorage {
         let max_cl_inflight = ((prof.codec.ring_capacity / 3) as usize).clamp(1, 112);
         let max_rd_inflight = ((prof.codec.ring_capacity / 4) as usize).clamp(1, 112);
         let slot_pool = (max_cl_inflight + max_rd_inflight + 8).min(240);
+        let notifier_pool = match prof.notifier_active_links_offset {
+            Some(off) => Some(MicroseqNotifierPool::create(
+                dev,
+                slots,
+                fw,
+                off,
+                codec.notifier_size,
+            )?),
+            None => None,
+        };
+        let has_notifier_pool = notifier_pool.is_some();
+        let (host_ts_va, host_ts_size) = if asc_cached_slots && has_notifier_pool {
+            let sz = (slot_pool * HOST_TS_SLOT_STRIDE + page - 1) & !(page - 1);
+            let va = slots.alloc_fw_va(sz as u64, page as u64)?;
+            if let Err(e) = fw.alloc_and_map_fw(dev, va, sz, uat::PTE_FW_SHARED_RW) {
+                let _ = slots.free_fw_va(va, sz as u64);
+                if let Some(ref pool) = notifier_pool {
+                    let mut batch = crate::boot::FwUnmapBatch::new();
+                    pool.unmap_deferred(slots, fw, &mut batch);
+                    fw.finish_fw_unmap_batch(&mut batch);
+                }
+                return Err(e);
+            }
+            (va, sz)
+        } else {
+            (0, 0)
+        };
         let mut work_slots = KVec::with_capacity(slot_pool, GFP_KERNEL)?;
         let slot0 = MicroseqWorkSlot::allocate(
             dev,
@@ -416,6 +662,7 @@ impl MicroseqQueueStorage {
             fw,
             prof.dual_alias_work_slots,
             asc_cached_slots,
+            has_notifier_pool,
         )?;
         work_slots.push(slot0, GFP_KERNEL)?;
         let mut clean_slots = KVec::with_capacity(slot_pool, GFP_KERNEL)?;
@@ -442,6 +689,9 @@ impl MicroseqQueueStorage {
             fr,
             shared_jobs_va,
             shared_context_va,
+            notifier_pool,
+            host_ts_va,
+            host_ts_size,
             work_slots,
             clean_slots,
             dirty_slots,
@@ -692,6 +942,7 @@ impl MicroseqQueueStorage {
                 fw,
                 self.dual_alias_work_slots,
                 self.asc_cached_slots,
+                self.notifier_pool.is_some(),
             )?;
             let idx = self.work_slots.len();
             self.work_slots.push(slot, GFP_KERNEL)?;
@@ -715,8 +966,22 @@ impl MicroseqQueueStorage {
         Err(EBUSY)
     }
 
-    /// Return a retired microsequence work VA slot to the dirty/clean pool.
-    pub(crate) fn release_work_slot(&mut self, idx: usize, is_render: bool) {
+    #[inline]
+    fn release_notifier_flight(&mut self, notifier_slot_idx: Option<u16>) {
+        if let (Some(pool), Some(slot_idx)) = (&mut self.notifier_pool, notifier_slot_idx) {
+            pool.release_flight(slot_idx);
+        }
+    }
+
+    /// Return a retired microsequence work VA slot to the dirty/clean pool and
+    /// drop the flight's reference on its decoupled notifier slot (if any).
+    pub(crate) fn release_work_slot(
+        &mut self,
+        idx: usize,
+        is_render: bool,
+        notifier_slot_idx: Option<u16>,
+    ) {
+        self.release_notifier_flight(notifier_slot_idx);
         if is_render {
             self.rd_in_flight = self.rd_in_flight.saturating_sub(1);
         } else {
@@ -752,6 +1017,11 @@ impl MicroseqQueueStorage {
             if fw.has_crashed() {
                 return false;
             }
+            if let Some(ref pool) = self.notifier_pool {
+                if !pool.wait_all_unlinked(fw) {
+                    return false;
+                }
+            }
             // `shared_context_va` is mapped `PTE_FW_PRIVATE_RW` on ASC-cached
             // queues, so flush ASC's private D-cache to DRAM *before* host
             // reads firmware's written context indices inside
@@ -769,7 +1039,7 @@ impl MicroseqQueueStorage {
         }
         let page = uat::PAGE_SIZE;
         let alias_span = 3 * page;
-        let work_span = if self.asc_cached_slots { 5 * page } else { 4 * page };
+        let work_span = work_slot_span(self.asc_cached_slots, self.notifier_pool.is_some());
         let mut batch = crate::boot::FwUnmapBatch::new();
         for slot in self.work_slots.iter() {
             if slot.work_alias_va != slot.work_va {
@@ -778,6 +1048,13 @@ impl MicroseqQueueStorage {
             }
             fw.unmap_fw_deferred(slot.work_va, work_span, &mut batch);
             let _ = slots.free_fw_va(slot.work_va, work_span as u64);
+        }
+        if let Some(ref pool) = self.notifier_pool {
+            pool.unmap_deferred(slots, fw, &mut batch);
+        }
+        if self.host_ts_va != 0 && self.host_ts_size != 0 {
+            fw.unmap_fw_deferred(self.host_ts_va, self.host_ts_size, &mut batch);
+            let _ = slots.free_fw_va(self.host_ts_va, self.host_ts_size as u64);
         }
         for va in [
             self.shared_tail_ta_va,
@@ -942,73 +1219,105 @@ pub(crate) fn stage_and_kick_microseq_compute(
     let (user_ts_end_va, host_ts_end, alias_ts_end) =
         split_ts(input.user_ts_end, prof.has_fw_user_timestamp_ops);
 
-    // Place compute Work + microsequence on ASC-cached page 2 (`+0x8000`),
-    // host-polled NotifierG16G / fallback timestamps on shared page 3 (`+0xc000`),
-    // and ASC-only threshold/timestamps/WaitBarriers on non-aliased cached page 4
-    // (`+0x10000`) when `storage.asc_cached_slots` is enabled.
     let base_va = input.work_slot.work_va;
     let work_va = base_va + 0x8000;
     let alias_va = input.work_slot.work_alias_va + 0x8000;
     let microseq_va = work_va + 0x1000;
-    let notifier_va = base_va + 0xc000;
-    let priv_item_page = if storage.asc_cached_slots {
+    let has_notifier_pool = storage.notifier_pool.is_some();
+    let priv_item_page = if storage.asc_cached_slots && !has_notifier_pool {
         base_va + 0x10000
     } else {
         base_va + 0xc000
     };
-    let threshold_va = priv_item_page + 0x100;
-    let ts_start_va = if host_ts_start.is_some() {
+    let host_ts_base = if storage.host_ts_va != 0 {
+        storage.host_ts_va + (input.work_slot_idx as u64) * (HOST_TS_SLOT_STRIDE as u64)
+    } else {
         base_va + 0xc200
+    };
+    let ts_start_va = if host_ts_start.is_some() {
+        host_ts_base
     } else {
         priv_item_page + 0x200
     };
     let ts_end_va = if host_ts_end.is_some() {
-        base_va + 0xc208
+        host_ts_base + 8
     } else {
         priv_item_page + 0x208
     };
     let barrier_base_va = priv_item_page + 0x800;
 
-    let next_stamp = storage.cl.stamp_value.wrapping_add(0x100);
-    let next_counter = storage.cl.counter.wrapping_add(1);
-    let ordinal = storage.cl.ordinal.wrapping_add(1);
-    let uuid = storage.base_uuid.wrapping_add(ordinal);
+    let (notifier_slot_idx, notifier_va, threshold_va) =
+        if let Some(ref mut pool) = storage.notifier_pool {
+            let (idx, nva, tva) = pool.acquire(fw)?;
+            (Some(idx), nva, tva)
+        } else {
+            (None, base_va + 0xc000, priv_item_page + 0x100)
+        };
 
-    // 1. Stage external WaitBarrier items for any cross-lane upstream Stamp
-    //    dependencies (same-lane CL->CL dependencies execute in strict inner-ring
-    //    FIFO order and are elided unless the preceding CL wrote firmware user
-    //    timestamps that the follow-up compute shader may read).
-    let mut cl_items = [0u64; 4];
-    let mut cl_n = 0usize;
-    let mut bar_off = 0u64;
-    let mut bbuf = [0u8; MICROSEQ_MAX_BARRIER_BYTES];
-    let mut waited_self_ts = false;
-    for dep in input.deps {
-        if let DepToken::Stamp {
-            fw_stamp_va,
-            value,
-            event_slot,
-            has_fw_user_ts,
-            ..
-        } = *dep
-        {
-            if fw_stamp_va == storage.cl.fw_stamp_va {
-                if !has_fw_user_ts {
-                    continue;
+    let orig_cl_write = storage.cl.write_idx;
+    let stage_res = (|| -> Result<(MicroseqFlight, DepToken)> {
+        let next_stamp = storage.cl.stamp_value.wrapping_add(0x100);
+        let next_counter = storage.cl.counter.wrapping_add(1);
+        let ordinal = storage.cl.ordinal.wrapping_add(1);
+        let uuid = storage.base_uuid.wrapping_add(ordinal);
+
+        // 1. Stage external WaitBarrier items for any cross-lane upstream Stamp
+        //    dependencies (same-lane CL->CL dependencies execute in strict inner-ring
+        //    FIFO order and are elided unless the preceding CL wrote firmware user
+        //    timestamps that the follow-up compute shader may read).
+        let mut cl_items = [0u64; 4];
+        let mut cl_n = 0usize;
+        let mut bar_off = 0u64;
+        let mut bbuf = [0u8; MICROSEQ_MAX_BARRIER_BYTES];
+        let mut waited_self_ts = false;
+        for dep in input.deps {
+            if let DepToken::Stamp {
+                fw_stamp_va,
+                value,
+                event_slot,
+                has_fw_user_ts,
+                ..
+            } = *dep
+            {
+                if fw_stamp_va == storage.cl.fw_stamp_va {
+                    if !has_fw_user_ts {
+                        continue;
+                    }
+                    if value == storage.cl.stamp_value {
+                        waited_self_ts = true;
+                    }
                 }
-                if value == storage.cl.stamp_value {
-                    waited_self_ts = true;
-                }
+                let blen = (codec.encode_barrier)(
+                    &MicroseqBarrierParams {
+                        wait_stamp_va: fw_stamp_va,
+                        wait_value: value,
+                        wait_event_slot: event_slot,
+                        stamp_self: next_stamp,
+                        uuid,
+                        external: true,
+                        wait_fw_ts: has_fw_user_ts,
+                        internal_barrier_type: 0,
+                    },
+                    &mut bbuf,
+                )
+                .map_err(|_| EINVAL)?;
+                let bva = barrier_base_va + bar_off;
+                fw.write_fw_bytes(bva, &bbuf[..blen])?;
+                cl_items[cl_n] = bva;
+                cl_n += 1;
+                bar_off += 0x40;
             }
+        }
+        if storage.cl.last_had_fw_user_ts && storage.cl.stamp_value != 0 && !waited_self_ts {
             let blen = (codec.encode_barrier)(
                 &MicroseqBarrierParams {
-                    wait_stamp_va: fw_stamp_va,
-                    wait_value: value,
-                    wait_event_slot: event_slot,
+                    wait_stamp_va: storage.cl.fw_stamp_va,
+                    wait_value: storage.cl.stamp_value,
+                    wait_event_slot: storage.cl.event_slot,
                     stamp_self: next_stamp,
                     uuid,
                     external: true,
-                    wait_fw_ts: has_fw_user_ts,
+                    wait_fw_ts: true,
                     internal_barrier_type: 0,
                 },
                 &mut bbuf,
@@ -1018,185 +1327,177 @@ pub(crate) fn stage_and_kick_microseq_compute(
             fw.write_fw_bytes(bva, &bbuf[..blen])?;
             cl_items[cl_n] = bva;
             cl_n += 1;
-            bar_off += 0x40;
         }
-    }
-    if storage.cl.last_had_fw_user_ts && storage.cl.stamp_value != 0 && !waited_self_ts {
-        let blen = (codec.encode_barrier)(
-            &MicroseqBarrierParams {
-                wait_stamp_va: storage.cl.fw_stamp_va,
-                wait_value: storage.cl.stamp_value,
-                wait_event_slot: storage.cl.event_slot,
-                stamp_self: next_stamp,
-                uuid,
-                external: true,
-                wait_fw_ts: true,
-                internal_barrier_type: 0,
-            },
-            &mut bbuf,
-        )
-        .map_err(|_| EINVAL)?;
-        let bva = barrier_base_va + bar_off;
-        fw.write_fw_bytes(bva, &bbuf[..blen])?;
-        cl_items[cl_n] = bva;
-        cl_n += 1;
-    }
 
-    // 2. Write optional CDM cache-drain trampoline into VM kernel carveout.
-    let cdm_entry_va = if let Some(encode_tramp) = codec.encode_cdm_trampoline {
-        let mut tramp = [0u8; 12];
-        encode_tramp(input.cmd.cdm_ctrl_stream_base, &mut tramp);
-        let tramp_va = storage.cl_trampoline_va + (input.work_slot_idx as u64) * 0x40;
-        input.vm.write_kernel_bytes(tramp_va, &tramp)?;
-        Some(tramp_va)
-    } else {
-        None
-    };
+        // 2. Write optional CDM cache-drain trampoline into VM kernel carveout.
+        let cdm_entry_va = if let Some(encode_tramp) = codec.encode_cdm_trampoline {
+            let mut tramp = [0u8; 12];
+            encode_tramp(input.cmd.cdm_ctrl_stream_base, &mut tramp);
+            let tramp_va = storage.cl_trampoline_va + (input.work_slot_idx as u64) * 0x40;
+            input.vm.write_kernel_bytes(tramp_va, &tramp)?;
+            Some(tramp_va)
+        } else {
+            None
+        };
 
-    // 3. Encode Notifier + Threshold + Compute Work + Microsequence program.
-    fw.write_fw_u64(threshold_va, 1)?;
-    if let Some(write_hdr) = codec.write_notifier_header {
-        let buf = fw.fw_bytes_mut(notifier_va, codec.notifier_size)?;
-        write_hdr(
-            threshold_va,
-            next_counter as u32,
-            u32::from(input.asid),
-            buf,
-        )
-        .map_err(|_| EINVAL)?;
-    } else {
-        let mut nbuf = [0u8; MICROSEQ_MAX_NOTIFIER_BYTES];
-        let nlen = (codec.encode_notifier)(
-            threshold_va,
-            next_counter as u32,
-            1,
-            u32::from(input.asid),
-            &mut nbuf,
-        )
-        .map_err(|_| EINVAL)?;
-        fw.write_fw_bytes(notifier_va, &nbuf[..nlen])?;
-    }
-    fw.write_fw_u64(ts_start_va, 0)?;
-    fw.write_fw_u64(ts_end_va, 0)?;
-
-    let params = MicroseqComputeParams {
-        cmd: input.cmd,
-        usc_exec_base: input.usc_exec_base,
-        asid: u32::from(input.asid),
-        counter: next_counter,
-        ordinal,
-        uuid,
-        event_slot: storage.cl.event_slot,
-        event_generation: next_counter as u32,
-        stamp_value: next_stamp,
-        work_va,
-        register_alias_va: alias_va + 0x20,
-        microseq_va,
-        queue_va: storage.cl.queue_va,
-        stats_va: fw.stage_stats_va(Stage::Compute),
-        notifier_va,
-        support_va: input.compute_pool.map_or(0, |p| p.support_va),
-        driver_stamp_va: storage.cl.driver_stamp_va,
-        fw_stamp_va: storage.cl.fw_stamp_va,
-        ts_start_va,
-        ts_end_va,
-        user_ts_start_va,
-        user_ts_end_va,
-        save_area_va: storage.cl_save_va,
-        scratch_va: storage.cl_scratch_va,
-        marker_va: storage.cl_marker_va,
-        cdm_entry_va,
-        attachments: input.attachments,
-    };
-
-    storage.work_stage[..MICROSEQ_MAX_COMPUTE_WORK_BYTES].fill(0);
-    let wlen = (codec.encode_compute_work)(
-        &params,
-        &mut storage.work_stage[..MICROSEQ_MAX_COMPUTE_WORK_BYTES],
-    )
-    .map_err(|_| EINVAL)?;
-    storage.ms_stage[..MICROSEQ_MAX_PROGRAM_BYTES].fill(0);
-    let mlen = (codec.encode_compute_microseq)(
-        &params,
-        &mut storage.ms_stage[..MICROSEQ_MAX_PROGRAM_BYTES],
-    )
-    .map_err(|_| EINVAL)?;
-
-    fw.write_fw_bytes(work_va, &storage.work_stage[..wlen])?;
-    fw.write_fw_bytes(microseq_va, &storage.ms_stage[..mlen])?;
-    if let Some(pool) = input.compute_pool {
-        if prof.bumps_operand_aux {
-            let next = fw.read_fw_u32(pool.aux_va)?.wrapping_add(1);
-            fw.write_fw_u32(pool.aux_va, next)?;
+        // 3. Encode Notifier + Threshold + Compute Work + Microsequence program.
+        fw.write_fw_u64(threshold_va, 1)?;
+        if let Some(write_hdr) = codec.write_notifier_header {
+            let buf = fw.fw_bytes_mut(notifier_va, codec.notifier_size)?;
+            write_hdr(
+                threshold_va,
+                next_counter as u32,
+                u32::from(input.asid),
+                buf,
+            )
+            .map_err(|_| EINVAL)?;
+        } else {
+            let mut nbuf = [0u8; MICROSEQ_MAX_NOTIFIER_BYTES];
+            let nlen = (codec.encode_notifier)(
+                threshold_va,
+                next_counter as u32,
+                1,
+                u32::from(input.asid),
+                &mut nbuf,
+            )
+            .map_err(|_| EINVAL)?;
+            fw.write_fw_bytes(notifier_va, &nbuf[..nlen])?;
         }
-    }
-    let orig_cl_write = storage.cl.write_idx;
-    let push_res = (|| -> Result {
+        fw.write_fw_u64(ts_start_va, 0)?;
+        fw.write_fw_u64(ts_end_va, 0)?;
+
+        let params = MicroseqComputeParams {
+            cmd: input.cmd,
+            usc_exec_base: input.usc_exec_base,
+            asid: u32::from(input.asid),
+            counter: next_counter,
+            ordinal,
+            uuid,
+            event_slot: storage.cl.event_slot,
+            event_generation: next_counter as u32,
+            stamp_value: next_stamp,
+            work_va,
+            register_alias_va: alias_va + 0x20,
+            microseq_va,
+            queue_va: storage.cl.queue_va,
+            stats_va: fw.stage_stats_va(Stage::Compute),
+            notifier_va,
+            support_va: input.compute_pool.map_or(0, |p| p.support_va),
+            driver_stamp_va: storage.cl.driver_stamp_va,
+            fw_stamp_va: storage.cl.fw_stamp_va,
+            ts_start_va,
+            ts_end_va,
+            user_ts_start_va,
+            user_ts_end_va,
+            save_area_va: storage.cl_save_va,
+            scratch_va: storage.cl_scratch_va,
+            marker_va: storage.cl_marker_va,
+            cdm_entry_va,
+            attachments: input.attachments,
+        };
+
+        storage.work_stage[..MICROSEQ_MAX_COMPUTE_WORK_BYTES].fill(0);
+        let wlen = (codec.encode_compute_work)(
+            &params,
+            &mut storage.work_stage[..MICROSEQ_MAX_COMPUTE_WORK_BYTES],
+        )
+        .map_err(|_| EINVAL)?;
+        storage.ms_stage[..MICROSEQ_MAX_PROGRAM_BYTES].fill(0);
+        let mlen = (codec.encode_compute_microseq)(
+            &params,
+            &mut storage.ms_stage[..MICROSEQ_MAX_PROGRAM_BYTES],
+        )
+        .map_err(|_| EINVAL)?;
+
+        fw.write_fw_bytes(work_va, &storage.work_stage[..wlen])?;
+        fw.write_fw_bytes(microseq_va, &storage.ms_stage[..mlen])?;
+        if let Some(pool) = input.compute_pool {
+            if prof.bumps_operand_aux {
+                let next = fw.read_fw_u32(pool.aux_va)?.wrapping_add(1);
+                fw.write_fw_u32(pool.aux_va, next)?;
+            }
+        }
         for &bva in &cl_items[..cl_n] {
             let _ = storage.cl.push_inner_item(fw, bva)?;
         }
         let _ = storage.cl.push_inner_item(fw, work_va)?;
-        Ok(())
-    })();
-    if let Err(e) = push_res {
-        storage.cl.write_idx = orig_cl_write;
-        return Err(e);
-    }
-    let has_fw_user_ts = user_ts_start_va != 0 || user_ts_end_va != 0;
-    let is_first = storage.cl.stamp_value == 0;
-    storage.cl.stamp_value = next_stamp;
-    storage.cl.counter = next_counter;
-    storage.cl.ordinal = ordinal;
-    storage.cl.last_had_fw_user_ts = has_fw_user_ts;
-    storage.pending_cl = Some((
-        input.channel_idx,
-        storage.pending_cl.map_or(is_first, |(_, f)| f || is_first),
-    ));
 
-    let token = DepToken::Stamp {
-        fw_stamp_va: storage.cl.fw_stamp_va,
-        value: next_stamp,
-        event_slot: storage.cl.event_slot,
-        stage: Stage::Compute,
-        has_fw_user_ts,
-    };
-    let flight = MicroseqFlight {
-        work_slot_idx: input.work_slot_idx,
-        fw_stamp_va: storage.cl.fw_stamp_va,
-        driver_stamp_va: storage.cl.driver_stamp_va,
-        secondary_driver_stamp_va: 0,
-        secondary_target_stamp: 0,
-        notifier_va,
-        target_stamp: next_stamp,
-        ts_start_va,
-        ts_end_va,
-        ts_secondary_start_va: 0,
-        ts_secondary_end_va: 0,
-        ptr_driver_stamp: fw.cache_fw_u32(storage.cl.driver_stamp_va),
-        ptr_secondary_driver_stamp: crate::mem::CachedFwPtr::empty(),
-        ptr_notifier_active_links: match (prof.notifier_active_links_offset, notifier_va) {
-            (Some(off), va) if va != 0 => fw.cache_fw_u32(va + off),
-            _ => crate::mem::CachedFwPtr::empty(),
-        },
-        ptr_ts_start: fw.cache_fw_u64(ts_start_va),
-        ptr_ts_end: fw.cache_fw_u64(ts_end_va),
-        ptr_ts_secondary_start: crate::mem::CachedFwPtr::empty(),
-        ptr_ts_secondary_end: crate::mem::CachedFwPtr::empty(),
-        user_ts_start: host_ts_start,
-        user_ts_end: host_ts_end,
-        user_ts_secondary_start: None,
-        user_ts_secondary_end: None,
-        _ts_aliases: [alias_ts_start, alias_ts_end, None, None],
-        completed: false,
-        quiescent: false,
-        scratch_ring_va: 0,
-        scratch_slot_idx: 0,
-        tvb_scene_idx: None,
-        mesh_payload_slot: None,
-        is_render: false,
-        is_init_bm: false,
-    };
-    Ok((flight, token))
+        let has_fw_user_ts = user_ts_start_va != 0 || user_ts_end_va != 0;
+        let is_first = storage.cl.stamp_value == 0;
+        storage.cl.stamp_value = next_stamp;
+        storage.cl.counter = next_counter;
+        storage.cl.ordinal = ordinal;
+        storage.cl.last_had_fw_user_ts = has_fw_user_ts;
+        storage.pending_cl = Some((
+            input.channel_idx,
+            storage.pending_cl.map_or(is_first, |(_, f)| f || is_first),
+        ));
+
+        let token = DepToken::Stamp {
+            fw_stamp_va: storage.cl.fw_stamp_va,
+            value: next_stamp,
+            event_slot: storage.cl.event_slot,
+            stage: Stage::Compute,
+            has_fw_user_ts,
+        };
+        let ptr_notifier_active_links = if notifier_slot_idx.is_some() {
+            CachedFwPtr::empty()
+        } else {
+            match (prof.notifier_active_links_offset, notifier_va) {
+                (Some(off), va) if va != 0 => fw.cache_fw_u32(va + off),
+                _ => CachedFwPtr::empty(),
+            }
+        };
+        let flight = MicroseqFlight {
+            work_slot_idx: input.work_slot_idx,
+            notifier_slot_idx,
+            fw_stamp_va: storage.cl.fw_stamp_va,
+            driver_stamp_va: storage.cl.driver_stamp_va,
+            secondary_driver_stamp_va: 0,
+            secondary_target_stamp: 0,
+            notifier_va,
+            target_stamp: next_stamp,
+            ts_start_va,
+            ts_end_va,
+            ts_secondary_start_va: 0,
+            ts_secondary_end_va: 0,
+            ptr_driver_stamp: fw.cache_fw_u32(storage.cl.driver_stamp_va),
+            ptr_secondary_driver_stamp: CachedFwPtr::empty(),
+            ptr_notifier_active_links,
+            ptr_ts_start: if host_ts_start.is_some() {
+                fw.cache_fw_u64(ts_start_va)
+            } else {
+                CachedFwPtr::empty()
+            },
+            ptr_ts_end: if host_ts_end.is_some() {
+                fw.cache_fw_u64(ts_end_va)
+            } else {
+                CachedFwPtr::empty()
+            },
+            ptr_ts_secondary_start: CachedFwPtr::empty(),
+            ptr_ts_secondary_end: CachedFwPtr::empty(),
+            user_ts_start: host_ts_start,
+            user_ts_end: host_ts_end,
+            user_ts_secondary_start: None,
+            user_ts_secondary_end: None,
+            _ts_aliases: [alias_ts_start, alias_ts_end, None, None],
+            completed: false,
+            quiescent: false,
+            scratch_ring_va: 0,
+            scratch_slot_idx: 0,
+            tvb_scene_idx: None,
+            mesh_payload_slot: None,
+            is_render: false,
+            is_init_bm: false,
+        };
+        Ok((flight, token))
+    })();
+
+    if stage_res.is_err() {
+        storage.cl.write_idx = orig_cl_write;
+        storage.release_notifier_flight(notifier_slot_idx);
+    }
+    stage_res
 }
 
 /// Stage one 3D render command (`InitBM` once + `RunVertex` + TA->FR barrier
@@ -1227,6 +1528,7 @@ pub(crate) fn stage_and_kick_microseq_render(
     };
     let orig_ta_write = storage.ta.write_idx;
     let orig_fr_write = storage.fr.write_idx;
+    let mut acquired_notifier: Option<u16> = None;
 
     let stage_res = (|| -> Result<(MicroseqFlight, DepToken)> {
         let split_ts = |ts: Option<BoundTimestamp>,
@@ -1256,10 +1558,6 @@ pub(crate) fn stage_and_kick_microseq_render(
         let (user_ts_frag_end_va, host_ts_frag_end, alias_frag_end) =
             split_ts(input.user_ts_frag_end, prof.has_fw_user_timestamp_ops);
 
-        // Place TA on ASC-cached page 0 (`+0x0000`), FR on ASC-cached page 1
-        // (`+0x4000`), host-polled NotifierG16G / fallback timestamps on shared
-        // page 3 (`+0xc400`), and ASC-only threshold/timestamps/WaitBarriers/InitBM
-        // on non-aliased cached page 4 (`+0x10400..+0x14000`) on G16G.
         let base_va = input.work_slot.work_va;
         let base_alias_va = input.work_slot.work_alias_va;
         let ta_work_va = base_va;
@@ -1268,30 +1566,39 @@ pub(crate) fn stage_and_kick_microseq_render(
         let fr_alias_va = base_alias_va + 0x4000;
         let ta_ms_va = base_va + 0x1000;
         let fr_ms_va = base_va + 0x5000;
-        let notifier_va = base_va + 0xc400;
-        let (priv_item_page, item_base_va) = if storage.asc_cached_slots {
-            (base_va + 0x10000, base_va + 0x11000)
+        let has_notifier_pool = storage.notifier_pool.is_some();
+        let priv_item_page = if storage.asc_cached_slots && !has_notifier_pool {
+            base_va + 0x10000
         } else {
-            (base_va + 0xc000, base_va + 0xc800)
+            base_va + 0xc000
         };
-        let threshold_va = priv_item_page + 0x500;
-        let ts_ta_start_va = if host_ts_vtx_start.is_some() {
+        let item_base_va = if storage.asc_cached_slots {
+            priv_item_page + 0x1000
+        } else {
+            priv_item_page + 0x800
+        };
+        let host_ts_base = if storage.host_ts_va != 0 {
+            storage.host_ts_va + (input.work_slot_idx as u64) * (HOST_TS_SLOT_STRIDE as u64)
+        } else {
             base_va + 0xc600
+        };
+        let ts_ta_start_va = if host_ts_vtx_start.is_some() {
+            host_ts_base
         } else {
             priv_item_page + 0x600
         };
         let ts_ta_end_va = if host_ts_vtx_end.is_some() {
-            base_va + 0xc608
+            host_ts_base + 8
         } else {
             priv_item_page + 0x608
         };
         let ts_fr_start_va = if host_ts_frag_start.is_some() {
-            base_va + 0xc610
+            host_ts_base + 16
         } else {
             priv_item_page + 0x610
         };
         let ts_fr_end_va = if host_ts_frag_end.is_some() {
-            base_va + 0xc618
+            host_ts_base + 24
         } else {
             priv_item_page + 0x618
         };
@@ -1431,24 +1738,33 @@ pub(crate) fn stage_and_kick_microseq_render(
         fr_items[fr_n] = fr_pre_va;
         fr_n += 1;
 
-        // 4. Select shared per-batch render Notifier on G16G (threshold = 2 * N
-        //    across consecutive renders staged before `flush_staged()`, keeping
-        //    `InitBM` solo). All flights in the batch keep `notifier_va` so
-        //    `slot_0` cannot recycle until `NotifierG16G::active_links == 0`.
+        // 4. Select shared per-batch render Notifier (threshold = 2 * N across
+        //    consecutive renders staged before `flush_staged()`, keeping
+        //    `InitBM` solo). When a decoupled `MicroseqNotifierPool` is active,
+        //    each batch borrows one pool slot so individual renders can retire
+        //    their work/TVB/scratch slots immediately on stamp completion.
         let batch_notifiers = prof.batches_render_notifiers;
-        let (eff_notifier_va, eff_threshold_va, batch_count) =
-            if batch_notifiers && !need_init_bm {
-                if let Some(sn) = storage.staged_render_notifier {
-                    if sn.asid == u32::from(input.asid) {
-                        (sn.notifier_va, sn.threshold_va, sn.count.saturating_add(1))
-                    } else {
-                        (notifier_va, threshold_va, 1u32)
-                    }
-                } else {
-                    (notifier_va, threshold_va, 1u32)
-                }
+        let joined_staged = if batch_notifiers && !need_init_bm {
+            storage
+                .staged_render_notifier
+                .filter(|sn| sn.asid == u32::from(input.asid))
+        } else {
+            None
+        };
+        let (eff_notifier_slot_idx, eff_notifier_va, eff_threshold_va, batch_count) =
+            if let Some(sn) = joined_staged {
+                (
+                    sn.notifier_slot_idx,
+                    sn.notifier_va,
+                    sn.threshold_va,
+                    sn.count.saturating_add(1),
+                )
+            } else if let Some(ref mut pool) = storage.notifier_pool {
+                let (idx, nva, tva) = pool.acquire(fw)?;
+                acquired_notifier = Some(idx);
+                (Some(idx), nva, tva, 1u32)
             } else {
-                (notifier_va, threshold_va, 1u32)
+                (None, base_va + 0xc400, priv_item_page + 0x500, 1u32)
             };
         if codec.write_notifier_header.is_none() {
             fw.write_fw_u64(eff_threshold_va, 2)?;
@@ -1580,6 +1896,15 @@ pub(crate) fn stage_and_kick_microseq_render(
         fw.write_fw_bytes(fr_work_va, &storage.work_stage[..fr_wlen])?;
         fw.write_fw_bytes(fr_ms_va, &storage.ms_stage[..fr_mlen])?;
 
+        for &iva in &ta_items[..ta_n] {
+            let _ = storage.ta.push_inner_item(fw, iva)?;
+        }
+        let _ = storage.ta.push_inner_item(fw, ta_work_va)?;
+        for &iva in &fr_items[..fr_n] {
+            let _ = storage.fr.push_inner_item(fw, iva)?;
+        }
+        let _ = storage.fr.push_inner_item(fw, fr_work_va)?;
+
         if let Some(write_hdr) = codec.write_notifier_header {
             fw.write_fw_u64(eff_threshold_va, u64::from(batch_count) * 2)?;
             let buf = fw.fw_bytes_mut(eff_notifier_va, codec.notifier_size)?;
@@ -1594,17 +1919,14 @@ pub(crate) fn stage_and_kick_microseq_render(
             input.pools.tvb_mut()?.increment_submissions(fw)?;
         }
 
-        for &iva in &ta_items[..ta_n] {
-            let _ = storage.ta.push_inner_item(fw, iva)?;
+        if joined_staged.is_some() {
+            if let (Some(pool), Some(sidx)) = (&mut storage.notifier_pool, eff_notifier_slot_idx) {
+                pool.add_flight(sidx);
+            }
         }
-        let _ = storage.ta.push_inner_item(fw, ta_work_va)?;
-        for &iva in &fr_items[..fr_n] {
-            let _ = storage.fr.push_inner_item(fw, iva)?;
-        }
-        let _ = storage.fr.push_inner_item(fw, fr_work_va)?;
-
         if batch_notifiers && !need_init_bm {
             storage.staged_render_notifier = Some(StagedRenderNotifier {
+                notifier_slot_idx: eff_notifier_slot_idx,
                 notifier_va: eff_notifier_va,
                 threshold_va: eff_threshold_va,
                 count: batch_count,
@@ -1645,8 +1967,17 @@ pub(crate) fn stage_and_kick_microseq_render(
             stage: Stage::Fragment,
             has_fw_user_ts,
         };
+        let ptr_notifier_active_links = if eff_notifier_slot_idx.is_some() {
+            CachedFwPtr::empty()
+        } else {
+            match (prof.notifier_active_links_offset, eff_notifier_va) {
+                (Some(off), va) if va != 0 => fw.cache_fw_u32(va + off),
+                _ => CachedFwPtr::empty(),
+            }
+        };
         let flight = MicroseqFlight {
             work_slot_idx: input.work_slot_idx,
+            notifier_slot_idx: eff_notifier_slot_idx,
             fw_stamp_va: storage.fr.fw_stamp_va,
             driver_stamp_va: storage.fr.driver_stamp_va,
             secondary_driver_stamp_va: storage.ta.driver_stamp_va,
@@ -1659,14 +1990,27 @@ pub(crate) fn stage_and_kick_microseq_render(
             ts_secondary_end_va: ts_fr_end_va,
             ptr_driver_stamp: fw.cache_fw_u32(storage.fr.driver_stamp_va),
             ptr_secondary_driver_stamp: fw.cache_fw_u32(storage.ta.driver_stamp_va),
-            ptr_notifier_active_links: match (prof.notifier_active_links_offset, eff_notifier_va) {
-                (Some(off), va) if va != 0 => fw.cache_fw_u32(va + off),
-                _ => crate::mem::CachedFwPtr::empty(),
+            ptr_notifier_active_links,
+            ptr_ts_start: if host_ts_vtx_start.is_some() {
+                fw.cache_fw_u64(ts_ta_start_va)
+            } else {
+                CachedFwPtr::empty()
             },
-            ptr_ts_start: fw.cache_fw_u64(ts_ta_start_va),
-            ptr_ts_end: fw.cache_fw_u64(ts_ta_end_va),
-            ptr_ts_secondary_start: fw.cache_fw_u64(ts_fr_start_va),
-            ptr_ts_secondary_end: fw.cache_fw_u64(ts_fr_end_va),
+            ptr_ts_end: if host_ts_vtx_end.is_some() {
+                fw.cache_fw_u64(ts_ta_end_va)
+            } else {
+                CachedFwPtr::empty()
+            },
+            ptr_ts_secondary_start: if host_ts_frag_start.is_some() {
+                fw.cache_fw_u64(ts_fr_start_va)
+            } else {
+                CachedFwPtr::empty()
+            },
+            ptr_ts_secondary_end: if host_ts_frag_end.is_some() {
+                fw.cache_fw_u64(ts_fr_end_va)
+            } else {
+                CachedFwPtr::empty()
+            },
             user_ts_start: host_ts_vtx_start,
             user_ts_end: host_ts_vtx_end,
             user_ts_secondary_start: host_ts_frag_start,
@@ -1692,6 +2036,7 @@ pub(crate) fn stage_and_kick_microseq_render(
     if stage_res.is_err() {
         storage.ta.write_idx = orig_ta_write;
         storage.fr.write_idx = orig_fr_write;
+        storage.release_notifier_flight(acquired_notifier);
         if let Some(sidx) = tracked_scene_idx {
             if let Ok(tvb) = input.pools.tvb_mut() {
                 tvb.release_scene_slot(sidx);
@@ -1756,19 +2101,27 @@ pub(crate) fn poll_microseq_flight(
             }
             flight.completed = true;
         }
-        let active_links_off = fw
-            .chip()
-            .microseq_profile()
-            .and_then(|p| p.notifier_active_links_offset);
-        let unlinked = match (active_links_off, flight.notifier_va) {
-            (Some(off), va) if va != 0 => {
-                let active_links = match flight.ptr_notifier_active_links.read_u32_fast() {
-                    Some(v) => v,
-                    None => fw.read_fw_u32(va + off)?,
-                };
-                active_links == 0
+        // When the flight uses a decoupled `MicroseqNotifierPool` slot, notifier
+        // lifetime is tracked independently (`active_flights == 0 && active_links == 0`),
+        // so the flight and its work/TVB/scratch slots retire immediately on stamp
+        // completion without waiting for firmware to unlink the notifier.
+        let unlinked = if flight.notifier_slot_idx.is_some() {
+            true
+        } else {
+            let active_links_off = fw
+                .chip()
+                .microseq_profile()
+                .and_then(|p| p.notifier_active_links_offset);
+            match (active_links_off, flight.notifier_va) {
+                (Some(off), va) if va != 0 => {
+                    let active_links = match flight.ptr_notifier_active_links.read_u32_fast() {
+                        Some(v) => v,
+                        None => fw.read_fw_u32(va + off)?,
+                    };
+                    active_links == 0
+                }
+                _ => true,
             }
-            _ => true,
         };
         if unlinked {
             flight.quiescent = true;
