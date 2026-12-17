@@ -28,14 +28,18 @@ struct apple_crtc {
 	bool vblank_enabled;
 	/* Whether a completion has placed the grid. */
 	bool vblank_synced;
+	/* Whether initial measured period lock has succeeded. */
+	bool vblank_period_locked;
 	/* A vblank timestamp, and the grid's period in ns. */
 	ktime_t vblank_base;
 	u64 vblank_period;
 	/* Where the period measurement started, and frames since. */
 	ktime_t vblank_ref;
 	u64 vblank_ref_frames;
-	/* Swap completion minus its frame's vblank timestamp, in ns. */
+	/* Presentation time minus its frame's reported vblank timestamp, in ns. */
 	s64 vblank_offset;
+	/* Last timestamp reported to drm_vblank, to guarantee monotonicity. */
+	ktime_t vblank_last_ts;
 
 	/* Reference to the DCP device owning this CRTC */
 	struct platform_device *dcp;
@@ -74,7 +78,8 @@ void dcp_drm_crtc_vblank_next(struct apple_crtc *crtc);
 
 void apple_crtc_vblank_init(struct apple_crtc *crtc);
 void apple_crtc_vblank_reset(struct apple_crtc *crtc);
-void apple_crtc_vblank_completion(struct apple_crtc *crtc, ktime_t now);
+void apple_crtc_vblank_completion(struct apple_crtc *crtc, ktime_t present,
+				  bool from_hw_ts);
 int apple_crtc_enable_vblank(struct drm_crtc *crtc);
 void apple_crtc_disable_vblank(struct drm_crtc *crtc);
 bool apple_crtc_get_vblank_timestamp(struct drm_crtc *crtc, int *max_error,

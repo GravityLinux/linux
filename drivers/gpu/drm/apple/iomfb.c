@@ -740,16 +740,32 @@ void dcp_host_on_swap_complete(void *dcp_ptr, u32 swap_id, bool is_v26_6,
 			       bool check_neo_blank)
 {
 	struct apple_dcp *dcp = dcp_ptr;
-	ktime_t now = ktime_get();
+	unsigned long irqflags;
+	ktime_t now, present;
+	u64 counter = 0;
+	bool from_hw_ts = false;
+
+	local_irq_save(irqflags);
+	now = ktime_get();
+	if (is_v26_6 && timestamps)
+		counter = dcp_read_firmware_time();
+	local_irq_restore(irqflags);
+
+	present = now;
 
 	if (is_v26_6 && timestamps) {
-		u64 counter = dcp_read_firmware_time();
 		u64 presented = timestamps[2];
 
 		if (presented && presented <= counter &&
-		    counter - presented < 24000000 &&
-		    presented >= READ_ONCE(dcp->last_fw_present_ticks))
-			WRITE_ONCE(dcp->last_fw_present_ticks, presented);
+		    counter - presented < 24000000) {
+			u64 age_ns = mul_u64_u32_div(counter - presented,
+						     NSEC_PER_SEC, 24000000);
+			present = ktime_sub_ns(now, age_ns);
+			from_hw_ts = true;
+
+			if (presented >= READ_ONCE(dcp->last_fw_present_ticks))
+				WRITE_ONCE(dcp->last_fw_present_ticks, presented);
+		}
 
 		trace_iomfb_swap_complete(dcp, swap_id);
 		trace_iomfb_swap_timing(dcp, swap_id, opaque0, opaque_ts,
@@ -768,7 +784,7 @@ void dcp_host_on_swap_complete(void *dcp_ptr, u32 swap_id, bool is_v26_6,
 		return;
 	}
 
-	dcp_drm_crtc_page_flip(dcp, now);
+	dcp_drm_crtc_page_flip(dcp, present, from_hw_ts);
 	if (dcp->crc_enabled) {
 		u32 crc32 = 0;
 
@@ -821,6 +837,7 @@ void dcp_host_set_crashed(void *dcp_ptr)
 	bool was_crashed = dcp->crashed;
 
 	dcp->crashed = true;
+	dcp_drm_crtc_vblank(dcp->crtc);
 	if (!was_crashed && dcp->connector) {
 		dcp->connector->connected = 0;
 		schedule_work(&dcp->connector->hotplug_wq);

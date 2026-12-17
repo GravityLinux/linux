@@ -98,6 +98,9 @@ void dcp_drm_crtc_vblank(struct apple_crtc *crtc)
 	unsigned long flags;
 	bool put = false;
 
+	if (!crtc)
+		return;
+
 	spin_lock_irqsave(&crtc->base.dev->event_lock, flags);
 	if (crtc->event) {
 		drm_crtc_send_vblank_event(&crtc->base, crtc->event);
@@ -116,6 +119,9 @@ void dcp_drm_crtc_vblank_next(struct apple_crtc *crtc)
 {
 	unsigned long flags;
 
+	if (!crtc)
+		return;
+
 	spin_lock_irqsave(&crtc->base.dev->event_lock, flags);
 	if (crtc->event && crtc->event_vblank_ref) {
 		/* The event takes over the vblank reference. */
@@ -128,12 +134,16 @@ void dcp_drm_crtc_vblank_next(struct apple_crtc *crtc)
 	dcp_drm_crtc_vblank(crtc);
 }
 
-/* A swap completed: its frame's vblank is now. */
-void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now)
+/* A swap completed: update the vblank grid and retire the flip event. */
+void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t present,
+			    bool from_hw_ts)
 {
 	struct apple_crtc *crtc = dcp->crtc;
 
-	apple_crtc_vblank_completion(crtc, now);
+	if (!crtc)
+		return;
+
+	apple_crtc_vblank_completion(crtc, present, from_hw_ts);
 	drm_crtc_handle_vblank(&crtc->base);
 	dcp_drm_crtc_vblank(crtc);
 }

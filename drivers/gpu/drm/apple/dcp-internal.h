@@ -336,7 +336,8 @@ struct apple_dcp {
 	int hdmi_hpd_irq;
 };
 
-void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now);
+void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t present,
+			    bool from_hw_ts);
 
 int dcp_backlight_register(struct apple_dcp *dcp);
 int dcp_backlight_update(struct apple_dcp *dcp);
