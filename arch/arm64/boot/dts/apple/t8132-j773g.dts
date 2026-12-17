@@ -203,7 +203,17 @@
 	};
 };
 
+&dwc3_0 {
+	wakeup-source;
+};
+
+&dwc3_1 {
+	wakeup-source;
+};
+
 &dwc3_3 {
+	wakeup-source;
+
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -227,6 +237,8 @@
 &dwc3_2 {
 	dr_mode = "host";
 	/delete-property/ role-switch-default-mode;
+	/delete-property/ usb-role-switch;
+	wakeup-source;
 };
 
 &atcphy2 {

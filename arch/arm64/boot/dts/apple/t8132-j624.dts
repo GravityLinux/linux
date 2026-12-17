@@ -169,6 +169,8 @@
 };
 
 &dwc3_2 {
+	wakeup-source;
+
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -189,6 +191,8 @@
 };
 
 &dwc3_3 {
+	wakeup-source;
+
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
