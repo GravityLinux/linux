@@ -2915,7 +2915,7 @@ impl<'drm> GravityExecShared<'drm> {
                 any_completed_not_quiescent,
                 any_near_complete,
                 irq_or_rx_progress,
-                any_finished,
+                any_progress,
                 timed_out,
                 seq_before,
             ) = self.poll_active_jobs_once();
@@ -2938,7 +2938,7 @@ impl<'drm> GravityExecShared<'drm> {
             }
             if (any_completed_not_quiescent
                 || any_near_complete
-                || (irq_or_rx_progress && !any_finished))
+                || (irq_or_rx_progress && !any_progress))
                 && coalesce_step < COALESCE_DELAYS_US.len()
             {
                 let delay_us = COALESCE_DELAYS_US[coalesce_step];
@@ -3404,7 +3404,7 @@ impl<'drm> GravityExecShared<'drm> {
         st.progressed_render_vms = progressed_render_vms;
 
         let still_active = !st.active.is_empty() || !st.deferred_ready.is_empty();
-        let any_finished = any_extracted;
+        let any_progress = any_extracted || any_slot_freed;
         // Evaluate watchdog timeout only on each queue's head-of-line job:
         // queued jobs behind it wait on FIFO execution and receive a fresh
         // deadline when earlier jobs progress or complete.
@@ -3502,7 +3502,7 @@ impl<'drm> GravityExecShared<'drm> {
             any_completed_not_quiescent,
             any_near_complete,
             any_rx_progress,
-            any_finished,
+            any_progress,
             timed_out,
             seq_before,
         )
