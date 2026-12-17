@@ -554,6 +554,7 @@ static inline void p3s_uffd_move_swap_siblings(struct mm_struct *mm,
 
 		if (pgtable_supports_soft_dirty())
 			pte = pte_swp_mksoft_dirty(pte);
+		pte = pte_swp_clear_uffd(pte);
 		if (rwp)
 			pte = pte_swp_mkuffd(pte);
 		set_pte_at(mm, dst_addr + i * PAGE_SIZE_4KB, dst_pte + i, pte);
