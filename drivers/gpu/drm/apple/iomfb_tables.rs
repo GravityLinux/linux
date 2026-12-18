@@ -1266,6 +1266,7 @@ static CB_M5_V27_3: &[CallbackEntry<IomfbEngine>] = &[
     const_cb_true(563, "IOMFB_AP::set_property_int"),
     const_cb_true(565, "IOMFB_AP::set_property_bool"),
     const_cb_true(567, "IOMFB_AP::set_property_str"),
+    const_cb_true(569, "IOMFB_AP::remove_property"),
     const_cb_zero(572, "IOMFB_AP::start_stop_event"),
     raw_cb(574, "IOMFB_AP::power_up_dart_t8142", cb_power_up_dart_u64),
     raw_cb(575, "IOMFB_AP::hotplug", cb_hotplug_v26),
