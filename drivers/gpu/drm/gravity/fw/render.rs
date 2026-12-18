@@ -966,6 +966,8 @@ pub(crate) struct TilingProgramParams {
     pub(crate) completion_control: u64,
     pub(crate) ta_status_va: u64,
     pub(crate) tiling_control: u64,
+    /// True when `DRM_ASAHI_RENDER_FEW_PRIMITIVES` (`0x15021 |= 1`) is set.
+    pub(crate) few_primitives: bool,
     /// Optional cluster-1 secondary tilemap VA (2-cluster vertex clustering).
     pub(crate) tilemap_c1_va: u64,
     /// Optional 2-cluster tiling scratch buffer base VA (`0` when unused).
