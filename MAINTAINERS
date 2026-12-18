@@ -2058,6 +2058,14 @@ L:	linux-pci@vger.kernel.org
 S:	Maintained
 F:	drivers/pci/controller/pcie-apple.c
 
+APPLE SILICON N1 WIRELESS CONTROLLER
+M:	Cody Ho <codyho@stanford.edu>
+L:	linux-wireless@vger.kernel.org
+L:	linux-bluetooth@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/net/wireless/apple,n1.yaml
+F:	drivers/net/wireless/apple/
+
 APPLE SMC DRIVER
 M:	Henrik Rydberg <rydberg@bitmath.org>
 L:	linux-hwmon@vger.kernel.org
