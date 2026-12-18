@@ -465,14 +465,14 @@ static int t6040_dp_power_on(struct apple_atcphy *atcphy)
 	ret = readl_poll_timeout(power + 4, value, value & BIT(0), 1, 10000);
 	if (ret) {
 		dev_err(atcphy->dev, "CIO4 DP power BIT(0) timeout: ctrl=%#x sts=%#x reg8=%#x reg28=%#x\n",
-			readl(power), value, readl(power + 8), readl(power + 0x28));
+			readl(power), value, readl(power + 8), readl(power + atcphy->hw->cio4_iso_reg));
 		goto err_power;
 	}
 	set32(power, BIT(1));
 	ret = readl_poll_timeout(power + 4, value, value & BIT(1), 1, 10000);
 	if (ret) {
 		dev_err(atcphy->dev, "CIO4 DP power BIT(1) timeout: ctrl=%#x sts=%#x reg8=%#x reg28=%#x\n",
-			readl(power), value, readl(power + 8), readl(power + 0x28));
+			readl(power), value, readl(power + 8), readl(power + atcphy->hw->cio4_iso_reg));
 		goto err_power;
 	}
 	clear32(power, BIT(2));
@@ -481,7 +481,7 @@ static int t6040_dp_power_on(struct apple_atcphy *atcphy)
 		if (ret)
 			goto err_power;
 	}
-	clear32(power + 0x28, BIT(0));
+	clear32(power + atcphy->hw->cio4_iso_reg, BIT(0));
 	set32(power, BIT(3));
 	for (size_t i = 0; i < ARRAY_SIZE(fabric_ungate); i++)
 		clear32(atcphy->regs.cio4_fabric + fabric_ungate[i], BIT(15));
