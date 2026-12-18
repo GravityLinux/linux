@@ -335,6 +335,18 @@ impl Drop for FwNodeReferenceArgs {
 }
 
 impl FwNodeReferenceArgs {
+    /// Returns the referenced [`FwNode`], if present.
+    pub fn fwnode(&self) -> Option<&FwNode> {
+        let ptr = ptr::NonNull::new(self.0.fwnode)?;
+
+        // SAFETY:
+        // - `ptr` was checked to be non-null.
+        // - By the type invariant of `FwNodeReferenceArgs`, `self.0.fwnode` owns a valid
+        //   reference to a `struct fwnode_handle` for the lifetime of `&self`.
+        // - `FwNode` is `#[repr(transparent)]` over `Opaque<bindings::fwnode_handle>`.
+        Some(unsafe { &*ptr.as_ptr().cast::<FwNode>() })
+    }
+
     /// Returns the slice of reference arguments.
     pub fn as_slice(&self) -> &[u64] {
         // SAFETY: As per the safety invariant of `FwNodeReferenceArgs`, `nargs`
