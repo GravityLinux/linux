@@ -758,7 +758,11 @@ impl SndSocAopData {
         }
         if self.fwnode.property_present(c_str!("apple,headphone-codec")) {
             if self.hwdata.headphone_config.is_none() {
-                return Err(ENODEV);
+                dev_warn!(
+                    self.dev,
+                    "headphone codec declared in DT, but no headphone_config for this SoC; skipping headphone DAI\n"
+                );
+                return Ok(());
             }
             self.audio_attach_device(from_fourcc(b"cout"))?;
             let context = self.clone().into_foreign();
@@ -1280,8 +1284,9 @@ impl platform::Driver for SndSocAopDriver {
             return Err(ENODEV);
         }
         let data = SndSocAopData::new(dev, adata, svc, fwnode, info)?;
-        if info.skip_pdm_decim || data.fwnode.property_present(c_str!("apple,no-mic")) {
-            if info.skip_pdm_decim {
+        let no_mic = data.fwnode.property_present(c_str!("apple,no-mic"));
+        if info.skip_pdm_decim || no_mic {
+            if info.skip_pdm_decim && !no_mic {
                 data.set_lpai_channel_cfg()?;
             }
             data.register_children()?;
