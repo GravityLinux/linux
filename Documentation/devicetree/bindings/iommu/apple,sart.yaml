@@ -26,6 +26,9 @@ description:
   SART3, first seen in M1 Pro/Max, extends both the address space and filter
   entry size to 42 bit.
 
+  SART4, first seen in M5 Pro (T6050), expands the table to 24 entries with
+  inclusive page-count sizing.
+
 properties:
   compatible:
     oneOf:
@@ -39,6 +42,7 @@ properties:
           - const: apple,t6000-sart
       - enum:
           - apple,t6000-sart
+          - apple,t6050-sart
           - apple,t8015-sart
           - apple,t8103-sart
 
