@@ -1586,9 +1586,14 @@ pub(super) fn build_tiling_program_g17x(
     let d3 = compact_offset(p.deflake_3_va)?;
     let enc_off = compact_offset(p.vdm_ctrl_stream_va)?;
 
-    // Enable multi-cluster vertex clustering whenever clustering is enabled (`p.tiling_control != 0`)
-    // and both `tilemap_c1_va` and `cluster_buf_va` are provided by `CompactScratch`.
-    let use_mc = p.tiling_control != 0 && p.tilemap_c1_va != 0 && p.cluster_buf_va != 0;
+    // Enable multi-cluster vertex clustering whenever clustering is enabled (`p.tiling_control != 0`),
+    // `DRM_ASAHI_RENDER_FEW_PRIMITIVES` is not set (the FR `0x15021` bit 0 few-primitive fast path
+    // requires single-cluster TA output and hangs FR if fed clustered tilemaps), and both
+    // `tilemap_c1_va` and `cluster_buf_va` are provided by `CompactScratch`.
+    let use_mc = p.tiling_control != 0
+        && !p.few_primitives
+        && p.tilemap_c1_va != 0
+        && p.cluster_buf_va != 0;
     let tm1_off = if use_mc {
         compact_offset(p.tilemap_c1_va)?
     } else {

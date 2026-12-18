@@ -776,6 +776,7 @@ fn stage_and_kick_render_with_scratch(
             completion_control: render_flist_select,
             ta_status_va: ta_status_low_va,
             tiling_control,
+            few_primitives: few_primitives != 0,
             tilemap_c1_va: scratch.tilemap_c1_va,
             cluster_buf_va: scratch.cluster_buf_va,
             cluster_layermeta_va: scratch.cluster_layermeta_va,
