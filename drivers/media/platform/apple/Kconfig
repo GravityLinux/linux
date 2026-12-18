@@ -10,6 +10,7 @@ source "drivers/media/platform/apple/isp/Kconfig"
 #
 # Apple AVD (video decoder)
 #
+source "drivers/media/platform/apple/avd/Kconfig"
 
 #
 # Apple AVE (video encoder)
