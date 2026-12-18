@@ -763,6 +763,8 @@ struct atcphy_hw {
 	int aciophy_lane_mode;
 	int aciophy_crossbar;
 	bool t8130;
+	u32 cio4_iso_reg;
+	u8 pipehandler_clk_shift;
 	const u32 *dp_drive_settings[3];
 };
 
@@ -1504,14 +1506,17 @@ static void atcphy_configure_pipehandler_usb3_host_t8103(struct apple_atcphy *at
 
 static void atcphy_pipehandler_set_mux(struct apple_atcphy *atcphy, u32 data, u32 clk)
 {
-	mask32(atcphy->regs.pipehandler + PIPEHANDLER_MUX_CTRL, PIPEHANDLER_MUX_CTRL_CLK,
-	       FIELD_PREP(PIPEHANDLER_MUX_CTRL_CLK, PIPEHANDLER_MUX_CTRL_CLK_OFF));
+	u32 clk_shift = atcphy->hw->pipehandler_clk_shift ?: 3;
+	u32 clk_mask = 0x7 << clk_shift;
+
+	mask32(atcphy->regs.pipehandler + PIPEHANDLER_MUX_CTRL, clk_mask,
+	       PIPEHANDLER_MUX_CTRL_CLK_OFF << clk_shift);
 	udelay(10);
 	mask32(atcphy->regs.pipehandler + PIPEHANDLER_MUX_CTRL, PIPEHANDLER_MUX_CTRL_DATA,
 	       FIELD_PREP(PIPEHANDLER_MUX_CTRL_DATA, data));
 	udelay(10);
-	mask32(atcphy->regs.pipehandler + PIPEHANDLER_MUX_CTRL, PIPEHANDLER_MUX_CTRL_CLK,
-	       FIELD_PREP(PIPEHANDLER_MUX_CTRL_CLK, clk));
+	mask32(atcphy->regs.pipehandler + PIPEHANDLER_MUX_CTRL, clk_mask,
+	       clk << clk_shift);
 	udelay(10);
 }
 
@@ -3805,9 +3810,17 @@ static const struct atcphy_hw atcphy_hw_t8140 = {
 
 static const struct atcphy_hw atcphy_hw_t6040 = {
 	.gen = ATCPHY_GENERATION_T6040,
+	.cio4_iso_reg = 0x28,
+};
+
+static const struct atcphy_hw atcphy_hw_t6050 = {
+	.gen = ATCPHY_GENERATION_T6040,
+	.cio4_iso_reg = 0x2c,
+	.pipehandler_clk_shift = 4,
 };
 
 static const struct of_device_id atcphy_match[] = {
+	{ .compatible = "apple,t6050-atcphy", .data = &atcphy_hw_t6050 },
 	{ .compatible = "apple,t6040-atcphy", .data = &atcphy_hw_t6040 },
 	{ .compatible = "apple,t8140-atcphy", .data = &atcphy_hw_t8140 },
 	{ .compatible = "apple,t8130-atcphy", .data = &atcphy_hw_t8130 },
