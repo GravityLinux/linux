@@ -3024,8 +3024,12 @@ static int dcp_platform_suspend(struct device *dev)
 	if (ret)
 		return ret < 0 ? ret : 0;
 
-	if (dcp->avep)
-		av_service_disconnect(dcp);
+	if (dcp->avep) {
+		if (dcp->hdmi_hpd_irq)
+			av_service_unplug(dcp);
+		else
+			av_service_disconnect(dcp);
+	}
 
 	if (dcp->hdmi_hpd_irq) {
 		disable_irq(dcp->hdmi_hpd_irq);
