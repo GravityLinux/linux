@@ -72,7 +72,7 @@ int mt7921_mac_init(struct mt792x_dev *dev)
 	mt76_set(dev, MT_MDP_DCR0, MT_MDP_DCR0_RX_HDR_TRANS_EN);
 
 	for (i = 0; i < MT792x_WTBL_SIZE; i++)
-		mt7921_mac_wtbl_update(dev, i,
+		mt792x_connac2_mac_wtbl_update(dev, i,
 				       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
 	for (i = 0; i < 2; i++)
 		mt792x_mac_init_band(dev, i);
@@ -139,7 +139,7 @@ static void mt7921_init_work(struct work_struct *work)
 		return;
 
 	mt76_set_stream_caps(&dev->mphy, true);
-	mt7921_set_stream_he_caps(&dev->phy);
+	mt792x_connac2_set_stream_he_caps(&dev->phy, is_mt7922(&dev->mt76));
 	mt792x_config_mac_addr_list(dev);
 
 	ret = mt76_register_device(&dev->mt76, true, mt76_rates,

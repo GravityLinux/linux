@@ -30,6 +30,7 @@ void mt792x_irq_tasklet(unsigned long data)
 	struct mt792x_dev *dev = (struct mt792x_dev *)data;
 	const struct mt792x_irq_map *irq_map = dev->irq_map;
 	u32 intr, mask = 0;
+	int q;
 
 	mt76_wr(dev, irq_map->host_irq_enable, 0);
 
@@ -68,6 +69,9 @@ void mt792x_irq_tasklet(unsigned long data)
 
 	if (intr & irq_map->rx.data_complete_mask)
 		napi_schedule(&dev->mt76.napi[MT_RXQ_MAIN]);
+	for (q = 0; q < __MT_RXQ_MAX; q++)
+		if (intr & irq_map->rx.extra[q])
+			napi_schedule(&dev->mt76.napi[q]);
 }
 EXPORT_SYMBOL_GPL(mt792x_irq_tasklet);
 
@@ -76,7 +80,9 @@ void mt792x_rx_poll_complete(struct mt76_dev *mdev, enum mt76_rxq_id q)
 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
 	const struct mt792x_irq_map *irq_map = dev->irq_map;
 
-	if (q == MT_RXQ_MAIN)
+	if (irq_map->rx.extra[q])
+		mt76_connac_irq_enable(mdev, irq_map->rx.extra[q]);
+	else if (q == MT_RXQ_MAIN)
 		mt76_connac_irq_enable(mdev, irq_map->rx.data_complete_mask);
 	else if (q == MT_RXQ_MCU_WA)
 		mt76_connac_irq_enable(mdev, irq_map->rx.wm2_complete_mask);
@@ -235,6 +241,11 @@ static void mt7928_wfdma_setup(struct mt792x_dev *dev)
 
 static void mt792x_dma_prefetch(struct mt792x_dev *dev)
 {
+	if (dev->hif_ops->dma_prefetch) {
+		dev->hif_ops->dma_prefetch(dev);
+		return;
+	}
+
 	if (is_mt7928(&dev->mt76)) {
 		mt7928_dma_prefetch_setup(dev);
 	} else if (is_mt7927(&dev->mt76)) {
@@ -292,7 +303,9 @@ int mt792x_dma_enable(struct mt792x_dev *dev)
 	/* configure delay interrupt */
 	mt76_wr(dev, MT_WFDMA0_PRI_DLY_INT_CFG0, 0);
 
-	if (is_mt7928(&dev->mt76)) {
+	if (dev->hif_ops->dma_config)
+		dev->hif_ops->dma_config(dev);
+	else if (is_mt7928(&dev->mt76)) {
 		mt76_wr(dev, MT_WFDMA0_GLO_CFG,
 			MT_WFDMA0_GLO_CFG_TX_WB_DDONE |
 			MT_WFDMA0_GLO_CFG_FIFO_LITTLE_ENDIAN |
@@ -436,7 +449,7 @@ int mt792x_wpdma_reinit_cond(struct mt792x_dev *dev)
 
 		/* enable interrutpts */
 		if (dev->pcie_reg)
-			mt76_wr(dev, dev->pcie_reg->imask, 0xff);
+			mt76_wr(dev, dev->pcie_reg->imask, mt792x_pcie_mac_irq_mask(dev));
 		pm->stats.lp_wake++;
 	}
 
@@ -604,6 +617,9 @@ static int mt792x_wfsys_reset_default(struct mt792x_dev *dev)
 {
 	u32 addr = is_connac2(&dev->mt76) ? 0x18000140 : 0x7c000140;
 
+	if (dev->hif_ops->wfsys_reset)
+		return dev->hif_ops->wfsys_reset(dev);
+
 	mt76_clear(dev, addr, WFSYS_SW_RST_B);
 	msleep(50);
 	mt76_set(dev, addr, WFSYS_SW_RST_B);
@@ -623,4 +639,3 @@ int mt792x_wfsys_reset(struct mt792x_dev *dev)
 	return mt792x_wfsys_reset_default(dev);
 }
 EXPORT_SYMBOL_GPL(mt792x_wfsys_reset);
-
