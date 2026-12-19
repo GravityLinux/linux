@@ -400,9 +400,9 @@ fn sksm_bind_arm_resume_one(
 
 /// Issue an indirect SKSM MMIO bind/arm/resume transaction for one compute event grid.
 ///
-/// Always performs the full bind/arm/resume + `SKSM_START` sequence (matching
-/// native multi-context G16C behavior when compute and render queues interleave
-/// across concurrent VMs and high-bank grids `>= 64`).
+/// Honors `sksm.resume_only_after_bind && resume_only` to skip re-binding and
+/// re-arming a grid whose `work_record_low_va` is already bound, followed by
+/// optional `SKSM_START`.
 pub(crate) fn sksm_kick_compute(
     sgx_io: &SgxIoMem<'_>,
     sksm: &SksmSpec,
