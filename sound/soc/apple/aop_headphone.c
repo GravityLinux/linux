@@ -38,13 +38,15 @@ static struct aop_headphone *headphone_data(struct snd_soc_dai *dai)
 
 static int headphone_power_off(struct aop_headphone *hp)
 {
-	int ret, idle;
+	int ret = 0, idle;
 
 	if (!hp->powered)
 		return 0;
 	/* Disconnect the codec PLL while its input clock is still running. */
 	snd_soc_dai_digital_mute(hp->codec_dai, 1, SNDRV_PCM_STREAM_PLAYBACK);
-	ret = apple_aop_audio_power(hp->context, APPLE_AOP_DEV_COUT, APPLE_AOP_PWR_PW0, 1);
+	if (hp->clock_running)
+		ret = apple_aop_audio_power(hp->context, APPLE_AOP_DEV_COUT,
+					    APPLE_AOP_PWR_PW0, 2);
 	idle = apple_aop_audio_power(hp->context, APPLE_AOP_DEV_COUT, APPLE_AOP_PWR_IDLE, 0);
 	hp->powered = false;
 	hp->clock_running = false;
