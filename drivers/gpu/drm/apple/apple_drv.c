@@ -343,6 +343,9 @@ static void apple_crtc_atomic_begin(struct drm_crtc *crtc,
 	unsigned long flags;
 
 	if (crtc->state->event) {
+		if (WARN_ON(apple_crtc->event))
+			dcp_drm_crtc_vblank(apple_crtc);
+
 		/* Keep vblanks counting until the event is sent. */
 		bool vblank_ref = drm_crtc_vblank_get(crtc) == 0;
 
