@@ -1722,7 +1722,7 @@
 
 			mboxes = <&ans_mbox>;
 
-			power-domains = <&ps_ans>, <&ps_apcie_sys_st>;
+			power-domains = <&ps_ans>, <&ps_apcie_phy_sw>;
 			power-domain-names = "ans", "apcie0";
 			resets = <&ps_ans>;
 
