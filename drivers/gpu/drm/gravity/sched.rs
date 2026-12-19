@@ -3840,8 +3840,9 @@ impl<'drm> GravityExecShared<'drm> {
                     let (cr, cd, cp) = ch.map_or((0, 0, 0), |c| (c.read, c.done, c.producer));
                     dev_err!(
                         dev,
-                        "gravity: TIMEOUT compute slot={} ord={} drv={:#x}/{:#x} target_in={} target_out={} ch=[{},{},{}] phase={} act={} node={:#x} jl=[{:#x},{:#x}] ts=[{:#x},{:#x}] c={} q={}\n",
+                        "gravity: TIMEOUT compute slot={} grid={} ord={} drv={:#x}/{:#x} target_in={} target_out={} ch=[{},{},{}] phase={} act={} node={:#x} jl=[{:#x},{:#x}] ts=[{:#x},{:#x}] c={} q={}\n",
                         fl.slot_idx,
+                        fl.event_grid,
                         work_id,
                         drv_stamp,
                         fl.target_stamp,
@@ -3959,20 +3960,22 @@ impl<'drm> GravityExecShared<'drm> {
             fr_done,
             fr_read,
             fr_write,
+            cl_g,
             ta_g,
             fr_g,
         ) = match &q_inner.backend {
             QueueBackend::Scheduled(sched_q) => {
                 let lp = self.slots.lane_pool().lock();
-                let (cd, cr, cw) = sched_q
+                let (cd, cr, cw, cg) = sched_q
                     .compute_lane_idx
                     .and_then(|i| lp.compute.get(i))
-                    .map_or((0, 0, 0), |c| {
+                    .map_or((0, 0, 0, 0xff), |c| {
                         let p = c.storage.pointers_va;
                         (
                             fw.read_fw_u32(p + 0x00).unwrap_or(0),
                             fw.read_fw_u32(p + 0x30).unwrap_or(0),
                             fw.read_fw_u32(p + 0x40).unwrap_or(0),
+                            c.event_grid,
                         )
                     });
                 if let Some(r_lane) = sched_q.render_lane_idx.and_then(|i| lp.render.get(i)) {
@@ -3988,11 +3991,12 @@ impl<'drm> GravityExecShared<'drm> {
                         fw.read_fw_u32(fp + 0x00).unwrap_or(0),
                         fw.read_fw_u32(fp + 0x30).unwrap_or(0),
                         fw.read_fw_u32(fp + 0x40).unwrap_or(0),
+                        cg,
                         r_lane.ta_grid,
                         r_lane.fr_grid,
                     )
                 } else {
-                    (cd, cr, cw, 0, 0, 0, 0, 0, 0, 0xff, 0xff)
+                    (cd, cr, cw, 0, 0, 0, 0, 0, 0, cg, 0xff, 0xff)
                 }
             }
             QueueBackend::Microsequence(ms_q) => (
@@ -4005,6 +4009,7 @@ impl<'drm> GravityExecShared<'drm> {
                 fw.read_fw_u32(ms_q.fr.driver_stamp_va).unwrap_or(0),
                 ms_q.fr.stamp_value,
                 ms_q.fr.counter as u32,
+                queue.event_grid(),
                 0xff,
                 0xff,
             ),
@@ -4015,7 +4020,7 @@ impl<'drm> GravityExecShared<'drm> {
             self.chip.name,
             err,
             asid,
-            queue.event_grid(),
+            cl_g,
             ta_g,
             fr_g,
             fault_info,
