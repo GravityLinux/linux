@@ -560,7 +560,7 @@ pub(super) fn boot_g17p(
 /// M5 (`G17G`) firmware-global addresses populated in Stage 2 (`post_control`).
 const G17G_BASE: u64 = layout::FW_VA_BASE;
 const G17G_ROOTS: [u64; 2] = [G17G_BASE + 0x1a_8000, G17G_BASE + 0x1b_0000];
-const G17G_MAIN: [u64; 2] = [G17G_BASE + 0xc07a_6e40, G17G_BASE + 0xc07a_b300];
+const G17G_MAIN: [u64; 2] = [G17G_BASE + 0xc07a_6ec0, G17G_BASE + 0xc07a_b380];
 const G17G_HWDATA: u64 = G17G_BASE + 0xc078_8000;
 const G17G_REGION_A: u64 = G17G_BASE + 0x1b_8000;
 const G17G_REGION_C: u64 = G17G_BASE + 0x1a_0000;
@@ -616,8 +616,8 @@ fn g17g_main_config(role: FirmwareRole, channels: &[ChannelDesc; 17]) -> MainCon
             0xc078_a880u64,
             0xc078_b4c0,
             0xc078_c540,
-            0xc079_4500,
             0xc079_4580,
+            0xc079_4600,
         ]
         .map(|off| (G17G_BASE + off).to_le_bytes());
         main.regions[2].address = (G17G_BASE + 0x15f_0000).to_le_bytes();
@@ -851,7 +851,7 @@ fn post_control_g17g(
         (G17G_BASE + 0x2_4360, 0x3bd),
         (G17G_BASE + 0x2_45d0, 5),
         (G17G_BASE + 0x2_f128, 2u64 << 32),
-        (G17G_BASE + 0x1a_0080, 0x0000_0002_0000_0001),
+        (G17G_BASE + 0x1a_0094, 0x0000_0002_0000_0001),
         (G17G_BASE + 0x15e_0000, 0xff),
         (G17G_BASE + 0x15e_0008, 0x400),
         (G17G_BASE + 0x15e_0010, 0x400),
