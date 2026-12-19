@@ -21,6 +21,7 @@
 #include <linux/slab.h>
 #include <linux/acpi.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/gpio/consumer.h>
@@ -960,8 +961,6 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 
 static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 {
-	unsigned int reg;
-
 	/* Set up plug detection */
 	regmap_update_bits(cs42l84->regmap, CS42L84_MIC_DET_CTL4,
 			CS42L84_MIC_DET_CTL4_LATCH_TO_VP,
@@ -981,15 +980,17 @@ static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 			CS42L84_TIP_SENSE_CTL_INV |
 			FIELD_PREP(CS42L84_TIP_SENSE_CTL_RISETIME, CS42L84_DEBOUNCE_TIME_500MS) |
 			FIELD_PREP(CS42L84_TIP_SENSE_CTL_FALLTIME, CS42L84_DEBOUNCE_TIME_125MS));
+	/*
+	 * Start in TRANS so the debounced TS_PLUG / TS_UNPLUG interrupt after
+	 * power-on or resume always runs cs42l84_detect_hs() / cs42l84_revert_hs()
+	 * and reports the true initial jack state.
+	 */
+	cs42l84->tip_state = CS42L84_TRANS;
+	cs42l84->ring_state = CS42L84_TRANS;
+
 	regmap_update_bits(cs42l84->regmap, CS42L84_MSM_BLOCK_EN3,
 			CS42L84_MSM_BLOCK_EN3_TR_SENSE,
 			CS42L84_MSM_BLOCK_EN3_TR_SENSE);
-
-	/* Save the initial status of the tip sense */
-	regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg);
-	cs42l84->tip_state = (((char) reg) &
-		      (CS42L84_TS_PLUG | CS42L84_TS_UNPLUG)) >>
-		      CS42L84_TS_PLUG_SHIFT;
 
 	/* Set mic-detection threshold */
 	regmap_update_bits(cs42l84->regmap,
@@ -1140,10 +1141,55 @@ static const struct i2c_device_id cs42l84_id[] = {
 };
 MODULE_DEVICE_TABLE(i2c, cs42l84_id);
 
+static int cs42l84_suspend(struct device *dev)
+{
+	struct i2c_client *i2c_client = to_i2c_client(dev);
+	struct cs42l84_private *cs42l84 = i2c_get_clientdata(i2c_client);
+
+	if (i2c_client->irq)
+		disable_irq(i2c_client->irq);
+
+	regcache_cache_only(cs42l84->regmap, true);
+	regcache_mark_dirty(cs42l84->regmap);
+	gpiod_set_value_cansleep(cs42l84->reset_gpio, 0);
+
+	return 0;
+}
+
+static int cs42l84_resume(struct device *dev)
+{
+	struct i2c_client *i2c_client = to_i2c_client(dev);
+	struct cs42l84_private *cs42l84 = i2c_get_clientdata(i2c_client);
+	int ret;
+
+	gpiod_set_value_cansleep(cs42l84->reset_gpio, 1);
+	usleep_range(CS42L84_BOOT_TIME_US, CS42L84_BOOT_TIME_US * 2);
+
+	regcache_cache_only(cs42l84->regmap, false);
+	ret = regcache_sync(cs42l84->regmap);
+	if (ret)
+		dev_err(dev, "Failed to sync regmap: %d\n", ret);
+
+	{
+		guard(mutex)(&cs42l84->irq_lock);
+		cs42l84_setup_plug_detect(cs42l84);
+		cs42l84_set_interrupt_masks(cs42l84,
+					    CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+	}
+
+	if (i2c_client->irq)
+		enable_irq(i2c_client->irq);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(cs42l84_pm_ops, cs42l84_suspend, cs42l84_resume);
+
 static struct i2c_driver cs42l84_i2c_driver = {
 	.driver = {
 		.name = "cs42l84",
 		.of_match_table = cs42l84_of_match,
+		.pm = pm_sleep_ptr(&cs42l84_pm_ops),
 	},
 	.id_table = cs42l84_id,
 	.probe = cs42l84_i2c_probe,
