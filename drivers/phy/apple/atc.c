@@ -3016,8 +3016,14 @@ static int atcphy_dpphy_set_mode(struct phy *phy, enum phy_mode mode, int submod
 
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T6040) {
 		guard(mutex)(&atcphy->lock);
-		if (mode == PHY_MODE_DP && !submode)
-			return t6040_dp_enable(atcphy);
+		if (mode == PHY_MODE_DP && !submode) {
+			if (atcphy->mode == APPLE_ATCPHY_MODE_DP ||
+			    atcphy->mode == APPLE_ATCPHY_MODE_USB3_DP)
+				return 0;
+			return t6040_dp_enable(atcphy, atcphy->fixed_dp ?
+					       APPLE_ATCPHY_MODE_DP :
+					       APPLE_ATCPHY_MODE_USB3_DP);
+		}
 		if (mode == PHY_MODE_INVALID) {
 			if (atcphy->cio4_powered)
 				core_set32(atcphy, 0x7000, BIT(0));
@@ -3049,6 +3055,7 @@ static int atcphy_dpphy_validate(struct phy *phy, enum phy_mode mode, int submod
 
 	/* Return the qualified Type-C rate to DCP's capability query. */
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T6040 && !atcphy->fixed_dp &&
+	    atcphy->mode == APPLE_ATCPHY_MODE_USB3_DP &&
 	    opts->set_rate && opts->link_rate > 5400)
 		opts->link_rate = 5400;
 
@@ -3368,9 +3375,13 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
 			if ((!state->alt && state->mode == TYPEC_MODE_USB4) ||
 			    (state->alt && state->alt->svid == USB_TYPEC_TBT_SID))
 				return t6040_cio4_enable(atcphy);
-			if (state->alt && state->alt->svid == USB_TYPEC_DP_SID &&
-			    state->mode == TYPEC_DP_STATE_D)
-				return t6040_dp_enable(atcphy);
+			if (state->alt && state->alt->svid == USB_TYPEC_DP_SID) {
+				if (state->mode == TYPEC_DP_STATE_D)
+					return t6040_dp_enable(atcphy, APPLE_ATCPHY_MODE_USB3_DP);
+				if (state->mode == TYPEC_DP_STATE_C ||
+				    state->mode == TYPEC_DP_STATE_E)
+					return t6040_dp_enable(atcphy, APPLE_ATCPHY_MODE_DP);
+			}
 			return -EOPNOTSUPP;
 		}
 		if (state->mode == TYPEC_STATE_SAFE) {
@@ -3384,7 +3395,7 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
 		}
 		if (state->alt && state->alt->svid == USB_TYPEC_DP_SID &&
 		    (state->mode == TYPEC_DP_STATE_C || state->mode == TYPEC_DP_STATE_E))
-			return t6040_dp_enable(atcphy);
+			return t6040_dp_enable(atcphy, APPLE_ATCPHY_MODE_DP);
 		return -EOPNOTSUPP;
 	}
 
