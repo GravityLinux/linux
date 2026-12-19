@@ -14,8 +14,11 @@
 
 use core::{
     arch::asm,
-    pin::Pin, //
+    pin::Pin,
+    sync::atomic::AtomicBool, //
 };
+#[cfg(CONFIG_PM_SLEEP)]
+use core::sync::atomic::Ordering;
 
 use kernel::{
     c_str,
@@ -63,6 +66,8 @@ use kernel::{
         WorkItem, //
     }, //
 };
+#[cfg(CONFIG_PM_SLEEP)]
+use kernel::pm;
 
 const SEP_EP_CNTL: u8 = 0x00;
 const SEP_EP_DISCOVER: u8 = 0xfd;
@@ -72,6 +77,8 @@ const SEP_EP_MAX: usize = 256;
 const SEP_DISC_NAME: u8 = 0x00;
 const SEP_DISC_CAPS: u8 = 0x01;
 
+#[cfg(CONFIG_PM_SLEEP)]
+const SEP_CNTL_NOP: u8 = 0x01;
 const SEP_CNTL_REPLY: u8 = 0x01;
 const SEP_CNTL_SET_OOL_IN_ADDR: u8 = 0x02;
 const SEP_CNTL_SET_OOL_OUT_ADDR: u8 = 0x03;
@@ -299,6 +306,8 @@ struct SepState {
     shmem: Mutex<Option<Coherent<[u8]>>>,
     #[pin]
     chrdev: Mutex<Option<Pin<KBox<ChrdevHost<SepEndpoint>>>>>,
+    #[allow(dead_code)]
+    suspended: AtomicBool,
     eps: KVec<Arc<EpState>>,
 }
 
@@ -341,6 +350,7 @@ impl SepState {
                 mbox <- new_mutex!(None),
                 shmem <- new_mutex!(None),
                 chrdev <- new_mutex!(None),
+                suspended: AtomicBool::new(false),
                 eps,
             }),
             GFP_KERNEL,
@@ -804,6 +814,29 @@ impl SepState {
             | ((dma >> 12) << 32);
         self.send_raw(msg0, false)
     }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend_s2idle(&self) -> Result {
+        // Under s2idle the SoC does not power-collapse and SEP stays powered
+        // with its TZ0 RAM and mailbox state intact (sending cntl Sleep 0x0c
+        // param=2 halts SEP OS for SoC power-off and requires a Boot ROM
+        // reset/RAM-resume to wake). Synchronize with any in-flight cntl RPC
+        // and leave SEP running; SEP manages idle nap autonomously via 0x11/0x12.
+        let _rpc_guard = self.cntl_rpc_lock.lock();
+        self.suspended.store(true, Ordering::Release);
+        dev_dbg!(self.dev, "SEP retained for s2idle\n");
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume_s2idle(&self) -> Result {
+        if !self.suspended.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.cntl_rpc(SEP_CNTL_NOP, 0, 0)?;
+        dev_info!(self.dev, "SEP resumed (s2idle)\n");
+        Ok(())
+    }
 }
 
 struct SepEndpoint {
@@ -924,12 +957,33 @@ impl platform::Driver for SepDriver {
     type IdInfo = ();
     type Data<'bound> = SepDriver;
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
+    #[cfg(CONFIG_PM_SLEEP)]
+    const HAS_PM: bool = true;
 
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
         _id_info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         Self::probe_inner(pdev)
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        if !pm::DomainAttachments::is_s2idle() {
+            return Err(EOPNOTSUPP);
+        }
+        this.sep.suspend_s2idle()
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        this.sep.resume_s2idle()
     }
 }
 
