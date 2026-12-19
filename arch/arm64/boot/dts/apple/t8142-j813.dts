@@ -18,6 +18,8 @@
 #include "t8142-ave.dtsi"
 #include "t8142-ane.dtsi"
 #include "t8142-isp.dtsi"
+#include "t8142-sep.dtsi"
+#include "t8142-mesa.dtsi"
 #include <dt-bindings/leds/common.h>
 
 / {
@@ -403,5 +405,29 @@
 };
 
 &dp_altmode1 {
+	status = "okay";
+};
+
+&sep_dart {
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
+};
+
+&vdd_mesa {
+	status = "okay";
+};
+
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
 	status = "okay";
 };
