@@ -2869,7 +2869,7 @@ impl<'drm> GravityExecShared<'drm> {
                     ..
                 } => {
                     for job in active.iter() {
-                        if u32::from(job.asid) != *asid {
+                        if *asid != 0 && u32::from(job.asid) != *asid {
                             continue;
                         }
                         if job.render_flights.iter().any(|fl| {
