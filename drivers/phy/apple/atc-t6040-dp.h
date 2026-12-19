@@ -251,6 +251,37 @@ static const struct t6040_dp_step t6040_dp_typec_common_normal[] = {
 	{ 0x28400, 0x00000200, 0x00000000, false },
 };
 
+static const struct t6040_dp_step t6040_dp_typec_common_4lane[] = {
+	{ 0x0d094, 0x00080000, 0x00080000, false },
+	{ 0x0d098, 0x00080000, 0x00080000, false },
+	{ 0x0d0a4, 0x00800000, 0x00800000, false },
+	{ 0x0d0a8, 0x00200000, 0x00200000, false },
+	{ 0x1d094, 0x00080000, 0x00080000, false },
+	{ 0x1d098, 0x00080000, 0x00080000, false },
+	{ 0x1d0a4, 0x00800000, 0x00800000, false },
+	{ 0x1d0a8, 0x00200000, 0x00200000, false },
+	{ 0x00800, 0x00000200, 0x00000000, false },
+	{ 0x00818, 0x00003000, 0x00003000, false },
+	{ 0x03888, 0x0000000c, 0x00000004, false },
+	{ 0x28004, 0x00000008, 0x00000008, false },
+	{ 0x03adc, 0x000001d0, 0x00000140, false },
+	{ 0x0e0cc, 0x00380000, 0x00380000, false },
+	{ 0x1e0cc, 0x00380000, 0x00380000, false },
+	{ 0x0d090, 0x00380000, 0x00380000, false },
+	{ 0x1d090, 0x00380000, 0x00380000, false },
+	{ 0x03224, 0x00000800, 0x00000800, false },
+	{ 0x03230, 0x00000007, 0x00000007, false },
+	{ 0x03240, 0x00000009, 0x00000009, false },
+	{ 0x032b0, 0x09800000, 0x01800000, false },
+	{ 0x0006c, 0x0300006c, 0x00000048, false },
+	{ 0x00078, 0x0000001e, 0x00000014, false },
+	{ 0x00078, 0x00000120, 0x00000100, false },
+	{ 0x0000c, 0x0000002a, 0x00000000, false },
+	{ 0x28400, 0x00000002, 0x00000002, false },
+	{ 0x28400, 0x00000008, 0x00000008, false },
+	{ 0x28400, 0x00000200, 0x00000000, false },
+};
+
 static const struct t6040_dp_step t6040_dp_typec_hbr2_pll[] = {
 	{ 0x07000, 0x00001110, 0x00001110, false },
 	{ 0x03234, 0x00000001, 0x00000000, false },
@@ -359,7 +390,7 @@ static int t6040_dp_apply(struct apple_atcphy *atcphy,
 	return t6040_dp_apply_offset(atcphy, steps, count, 0);
 }
 
-static int t6040_dp_apply_typec_hbr2(struct apple_atcphy *atcphy)
+static int t6040_dp_apply_typec_hbr2(struct apple_atcphy *atcphy, bool four_lane)
 {
 	unsigned int bank = atcphy->swap_lanes ? 0 : 1;
 	u32 off = bank * 0x10000;
@@ -416,16 +447,39 @@ static int t6040_dp_apply_typec_hbr2(struct apple_atcphy *atcphy)
 
 	ret = t6040_dp_apply(atcphy, t6040_dp_typec_hbr2_pll,
 			     ARRAY_SIZE(t6040_dp_typec_hbr2_pll));
-	if (!ret)
-		ret = t6040_dp_apply(atcphy, pre, pre_len);
-	if (!ret)
-		ret = t6040_dp_apply_offset(atcphy, t6040_dp_typec_hbr2_tx,
-					    ARRAY_SIZE(t6040_dp_typec_hbr2_tx), off);
-	if (!ret)
-		ret = t6040_dp_apply(atcphy, mid, mid_len);
-	if (!ret)
-		ret = t6040_dp_apply_offset(atcphy, t6040_dp_typec_hbr2_post,
-					    ARRAY_SIZE(t6040_dp_typec_hbr2_post), off);
+	if (four_lane) {
+		if (!ret)
+			ret = t6040_dp_apply(atcphy, bank0_pre, ARRAY_SIZE(bank0_pre));
+		if (!ret)
+			ret = t6040_dp_apply_offset(atcphy, t6040_dp_typec_hbr2_tx,
+						    ARRAY_SIZE(t6040_dp_typec_hbr2_tx), 0);
+		if (!ret)
+			ret = t6040_dp_apply(atcphy, bank0_mid, ARRAY_SIZE(bank0_mid));
+		if (!ret)
+			ret = t6040_dp_apply_offset(atcphy, t6040_dp_typec_hbr2_post,
+						    ARRAY_SIZE(t6040_dp_typec_hbr2_post), 0);
+		if (!ret)
+			ret = t6040_dp_apply(atcphy, bank1_pre, ARRAY_SIZE(bank1_pre));
+		if (!ret)
+			ret = t6040_dp_apply_offset(atcphy, t6040_dp_typec_hbr2_tx,
+						    ARRAY_SIZE(t6040_dp_typec_hbr2_tx), 0x10000);
+		if (!ret)
+			ret = t6040_dp_apply(atcphy, bank1_mid, ARRAY_SIZE(bank1_mid));
+		if (!ret)
+			ret = t6040_dp_apply_offset(atcphy, t6040_dp_typec_hbr2_post,
+						    ARRAY_SIZE(t6040_dp_typec_hbr2_post), 0x10000);
+	} else {
+		if (!ret)
+			ret = t6040_dp_apply(atcphy, pre, pre_len);
+		if (!ret)
+			ret = t6040_dp_apply_offset(atcphy, t6040_dp_typec_hbr2_tx,
+						    ARRAY_SIZE(t6040_dp_typec_hbr2_tx), off);
+		if (!ret)
+			ret = t6040_dp_apply(atcphy, mid, mid_len);
+		if (!ret)
+			ret = t6040_dp_apply_offset(atcphy, t6040_dp_typec_hbr2_post,
+						    ARRAY_SIZE(t6040_dp_typec_hbr2_post), off);
+	}
 	if (!ret)
 		ret = t6040_dp_apply(atcphy, finish, ARRAY_SIZE(finish));
 	return ret;
@@ -497,12 +551,11 @@ err_domains:
 	return ret;
 }
 
-static int t6040_dp_enable(struct apple_atcphy *atcphy)
+static int t6040_dp_enable(struct apple_atcphy *atcphy, enum atcphy_mode target_mode)
 {
 	int ret;
 
-	if (atcphy->mode == APPLE_ATCPHY_MODE_DP ||
-	    atcphy->mode == APPLE_ATCPHY_MODE_USB3_DP)
+	if (atcphy->mode == target_mode)
 		return 0;
 	if (!atcphy->fixed_dp && atcphy->cio4_powered) {
 		ret = t6040_cio4_disable(atcphy);
@@ -514,6 +567,21 @@ static int t6040_dp_enable(struct apple_atcphy *atcphy)
 		return ret;
 	if (atcphy->fixed_dp) {
 		ret = t6040_dp_apply(atcphy, t6040_dp_common, ARRAY_SIZE(t6040_dp_common));
+		if (!ret)
+			set32(atcphy->regs.cio4_power, BIT(4));
+	} else if (target_mode == APPLE_ATCPHY_MODE_DP) {
+		apple_tunable_apply(atcphy->regs.cio4_fabric, atcphy->tunables.cio4_fabric);
+		apple_tunable_apply(atcphy->regs.cio4_common, atcphy->tunables.cio4_common);
+		apple_tunable_apply(atcphy->regs.core, atcphy->tunables.cio4_analog);
+		ret = t6040_dp_apply(atcphy, t6040_dp_typec_common_4lane,
+				     ARRAY_SIZE(t6040_dp_typec_common_4lane));
+		if (!ret) {
+			set32(atcphy->regs.cio4_power, BIT(4));
+			if (atcphy->hw->cio4_iso_reg == 0x2c) {
+				writel(0, atcphy->regs.cio4_power + 0x14);
+				writel(1, atcphy->regs.cio4_power + 0x18);
+			}
+		}
 	} else {
 		const struct t6040_dp_step *orient = atcphy->swap_lanes ?
 			t6040_dp_typec_common_reverse : t6040_dp_typec_common_normal;
@@ -528,15 +596,21 @@ static int t6040_dp_enable(struct apple_atcphy *atcphy)
 				     ARRAY_SIZE(t6040_dp_typec_common_base));
 		if (!ret)
 			ret = t6040_dp_apply(atcphy, orient, orient_len);
-		if (!ret)
+		if (!ret) {
 			mask32(atcphy->regs.cio4_power + 8, BIT(1),
 			       atcphy->swap_lanes ? BIT(1) : 0);
+			set32(atcphy->regs.cio4_power, BIT(4));
+			if (atcphy->hw->cio4_iso_reg == 0x2c) {
+				writel(0, atcphy->regs.cio4_power + 0x14);
+				writel(1, atcphy->regs.cio4_power + 0x18);
+			}
+		}
 	}
 	if (!ret) {
-		set32(atcphy->regs.cio4_power, BIT(4));
-		atcphy->mode = atcphy->fixed_dp ? APPLE_ATCPHY_MODE_DP :
-					       APPLE_ATCPHY_MODE_USB3_DP;
+		atcphy->mode = target_mode;
 		atcphy->dp_link_rate = -1;
+		dev_info(atcphy->dev, "CIO4 DP enabled (mode=%d fixed=%u swap=%u)\n",
+			 target_mode, atcphy->fixed_dp, atcphy->swap_lanes);
 	}
 	return ret;
 }
@@ -544,12 +618,32 @@ static int t6040_dp_enable(struct apple_atcphy *atcphy)
 static int t6040_dp_configure(struct apple_atcphy *atcphy,
 			       struct phy_configure_opts_dp *opts)
 {
+	bool four_lane;
+	unsigned int lanes;
+	enum atcphy_dp_link_rate target_lr;
 	int ret;
 
 	guard(mutex)(&atcphy->lock);
+	if (atcphy->mode != APPLE_ATCPHY_MODE_DP &&
+	    atcphy->mode != APPLE_ATCPHY_MODE_USB3_DP) {
+		if (opts->set_rate && !opts->link_rate) {
+			if (atcphy->cio4_powered)
+				core_set32(atcphy, 0x7000, BIT(0));
+			atcphy->dp_link_rate = -1;
+			return 0;
+		}
+		dev_warn(atcphy->dev, "CIO4 DP configure in non-DP mode %d\n", atcphy->mode);
+		return -EPIPE;
+	}
+	four_lane = (atcphy->mode == APPLE_ATCPHY_MODE_DP);
+	lanes = four_lane ? 4 : 2;
+
 	if (opts->set_voltages ||
-	    (opts->set_lanes && opts->lanes != (atcphy->fixed_dp ? 4 : 2)))
+	    (opts->set_lanes && opts->lanes != lanes)) {
+		dev_warn(atcphy->dev, "CIO4 DP unsupported opts (set_voltages=%u set_lanes=%u lanes=%u expected=%u)\n",
+			 opts->set_voltages, opts->set_lanes, opts->lanes, lanes);
 		return -EOPNOTSUPP;
+	}
 	if (!opts->set_rate)
 		return 0;
 	if (!opts->link_rate) {
@@ -559,30 +653,27 @@ static int t6040_dp_configure(struct apple_atcphy *atcphy,
 		atcphy->dp_link_rate = -1;
 		return 0;
 	}
-	if (opts->link_rate != (atcphy->fixed_dp ? 8100 : 5400)) {
-		dev_warn(atcphy->dev, "CIO4 DP unsupported link rate %u Mb/s (fixed=%u)\n",
-			 opts->link_rate, atcphy->fixed_dp);
+	if (opts->link_rate == 8100 && four_lane) {
+		target_lr = ATCPHY_DP_LINK_RATE_HBR3;
+	} else if (opts->link_rate == 5400) {
+		target_lr = ATCPHY_DP_LINK_RATE_HBR2;
+	} else {
+		dev_warn(atcphy->dev, "CIO4 DP unsupported link rate %u Mb/s (lanes=%u fixed=%u)\n",
+			 opts->link_rate, lanes, atcphy->fixed_dp);
 		return -EOPNOTSUPP;
 	}
-	if (atcphy->mode != APPLE_ATCPHY_MODE_DP &&
-	    atcphy->mode != APPLE_ATCPHY_MODE_USB3_DP) {
-		dev_warn(atcphy->dev, "CIO4 DP configure in non-DP mode %d\n", atcphy->mode);
-		return -EPIPE;
-	}
-	if (atcphy->dp_link_rate == (atcphy->fixed_dp ? ATCPHY_DP_LINK_RATE_HBR3 :
-				 ATCPHY_DP_LINK_RATE_HBR2))
+	if (atcphy->dp_link_rate == target_lr)
 		return 0;
-	dev_info(atcphy->dev, "CIO4 DP configuring %u Mb/s (%u lanes, swap=%u)\n",
-		 opts->link_rate, atcphy->fixed_dp ? 4 : 2, atcphy->swap_lanes);
-	if (atcphy->fixed_dp)
+	dev_info(atcphy->dev, "CIO4 DP configuring %u Mb/s (%u lanes, swap=%u, fixed=%u)\n",
+		 opts->link_rate, lanes, atcphy->swap_lanes, atcphy->fixed_dp);
+	if (target_lr == ATCPHY_DP_LINK_RATE_HBR3)
 		ret = t6040_dp_apply(atcphy, t6040_dp_hbr3, ARRAY_SIZE(t6040_dp_hbr3));
 	else
-		ret = t6040_dp_apply_typec_hbr2(atcphy);
+		ret = t6040_dp_apply_typec_hbr2(atcphy, four_lane);
 	if (!ret) {
-		atcphy->dp_link_rate = atcphy->fixed_dp ? ATCPHY_DP_LINK_RATE_HBR3 :
-						    ATCPHY_DP_LINK_RATE_HBR2;
+		atcphy->dp_link_rate = target_lr;
 		dev_info(atcphy->dev, "CIO4 DP %u Mb/s PLL locked; %u lanes configured\n",
-			 opts->link_rate, atcphy->fixed_dp ? 4 : 2);
+			 opts->link_rate, lanes);
 	}
 	return ret;
 }
