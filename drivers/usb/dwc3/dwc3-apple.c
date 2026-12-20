@@ -9,6 +9,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -19,8 +20,22 @@
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/suspend.h>
+#include <linux/usb.h>
+#include <linux/usb/ch11.h>
+#include <linux/usb/hcd.h>
 
 #include "glue.h"
+
+/*
+ * USB3 hub SetPortFeature(LINK_STATE): port in the low byte of wIndex,
+ * unshifted link-state selector in the high byte.
+ */
+#define DWC3_APPLE_SS_ROOT_PORT			1
+#define DWC3_APPLE_LINK_STATE_SELECTOR		GENMASK(15, 8)
+#define DWC3_APPLE_HUB_REQUEST_TIMEOUT_MS	1000
+#define DWC3_APPLE_SS_DISABLE_POLL_COUNT	100
+#define DWC3_APPLE_SS_DISABLE_POLL_MIN_US	1000
+#define DWC3_APPLE_SS_DISABLE_POLL_MAX_US	2000
 
 /*
  * This platform requires a very specific sequence of operations to bring up dwc3 and its USB3 PHY:
@@ -79,6 +94,15 @@ enum dwc3_apple_state {
 	DWC3_APPLE_NO_CABLE, /* No cable connected, dwc3 suspended after dwc3_core_exit */
 	DWC3_APPLE_HOST, /* Cable connected, dwc3 in host mode */
 	DWC3_APPLE_DEVICE, /* Cable connected, dwc3 in device mode */
+};
+
+struct dwc3_apple;
+
+struct dwc3_apple_host_port {
+	struct dwc3_apple *controller;
+	struct usb_role_switch *sw;
+	enum usb_role role;
+	u32 index;
 };
 
 struct dwc3_apple_reg_write {
@@ -175,6 +199,8 @@ struct dwc3_apple {
 
 	struct reset_control *reset;
 	struct usb_role_switch *role_sw;
+	bool ss_port_disabled;
+	struct dwc3_apple_host_port host_ports[2];
 
 	struct mutex lock;
 
@@ -435,6 +461,7 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		 */
 		dwc3_enable_susphy(&appledwc->dwc, true);
 		phy_set_mode(appledwc->dwc.usb3_generic_phy[0], PHY_MODE_USB_HOST);
+		appledwc->ss_port_disabled = false;
 		ret = dwc3_host_init(&appledwc->dwc);
 		if (ret) {
 			dev_err(appledwc->dev, "Failed to initialize host, ret=%d\n", ret);
@@ -598,6 +625,190 @@ static int dwc3_apple_setup_role_switch(struct dwc3_apple *appledwc)
 	return 0;
 }
 
+/*
+ * Some platforms feed two Type-C connectors into one shared DWC3 host
+ * controller via an internal high-speed hub, with port 0 owning the single
+ * SuperSpeed root port. Stop or re-enable the SS link via standard hub
+ * requests so xHCI owns PORTSC bookkeeping without resetting the live HS hub.
+ */
+static int dwc3_apple_ss_link(struct dwc3_apple *appledwc, bool enable)
+{
+	struct usb_hcd *hcd;
+	struct usb_device *root;
+	struct usb_interface *intf;
+	struct usb_port_status status;
+	u16 link = enable ? USB_SS_PORT_LS_RX_DETECT : USB_SS_PORT_LS_SS_DISABLED;
+	int ret;
+
+	if (!appledwc->dwc.xhci)
+		return -ENODEV;
+	hcd = platform_get_drvdata(appledwc->dwc.xhci);
+	if (!hcd || !hcd->shared_hcd)
+		return -ENODEV;
+	root = hcd->shared_hcd->self.root_hub;
+	if (!root || root->maxchild != 1)
+		return -EOPNOTSUPP;
+	intf = usb_ifnum_to_if(root, 0);
+	if (!intf)
+		return -ENODEV;
+
+	ret = usb_autopm_get_interface(intf);
+	if (ret)
+		return ret;
+
+	ret = usb_control_msg_send(root, 0, USB_REQ_SET_FEATURE, USB_RT_PORT,
+				   USB_PORT_FEAT_LINK_STATE,
+				   DWC3_APPLE_SS_ROOT_PORT |
+				   FIELD_PREP(DWC3_APPLE_LINK_STATE_SELECTOR,
+					      FIELD_GET(USB_PORT_STAT_LINK_STATE, link)),
+				   NULL, 0, DWC3_APPLE_HUB_REQUEST_TIMEOUT_MS, GFP_KERNEL);
+	if (ret)
+		goto out;
+
+	if (!enable) {
+		ret = -ETIMEDOUT;
+		for (unsigned int i = 0; i < DWC3_APPLE_SS_DISABLE_POLL_COUNT; i++) {
+			int err = usb_control_msg_recv(root, 0, USB_REQ_GET_STATUS,
+					USB_DIR_IN | USB_RT_PORT, HUB_PORT_STATUS,
+					DWC3_APPLE_SS_ROOT_PORT, &status,
+					offsetof(struct usb_port_status, dwExtPortStatus),
+					DWC3_APPLE_HUB_REQUEST_TIMEOUT_MS, GFP_KERNEL);
+
+			if (err) {
+				ret = err;
+				break;
+			}
+			if ((le16_to_cpu(status.wPortStatus) & USB_PORT_STAT_LINK_STATE) == link) {
+				ret = 0;
+				break;
+			}
+			usleep_range(DWC3_APPLE_SS_DISABLE_POLL_MIN_US,
+				     DWC3_APPLE_SS_DISABLE_POLL_MAX_US);
+		}
+	}
+
+	if (!ret)
+		appledwc->ss_port_disabled = !enable;
+out:
+	usb_autopm_put_interface(intf);
+	dev_dbg(appledwc->dev, "shared host SS link %s: %d\n",
+		enable ? "RxDetect" : "disabled", ret);
+	return ret;
+}
+
+static int dwc3_apple_host_port_set(struct usb_role_switch *sw, enum usb_role role)
+{
+	struct dwc3_apple_host_port *port = usb_role_switch_get_drvdata(sw);
+	struct dwc3_apple *appledwc = port->controller;
+	bool active = role == USB_ROLE_HOST;
+	int ret = 0;
+
+	if (role != USB_ROLE_NONE && role != USB_ROLE_HOST)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&appledwc->lock);
+	if (port->role == role)
+		return 0;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(appledwc->host_ports); i++)
+		if (&appledwc->host_ports[i] != port &&
+		    appledwc->host_ports[i].role == USB_ROLE_HOST)
+			active = true;
+
+	if (!port->index && active && appledwc->state == DWC3_APPLE_HOST) {
+		if (role == USB_ROLE_NONE)
+			ret = dwc3_apple_ss_link(appledwc, false);
+		else if (appledwc->ss_port_disabled)
+			ret = dwc3_apple_ss_link(appledwc, true);
+		if (ret)
+			return ret;
+	}
+
+	if (active && appledwc->state != DWC3_APPLE_HOST)
+		ret = dwc3_apple_init(appledwc, DWC3_APPLE_HOST);
+	else if (!active)
+		ret = dwc3_apple_exit(appledwc);
+
+	if (!ret)
+		port->role = role;
+
+	dev_dbg(appledwc->dev, "shared host port%u role=%u active=%d state=%u ret=%d\n",
+		port->index, role, active, appledwc->state, ret);
+	return ret;
+}
+
+static enum usb_role dwc3_apple_host_port_get(struct usb_role_switch *sw)
+{
+	struct dwc3_apple_host_port *port = usb_role_switch_get_drvdata(sw);
+	struct dwc3_apple *appledwc = port->controller;
+
+	guard(mutex)(&appledwc->lock);
+	return port->role;
+}
+
+static void dwc3_apple_host_port_unregister(void *data)
+{
+	struct dwc3_apple_host_port *port = data;
+
+	if (port->sw) {
+		usb_role_switch_unregister(port->sw);
+		port->sw = NULL;
+	}
+}
+
+static bool dwc3_apple_has_shared_host_ports(struct device *dev)
+{
+	device_for_each_child_node_scoped(dev, child) {
+		if (fwnode_property_present(child, "usb-role-switch"))
+			return true;
+	}
+	return false;
+}
+
+static int dwc3_apple_setup_host_ports(struct dwc3_apple *appledwc)
+{
+	struct device *dev = appledwc->dev;
+	unsigned long seen = 0;
+	int ret;
+
+	device_for_each_child_node_scoped(dev, child) {
+		struct usb_role_switch_desc desc = {};
+		struct dwc3_apple_host_port *port;
+		u32 index;
+
+		if (!fwnode_property_present(child, "usb-role-switch"))
+			continue;
+		ret = fwnode_property_read_u32(child, "reg", &index);
+		if (ret || index >= ARRAY_SIZE(appledwc->host_ports) || test_bit(index, &seen))
+			return -EINVAL;
+		set_bit(index, &seen);
+
+		port = &appledwc->host_ports[index];
+		port->controller = appledwc;
+		port->index = index;
+
+		desc.fwnode = child;
+		desc.set = dwc3_apple_host_port_set;
+		desc.get = dwc3_apple_host_port_get;
+		desc.driver_data = port;
+		desc.name = devm_kasprintf(dev, GFP_KERNEL, "%s-port%u", dev_name(dev), index);
+		if (!desc.name)
+			return -ENOMEM;
+
+		port->sw = usb_role_switch_register(dev, &desc);
+		if (IS_ERR(port->sw)) {
+			ret = PTR_ERR(port->sw);
+			port->sw = NULL;
+			return ret;
+		}
+		ret = devm_add_action_or_reset(dev, dwc3_apple_host_port_unregister, port);
+		if (ret)
+			return ret;
+	}
+
+	return seen == GENMASK(ARRAY_SIZE(appledwc->host_ports) - 1, 0) ? 0 : -EINVAL;
+}
+
 static int dwc3_apple_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -682,6 +893,20 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
 
+	if (dwc3_apple_has_shared_host_ports(dev)) {
+		if (dr_mode != USB_DR_MODE_HOST) {
+			pm_runtime_disable(dev);
+			return -EINVAL;
+		}
+		appledwc->dwc.current_dr_role = DWC3_GCTL_PRTCAP_HOST;
+		ret = dwc3_apple_setup_host_ports(appledwc);
+		if (ret) {
+			pm_runtime_disable(dev);
+			return dev_err_probe(dev, ret, "Failed to setup shared host ports\n");
+		}
+		return 0;
+	}
+
 	if (dr_mode == USB_DR_MODE_HOST) {
 		/*
 		 * Host-only instances have no cable event to start the core. Mark
@@ -716,6 +941,8 @@ static void dwc3_apple_remove(struct platform_device *pdev)
 
 	if (appledwc->role_sw)
 		usb_role_switch_unregister(appledwc->role_sw);
+	for (unsigned int i = 0; i < ARRAY_SIZE(appledwc->host_ports); i++)
+		dwc3_apple_host_port_unregister(&appledwc->host_ports[i]);
 
 	/*
 	 * If we're still in DWC3_APPLE_PROBE_PENDING we never got any cable connected event and

@@ -67,6 +67,30 @@ properties:
 
   wakeup-source: true
 
+  "#address-cells":
+    const: 1
+
+  "#size-cells":
+    const: 0
+
+patternProperties:
+  "^role-port@[01]$":
+    type: object
+    additionalProperties: false
+    description:
+      Shared host role-switch port node when two Type-C ports share a single
+      host-only DWC3 controller through an internal high-speed hub.
+    properties:
+      reg:
+        enum: [0, 1]
+      usb-role-switch: true
+      port:
+        $ref: /schemas/graph.yaml#/properties/port
+    required:
+      - reg
+      - usb-role-switch
+      - port
+
   iommus:
     maxItems: 2
 
