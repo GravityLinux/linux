@@ -1238,10 +1238,13 @@
 
 		/* USB-C / DWC3 / ATC PHYs (ports 0 and 1) */
 		dwc3_0: usb@402280000 {
-			compatible = "apple,t8142-dwc3", "apple,t8132-dwc3", "apple,t8103-dwc3";
+			compatible = "apple,t8142-dwc3", "apple,t6040-dwc3", "apple,t8103-dwc3";
 			reg = <0x4 0x02280000 0x0 0xcd00>,
-			      <0x4 0x0228cd00 0x0 0x3200>;
-			reg-names = "dwc3-core", "dwc3-apple";
+			      <0x4 0x0228cd00 0x0 0x300>,
+			      <0x4 0x0228d000 0x0 0x4000>,
+			      <0x4 0x02200000 0x0 0x4000>,
+			      <0x4 0x02980000 0x0 0x4000>;
+			reg-names = "dwc3-core", "dwc3-apple", "dwc3-cfg", "link", "bulk";
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1511 IRQ_TYPE_LEVEL_HIGH>;
 			dr_mode = "otg";
@@ -1274,13 +1277,14 @@
 		};
 
 		atcphy0: phy@403000000 {
-			compatible = "apple,t8142-atcphy", "apple,t8132-atcphy", "apple,t8122-atcphy";
+			compatible = "apple,t8142-atcphy", "apple,t8122-atcphy";
 			reg = <0x4 0x03000000 0x0 0x4c000>,
 			      <0x4 0x03050000 0x0 0x8000>,
 			      <0x4 0x00000000 0x0 0x8000>,
 			      <0x4 0x02a90000 0x0 0x4000>,
-			      <0x4 0x02a84000 0x0 0x4000>;
-			reg-names = "core", "lpdptx", "axi2af", "usb2phy", "pipehandler";
+			      <0x4 0x02a84000 0x0 0x4000>,
+			      <0x4 0x02080000 0x0 0x4000>;
+			reg-names = "core", "lpdptx", "axi2af", "usb2phy", "pipehandler", "pipe-clocks";
 			#phy-cells = <1>;
 			#reset-cells = <0>;
 			orientation-switch;
@@ -1289,10 +1293,13 @@
 		};
 
 		dwc3_1: usb@40a280000 {
-			compatible = "apple,t8142-dwc3", "apple,t8132-dwc3", "apple,t8103-dwc3";
+			compatible = "apple,t8142-dwc3", "apple,t6040-dwc3", "apple,t8103-dwc3";
 			reg = <0x4 0x0a280000 0x0 0xcd00>,
-			      <0x4 0x0a28cd00 0x0 0x3200>;
-			reg-names = "dwc3-core", "dwc3-apple";
+			      <0x4 0x0a28cd00 0x0 0x300>,
+			      <0x4 0x0a28d000 0x0 0x4000>,
+			      <0x4 0x0a200000 0x0 0x4000>,
+			      <0x4 0x0a980000 0x0 0x4000>;
+			reg-names = "dwc3-core", "dwc3-apple", "dwc3-cfg", "link", "bulk";
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1574 IRQ_TYPE_LEVEL_HIGH>;
 			dr_mode = "otg";
@@ -1325,13 +1332,14 @@
 		};
 
 		atcphy1: phy@40b000000 {
-			compatible = "apple,t8142-atcphy", "apple,t8132-atcphy", "apple,t8122-atcphy";
+			compatible = "apple,t8142-atcphy", "apple,t8122-atcphy";
 			reg = <0x4 0x0b000000 0x0 0x4c000>,
 			      <0x4 0x0b050000 0x0 0x8000>,
 			      <0x4 0x08000000 0x0 0x8000>,
 			      <0x4 0x0aa90000 0x0 0x4000>,
-			      <0x4 0x0aa84000 0x0 0x4000>;
-			reg-names = "core", "lpdptx", "axi2af", "usb2phy", "pipehandler";
+			      <0x4 0x0aa84000 0x0 0x4000>,
+			      <0x4 0x0a080000 0x0 0x4000>;
+			reg-names = "core", "lpdptx", "axi2af", "usb2phy", "pipehandler", "pipe-clocks";
 			#phy-cells = <1>;
 			#reset-cells = <0>;
 			orientation-switch;
