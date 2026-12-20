@@ -19,4 +19,6 @@ int mt7932_factory_apply_operating(struct mt792x_dev *dev,
 int mt7932_factory_preload_scan(struct mt792x_dev *dev,
 				const struct cfg80211_chan_def *ch,
 				unsigned int epoch);
+int mt7932_factory_handle_d7(struct mt792x_dev *dev, u32 dbdc_en, u32 band,
+			     u32 channel, unsigned int epoch);
 #endif

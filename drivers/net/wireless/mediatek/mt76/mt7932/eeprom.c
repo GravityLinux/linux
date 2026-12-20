@@ -578,7 +578,7 @@ static int mt7932_factory_grid_center(const struct cfg80211_chan_def *ch,
 	} regions[] = {
 		{ 36, 64 },
 		{ 100, 144 },
-		{ 149, 177 },
+		{ 149, 181 },
 	};
 	unsigned int primary = ch->chan->hw_value;
 	unsigned int first = 0, last = 0, count, block, i;
@@ -614,6 +614,34 @@ static int mt7932_factory_grid_center(const struct cfg80211_chan_def *ch,
 					      ch->chan->band);
 }
 
+static int mt7932_factory_dpd_frequency(const struct cfg80211_chan_def *ch,
+					enum nl80211_chan_width width)
+{
+	/* Unpaired 20 MHz edge channels borrow the adjacent 40 MHz DPD bank:
+	 * 6 GHz ch 233 -> ch 227, 5 GHz ch 181 -> ch 175. 6 GHz ch 2 has its
+	 * own direct 20 MHz DPD bank without remapping.
+	 */
+	if (ch->chan->band == NL80211_BAND_6GHZ) {
+		if (ch->chan->hw_value == 2)
+			return ch->chan->center_freq;
+		if (ch->chan->hw_value == 233)
+			return ieee80211_channel_to_frequency(
+				227, NL80211_BAND_6GHZ);
+	} else if (ch->chan->band == NL80211_BAND_5GHZ &&
+		   ch->chan->hw_value == 181) {
+		return ieee80211_channel_to_frequency(175, NL80211_BAND_5GHZ);
+	}
+
+	/* 2.4 GHz has a DPD bank for each primary. In 5/6 GHz a 20 MHz
+	 * operating plan uses its containing 40 MHz DPD bank.
+	 */
+	return mt7932_factory_grid_center(
+		ch, width == NL80211_CHAN_WIDTH_20 &&
+				    ch->chan->band != NL80211_BAND_2GHZ ?
+			    NL80211_CHAN_WIDTH_40 :
+			    width);
+}
+
 static bool
 mt7932_factory_profile(const struct cfg80211_chan_def *ch,
 		       struct mt7932_factory_operating_profile *profile)
@@ -643,15 +671,7 @@ mt7932_factory_profile(const struct cfg80211_chan_def *ch,
 	group = ch->chan->band == NL80211_BAND_2GHZ ?
 			0 :
 			mt7932_factory_channel_group(ch->center_freq1, width);
-	/* 2.4 GHz has a DPD bank for each primary. In 5/6 GHz a 20 MHz
-	 * operating plan uses its containing 40 MHz DPD bank.
-	 */
-	dpd_frequency = mt7932_factory_grid_center(
-		ch, width == NL80211_CHAN_WIDTH_20 &&
-				    ch->chan->band != NL80211_BAND_2GHZ &&
-				    ch->chan->hw_value != 2 ?
-			    NL80211_CHAN_WIDTH_40 :
-			    width);
+	dpd_frequency = mt7932_factory_dpd_frequency(ch, width);
 	if (group < 0 || dpd_frequency < 0)
 		return false;
 	*profile = (struct mt7932_factory_operating_profile){
@@ -697,18 +717,21 @@ bool mt7932_factory_band_channel(const struct ieee80211_channel *channel)
 static int mt7932_factory_plan_operating(
 	struct mt7932_factory *factory,
 	const struct mt7932_factory_operating_profile *profile,
-	struct mt7932_factory_record *records)
+	struct mt7932_factory_record *records, u8 context, u32 dbdc_en,
+	bool dpd_apply)
 {
 	static const u32 dpd_flags[] = { MT7932_FACTORY_DPD_LANE0,
 					 MT7932_FACTORY_DPD_LANE1 };
 	unsigned int group_records, i;
-	u32 frequency, dpd_frequency, selector;
+	u32 frequency, dpd_frequency, selector, dbdc_bit = (dbdc_en ? BIT(16) : 0);
 
 	frequency = profile->frequency;
 	dpd_frequency = profile->dpd_frequency;
-	selector = MT7932_FACTORY_DPD_APPLY | profile->selector_band |
-		   (profile->center << MT7932_FACTORY_OPERATING_CENTER_SHIFT) |
+	selector = dbdc_bit | profile->selector_band |
+		   ((u32)profile->center << MT7932_FACTORY_OPERATING_CENTER_SHIFT) |
 		   ieee80211_frequency_to_channel(dpd_frequency / 1000);
+	if (dpd_apply)
+		selector |= MT7932_FACTORY_DPD_APPLY;
 	if (profile->operation == MT7932_FACTORY_OPERATING_STA)
 		selector |= MT7932_FACTORY_DPD_STA;
 	group_records =
@@ -726,24 +749,33 @@ static int mt7932_factory_plan_operating(
 					     profile->group;
 
 			r.class = MT7932_FACTORY_GROUP;
-			r.selector = group;
+			r.selector = dbdc_bit | group;
 			if (preload)
 				r.selector |=
 					MT7932_FACTORY_GROUP_PRELOAD |
-					(profile->preload_center
+					((u32)profile->preload_center
 					 << MT7932_FACTORY_OPERATING_CENTER_SHIFT);
 			index = i % MT7932_FACTORY_GROUP_BLOCKS;
 			count = MT7932_FACTORY_GROUP_BLOCKS;
 			ret = mt7932_factory_group(factory, group, index,
 						   &body);
 		} else if (i == group_records) {
+			u32 info_freq = frequency;
+
 			r.class = MT7932_FACTORY_INFO;
-			r.selector = profile->selector_band | profile->center;
-			r.frequency = cpu_to_le32(frequency);
+			r.selector = dbdc_bit | profile->selector_band |
+				     profile->center;
 			count = 1;
 			index = 0;
-			ret = mt7932_factory_lookup(factory, r.class, frequency,
+			ret = mt7932_factory_lookup(factory, r.class, info_freq,
 						    0, &body);
+			if (ret == -ENOENT && dpd_frequency != info_freq) {
+				info_freq = dpd_frequency;
+				ret = mt7932_factory_lookup(factory, r.class,
+							    info_freq, 0,
+							    &body);
+			}
+			r.frequency = cpu_to_le32(info_freq);
 		} else {
 			index = i - group_records - 1;
 			count = ARRAY_SIZE(dpd_flags);
@@ -765,8 +797,7 @@ static int mt7932_factory_plan_operating(
 		}
 		if (ret)
 			return ret;
-		r.id = (MT7932_FACTORY_CONTEXT_RESULT
-			<< MT7932_FACTORY_CONTEXT_SHIFT) |
+		r.id = ((u16)context << MT7932_FACTORY_CONTEXT_SHIFT) |
 		       (count << MT7932_FACTORY_FRAGMENT_COUNT_SHIFT) | index;
 		r.data = body.data;
 		r.len = body.len;
@@ -775,50 +806,19 @@ static int mt7932_factory_plan_operating(
 	return i;
 }
 
-static int mt7932_factory_upload_channel(struct mt792x_dev *dev,
-					 const struct cfg80211_chan_def *ch,
-					 unsigned int epoch, bool preload)
+static int mt7932_factory_send_plan(struct mt792x_dev *dev,
+				    const struct mt7932_factory_record *plan,
+				    int count, u8 operation, u8 context,
+				    unsigned int epoch, u8 band, u8 channel)
 {
-	struct mt7932_factory_record plan[MT7932_FACTORY_OPERATING_RECORDS];
-	struct mt7932_factory_operating_profile profile;
 	struct mt7932_cal_record *record;
-	int count, i, ret = 0;
-
-	if (!mt7932_priv(dev)->factory)
-		return -ENODATA;
-	if (!mt7932_factory_profile(ch, &profile))
-		return -EOPNOTSUPP;
-	/* Firmware's channel manager consumes station calibration banks for
-	 * temporary scan visits, including 20 MHz visits. The manual apply
-	 * mode belongs to the explicit operating-channel/monitor retune path.
-	 */
-	if (preload) {
-		profile.operation = MT7932_FACTORY_OPERATING_STA;
-		/* Native 5/6 GHz station banks have a frequency-bound group
-		 * preload before the plain group, INFO and both DPD lanes.
-		 * Keep that complete sequence for 20 MHz scan visits too.
-		 */
-		if (ch->chan->band != NL80211_BAND_2GHZ) {
-			profile.preload_group = profile.group;
-			profile.preload_center = profile.center;
-		}
-	}
-	count = mt7932_factory_plan_operating(mt7932_priv(dev)->factory,
-					      &profile, plan);
-	if (count < 0)
-		return count;
-	/* The native scan/channel manager needs the cached group phase.
-	 * INFO/DPD apply belongs to an established operating-channel context;
-	 * issuing it here asserts on the final DPD lane at a band transition.
-	 */
-	if (preload)
-		count = profile.preload_center ? MT7932_FACTORY_GROUP_BLOCKS :
-						 0;
+	int i, ret = 0;
 
 	record = kmalloc(sizeof(*record) + MT7932_FACTORY_MAX_RF_BYTES,
 			 GFP_KERNEL);
 	if (!record)
 		return -ENOMEM;
+
 	for (i = 0; i < count; i++) {
 		size_t len;
 
@@ -827,21 +827,164 @@ static int mt7932_factory_upload_channel(struct mt792x_dev *dev,
 			break;
 		}
 		len = mt7932_factory_encode(&plan[i], record);
-		record->operation = profile.operation;
+		record->operation = operation;
 		ret = mt7932_cal_send(dev, record, len);
 		if (ret) {
 			dev_err(dev->mt76.dev,
-				"operating calibration failed: band=%u channel=%u record=%d/%d class=%u operation=%u selector=%#x frequency=%#x control=%#x error=%d\n",
-				ch->chan->band, ch->chan->hw_value, i, count,
-				record->class, record->operation,
+				"calibration upload failed: band=%u channel=%u record=%d/%d class=%u operation=%u context=%u selector=%#x frequency=%#x control=%#x error=%d\n",
+				band, channel, i, count, record->class,
+				record->operation, context,
 				le32_to_cpu(record->selector),
 				le32_to_cpu(record->frequency),
 				le32_to_cpu(record->control), ret);
 			break;
 		}
 	}
+
 	kfree(record);
 	return ret;
+}
+
+static int mt7932_factory_upload_channel(struct mt792x_dev *dev,
+					 const struct cfg80211_chan_def *ch,
+					 unsigned int epoch, bool preload)
+{
+	struct mt7932_factory_record plan[MT7932_FACTORY_OPERATING_RECORDS];
+	struct mt7932_factory_operating_profile profile;
+	int count;
+
+	if (!mt7932_priv(dev)->factory)
+		return -ENODATA;
+	if (!mt7932_factory_profile(ch, &profile))
+		return -EOPNOTSUPP;
+	/* Firmware channel manager consumes cached station group banks for
+	 * temporary scan visits; issuing INFO/DPD apply during a scan band
+	 * transition asserts firmware on the final DPD lane.
+	 */
+	if (preload) {
+		profile.operation = MT7932_FACTORY_OPERATING_STA;
+		if (ch->chan->band != NL80211_BAND_2GHZ) {
+			profile.preload_group = profile.group;
+			profile.preload_center = profile.center;
+		}
+	}
+	count = mt7932_factory_plan_operating(mt7932_priv(dev)->factory,
+					      &profile, plan,
+					      MT7932_FACTORY_CONTEXT_RESULT, 0,
+					      true);
+	if (count < 0)
+		return count;
+	if (preload)
+		count = profile.preload_center ? MT7932_FACTORY_GROUP_BLOCKS : 0;
+
+	return mt7932_factory_send_plan(dev, plan, count, profile.operation,
+					MT7932_FACTORY_CONTEXT_RESULT, epoch,
+					ch->chan->band, ch->chan->hw_value);
+}
+
+int mt7932_factory_handle_d7(struct mt792x_dev *dev, u32 dbdc_en, u32 band,
+			     u32 channel, unsigned int epoch)
+{
+	struct mt7932_factory_record plan[MT7932_FACTORY_OPERATING_RECORDS];
+	struct mt7932_factory_operating_profile profile = {};
+	enum nl80211_band nl_band;
+	int freq_mhz, dpd_freq_mhz, group, count;
+	unsigned int i;
+
+	if (!mt7932_priv(dev)->factory)
+		return -ENODATA;
+
+	switch (band) {
+	case 0:
+		nl_band = NL80211_BAND_2GHZ;
+		profile.selector_band = MT7932_FACTORY_2G_SELECTOR_BAND;
+		break;
+	case 1:
+		nl_band = NL80211_BAND_5GHZ;
+		profile.selector_band = MT7932_FACTORY_5G_SELECTOR_BAND;
+		break;
+	case 2:
+		nl_band = NL80211_BAND_6GHZ;
+		profile.selector_band = MT7932_FACTORY_6G_SELECTOR_BAND;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (!channel || channel > 233)
+		return -EINVAL;
+
+	freq_mhz = ieee80211_channel_to_frequency(channel, nl_band);
+	if (!freq_mhz)
+		return -EINVAL;
+
+	profile.width = NL80211_CHAN_WIDTH_20;
+	if (nl_band != NL80211_BAND_2GHZ) {
+		for (i = 0; i < ARRAY_SIZE(mt7932_factory_wide_centers); i++) {
+			if (freq_mhz == mt7932_factory_wide_centers[i]) {
+				profile.width = NL80211_CHAN_WIDTH_160;
+				break;
+			}
+		}
+	}
+
+	group = nl_band == NL80211_BAND_2GHZ ?
+			0 :
+			mt7932_factory_channel_group(freq_mhz, profile.width);
+	if (group < 0)
+		return group;
+
+	if (nl_band == NL80211_BAND_2GHZ ||
+	    profile.width == NL80211_CHAN_WIDTH_160) {
+		dpd_freq_mhz = freq_mhz;
+	} else if (nl_band == NL80211_BAND_6GHZ && channel == 2) {
+		dpd_freq_mhz = freq_mhz;
+	} else if (nl_band == NL80211_BAND_6GHZ && channel == 233) {
+		dpd_freq_mhz = ieee80211_channel_to_frequency(
+			227, NL80211_BAND_6GHZ);
+	} else if (nl_band == NL80211_BAND_5GHZ && channel == 181) {
+		dpd_freq_mhz = ieee80211_channel_to_frequency(
+			175, NL80211_BAND_5GHZ);
+	} else if ((nl_band == NL80211_BAND_6GHZ && (channel % 4) == 3) ||
+		   (nl_band == NL80211_BAND_5GHZ &&
+		    ((channel <= 64 && (channel % 4) == 2) ||
+		     (channel >= 100 && channel <= 144 && (channel % 4) == 2) ||
+		     (channel >= 149 && (channel % 4) == 3)))) {
+		/* Wide-BW (40/80 MHz) center channel requested directly. */
+		dpd_freq_mhz = freq_mhz;
+	} else {
+		struct ieee80211_channel chan = {
+			.band = nl_band,
+			.hw_value = channel,
+			.center_freq = freq_mhz,
+		};
+		struct cfg80211_chan_def chdef;
+
+		cfg80211_chandef_create(&chdef, &chan, NL80211_CHAN_NO_HT);
+		dpd_freq_mhz = mt7932_factory_grid_center(
+			&chdef, NL80211_CHAN_WIDTH_40);
+		if (dpd_freq_mhz < 0)
+			dpd_freq_mhz = freq_mhz;
+	}
+
+	profile.primary = channel;
+	profile.center = channel;
+	profile.operation = MT7932_FACTORY_STARTUP_OPERATION;
+	profile.group = group;
+	profile.frequency = (u32)freq_mhz * 1000;
+	profile.dpd_frequency = (u32)dpd_freq_mhz * 1000;
+
+	count = mt7932_factory_plan_operating(mt7932_priv(dev)->factory,
+					      &profile, plan,
+					      MT7932_FACTORY_CONTEXT_RESULT,
+					      dbdc_en, false);
+	if (count < 0)
+		return count;
+
+	return mt7932_factory_send_plan(dev, plan, count,
+					MT7932_FACTORY_STARTUP_OPERATION,
+					MT7932_FACTORY_CONTEXT_RESULT, epoch,
+					nl_band, channel);
 }
 
 int mt7932_factory_apply_operating(struct mt792x_dev *dev,

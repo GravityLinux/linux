@@ -215,6 +215,15 @@ struct mt7932_precal_request {
 } __packed;
 static_assert(sizeof(struct mt7932_precal_request) == 16);
 
+/* Unsolicited EVENT 0xD7 payload requesting calibration blocks for a channel. */
+struct mt7932_precal_event {
+	__le32 dbdc_idx;
+	__le32 dbdc_en;
+	__le32 band; /* 0 = 2.4 GHz, 1 = 5 GHz, 2 = 6 GHz */
+	__le32 channel;
+} __packed;
+static_assert(sizeof(struct mt7932_precal_event) == 16);
+
 struct mt7932_cal_record {
 	u8 class, operation;
 	__le16 id;

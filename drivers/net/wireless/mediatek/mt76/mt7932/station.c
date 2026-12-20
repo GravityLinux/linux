@@ -17,9 +17,18 @@
 #define MT7932_GEOMETRY_WIDTH GENMASK(15, 8)
 #define MT7932_GEOMETRY_CENTER GENMASK(31, 16)
 
+#define MT7932_D7_QUEUE_LEN 16
+
+struct mt7932_d7_req {
+	u32 dbdc_en;
+	u32 band;
+	u32 channel;
+};
+
 struct mt7932_host {
 	struct mt792x_dev *dev;
 	struct work_struct calibration;
+	struct work_struct precal_work;
 	struct completion calibrated;
 	struct completion key_done;
 	unsigned int key_epoch;
@@ -32,6 +41,8 @@ struct mt7932_host {
 	struct ieee80211_vif *scan_vif;
 	/* Epoch/readiness, regulatory snapshot and RX-to-wiphy scan handoff. */
 	spinlock_t lock;
+	struct mt7932_d7_req d7_queue[MT7932_D7_QUEUE_LEN];
+	u8 d7_head, d7_tail;
 	unsigned int epoch;
 	u8 roc_token, roc_channel;
 	u8 roc_band, roc_sco, roc_width, roc_s1, roc_s2, roc_type;
@@ -289,6 +300,8 @@ void mt7932_host_invalidate(struct mt792x_dev *dev)
 		WRITE_ONCE(host->authorized_aid, 0);
 		WRITE_ONCE(host->raw_mode_deferred, false);
 		mt7932_host_key_cancel_locked(host);
+		host->d7_head = 0;
+		host->d7_tail = 0;
 		host->roc_duration = 0;
 		host->epoch++;
 		spin_unlock_bh(&host->lock);
@@ -805,6 +818,62 @@ static void mt7932_host_key_event(struct mt7932_host *host, struct sk_buff *skb)
 	spin_unlock_bh(&host->lock);
 }
 
+static void mt7932_host_precal_work(struct work_struct *work)
+{
+	struct mt7932_host *host =
+		container_of(work, struct mt7932_host, precal_work);
+	struct mt792x_dev *dev = host->dev;
+
+	for (;;) {
+		struct mt7932_d7_req req;
+		unsigned int epoch;
+		bool have = false, wake_ref = false;
+		int ret;
+
+		spin_lock_bh(&host->lock);
+		if (!host->removing && !host->failed &&
+		    host->d7_head != host->d7_tail) {
+			req = host->d7_queue[host->d7_head];
+			host->d7_head =
+				(host->d7_head + 1) % MT7932_D7_QUEUE_LEN;
+			epoch = host->epoch;
+			have = true;
+		}
+		spin_unlock_bh(&host->lock);
+
+		if (!have)
+			break;
+
+		if (!mt7932_priv(dev)->factory || dev->fw_assert ||
+		    test_bit(MT76_RESET, &dev->mphy.state))
+			continue;
+
+		ret = mt76_connac_pm_wake(&dev->mphy, &dev->pm);
+		if (ret)
+			continue;
+		wake_ref = mt76_connac_pm_ref(&dev->mphy, &dev->pm);
+		if (!wake_ref)
+			continue;
+
+		mutex_lock(&dev->mt76.mutex);
+		if (mt7932_host_calibration_pending(dev, epoch) &&
+		    !dev->fw_assert &&
+		    !test_bit(MT76_RESET, &dev->mphy.state)) {
+			ret = mt7932_factory_handle_d7(dev, req.dbdc_en,
+						       req.band, req.channel,
+						       epoch);
+			if (ret)
+				dev_warn_ratelimited(
+					dev->mt76.dev,
+					"MT7932 D7 precal upload failed (band=%u ch=%u dbdc_en=%u): %d\n",
+					req.band, req.channel, req.dbdc_en,
+					ret);
+		}
+		mutex_unlock(&dev->mt76.mutex);
+		mt76_connac_pm_unref(&dev->mphy, &dev->pm);
+	}
+}
+
 void mt7932_host_event(struct mt792x_dev *dev, struct sk_buff *skb)
 {
 	struct mt7932_host *host = mt7932_priv(dev)->host_auth;
@@ -817,13 +886,30 @@ void mt7932_host_event(struct mt792x_dev *dev, struct sk_buff *skb)
 		return;
 	}
 	if (rxd->eid == MT7932_EVENT_PRECAL_REQUEST) {
-		/* Operating calibration is installed synchronously by the host.
-		 * An unexpected asynchronous request cannot reuse that transaction.
-		 */
-		mt7932_host_fail(dev);
-		dev_warn_ratelimited(
-			dev->mt76.dev,
-			"host-auth stopped: unqualified D7 request\n");
+		const struct mt7932_precal_event *ev;
+		u8 next_tail;
+
+		if (skb->len < sizeof(*rxd) + sizeof(*ev))
+			return;
+		ev = (const void *)(skb->data + sizeof(*rxd));
+		spin_lock_bh(&host->lock);
+		if (!host->removing && !host->failed) {
+			next_tail = (host->d7_tail + 1) % MT7932_D7_QUEUE_LEN;
+			if (next_tail != host->d7_head) {
+				host->d7_queue[host->d7_tail] =
+					(struct mt7932_d7_req){
+						.dbdc_en =
+							le32_to_cpu(ev->dbdc_en),
+						.band = le32_to_cpu(ev->band),
+						.channel =
+							le32_to_cpu(ev->channel),
+					};
+				host->d7_tail = next_tail;
+				queue_work(system_unbound_wq,
+					   &host->precal_work);
+			}
+		}
+		spin_unlock_bh(&host->lock);
 	}
 }
 
@@ -1045,11 +1131,15 @@ void mt7932_host_abort_scan(struct mt792x_dev *dev)
 
 void mt7932_host_cancel_calibration(struct mt792x_dev *dev)
 {
-	if (mt7932_priv(dev)->host_auth &&
-	    cancel_work_sync(&mt7932_priv(dev)->host_auth->calibration)) {
-		mt7932_priv(dev)->host_auth->result = -ESHUTDOWN;
-		complete_all(&mt7932_priv(dev)->host_auth->calibrated);
+	struct mt7932_host *host = mt7932_priv(dev)->host_auth;
+
+	if (!host)
+		return;
+	if (cancel_work_sync(&host->calibration)) {
+		host->result = -ESHUTDOWN;
+		complete_all(&host->calibrated);
 	}
+	cancel_work_sync(&host->precal_work);
 }
 
 void mt7932_host_stop(struct mt792x_dev *dev)
@@ -1596,6 +1686,7 @@ int mt7932_host_init(struct mt792x_dev *dev)
 	memcpy(host->alpha2, "00", 2);
 	spin_lock_init(&host->lock);
 	INIT_WORK(&host->calibration, mt7932_host_calibration);
+	INIT_WORK(&host->precal_work, mt7932_host_precal_work);
 	init_completion(&host->calibrated);
 	init_completion(&host->key_done);
 	mt7932_priv(dev)->host_auth = host;
