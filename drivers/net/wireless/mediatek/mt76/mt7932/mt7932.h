@@ -41,6 +41,7 @@ void mt7932_ba_event(struct mt792x_dev *dev, struct sk_buff *skb);
 struct mt7932_vif {
 	struct mt792x_vif mt792x;
 	bool roc_join_held;
+	bool mu_edca_active;
 	u8 enc_status;
 	u8 auth_mode;
 };
@@ -151,6 +152,7 @@ int mt7932_mcu_sta_update(struct mt792x_dev *dev, struct ieee80211_sta *sta,
 			  enum mt76_sta_info_state state);
 
 int mt7932_mcu_set_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif);
+int mt7932_mcu_set_sr_params(struct mt792x_dev *dev, struct ieee80211_vif *vif);
 int mt7932_mcu_set_rate_txpower(struct mt792x_dev *dev);
 int mt7932_mcu_set_ap_power_limit(struct mt792x_dev *dev, bool enable,
 				  int max_pwr_half_dbm);

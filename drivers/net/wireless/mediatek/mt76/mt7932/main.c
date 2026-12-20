@@ -273,6 +273,36 @@ static void mt7932_configure_filter(struct ieee80211_hw *hw,
 	*total_flags &= (FIF_OTHER_BSS | FIF_FCSFAIL | FIF_CONTROL);
 }
 
+static int mt7932_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			  unsigned int link_id, u16 queue,
+			  const struct ieee80211_tx_queue_params *params)
+{
+	struct mt792x_dev *dev = mt792x_hw_dev(hw);
+	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+	u16 ac = mt76_connac_lmac_mapping(queue);
+	bool changed;
+	int ret = 0;
+
+	if (ac >= IEEE80211_NUM_ACS)
+		return -EINVAL;
+
+	changed = memcmp(&mvif->bss_conf.queue_params[ac], params,
+			 sizeof(*params)) != 0;
+	mvif->bss_conf.queue_params[ac] = *params;
+
+	/* Beacon-driven WMM/MU-EDCA parameter updates invoke conf_tx()
+	 * without toggling BSS_CHANGED_QOS; push changes live while associated.
+	 */
+	if (changed && vif->cfg.assoc && mt7932_host_ready(dev)) {
+		mt792x_mutex_acquire(dev);
+		if (vif->cfg.assoc && mt7932_host_ready(dev))
+			ret = mt7932_mcu_set_tx(dev, vif);
+		mt792x_mutex_release(dev);
+	}
+
+	return ret;
+}
+
 static void mt7932_bss_info_changed(struct ieee80211_hw *hw,
 				    struct ieee80211_vif *vif,
 				    struct ieee80211_bss_conf *info,
@@ -289,8 +319,13 @@ static void mt7932_bss_info_changed(struct ieee80211_hw *hw,
 	if (changed & ~BSS_CHANGED_PS)
 		ret = mt7932_bss_update(dev, vif, vif->cfg.assoc);
 
-	if (!ret && (changed & BSS_CHANGED_QOS))
+	if (!ret && ((changed & BSS_CHANGED_QOS) ||
+		     ((changed & BSS_CHANGED_ASSOC) && vif->cfg.assoc)))
 		ret = mt7932_mcu_set_tx(dev, vif);
+
+	if (!ret && (changed & (BSS_CHANGED_HE_OBSS_PD | BSS_CHANGED_ASSOC)) &&
+	    (info->he_support || !vif->cfg.assoc))
+		ret = mt7932_mcu_set_sr_params(dev, vif);
 
 	if (!ret && (changed & (BSS_CHANGED_ASSOC | BSS_CHANGED_TPE))) {
 		if (mt7932_update_6g_power_state(dev, info, vif->cfg.assoc)) {
@@ -671,7 +706,7 @@ const struct ieee80211_ops mt7932_ops = {
 	.add_interface = mt7932_add_interface,
 	.remove_interface = mt7932_remove_interface,
 	.config = mt7932_config,
-	.conf_tx = mt792x_conf_tx,
+	.conf_tx = mt7932_conf_tx,
 	.configure_filter = mt7932_configure_filter,
 	.bss_info_changed = mt7932_bss_info_changed,
 	.sta_state = mt7932_sta_state,

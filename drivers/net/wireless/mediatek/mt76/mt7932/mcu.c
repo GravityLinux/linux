@@ -352,6 +352,7 @@ int mt7932_run_firmware(struct mt792x_dev *dev)
 int mt7932_mcu_set_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif)
 {
 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+	struct mt7932_vif *mvif_priv = mt7932_vif_priv(mvif);
 	struct edca {
 		__le16 cw_min;
 		__le16 cw_max;
@@ -407,16 +408,10 @@ int mt7932_mcu_set_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif)
 
 		e->aifs = cpu_to_le16(q->aifs);
 		e->txop = cpu_to_le16(q->txop);
-
-		if (q->cw_min)
-			e->cw_min = cpu_to_le16(q->cw_min);
-		else
-			e->cw_min = cpu_to_le16(5);
-
-		if (q->cw_max)
-			e->cw_max = cpu_to_le16(q->cw_max);
-		else
-			e->cw_max = cpu_to_le16(10);
+		e->acm = q->acm;
+		/* CMD 0x1D takes raw contention window values (2^ECW - 1). */
+		e->cw_min = cpu_to_le16(q->cw_min ?: 15);
+		e->cw_max = cpu_to_le16(q->cw_max ?: 1023);
 	}
 
 	ret = mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_EDCA_PARMS), &req,
@@ -424,30 +419,79 @@ int mt7932_mcu_set_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif)
 	if (ret)
 		return ret;
 
-	if (!vif->bss_conf.he_support)
+	if (!vif->bss_conf.he_support && !mvif_priv->mu_edca_active)
 		return 0;
 
+	/* Inactive/reset MU-EDCA ACs use {15, 15, aifsn=0, acm=0, timer=255}. */
 	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
-		struct ieee80211_he_mu_edca_param_ac_rec *q;
-		struct mu_edca *e;
-
-		if (!mvif->bss_conf.queue_params[ac].mu_edca)
-			continue;
-
-		has_mu_edca = true;
-		q = &mvif->bss_conf.queue_params[ac].mu_edca_param_rec;
-		e = &(req_mu.edca[to_aci[ac]]);
-
-		e->cw_min = q->ecw_min_max & 0xf;
-		e->cw_max = (q->ecw_min_max & 0xf0) >> 4;
-		e->aifsn = q->aifsn;
-		e->timer = q->mu_edca_timer;
+		req_mu.edca[ac].cw_min = 15;
+		req_mu.edca[ac].cw_max = 15;
+		req_mu.edca[ac].aifsn = 0;
+		req_mu.edca[ac].acm = 0;
+		req_mu.edca[ac].timer = 255;
 	}
-	if (!has_mu_edca)
+
+	if (vif->bss_conf.he_support) {
+		for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+			struct ieee80211_he_mu_edca_param_ac_rec *q;
+			struct mu_edca *e;
+
+			if (!mvif->bss_conf.queue_params[ac].mu_edca)
+				continue;
+
+			has_mu_edca = true;
+			q = &mvif->bss_conf.queue_params[ac].mu_edca_param_rec;
+			e = &req_mu.edca[to_aci[ac]];
+
+			e->cw_min = q->ecw_min_max & 0x0f;
+			e->cw_max = (q->ecw_min_max >> 4) & 0x0f;
+			/* q->aifsn is the 802.11ax ACI/AIFSN octet:
+			 * bits [3:0] = AIFSN, bit 4 = ACM, bits [6:5] = ACI.
+			 */
+			e->aifsn = q->aifsn & 0x0f;
+			e->acm = (q->aifsn >> 4) & 0x01;
+			e->timer = q->mu_edca_timer;
+		}
+	}
+
+	if (!has_mu_edca && !mvif_priv->mu_edca_active)
 		return 0;
 
-	return mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_MU_EDCA_PARMS),
-				 &req_mu, sizeof(req_mu), false);
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_MU_EDCA_PARMS),
+				&req_mu, sizeof(req_mu), false);
+	if (!ret)
+		mvif_priv->mu_edca_active = has_mu_edca;
+	return ret;
+}
+
+int mt7932_mcu_set_sr_params(struct mt792x_dev *dev, struct ieee80211_vif *vif)
+{
+	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+	const struct ieee80211_he_obss_pd *obss_pd = &vif->bss_conf.he_obss_pd;
+	struct mt7932_sr_params req = {
+		.bss_idx = mvif->bss_conf.mt76.idx,
+	};
+
+	if (vif->cfg.assoc && vif->bss_conf.he_support) {
+		req.sr_control = obss_pd->sr_ctrl;
+		if (obss_pd->sr_ctrl & IEEE80211_HE_SPR_NON_SRG_OFFSET_PRESENT)
+			req.non_srg_obss_pd_max_offset =
+				obss_pd->non_srg_max_offset;
+		if (obss_pd->sr_ctrl &
+		    IEEE80211_HE_SPR_SRG_INFORMATION_PRESENT) {
+			req.srg_obss_pd_min_offset = obss_pd->min_offset;
+			req.srg_obss_pd_max_offset = obss_pd->max_offset;
+			memcpy(req.srg_bss_color_bitmap,
+			       obss_pd->bss_color_bitmap,
+			       sizeof(req.srg_bss_color_bitmap));
+			memcpy(req.srg_partial_bssid_bitmap,
+			       obss_pd->partial_bssid_bitmap,
+			       sizeof(req.srg_partial_bssid_bitmap));
+		}
+	}
+
+	return mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_SET_SR_PARAMS, &req,
+				 sizeof(req), false);
 }
 
 static void mt7932_power_alpha2(struct mt76_dev *mdev, u8 alpha2[4])

@@ -57,6 +57,7 @@ enum mt7932_mcu_command {
 	MT7932_CMD_SET_6G_LEGACY_PWR = 0x95,
 	MT7932_CMD_PROBE_PRIVACY = 0x9b,
 	MT7932_CMD_BEACON_PARSE = 0xaf,
+	MT7932_CMD_SET_SR_PARAMS = 0xb1,
 	MT7932_CMD_AIS_MAC = 0xb8,
 	MT7932_CMD_CAL_PROFILE = 0xbf,
 	MT7932_CMD_PRECAL = 0xd6,
@@ -605,6 +606,19 @@ struct mt7932_rx_filter {
 	u8 unknown_4[64];
 } __packed;
 
+struct mt7932_sr_params {
+	u8 reserved_0[4];
+	u8 bss_idx;
+	u8 sr_control;
+	u8 non_srg_obss_pd_max_offset;
+	u8 srg_obss_pd_min_offset;
+	u8 srg_obss_pd_max_offset;
+	u8 reserved_9[3];
+	u8 srg_bss_color_bitmap[8];
+	u8 srg_partial_bssid_bitmap[8];
+	u8 reserved_1c[32];
+} __packed;
+
 struct mt7932_eeprom_header {
 	u8 buffer_mode;
 	u8 format;
@@ -654,6 +668,11 @@ static_assert(sizeof(struct mt7932_dbdc) == 36);
 static_assert(offsetof(struct mt7932_dbdc, len) == 6);
 static_assert(sizeof(struct mt7932_queue_management) == 32);
 static_assert(sizeof(struct mt7932_rx_filter) == 68);
+static_assert(sizeof(struct mt7932_sr_params) == 60);
+static_assert(offsetof(struct mt7932_sr_params, bss_idx) == 0x04);
+static_assert(offsetof(struct mt7932_sr_params, srg_bss_color_bitmap) == 0x0c);
+static_assert(offsetof(struct mt7932_sr_params, srg_partial_bssid_bitmap) ==
+	      0x14);
 static_assert(sizeof(struct mt7932_eeprom_header) == 4);
 static_assert(offsetof(struct mt7932_eeprom_upload, data) == 4);
 static_assert(sizeof(struct mt7932_eeprom_upload) == 1028);
