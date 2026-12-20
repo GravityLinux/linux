@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-/* T8132 P-core, E-cluster and GPU activity inputs to PMP's memory and fabric policy. */
+/* P-core, E-cluster and GPU activity inputs to PMP's memory and fabric policy. */
 #include <linux/atomic.h>
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
@@ -32,12 +32,12 @@
 
 static bool cpu_vote_enabled = true;
 module_param_named(cpu_vote, cpu_vote_enabled, bool, 0444);
-MODULE_PARM_DESC(cpu_vote, "Enable the T8132 CPU/GPU memory/fabric vote");
+MODULE_PARM_DESC(cpu_vote, "Enable the Apple PMP CPU/GPU memory/fabric vote");
 
 /* Changes take effect at the next policy evaluation. */
 static bool cpu_vote_cpm = true;
 module_param_named(cpu_vote_cpm, cpu_vote_cpm, bool, 0644);
-MODULE_PARM_DESC(cpu_vote_cpm, "Tie T8132 cluster CPM bit0 to the CPU/GPU vote");
+MODULE_PARM_DESC(cpu_vote_cpm, "Tie cluster CPM bit0 to the CPU/GPU vote");
 
 static unsigned int cpu_vote_sources =
 	APPLE_PMP_VOTE_CPU | APPLE_PMP_VOTE_GPU | APPLE_PMP_VOTE_E_CPU;
@@ -702,18 +702,10 @@ apple_pmp_cpu_vote_probe(struct platform_device *pdev,
 		struct cpu_sample *sample = &vote->samples[cpu];
 		bool is_p = false, is_e = false;
 
-		if (max_cap > min_cap) {
-			if (arch_scale_cpu_capacity(cpu) < max_cap)
-				is_e = true;
-			else
-				is_p = true;
-		} else {
-			struct device_node *cpu_np = of_cpu_device_node_get(cpu);
-
-			is_p = of_device_is_compatible(cpu_np, "apple,donan-p");
-			is_e = of_device_is_compatible(cpu_np, "apple,donan-e");
-			of_node_put(cpu_np);
-		}
+		if (max_cap > min_cap && arch_scale_cpu_capacity(cpu) < max_cap)
+			is_e = true;
+		else
+			is_p = true;
 
 		if (is_p)
 			cpumask_set_cpu(cpu, &vote->p_cpus);
