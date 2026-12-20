@@ -30,6 +30,9 @@
 #define T6000_CIO_CTRL_INIT_REQ(port) BIT(port)
 #define T6000_CIO_CTRL_INIT_BUSY(port) BIT(16 + (port))
 
+#define T8142_CIO_CTRL_INIT_REQ(port) BIT(2 * (port))
+#define T8142_CIO_CTRL_INIT_BUSY(port) BIT(2 * (port) + 1)
+
 struct apple_cio_reset;
 
 struct apple_cio_reset_variant {
@@ -100,10 +103,33 @@ static const struct apple_cio_reset_variant apple_t8103_cio_reset = {
 	.deassert = t8103_cio_deassert,
 };
 
+static int t8142_cio_deassert(struct apple_cio_reset *priv, unsigned long id)
+{
+	u32 val;
+	int ret;
+
+	guard(mutex)(&priv->lock);
+
+	ret = regmap_write(priv->regmap, priv->offset, T8142_CIO_CTRL_INIT_REQ(id));
+	if (ret)
+		return ret;
+
+	return regmap_read_poll_timeout(priv->regmap, priv->offset, val,
+					!(val & (T8142_CIO_CTRL_INIT_REQ(id) | T8142_CIO_CTRL_INIT_BUSY(id))),
+					APPLE_CIO_RESET_POLL_US,
+					APPLE_CIO_RESET_TIMEOUT_US);
+}
+
 static const struct apple_cio_reset_variant apple_t6000_cio_reset = {
 	.nr_resets = 4,
 	.pmgr_child = true,
 	.deassert = t6000_cio_deassert,
+};
+
+static const struct apple_cio_reset_variant apple_t8142_cio_reset = {
+	.nr_resets = 4,
+	.pmgr_child = true,
+	.deassert = t8142_cio_deassert,
 };
 
 static int apple_cio_reset_deassert(struct reset_controller_dev *rcdev, unsigned long id)
@@ -181,6 +207,10 @@ static const struct of_device_id apple_cio_reset_match[] = {
 	{
 		.compatible = "apple,t6000-cio-reset",
 		.data = &apple_t6000_cio_reset,
+	},
+	{
+		.compatible = "apple,t8142-cio-reset",
+		.data = &apple_t8142_cio_reset,
 	},
 	{},
 };
