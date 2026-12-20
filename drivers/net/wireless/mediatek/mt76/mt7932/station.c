@@ -1362,6 +1362,60 @@ unlock:
 	return ret;
 }
 
+static int mt7932_host_add_band_channel(struct mt76_dev *mdev,
+					struct mt76_sband *msband,
+					enum nl80211_band band, u16 hw_value,
+					u16 center_freq, bool prepend)
+{
+	struct ieee80211_supported_band *sband = &msband->sband;
+	struct ieee80211_channel *channels;
+	struct mt76_channel_state *states;
+	unsigned int i, n;
+
+	if (!sband->channels || !sband->n_channels)
+		return 0;
+
+	for (i = 0; i < sband->n_channels; i++)
+		if (sband->channels[i].hw_value == hw_value)
+			return 0;
+
+	n = sband->n_channels + 1;
+	channels = devm_kcalloc(mdev->dev, n, sizeof(*channels), GFP_KERNEL);
+	if (!channels)
+		return -ENOMEM;
+
+	states = devm_kcalloc(mdev->dev, n, sizeof(*states), GFP_KERNEL);
+	if (!states)
+		return -ENOMEM;
+
+	if (prepend) {
+		channels[0] = (struct ieee80211_channel){
+			.band = band,
+			.center_freq = center_freq,
+			.hw_value = hw_value,
+			.max_power = 30,
+		};
+		memcpy(&channels[1], sband->channels,
+		       sband->n_channels * sizeof(*channels));
+	} else {
+		memcpy(channels, sband->channels,
+		       sband->n_channels * sizeof(*channels));
+		channels[sband->n_channels] = (struct ieee80211_channel){
+			.band = band,
+			.center_freq = center_freq,
+			.hw_value = hw_value,
+			.max_power = 30,
+		};
+	}
+
+	devm_kfree(mdev->dev, sband->channels);
+	devm_kfree(mdev->dev, msband->chan);
+	sband->channels = channels;
+	sband->n_channels = n;
+	msband->chan = states;
+	return 0;
+}
+
 static int mt7932_host_init_wiphy(struct mt76_dev *mdev)
 {
 	static const u32 sae_ciphers[] = {
@@ -1374,9 +1428,25 @@ static int mt7932_host_init_wiphy(struct mt76_dev *mdev)
 	struct ieee80211_supported_band *band = wiphy->bands[NL80211_BAND_5GHZ];
 	struct ieee80211_channel *channel = NULL;
 	unsigned int b, i;
+	int ret;
 
 	if (!band)
 		return -ENODEV;
+
+	/* Include 5 GHz channel 181 (5905 MHz) and 6 GHz channel 2 (5935 MHz),
+	 * which are omitted from the shared mt76 channel tables.
+	 */
+	ret = mt7932_host_add_band_channel(mdev, &dev->mphy.sband_5g,
+					   NL80211_BAND_5GHZ, 181, 5905, false);
+	if (ret)
+		return ret;
+	if (wiphy->bands[NL80211_BAND_6GHZ]) {
+		ret = mt7932_host_add_band_channel(mdev, &dev->mphy.sband_6g,
+						   NL80211_BAND_6GHZ, 2, 5935,
+						   true);
+		if (ret)
+			return ret;
+	}
 	if (wiphy->bands[NL80211_BAND_2GHZ]) {
 		struct ieee80211_supported_band *band2 =
 			wiphy->bands[NL80211_BAND_2GHZ];
@@ -1434,8 +1504,12 @@ static int mt7932_host_init_wiphy(struct mt76_dev *mdev)
 	 */
 	if (!channel)
 		return -ENODEV;
-	cfg80211_chandef_create(&dev->mphy.chandef, channel,
-				NL80211_CHAN_NO_HT);
+	{
+		struct cfg80211_chan_def chandef;
+
+		cfg80211_chandef_create(&chandef, channel, NL80211_CHAN_NO_HT);
+		mt76_phy_chandef_set(&dev->mphy, &chandef);
+	}
 	return 0;
 }
 

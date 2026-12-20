@@ -87,14 +87,38 @@ void mt7932_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 		dev_kfree_skb(skb);
 		break;
 	case PKT_TYPE_NORMAL_MCU:
-	case PKT_TYPE_NORMAL:
+	case PKT_TYPE_NORMAL: {
+		u8 chfreq = FIELD_GET(MT_RXD3_NORMAL_CH_FREQ,
+				      le32_to_cpu(rxd[3]));
+
 		ret = mt792x_connac2_mac_fill_rx(dev, skb);
 
 		if (!ret) {
-			if (((struct mt76_rx_status *)skb->cb)->flag &
-			    RX_FLAG_8023) {
+			struct mt76_rx_status *status =
+				(struct mt76_rx_status *)skb->cb;
+			struct ieee80211_channel *cur =
+				READ_ONCE(dev->mphy.chandef.chan);
+
+			if (status->flag & RX_FLAG_8023) {
 				dev_kfree_skb(skb);
 				return;
+			}
+
+			/* RXD v2 chfreq > 180 decodes 6 GHz ch 1..233 and has
+			 * no distinct codepoint for 5 GHz ch 181 or 6 GHz ch 2.
+			 * Disambiguate using the active operating channel.
+			 */
+			if (cur) {
+				if (cur->band == NL80211_BAND_5GHZ &&
+				    cur->hw_value == 181 && chfreq == 181) {
+					status->band = NL80211_BAND_5GHZ;
+					status->freq = cur->center_freq;
+				} else if (cur->band == NL80211_BAND_6GHZ &&
+					   cur->hw_value == 2 &&
+					   (chfreq == 15 || chfreq == 2)) {
+					status->band = NL80211_BAND_6GHZ;
+					status->freq = cur->center_freq;
+				}
 			}
 
 			/* Drain on the NAPI instance servicing this hardware RX ring. */
@@ -104,6 +128,7 @@ void mt7932_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 		}
 
 		fallthrough;
+	}
 	default:
 		dev_kfree_skb(skb);
 		break;

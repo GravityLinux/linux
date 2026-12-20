@@ -678,18 +678,21 @@ struct mt7932_channel_domain_input {
 	u8 reserved2;
 } __packed;
 
-/* Native variant of that header. Preserve observed policy fields without
- * interpreting them as the generic header's bandwidth bytes.
+/* Native CMD 0x0F (SET_DOMAIN_INFO) header.
+ * Bytes 4..6 encode per-band bandwidth policy (0 = 20/40+ MHz allowed,
+ * 1 = 20 MHz only). Byte 7 BIT(0) is FCC-only, BIT(3) marks 6 GHz presence,
+ * and bits [7:4] carry the DFS region code. Byte 11 is 0x0f for FCC domains.
  */
 struct mt7932_channel_domain {
 	u8 alpha2[4];
-	__le16 unknown_policy4;
-	u8 unknown_policy6;
+	u8 bw_2g;
+	u8 bw_5g;
+	u8 bw_6g;
 	u8 flags;
 	u8 n_2ch;
 	u8 n_5ch;
 	u8 n_6ch;
-	u8 unknown_fcc_policy;
+	u8 fcc_policy;
 } __packed;
 
 struct mt7932_domain_channel {
@@ -698,11 +701,17 @@ struct mt7932_domain_channel {
 	__le32 flags;
 } __packed;
 
-#define MT7932_DOMAIN_HAS_DFS_REGION BIT(0)
+#define MT7932_DOMAIN_FCC BIT(0)
 #define MT7932_DOMAIN_HAS_6GHZ BIT(3)
 #define MT7932_DOMAIN_DFS_REGION GENMASK(7, 4)
-#define MT7932_CHANNEL_PASSIVE BIT(8)
+
 #define MT7932_CHANNEL_DFS BIT(3)
+#define MT7932_CHANNEL_NO_HT40PLUS BIT(4)
+#define MT7932_CHANNEL_NO_HT40MINUS BIT(5)
+#define MT7932_CHANNEL_NO_40MHZ \
+	(MT7932_CHANNEL_NO_HT40PLUS | MT7932_CHANNEL_NO_HT40MINUS)
+#define MT7932_CHANNEL_NO_80MHZ BIT(7)
+#define MT7932_CHANNEL_NO_160MHZ BIT(8)
 
 enum mt7932_mlme_event_type {
 	MT7932_MLME_ASSOCIATED = 0x40,

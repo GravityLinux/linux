@@ -687,6 +687,22 @@ int mt7932_load_calibration(struct mt792x_dev *dev)
 	return mt7932_factory_upload(dev);
 }
 
+static bool mt7932_is_fcc_country(const u8 alpha2[2])
+{
+	static const char fcc_domains[][2] = {
+		{ 'U', 'S' }, { 'C', 'A' }, { 'P', 'R' }, { 'V', 'I' },
+		{ 'A', 'S' }, { 'G', 'U' }, { 'M', 'P' }, { 'U', 'M' },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(fcc_domains); i++)
+		if (alpha2[0] == fcc_domains[i][0] &&
+		    alpha2[1] == fcc_domains[i][1])
+			return true;
+
+	return false;
+}
+
 static bool mt7932_pcie_hif_request(struct mt76_dev *mdev, int cmd,
 				    const struct sk_buff *skb)
 {
@@ -755,28 +771,51 @@ int mt7932_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb, int cmd,
 			domain->alpha2[0] = 'X';
 			domain->alpha2[1] = 'Z';
 		}
-		domain->unknown_policy4 = cpu_to_le16(1);
-		domain->unknown_policy6 = dev->mphy.cap.has_6ghz ? 2 : 0;
+		/* 2.4 GHz operates at 20 MHz only; 5/6 GHz allow wide BW. */
+		domain->bw_2g = 1;
+		domain->bw_5g = 0;
+		domain->bw_6g = 0;
 		domain->flags =
+			(mdev->region == NL80211_DFS_FCC ? MT7932_DOMAIN_FCC :
+							   0) |
 			(mdev->region ?
-				 MT7932_DOMAIN_HAS_DFS_REGION |
-					 FIELD_PREP(MT7932_DOMAIN_DFS_REGION,
-						    mdev->region) :
+				 FIELD_PREP(MT7932_DOMAIN_DFS_REGION,
+					    mdev->region) :
 				 0) |
 			(input->n_6ch ? MT7932_DOMAIN_HAS_6GHZ : 0);
-		domain->unknown_fcc_policy =
-			mdev->region == NL80211_DFS_FCC ? 0x0f : 0;
+		domain->fcc_policy =
+			mt7932_is_fcc_country(domain->alpha2) ? 0x0f : 0;
 		channels = (void *)(domain + 1);
 		for (i = 0; i < count; i++) {
-			u32 flags = le32_to_cpu(channels[i].flags);
+			u32 in_flags = le32_to_cpu(channels[i].flags);
+			u16 ch_num = le16_to_cpu(channels[i].number);
+			bool is_5g = i >= input->n_2ch &&
+				     i < input->n_2ch + input->n_5ch;
+			bool is_6g = i >= input->n_2ch + input->n_5ch;
+			u32 out_flags = 0;
 
-			flags = (flags & IEEE80211_CHAN_NO_IR ?
-					 MT7932_CHANNEL_PASSIVE :
-					 0) |
-				(flags & IEEE80211_CHAN_RADAR ?
-					 MT7932_CHANNEL_DFS :
-					 0);
-			channels[i].flags = cpu_to_le32(flags);
+			if (in_flags & IEEE80211_CHAN_RADAR)
+				out_flags |= MT7932_CHANNEL_DFS;
+			if (in_flags & IEEE80211_CHAN_NO_HT40PLUS)
+				out_flags |= MT7932_CHANNEL_NO_HT40PLUS;
+			if (in_flags & IEEE80211_CHAN_NO_HT40MINUS)
+				out_flags |= MT7932_CHANNEL_NO_HT40MINUS;
+			if (in_flags & IEEE80211_CHAN_NO_80MHZ)
+				out_flags |= MT7932_CHANNEL_NO_80MHZ;
+			if (in_flags & IEEE80211_CHAN_NO_160MHZ)
+				out_flags |= MT7932_CHANNEL_NO_160MHZ;
+
+			/* Unpaired 20 MHz-only edge channels cannot form
+			 * 40/80/160 MHz channels even when the regulatory
+			 * rule permits wider bandwidths elsewhere in the band.
+			 */
+			if ((is_6g && (ch_num == 2 || ch_num == 233)) ||
+			    (is_5g && ch_num == 181))
+				out_flags |= MT7932_CHANNEL_NO_40MHZ |
+					     MT7932_CHANNEL_NO_80MHZ |
+					     MT7932_CHANNEL_NO_160MHZ;
+
+			channels[i].flags = cpu_to_le32(out_flags);
 		}
 	}
 
