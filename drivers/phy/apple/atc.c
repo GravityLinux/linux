@@ -216,6 +216,22 @@ enum atcphy_lane_mode {
 #define ACIOPHY_BIST_MAC_USBPHY_CFG_OV2 0x1708c
 #define ACIOPHY_BIST_MAC_USBPHY_CFG_OV2_LN0_RESET_N_OV 0x200
 #define ACIOPHY_BIST_MAC_USBPHY_CFG_OV2_LN0_PWR_DOWN_OV 0x20
+/* T8130/T8140 extra BIST handoff override bits */
+#define ACIOPHY_BIST_T8130_OV1_UNK22 BIT(22)
+#define ACIOPHY_BIST_T8130_OV2_UNK15 BIT(15)
+#define T8130_BIST_POLL_INTERVAL_US 10
+#define T8130_BIST_TIMEOUT_US 10000
+#define T8130_PIPEHANDLER_LOCK_ACK_TIMEOUT_US 10000
+
+/* T8130/T8140 USB/PIPE clock block configuration */
+#define T8130_PIPE_CLOCK_CFG0 0x80
+#define T8130_PIPE_CLOCK_CFG1 0x84
+#define T8130_PIPE_CLOCK_CFG2 0x88
+#define T8130_PIPE_CLOCK_CFG3 0x8c
+#define T8130_PIPE_CLOCK_CFG0_NATIVE 0x17
+#define T8130_PIPE_CLOCK_CFG1_NATIVE 0xc8
+#define T8130_PIPE_CLOCK_CFG2_NATIVE 0x5
+#define T8130_PIPE_CLOCK_CFG3_NATIVE 0x5
 
 #define ACIOPHY_SLEEP_CTRL 0x1b0
 #define ACIOPHY_SLEEP_CTRL_TX_BIG_OV GENMASK(3, 2)
@@ -238,6 +254,7 @@ enum atcphy_lane_mode {
 #define ATCPHY_MISC 0x20008
 #define ATCPHY_MISC_RESET_N BIT(0)
 #define ATCPHY_MISC_LANE_SWAP BIT(2)
+#define ATCPHY_MISC_T8130_UNK3 BIT(3)
 
 #define ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0 0x7000
 #define DP_PMA_BYTECLK_RESET BIT(0)
@@ -459,6 +476,7 @@ enum atcphy_lane_mode {
 #define AUSPLL_FREQ_CFG_T8122 0x2234
 #define AUSPLL_CLKOUT_MASTER_PCLK_DRVR_EN_T8122 BIT(3)
 #define ACIOPHY_DP_PCLK_STAT_T8122 0x7034
+#define ACIOPHY_DP_CLK_POWER_T8130 0x0200
 
 #define LN_AUSPMA_TX_TOP_EQ1 0x0050
 #define LN_AUSPMA_TX_TOP_EQ17 0x00d0
@@ -680,6 +698,15 @@ struct atcphy_hw {
 	enum atcphy_generation gen;
 	int aciophy_lane_mode;
 	int aciophy_crossbar;
+	bool has_pipe_clocks;
+	bool has_lpdptx_tunable;
+	bool has_misc_unk3;
+	bool skip_evt_usb2_ctl;
+	bool no_usb4;
+	bool allow_live_mux_switch;
+	bool has_t8130_bist;
+	bool has_dp_clk_power;
+	const u32 *dp_drive_settings[3];
 };
 
 /**
@@ -724,6 +751,7 @@ struct apple_atcphy {
 
 	struct {
 		struct apple_tunable *axi2af;
+		struct apple_tunable *lpdptx;
 		struct apple_tunable *common[2];
 		struct apple_tunable *lane_usb3[2];
 		struct apple_tunable *lane_dp[2];
@@ -734,6 +762,7 @@ struct apple_atcphy {
 	enum atcphy_mode mode;
 	int dp_link_rate;
 	bool swap_lanes;
+	bool usb3_host_ready;
 	bool fixed_usb3;
 	bool fixed_lane_swap;
 
@@ -742,12 +771,14 @@ struct apple_atcphy {
 	struct {
 		void __iomem *core;
 		void __iomem *axi2af;
+		void __iomem *pipe_clocks;
 		void __iomem *lpdptx;
 	} regs;
 
 	struct {
 		struct resource *core;
 		struct resource *axi2af;
+		struct resource *lpdptx;
 	} res;
 
 	struct {
@@ -1020,6 +1051,7 @@ static void atcphy_apply_tunables(struct apple_atcphy *atcphy, enum atcphy_mode 
 	apple_tunable_apply(atcphy->regs.core, atcphy->tunables.common[0]);
 	apple_tunable_apply(atcphy->regs.axi2af, atcphy->tunables.axi2af);
 	apple_tunable_apply(atcphy->regs.core, atcphy->tunables.common[1]);
+	apple_tunable_apply(atcphy->regs.lpdptx, atcphy->tunables.lpdptx);
 
 	switch (mode) {
 	/*
@@ -1053,6 +1085,99 @@ static void atcphy_apply_tunables(struct apple_atcphy *atcphy, enum atcphy_mode 
 	case APPLE_ATCPHY_MODE_USB2:
 		break;
 	}
+}
+
+static int atcphy_t8130_bist_latch(struct apple_atcphy *atcphy)
+{
+	u32 reg;
+	int ret;
+
+	core_set32(atcphy, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_USB_EN);
+	ret = readl_poll_timeout(atcphy->regs.core + ACIOPHY_BIST_CFG1, reg,
+				 reg & ACIOPHY_BIST_CFG1_USB_EN,
+				 T8130_BIST_POLL_INTERVAL_US, T8130_BIST_TIMEOUT_US);
+	core_clear32(atcphy, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_USB_EN);
+	return ret;
+}
+
+static int atcphy_t8130_bist_wait(struct apple_atcphy *atcphy)
+{
+	u32 reg;
+	int ret;
+
+	ret = readl_poll_timeout(atcphy->regs.core + ACIOPHY_BIST_MAC_USBPHY_STATUS2,
+				 reg, !(reg & ACIOPHY_BIST_MAC_USBPHY_STATUS2_LN0_PHY_STATUS2),
+				 T8130_BIST_POLL_INTERVAL_US, T8130_BIST_TIMEOUT_US);
+	if (ret)
+		return ret;
+	core_set32(atcphy, ACIOPHY_BIST_CFG2, ACIOPHY_BIST_CFG2_LN0_PHY_STATUS_RE);
+	udelay(10);
+	core_clear32(atcphy, ACIOPHY_BIST_CFG2, ACIOPHY_BIST_CFG2_LN0_PHY_STATUS_RE);
+	return 0;
+}
+
+static int atcphy_t8130_bist_prepare(struct apple_atcphy *atcphy)
+{
+	int ret;
+
+	core_set32(atcphy, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_CLOCK_EN);
+	core_set32(atcphy, ACIOPHY_BIST_MAC_USBPHY_CFG_OV1, ACIOPHY_BIST_T8130_OV1_UNK22);
+	core_set32(atcphy, ACIOPHY_BIST_MAC_USBPHY_CFG_OV2, ACIOPHY_BIST_T8130_OV2_UNK15);
+	ret = atcphy_t8130_bist_latch(atcphy);
+	if (ret)
+		return ret;
+
+	core_mask32(atcphy, ACIOPHY_BIST_MAC_USBPHY_CFG_OV1,
+		    ACIOPHY_BIST_MAC_USBPHY_CFG_OV1_LN0_PWR_DOWN_OV,
+		    FIELD_PREP(ACIOPHY_BIST_MAC_USBPHY_CFG_OV1_LN0_PWR_DOWN_OV, 2));
+	core_set32(atcphy, ACIOPHY_BIST_MAC_USBPHY_CFG_OV2,
+		   ACIOPHY_BIST_MAC_USBPHY_CFG_OV2_LN0_RESET_N_OV);
+	ret = atcphy_t8130_bist_latch(atcphy);
+	if (ret)
+		return ret;
+
+	core_set32(atcphy, ACIOPHY_BIST_MAC_USBPHY_CFG_OV1,
+		   ACIOPHY_BIST_MAC_USBPHY_CFG_OV1_LN0_PIPE_RESET_N_OV);
+	core_set32(atcphy, ACIOPHY_BIST_MAC_USBPHY_CFG_OV2,
+		   ACIOPHY_BIST_MAC_USBPHY_CFG_OV2_LN0_PWR_DOWN_OV);
+	ret = atcphy_t8130_bist_latch(atcphy);
+	if (ret)
+		return ret;
+	ret = atcphy_t8130_bist_wait(atcphy);
+	if (ret)
+		return ret;
+
+	core_mask32(atcphy, ACIOPHY_BIST_MAC_USBPHY_CFG_OV1,
+		    ACIOPHY_BIST_MAC_USBPHY_CFG_OV1_LN0_PWR_DOWN_OV,
+		    FIELD_PREP(ACIOPHY_BIST_MAC_USBPHY_CFG_OV1_LN0_PWR_DOWN_OV, 3));
+	ret = atcphy_t8130_bist_latch(atcphy);
+	if (ret)
+		return ret;
+	ret = atcphy_t8130_bist_wait(atcphy);
+	if (!ret)
+		apple_atc_pipe_clear_nonselected_reset(&atcphy->pipe);
+	return ret;
+}
+
+static int atcphy_t8130_bist_release(struct apple_atcphy *atcphy)
+{
+	static const u32 masks[] = {
+		ACIOPHY_BIST_MAC_USBPHY_CFG_OV2_LN0_PWR_DOWN_OV,
+		ACIOPHY_BIST_MAC_USBPHY_CFG_OV2_LN0_RESET_N_OV,
+		ACIOPHY_BIST_T8130_OV2_UNK15,
+	};
+	int ret = 0;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(masks); i++) {
+		int err;
+
+		core_clear32(atcphy, ACIOPHY_BIST_MAC_USBPHY_CFG_OV2, masks[i]);
+		err = atcphy_t8130_bist_latch(atcphy);
+		if (!ret)
+			ret = err;
+	}
+	core_clear32(atcphy, ACIOPHY_BIST_CFG1, ACIOPHY_BIST_CFG1_CLOCK_EN);
+	return ret;
 }
 
 static void atcphy_configure_pipehandler_usb3_host_t8122(struct apple_atcphy *atcphy)
@@ -1174,6 +1299,7 @@ static void atcphy_configure_pipehandler_usb3_host_t8103(struct apple_atcphy *at
 static int atcphy_configure_pipehandler_usb3(struct apple_atcphy *atcphy, bool host)
 {
 	struct apple_atc_pipe *pipe = &atcphy->pipe;
+	u32 old_override, old_values;
 	int ret;
 
 	lockdep_assert_held(&atcphy->lock);
@@ -1187,6 +1313,8 @@ static int atcphy_configure_pipehandler_usb3(struct apple_atcphy *atcphy, bool h
 	 * some hardware quirk. Guest mode breaks if we try to apply this sequence.
 	 */
 	if (host) {
+		old_override = readl(pipe->pipehandler + PIPEHANDLER_OVERRIDE);
+		old_values = readl(pipe->pipehandler + PIPEHANDLER_OVERRIDE_VALUES);
 		/* Force disable link detection */
 		clear32(pipe->pipehandler + PIPEHANDLER_OVERRIDE_VALUES,
 			PIPEHANDLER_OVERRIDE_VAL_RXDETECT0 | PIPEHANDLER_OVERRIDE_VAL_RXDETECT1);
@@ -1195,15 +1323,28 @@ static int atcphy_configure_pipehandler_usb3(struct apple_atcphy *atcphy, bool h
 
 		ret = apple_atc_pipe_lock(pipe);
 		if (ret) {
+			writel(old_values, pipe->pipehandler + PIPEHANDLER_OVERRIDE_VALUES);
+			writel(old_override, pipe->pipehandler + PIPEHANDLER_OVERRIDE);
 			dev_err(atcphy->dev, "Failed to lock pipehandler");
 			return ret;
 		}
 
 		/* BIST dance */
-		if (atcphy->hw->gen == ATCPHY_GENERATION_T8103)
+		if (atcphy->hw->has_t8130_bist) {
+			ret = atcphy_t8130_bist_prepare(atcphy);
+			if (ret) {
+				dev_err(atcphy->dev, "T8130 BIST reset handoff failed: %d\n", ret);
+				atcphy_t8130_bist_release(atcphy);
+				apple_atc_pipe_unlock(pipe);
+				writel(old_values, pipe->pipehandler + PIPEHANDLER_OVERRIDE_VALUES);
+				writel(old_override, pipe->pipehandler + PIPEHANDLER_OVERRIDE);
+				return ret;
+			}
+		} else if (atcphy->hw->gen == ATCPHY_GENERATION_T8103) {
 			atcphy_configure_pipehandler_usb3_host_t8103(atcphy);
-		else
+		} else {
 			atcphy_configure_pipehandler_usb3_host_t8122(atcphy);
+		}
 	}
 
 	/* Configure PIPE mux to USB3 PHY */
@@ -1216,9 +1357,17 @@ static int atcphy_configure_pipehandler_usb3(struct apple_atcphy *atcphy, bool h
 
 	/* Pipehandler was only locked when the BIST sequence was applied for host mode */
 	if (host) {
+		int release_ret = 0;
+
+		if (atcphy->hw->has_t8130_bist)
+			release_ret = atcphy_t8130_bist_release(atcphy);
 		ret = apple_atc_pipe_unlock(pipe);
-		if (ret)
+		if (ret) {
 			dev_warn(atcphy->dev, "Failed to unlock pipehandler");
+			return ret;
+		}
+		if (release_ret)
+			return release_ret;
 	}
 
 	return 0;
@@ -1313,8 +1462,8 @@ static int atcphy_dp_poll(struct apple_atcphy *atcphy, u32 reg, u32 mask, u32 ex
 	int ret;
 
 	lockdep_assert_held(&atcphy->lock);
-	ret = readl_poll_timeout_atomic(atcphy->regs.core + reg, value,
-					(value & mask) == expected, 1, 1000);
+	ret = readl_poll_timeout(atcphy->regs.core + reg, value,
+				 (value & mask) == expected, 10, 10000);
 	if (ret)
 		dev_err(atcphy->dev, "DP timeout reg=%#x mask=%#x want=%#x got=%#x\n",
 			reg, mask, expected, value);
@@ -1333,12 +1482,33 @@ static int atcphy_auspll_set_command(struct apple_atcphy *atcphy, u32 command, b
 }
 
 static int atcphy_dp_start_pll_t8122(struct apple_atcphy *atcphy,
-				  enum atcphy_dp_link_rate lr)
+				  enum atcphy_dp_link_rate lr, u8 pmas)
 {
 	const struct atcphy_dp_link_rate_configuration *cfg = &dp_lr_config[lr];
+	u8 vclk_op_divn = atcphy->hw->has_dp_clk_power ?
+		(cfg->vclk_op_divn | 1) : dp_lr_config_t8122[lr].vclk_op_divn;
+	bool vclk_pre_divn = atcphy->hw->has_dp_clk_power ?
+		true : dp_lr_config_t8122[lr].vclk_pre_divn;
 	int ret;
 
-	core_clear32(atcphy, AUSPLL_FREQ_CFG_T8122, AUSPLL_FREQ_REFCLK);
+	if (atcphy->hw->has_dp_clk_power) {
+		core_clear32(atcphy, AUSPLL_CLKOUT_MASTER,
+			     AUSPLL_CLKOUT_MASTER_PCLK_DRVR_EN_T8122);
+		core_set32(atcphy, ACIOPHY_DP_CLK_POWER_T8130, BIT(6));
+		core_set32(atcphy, ACIOPHY_DP_CLK_POWER_T8130, BIT(5));
+		core_clear32(atcphy, ACIOPHY_DP_CLK_POWER_T8130, BIT(4));
+		core_set32(atcphy, ACIOPHY_DP_CLK_POWER_T8130, BIT(7));
+		for (unsigned int lane = 0; lane < 2; lane++) {
+			if (!(pmas & BIT(lane)))
+				continue;
+			core_clear32(atcphy, ACIOPHY_CFG1,
+				     ACIOPHY_RXTX_SLEEP_SMALL_OV(lane) |
+				     ACIOPHY_RXTX_SLEEP_BIG_OV(lane));
+		}
+	}
+
+	core_clear32(atcphy, AUSPLL_FREQ_CFG_T8122,
+		     atcphy->hw->has_dp_clk_power ? BIT(0) : AUSPLL_FREQ_REFCLK);
 	core_mask32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
 		    DPTX_PCLK1_SELECT | DPTX_PCLK2_SELECT | DPRX_PCLK_SELECT,
 		    FIELD_PREP(DPTX_PCLK1_SELECT, 1) | FIELD_PREP(DPTX_PCLK2_SELECT, 1) |
@@ -1354,8 +1524,8 @@ static int atcphy_dp_start_pll_t8122(struct apple_atcphy *atcphy,
 		    FIELD_PREP(AUSPLL_FD_PCLK_DIV_SEL, cfg->pclk_div_sel) |
 		    FIELD_PREP(AUSPLL_FD_LFSDM_DIV, 1) |
 		    FIELD_PREP(AUSPLL_FD_LFCLK_CTRL, cfg->lfclk_ctrl) |
-		    FIELD_PREP(AUSPLL_FD_VCLK_OP_DIVN, dp_lr_config_t8122[lr].vclk_op_divn) |
-		    (dp_lr_config_t8122[lr].vclk_pre_divn ? AUSPLL_FD_VCLK_PRE_DIVN : 0));
+		    FIELD_PREP(AUSPLL_FD_VCLK_OP_DIVN, vclk_op_divn) |
+		    (vclk_pre_divn ? AUSPLL_FD_VCLK_PRE_DIVN : 0));
 	core_mask32(atcphy, AUSPLL_CLKOUT_DIV, AUSPLL_CLKOUT_PLLA_REFBUFCLK_DI,
 		    FIELD_PREP(AUSPLL_CLKOUT_PLLA_REFBUFCLK_DI, 7));
 	core_set32(atcphy, AUSPLL_BGR_T8122, AUSPLL_BGR_CTRL_AVAIL);
@@ -1365,8 +1535,11 @@ static int atcphy_dp_start_pll_t8122(struct apple_atcphy *atcphy,
 		return ret;
 	ret = atcphy_dp_poll(atcphy, ACIOPHY_DP_PCLK_STAT_T8122, ACIOPHY_AUSPLL_LOCK,
 			     ACIOPHY_AUSPLL_LOCK);
-	if (ret)
+	if (ret) {
+		if (atcphy->hw->has_dp_clk_power)
+			atcphy_auspll_set_command(atcphy, 3, false);
 		return ret;
+	}
 	return atcphy_auspll_set_command(atcphy, 0x2800, false);
 }
 
@@ -1374,32 +1547,32 @@ static void atcphy_dp_power_on_tx_t8122(struct apple_atcphy *atcphy, unsigned in
 {
 	core_set32(atcphy, ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_SLEEP_SMALL(lane));
 	core_set32(atcphy, ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_SLEEP_SMALL_OV(lane));
-	udelay(1);
+	udelay(10);
 	core_set32(atcphy, ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_SLEEP_BIG(lane));
 	core_set32(atcphy, ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_SLEEP_BIG_OV(lane));
-	udelay(1);
+	udelay(10);
 	core_clear32(atcphy, ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_CLAMP(lane));
 	core_set32(atcphy, ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_CLAMP_OV(lane));
-	udelay(1);
+	udelay(10);
 }
 
 static void atcphy_dp_power_on_rxtx_t8122(struct apple_atcphy *atcphy, unsigned int lane)
 {
 	core_set32(atcphy, ACIOPHY_CFG1, ACIOPHY_RXTX_SLEEP_SMALL(lane));
 	core_set32(atcphy, ACIOPHY_CFG1, ACIOPHY_RXTX_SLEEP_SMALL_OV(lane));
-	udelay(1);
+	udelay(10);
 	core_set32(atcphy, ACIOPHY_CFG1, ACIOPHY_RXTX_SLEEP_BIG(lane));
 	core_set32(atcphy, ACIOPHY_CFG1, ACIOPHY_RXTX_SLEEP_BIG_OV(lane));
-	udelay(1);
+	udelay(10);
 	core_set32(atcphy, ACIOPHY_CFG0, ACIOPHY_RX_SLEEP_SMALL(lane));
 	core_set32(atcphy, ACIOPHY_CFG0, ACIOPHY_RX_SLEEP_SMALL_OV(lane));
-	udelay(1);
+	udelay(10);
 	core_set32(atcphy, ACIOPHY_CFG0, ACIOPHY_RX_SLEEP_BIG(lane));
 	core_set32(atcphy, ACIOPHY_CFG0, ACIOPHY_RX_SLEEP_BIG_OV(lane));
-	udelay(1);
+	udelay(10);
 	core_clear32(atcphy, ACIOPHY_CFG0, ACIOPHY_RX_CLAMP(lane));
 	core_set32(atcphy, ACIOPHY_CFG0, ACIOPHY_RX_CLAMP_OV(lane));
-	udelay(1);
+	udelay(10);
 }
 
 static void atcphy_dp_configure_tx_t8122(struct apple_atcphy *atcphy, unsigned int lane,
@@ -1419,7 +1592,10 @@ static void atcphy_dp_configure_tx_t8122(struct apple_atcphy *atcphy, unsigned i
 	mask32(shm + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_VREG_ADJ,
 	       FIELD_PREP(LN_LDOCLK1_VREG_ADJ, 12));
 	udelay(1);
-	clear32(shm + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_VREF_FILTER_BOOST);
+	if (atcphy->hw->has_dp_clk_power)
+		mask32(shm + LN_AUSPMA_TX_SHM_LDOCLK1, GENMASK(18, 15), BIT(16));
+	else
+		clear32(shm + LN_AUSPMA_TX_SHM_LDOCLK1, LN_LDOCLK1_VREF_FILTER_BOOST);
 	udelay(1);
 	set32(top + LN_AUSPMA_TX_TOP_EQ17, LN_EQ_AUTO_CTRL_DP);
 	clear32(top + LN_AUSPMA_TX_TOP_EQ1, LN_EQ_SWING | LN_EQ_SWING_LSB);
@@ -1437,7 +1613,8 @@ static void atcphy_dp_configure_tx_t8122(struct apple_atcphy *atcphy, unsigned i
 	set32(shm + LN_AUSPMA_TX_SHM_MAIN2, LN_MAIN2_BYTECLK_SYNC_EN | LN_MAIN2_BYTECLK_SYNC_EN_OV);
 	mask32(shm + LN_AUSPMA_TX_SHM_MAIN4, LN_MAIN4_DIV2_4_EN | LN_MAIN4_DIV2_4_EN_OV,
 	       FIELD_PREP(LN_MAIN4_DIV2_4_EN, cfg->txa_div2_en) | LN_MAIN4_DIV2_4_EN_OV);
-	set32(shm + LN_AUSPMA_TX_SHM_MAIN5, LN_MAIN5_CLK_EN | LN_MAIN5_CLK_EN_OV);
+	mask32(shm + LN_AUSPMA_TX_SHM_MAIN5, GENMASK(10, 8),
+	       LN_MAIN5_CLK_EN | LN_MAIN5_CLK_EN_OV);
 	mask32(shm + LN_AUSPMA_TX_SHM_CLKMON1, LN_CLKMON1_HIZ | LN_CLKMON1_HIZ_OV,
 	       LN_CLKMON1_HIZ_OV);
 }
@@ -1571,6 +1748,37 @@ static void atcphy_dp_stop_lane_t8122(struct apple_atcphy *atcphy, unsigned int 
 	udelay(1);
 }
 
+static void atcphy_dp_prepare_lane_t8130(struct apple_atcphy *atcphy, unsigned int lane)
+{
+	void __iomem *tx = atcphy_lane_reg(atcphy, lane, LN0_AUSPMA_TX_SHM);
+	void __iomem *rx = atcphy_lane_reg(atcphy, lane, LN0_AUSPMA_RX_SHM);
+	void __iomem *top = atcphy_lane_reg(atcphy, lane, LN0_AUSPMA_RX_TOP);
+
+	/* Assert byte clocks and analog resets before stopping AUSPLL. */
+	set32(tx + LN_AUSPMA_TX_SHM_CLKMON1, LN_CLKMON1_HIZ | LN_CLKMON1_HIZ_OV);
+	set32(tx + LN_AUSPMA_TX_SHM_MAIN5, LN_MAIN5_CLK_EN_OV);
+	set32(tx + LN_AUSPMA_TX_SHM_MAIN2, LN_MAIN2_BYTECLK_SYNC_EN_OV);
+	clear32(tx + LN_AUSPMA_TX_SHM_LDOCLK1,
+		LN_LDOCLK1_BYPASS_SMALL | LN_LDOCLK1_BYPASS_BIG |
+		LN_LDOCLK1_EN_SMALL | LN_LDOCLK1_EN_BIG);
+	core_clear32(atcphy, ACIOPHY_SLEEP_CTRL_T8122,
+		     ACIOPHY_TX_SLEEP_BIG(lane) | ACIOPHY_TX_SLEEP_SMALL(lane));
+	core_set32(atcphy, ACIOPHY_SLEEP_CTRL_T8122, ACIOPHY_TX_CLAMP(lane));
+	set32(rx + LN_AUSPMA_RX_SHM_CTLE2, LN_CTLE2_TX_CLK_EN_OV);
+	set32(rx + LN_AUSPMA_RX_SHM_TERM191, LN_TERM191_TX_DIV2_RST | LN_TERM191_TX_DIV2_RST_OV);
+	set32(rx + LN_AUSPMA_RX_SHM_TERM191, LN_TERM191_TX_EN_OV);
+	set32(rx + LN_AUSPMA_RX_SHM_DFE111,
+	      LN_DFE111_DTVREG_BIG_EN_OV | LN_DFE111_DTVREG_SMALL_EN_OV);
+	clear32(rx + LN_AUSPMA_RX_SHM_VREF221, BIT(18));
+	set32(rx + LN_AUSPMA_RX_SHM_DFE121,
+	      LN_DFE121_TX_BYTECLK_SYNC_CLR | LN_DFE121_TX_BYTECLK_SYNC_CLR_OV);
+	set32(top + LN_AUSPMA_RX_TOP_AFE1, LN_AFE1_DIV20_RESET_N_OV);
+	clear32(rx + LN_AUSPMA_RX_SHM_DFE121, LN_DFE121_TX_BYTECLK_SYNC_EN);
+	core_clear32(atcphy, ACIOPHY_CFG0,
+		     ACIOPHY_RX_SLEEP_BIG(lane) | ACIOPHY_RX_SLEEP_SMALL(lane));
+	core_set32(atcphy, ACIOPHY_CFG0, ACIOPHY_RX_CLAMP(lane));
+}
+
 static int atcphy_dp_start_link_t8122(struct apple_atcphy *atcphy, u8 pmas,
 				   enum atcphy_dp_link_rate lr)
 {
@@ -1580,7 +1788,21 @@ static int atcphy_dp_start_link_t8122(struct apple_atcphy *atcphy, u8 pmas,
 	lockdep_assert_held(&atcphy->lock);
 	if (!pmas || pmas > 3)
 		return -EINVAL;
-	ret = atcphy_dp_start_pll_t8122(atcphy, lr);
+	if (atcphy->hw->has_dp_clk_power) {
+		for (unsigned int lane = 0; lane < 2; lane++) {
+			if (pmas & BIT(lane))
+				atcphy_dp_prepare_lane_t8130(atcphy, lane);
+		}
+		core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
+			   DPTXPHY_PMA_LANE_RESET_N_OV);
+		ret = atcphy_auspll_set_command(atcphy, 0, true);
+		if (ret)
+			return ret;
+		ret = atcphy_auspll_set_command(atcphy, 3, false);
+		if (ret)
+			return ret;
+	}
+	ret = atcphy_dp_start_pll_t8122(atcphy, lr, pmas);
 	if (ret)
 		return ret;
 	/* Set both feedback overrides before releasing the shared lane reset. */
@@ -1601,7 +1823,9 @@ static int atcphy_dp_start_link_t8122(struct apple_atcphy *atcphy, u8 pmas,
 		atcphy_dp_configure_tx_t8122(atcphy, lane, cfg);
 		atcphy_dp_configure_rxtx_t8122(atcphy, lane, cfg);
 	}
-	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DP_PMA_BYTECLK_RESET);
+	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
+		     DP_PMA_BYTECLK_RESET |
+		     (atcphy->hw->has_dp_clk_power ? DP_MAC_DIV20_CLK_SEL : 0));
 	return 0;
 }
 
@@ -1611,8 +1835,11 @@ static int atcphy_dp_stop_link_t8122(struct apple_atcphy *atcphy)
 	int ret;
 
 	lockdep_assert_held(&atcphy->lock);
-	if (atcphy->dp_link_rate == ATCPHY_DP_LINK_RATE_IDLE)
+	if (atcphy->mode == APPLE_ATCPHY_MODE_OFF ||
+	    atcphy->dp_link_rate == ATCPHY_DP_LINK_RATE_IDLE) {
+		atcphy->dp_link_rate = ATCPHY_DP_LINK_RATE_IDLE;
 		return 0;
+	}
 	cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
 	atcphy->dp_link_rate = ATCPHY_DP_LINK_RATE_PENDING;
 	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DP_PMA_BYTECLK_RESET);
@@ -1629,10 +1856,18 @@ static int atcphy_dp_stop_link_t8122(struct apple_atcphy *atcphy)
 	ret = atcphy_auspll_set_command(atcphy, 3, false);
 	if (ret)
 		return ret;
-	ret = atcphy_dp_poll(atcphy, ACIOPHY_DP_PCLK_STAT_T8122, ACIOPHY_AUSPLL_LOCK, 0);
-	if (ret)
-		return ret;
+	if (!atcphy->hw->has_dp_clk_power) {
+		ret = atcphy_dp_poll(atcphy, ACIOPHY_DP_PCLK_STAT_T8122, ACIOPHY_AUSPLL_LOCK, 0);
+		if (ret)
+			return ret;
+	}
 	core_clear32(atcphy, AUSPLL_CLKOUT_MASTER, AUSPLL_CLKOUT_MASTER_PCLK_DRVR_EN_T8122);
+	if (atcphy->hw->has_dp_clk_power) {
+		core_clear32(atcphy, ACIOPHY_DP_CLK_POWER_T8130, BIT(7));
+		core_set32(atcphy, ACIOPHY_DP_CLK_POWER_T8130, BIT(4));
+		core_clear32(atcphy, ACIOPHY_DP_CLK_POWER_T8130, BIT(5));
+		core_clear32(atcphy, ACIOPHY_DP_CLK_POWER_T8130, BIT(6));
+	}
 	atcphy->dp_link_rate = ATCPHY_DP_LINK_RATE_IDLE;
 	return 0;
 }
@@ -1644,6 +1879,9 @@ static int atcphy_dp_set_rate_t8122(struct apple_atcphy *atcphy, enum atcphy_dp_
 	int ret;
 
 	guard(mutex)(&atcphy->lock);
+	if (atcphy->hw->has_dp_clk_power &&
+	    lr != ATCPHY_DP_LINK_RATE_HBR && lr != ATCPHY_DP_LINK_RATE_HBR2)
+		return -EOPNOTSUPP;
 	if (!atcphy_modes[atcphy->mode].enable_dp_aux)
 		return -ENOLINK;
 	cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
@@ -1665,39 +1903,84 @@ static int atcphy_dp_set_rate_t8122(struct apple_atcphy *atcphy, enum atcphy_dp_
 	return 0;
 }
 
+static int atcphy_dp_set_voltages_t8122(struct apple_atcphy *atcphy,
+					struct phy_configure_opts_dp *opts)
+{
+	const struct atcphy_mode_configuration *mode;
+	unsigned int table, pmas[2], n = 0;
+
+	guard(mutex)(&atcphy->lock);
+	mode = atcphy_get_mode_config(atcphy, atcphy->mode);
+	for (unsigned int pma = 0; pma < 2; pma++)
+		if (mode->dp_lane[pma])
+			pmas[n++] = pma;
+	if (!opts->lanes || opts->lanes > n * 2 || opts->lanes == 3 ||
+	    atcphy->dp_link_rate < 0)
+		return -EINVAL;
+
+	table = opts->link_rate >= 8100 ? 2 : opts->link_rate >= 5400 ? 1 : 0;
+	if (!atcphy->hw->dp_drive_settings[table])
+		return -EOPNOTSUPP;
+
+	for (unsigned int lane = 0; lane < opts->lanes; lane++)
+		if (opts->voltage[lane] > 3 || opts->pre[lane] > 3 ||
+		    opts->voltage[lane] + opts->pre[lane] > 3)
+			return -EINVAL;
+
+	for (unsigned int lane = 0; lane < opts->lanes; lane++) {
+		u32 word = atcphy->hw->dp_drive_settings[table][opts->voltage[lane] * 4 +
+								opts->pre[lane]];
+		u32 margin = ((word & 0x3f) >> 2) | ((word & 3) << 14);
+		u32 taps = (word >> 5) & GENMASK(18, 7);
+		void __iomem *top;
+
+		if (lane & 1) {
+			top = atcphy_lane_reg(atcphy, pmas[lane / 2], LN0_AUSPMA_TX_TOP);
+			mask32(top + LN_AUSPMA_TX_TOP_EQ1, LN_EQ_SWING | LN_EQ_SWING_LSB, margin);
+			mask32(top + LN_AUSPMA_TX_TOP_EQ17, GENMASK(18, 7), taps);
+		} else {
+			top = atcphy_lane_reg(atcphy, pmas[lane / 2], LN0_AUSPMA_RX_TOP);
+			mask32(top + LN_AUSPMA_RX_TOP_EQ1, LN_EQ_SWING | LN_EQ_SWING_LSB, margin);
+			mask32(top + LN_AUSPMA_RX_TOP_EQ17, GENMASK(18, 7), taps);
+		}
+		dev_dbg(atcphy->dev, "DP lane %u swing=%u pre=%u word=%#x\n",
+			lane, opts->voltage[lane], opts->pre[lane], word);
+	}
+	return 0;
+}
+
 static void atcphy_enable_dp_aux_t8122(struct apple_atcphy *atcphy)
 {
 	core_set32(atcphy, AUX_SHM_PWR, AUX_SLEEP_SML_OV | AUX_SLEEP_SML);
-	udelay(1);
+	udelay(10);
 	core_set32(atcphy, AUX_SHM_PWR, AUX_SLEEP_BIG_OV | AUX_SLEEP_BIG);
-	udelay(1);
+	udelay(10);
 	core_mask32(atcphy, AUX_SHM_PWR, AUX_CLAMP_OV | AUX_CLAMP,
 		    AUX_CLAMP_OV);
-	udelay(1);
+	udelay(10);
 	core_clear32(atcphy, AUX_TOP_CTRL, AUX_TOP_PWRDN);
-	udelay(1);
+	udelay(10);
 	atcphy->dp_link_rate = ATCPHY_DP_LINK_RATE_IDLE;
 }
 
 static void atcphy_disable_dp_aux_t8122(struct apple_atcphy *atcphy)
 {
+	if (atcphy->dp_link_rate != ATCPHY_DP_LINK_RATE_IDLE &&
+	    atcphy_dp_stop_link_t8122(atcphy))
+		dev_warn(atcphy->dev, "Failed to stop DP PLL during AUX disable\n");
 	core_set32(atcphy, AUX_TOP_CTRL, AUX_TOP_PWRDN);
-	udelay(1);
-	core_set32(atcphy, AUX_SHM_PWR, AUX_CLAMP);
-	udelay(1);
+	udelay(10);
+	core_set32(atcphy, AUX_SHM_PWR, AUX_CLAMP | AUX_CLAMP_OV);
+	udelay(10);
 	core_clear32(atcphy, AUX_SHM_PWR, AUX_SLEEP_BIG);
-	udelay(1);
+	udelay(10);
 	core_clear32(atcphy, AUX_SHM_PWR, AUX_SLEEP_SML);
-	udelay(1);
+	udelay(10);
+	atcphy->dp_link_rate = ATCPHY_DP_LINK_RATE_IDLE;
 }
 
 static void atcphy_enable_dp_aux(struct apple_atcphy *atcphy)
 {
-	/* FIXME */
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122)
-		return;
-
-
 	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTXPHY_PMA_LANE_RESET_N);
 	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTXPHY_PMA_LANE_RESET_N_OV);
 
@@ -1750,16 +2033,13 @@ static void atcphy_enable_dp_aux(struct apple_atcphy *atcphy)
 
 static void atcphy_disable_dp_aux(struct apple_atcphy *atcphy)
 {
-	/* FIXME */
-	if (atcphy->hw->gen != ATCPHY_GENERATION_T8122) {
-		set32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_AUX_PWN_DOWN);
-		set32(atcphy->regs.lpdptx + LPDPTX_AUX_CFG_BLK_AUX_CTRL, LPDPTX_BLK_AUX_CTRL_PWRDN);
-		set32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_AUX_CLAMP_EN);
-		clear32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_SLEEP_B_SML_IN);
-		udelay(10);
-		clear32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_SLEEP_B_BIG_IN);
-		udelay(10);
-	}
+	set32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_AUX_PWN_DOWN);
+	set32(atcphy->regs.lpdptx + LPDPTX_AUX_CFG_BLK_AUX_CTRL, LPDPTX_BLK_AUX_CTRL_PWRDN);
+	set32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_AUX_CLAMP_EN);
+	clear32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_SLEEP_B_SML_IN);
+	udelay(10);
+	clear32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_SLEEP_B_BIG_IN);
+	udelay(10);
 
 	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTXPHY_PMA_LANE_RESET_N);
 	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPRX_PCLK_ENABLE);
@@ -2123,6 +2403,8 @@ static int atcphy_power_off(struct apple_atcphy *atcphy)
 
 	/* Enable all reset lines */
 	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+	if (atcphy->hw->has_misc_unk3)
+		core_clear32(atcphy, ATCPHY_MISC, ATCPHY_MISC_T8130_UNK3);
 	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
 	core_clear32(atcphy, ATCPHY_MISC, ATCPHY_MISC_RESET_N | ATCPHY_MISC_LANE_SWAP);
 	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
@@ -2173,6 +2455,8 @@ static int atcphy_power_on(struct apple_atcphy *atcphy)
 
 	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
 	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
+	if (atcphy->hw->has_misc_unk3)
+		core_set32(atcphy, ATCPHY_MISC, ATCPHY_MISC_T8130_UNK3);
 
 	return 0;
 }
@@ -2231,7 +2515,7 @@ static void atcphy_power_on_common_t8122(struct apple_atcphy *atcphy)
 static void atcphy_configure_post_tunable_t8122(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 {
 	if (atcphy_modes[mode].pipehandler_state == ATCPHY_PIPEHANDLER_STATE_USB3 ||
-	    (!atcphy->hw->t8130 && atcphy->hw->dp && atcphy_modes[mode].enable_dp_aux))
+	    (atcphy->hw->dp && atcphy_modes[mode].enable_dp_aux))
 		atcphy_power_on_common_t8122(atcphy);
 }
 
@@ -2313,6 +2597,7 @@ static int atcphy_usb3_power_off(struct phy *phy)
 	int ret;
 
 	guard(mutex)(&atcphy->lock);
+	atcphy->usb3_host_ready = false;
 
 	/* The controller is stopped: do not leave its clock on the dying PHY. */
 	ret = apple_atc_pipe_configure_dummy(&atcphy->pipe, true);
@@ -2337,8 +2622,12 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	/*
 	 * We may get multiple calls to set_mode (for host mode e.g. at least one from the dwc3 glue
 	 * driver and then another one from the generic xhci code) but must only configure the
-	 * PIPE handler once.
+	 * PIPE handler once. Dummy mode keeps pipehandler_up clear, so also guard on
+	 * usb3_host_ready on platforms that allow live mux switches.
 	 */
+	if (atcphy->hw->allow_live_mux_switch && atcphy->usb3_host_ready &&
+	    mode == PHY_MODE_USB_HOST)
+		return 0;
 	if (atcphy->pipe.pipehandler_up)
 		return 0;
 
@@ -2350,7 +2639,10 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
-		return atcphy_configure_pipehandler(atcphy, true);
+		ret = atcphy_configure_pipehandler(atcphy, true);
+		if (!ret)
+			atcphy->usb3_host_ready = true;
+		return ret;
 	case PHY_MODE_USB_DEVICE:
 		return atcphy_configure_pipehandler(atcphy, false);
 	default:
@@ -2403,12 +2695,14 @@ static int atcphy_dpphy_configure(struct phy *phy, union phy_configure_opts *opt
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
 	enum atcphy_dp_link_rate link_rate;
 
-	if (opts->set_voltages)
-		return -EINVAL;
 	if (opts->set_lanes)
+		return -EINVAL;
+	if (opts->set_voltages && !atcphy->hw->dp_drive_settings[0])
 		return -EINVAL;
 
 	if (opts->set_rate) {
+		int ret;
+
 		if (!atcphy->hw->dp) {
 			dev_warn(atcphy->dev, "DisplayPort lane setup is not implemented\n");
 			return -EOPNOTSUPP;
@@ -2429,18 +2723,29 @@ static int atcphy_dpphy_configure(struct phy *phy, union phy_configure_opts *opt
 		case 0:
 			if (atcphy->hw->dp->stop) {
 				guard(mutex)(&atcphy->lock);
-				return atcphy->hw->dp->stop(atcphy);
+				ret = atcphy->hw->dp->stop(atcphy);
+			} else {
+				ret = 0;
 			}
-			return 0;
+			if (ret)
+				return ret;
+			goto maybe_voltages;
 		default:
 			dev_err(atcphy->dev, "Unsupported link rate: %d\n", opts->link_rate);
 			return -EINVAL;
 		}
 
 		if (atcphy->hw->dp->set_rate)
-			return atcphy->hw->dp->set_rate(atcphy, link_rate);
-		return atcphy_dp_configure(atcphy, link_rate);
+			ret = atcphy->hw->dp->set_rate(atcphy, link_rate);
+		else
+			ret = atcphy_dp_configure(atcphy, link_rate);
+		if (ret)
+			return ret;
 	}
+
+maybe_voltages:
+	if (opts->set_voltages)
+		return atcphy_dp_set_voltages_t8122(atcphy, opts);
 
 	return 0;
 }
@@ -2500,6 +2805,7 @@ static int atcphy_dwc3_reset_assert(struct reset_controller_dev *rcdev, unsigned
 	guard(mutex)(&atcphy->lock);
 
 	apple_atc_pipe_dwc3_reset_assert_hw(pipe);
+	atcphy->usb3_host_ready = false;
 
 	if (pipe->pipehandler_up) {
 		ret = apple_atc_pipe_configure_dummy(pipe, false);
@@ -2521,9 +2827,20 @@ static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsign
 
 	guard(mutex)(&atcphy->lock);
 
-	if (atcphy->fixed_usb3) {
+	if (atcphy->fixed_usb3 || atcphy->hw->allow_live_mux_switch) {
 		apple_atc_usb2_power_on(pipe);
 		set32(pipe->usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
+	}
+
+	if (atcphy->regs.pipe_clocks) {
+		writel(T8130_PIPE_CLOCK_CFG0_NATIVE,
+		       atcphy->regs.pipe_clocks + T8130_PIPE_CLOCK_CFG0);
+		writel(T8130_PIPE_CLOCK_CFG1_NATIVE,
+		       atcphy->regs.pipe_clocks + T8130_PIPE_CLOCK_CFG1);
+		writel(T8130_PIPE_CLOCK_CFG2_NATIVE,
+		       atcphy->regs.pipe_clocks + T8130_PIPE_CLOCK_CFG2);
+		writel(T8130_PIPE_CLOCK_CFG3_NATIVE,
+		       atcphy->regs.pipe_clocks + T8130_PIPE_CLOCK_CFG3);
 	}
 
 	apple_atc_pipe_dwc3_reset_deassert_hw(pipe);
@@ -2654,8 +2971,35 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
 		target_mode = APPLE_ATCPHY_MODE_OFF;
 	}
 
+	if (atcphy->hw->no_usb4 &&
+	    (target_mode == APPLE_ATCPHY_MODE_TBT || target_mode == APPLE_ATCPHY_MODE_USB4))
+		return -EOPNOTSUPP;
+
 	if (atcphy->mode == target_mode)
 		return 0;
+
+	/*
+	 * On platforms where a shared HS hub keeps DWC3 running while the
+	 * SuperSpeed/DP connector changes lane mode, park PIPE to the dummy
+	 * backend before reconfiguring the PHY, then re-attach PIPE.
+	 */
+	if (atcphy->hw->allow_live_mux_switch && atcphy->usb3_host_ready) {
+		int ret;
+
+		dev_dbg(atcphy->dev, "live mux switch %u->%u swap=%u pipe_up=%u\n",
+			atcphy->mode, target_mode, atcphy->swap_lanes,
+			atcphy->pipe.pipehandler_up);
+		if (atcphy->pipe.pipehandler_up) {
+			ret = apple_atc_pipe_configure_dummy(&atcphy->pipe, false);
+			if (ret)
+				return ret;
+			atcphy->pipe.pipehandler_up = false;
+		}
+		ret = atcphy_configure(atcphy, target_mode);
+		if (ret || target_mode == APPLE_ATCPHY_MODE_OFF)
+			return ret;
+		return atcphy_configure_pipehandler(atcphy, true);
+	}
 
 	/*
 	 * If the pipehandler is still/already up here there's a bug somewhere so make sure to
@@ -2705,12 +3049,19 @@ static int atcphy_load_tunables(struct apple_atcphy *atcphy)
 		{ "apple,tunable-lane0-dp", &atcphy->tunables.lane_dp[0], atcphy->res.core },
 		{ "apple,tunable-lane1-dp", &atcphy->tunables.lane_dp[1], atcphy->res.core },
 	};
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122) {
+	if (atcphy->hw->has_lpdptx_tunable) {
+		tunable_count = 5;
+		atcphy->tunables.lpdptx = devm_apple_tunable_parse(
+			atcphy->dev, atcphy->np, "apple,tunable-lpdptx", atcphy->res.lpdptx);
+		if (IS_ERR(atcphy->tunables.lpdptx))
+			return PTR_ERR(atcphy->tunables.lpdptx);
+	} else if (atcphy->hw->gen == ATCPHY_GENERATION_T8122) {
 		tunable_count = ARRAY_SIZE(tunables) - 2;
 		atcphy->tunables.lane_dp[0] = NULL;
 		atcphy->tunables.lane_dp[1] = NULL;
-	} else
+	} else {
 		tunable_count = ARRAY_SIZE(tunables);
+	}
 
 	for (size_t i = 0; i < tunable_count; i++) {
 		*tunables[i].tunable = devm_apple_tunable_parse(
@@ -2733,7 +3084,7 @@ static int atcphy_map_resources(struct platform_device *pdev, struct apple_atcph
 		struct resource **res;
 	} resources[] = {
 		{ "core", &atcphy->regs.core, &atcphy->res.core },
-		{ "lpdptx", &atcphy->regs.lpdptx, NULL },
+		{ "lpdptx", &atcphy->regs.lpdptx, &atcphy->res.lpdptx },
 		{ "axi2af", &atcphy->regs.axi2af, &atcphy->res.axi2af },
 		{ "usb2phy", &atcphy->pipe.usb2phy, NULL },
 		{ "pipehandler", &atcphy->pipe.pipehandler, NULL },
@@ -2751,6 +3102,14 @@ static int atcphy_map_resources(struct platform_device *pdev, struct apple_atcph
 		*resources[i].addr = addr;
 		if (resources[i].res)
 			*resources[i].res = res;
+	}
+
+	if (atcphy->hw->has_pipe_clocks) {
+		atcphy->regs.pipe_clocks = devm_platform_ioremap_resource_byname(pdev,
+										 "pipe-clocks");
+		if (IS_ERR(atcphy->regs.pipe_clocks))
+			return dev_err_probe(atcphy->dev, PTR_ERR(atcphy->regs.pipe_clocks),
+					     "Unable to map pipe-clocks regs");
 	}
 
 	return 0;
@@ -2805,8 +3164,13 @@ static int atcphy_probe(struct platform_device *pdev)
 	atcphy->dev = dev;
 	atcphy->np = dev->of_node;
 	atcphy->pipe.dev = dev;
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122)
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122 && !atcphy->hw->skip_evt_usb2_ctl)
 		atcphy->pipe.usb2_post_port_reset = atcphy_usb2_post_port_reset_t8122;
+	if (atcphy->hw->has_pipe_clocks) {
+		atcphy->pipe.lock_timeout_us = T8130_PIPEHANDLER_LOCK_ACK_TIMEOUT_US;
+		atcphy->pipe.dummy_phy_en = true;
+		atcphy->pipe.set_default_bit = true;
+	}
 	mutex_init(&atcphy->lock);
 	platform_set_drvdata(pdev, atcphy);
 
@@ -2854,9 +3218,62 @@ static const struct atcphy_hw atcphy_hw_t8122 = {
 	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
 };
 
+static const u32 atcphy_t8140_dp_drive_default[16] = {
+	0x0003f024, 0x00237008, 0x003b1004, 0x004ad000,
+	0x0003f018, 0x00237004, 0x003b1000, 0x0003f000,
+	0x0003f008, 0x00237000, 0x0003f000, 0x0003f000,
+	0x0003f000, 0x0003f000, 0x0003f000, 0x0003f000,
+};
+
+static const u32 atcphy_t8140_dp_drive_hbr2[16] = {
+	0x0003f024, 0x00237013, 0x0037200b, 0x0046e004,
+	0x0003f01c, 0x0023700b, 0x00372004, 0x0003f000,
+	0x0003f013, 0x00237004, 0x0003f000, 0x0003f000,
+	0x0003f004, 0x0003f000, 0x0003f000, 0x0003f000,
+};
+
+static const struct atcphy_hw atcphy_hw_t8130 = {
+	.dp = &atcphy_dp_ops_t8122,
+	.gen = ATCPHY_GENERATION_T8122,
+	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
+	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
+	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
+	.has_pipe_clocks = true,
+	.has_lpdptx_tunable = true,
+	.has_misc_unk3 = true,
+	.skip_evt_usb2_ctl = true,
+	.no_usb4 = true,
+	.allow_live_mux_switch = true,
+	.has_t8130_bist = true,
+	.has_dp_clk_power = true,
+};
+
+static const struct atcphy_hw atcphy_hw_t8140 = {
+	.dp = &atcphy_dp_ops_t8122,
+	.gen = ATCPHY_GENERATION_T8122,
+	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
+	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
+	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
+	.has_pipe_clocks = true,
+	.has_lpdptx_tunable = true,
+	.has_misc_unk3 = true,
+	.skip_evt_usb2_ctl = true,
+	.no_usb4 = true,
+	.allow_live_mux_switch = true,
+	.has_t8130_bist = true,
+	.has_dp_clk_power = true,
+	.dp_drive_settings = {
+		atcphy_t8140_dp_drive_default,
+		atcphy_t8140_dp_drive_hbr2,
+		atcphy_t8140_dp_drive_hbr2,
+	},
+};
+
 static const struct of_device_id atcphy_match[] = {
 	{ .compatible = "apple,t8103-atcphy", .data = &atcphy_hw_t8103 },
 	{ .compatible = "apple,t8122-atcphy", .data = &atcphy_hw_t8122 },
+	{ .compatible = "apple,t8130-atcphy", .data = &atcphy_hw_t8130 },
+	{ .compatible = "apple,t8140-atcphy", .data = &atcphy_hw_t8140 },
 	{},
 };
 MODULE_DEVICE_TABLE(of, atcphy_match);
