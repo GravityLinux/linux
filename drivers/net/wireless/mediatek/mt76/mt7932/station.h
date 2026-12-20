@@ -72,6 +72,8 @@ void mt7932_host_event(struct mt792x_dev *dev, struct sk_buff *skb);
 int mt7932_host_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			struct ieee80211_vif *vif, struct ieee80211_sta *sta,
 			struct ieee80211_key_conf *key);
+void mt7932_host_clear_group_keys(struct mt792x_dev *dev,
+				  struct ieee80211_vif *vif);
 
 void mt7932_host_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		       u32 queues, bool drop);

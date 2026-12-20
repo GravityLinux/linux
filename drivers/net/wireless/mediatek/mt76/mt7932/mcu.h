@@ -42,6 +42,7 @@ enum mt7932_enc_status {
 enum mt7932_mcu_command {
 	MT7932_CMD_BASIC_CONFIG = 0x02,
 	MT7932_CMD_ADD_REMOVE_KEY = 0x07,
+	MT7932_CMD_DEFAULT_KEY_ID = 0x08,
 	MT7932_CMD_ACTIVATE_BSS = 0x11,
 	MT7932_CMD_SET_BSS = 0x12,
 	MT7932_CMD_SET_STA = 0x13,
@@ -750,9 +751,10 @@ struct mt7932_sta_activation {
 	u8 bss_idx;
 } __packed;
 
-/* Public legacy CMD_802_11_KEY layout. The private host-key experiment
- * admits only pairwise CCMP128; group keys retain software crypto.
- */
+/* CMD 0x07 (ADD_REMOVE_KEY) and WTBL cipher IDs beyond mt76_cipher_type. */
+#define MT7932_CIPHER_BIP_CMAC_256 14
+#define MT7932_CIPHER_BIP_GMAC_256 17
+
 struct mt7932_key_command {
 	u8 add, tx_key, key_type, authenticator;
 	u8 peer[ETH_ALEN];
@@ -761,8 +763,16 @@ struct mt7932_key_command {
 	u8 reserved[16];
 } __packed;
 
+struct mt7932_default_key_id {
+	u8 bss_idx;
+	u8 key_id;
+	u8 unicast;
+	u8 multicast;
+} __packed;
+
 static_assert(sizeof(struct mt7932_key_command) == 64);
 static_assert(offsetof(struct mt7932_key_command, key) == 16);
+static_assert(sizeof(struct mt7932_default_key_id) == 4);
 
 /* Public EVENT_ADD_KEY_DONE_INFO. The completion is unsolicited (seq0). */
 struct mt7932_pairwise_key_done {

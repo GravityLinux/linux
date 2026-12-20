@@ -44,6 +44,9 @@ struct mt7932_vif {
 	bool mu_edca_active;
 	u8 enc_status;
 	u8 auth_mode;
+	u8 gtk_key_mask;
+	u8 igtk_key_mask;
+	u8 igtk_alg[2];
 };
 
 static inline struct mt7932_vif *mt7932_vif_priv(struct mt792x_vif *vif)

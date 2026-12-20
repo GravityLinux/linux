@@ -988,10 +988,55 @@ static bool mt7932_host_block_ack(const struct sk_buff *skb, const u8 *bssid)
 	}
 }
 
+static int mt7932_host_data_cipher(u32 cipher, u8 keylen)
+{
+	switch (cipher) {
+	case WLAN_CIPHER_SUITE_CCMP:
+		return keylen == WLAN_KEY_LEN_CCMP ? MT_CIPHER_AES_CCMP :
+						     -EINVAL;
+	case WLAN_CIPHER_SUITE_CCMP_256:
+		return keylen == WLAN_KEY_LEN_CCMP_256 ? MT_CIPHER_CCMP_256 :
+							 -EINVAL;
+	case WLAN_CIPHER_SUITE_GCMP:
+		return keylen == WLAN_KEY_LEN_GCMP ? MT_CIPHER_GCMP : -EINVAL;
+	case WLAN_CIPHER_SUITE_GCMP_256:
+		return keylen == WLAN_KEY_LEN_GCMP_256 ? MT_CIPHER_GCMP_256 :
+							 -EINVAL;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static int mt7932_host_bip_cipher(u32 cipher, u8 keylen)
+{
+	switch (cipher) {
+	case WLAN_CIPHER_SUITE_AES_CMAC:
+		return keylen == WLAN_KEY_LEN_AES_CMAC ?
+			       MT_CIPHER_BIP_CMAC_128 :
+			       -EINVAL;
+	case WLAN_CIPHER_SUITE_BIP_CMAC_256:
+		return keylen == WLAN_KEY_LEN_BIP_CMAC_256 ?
+			       MT7932_CIPHER_BIP_CMAC_256 :
+			       -EINVAL;
+	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
+		return keylen == WLAN_KEY_LEN_BIP_GMAC_256 ?
+			       MT7932_CIPHER_BIP_GMAC_256 :
+			       -EINVAL;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static bool mt7932_host_hw_key_valid(const struct ieee80211_key_conf *key,
+				     const struct mt76_wcid *wcid)
+{
+	return mt7932_host_data_cipher(key->cipher, key->keylen) >= 0 &&
+	       (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
+	       key->keyidx == READ_ONCE(wcid->hw_key_idx);
+}
+
 /* Station data uses mac80211's normal queues and supplied peer WCID. It
- * does not depend on a temporary JOIN grant after association. mac80211 owns
- * software CCMP by default; the opt-in PTK experiment uses its normal
- * hardware-key callback.
+ * does not depend on a temporary JOIN grant after association.
  * cfg80211/mac80211 owns managed-station regulatory admission. NO_IR and
  * RADAR do not prohibit a station from following an established AP. Keep
  * disabled channels blocked and the firmware's regulatory/power limits intact.
@@ -1028,12 +1073,17 @@ bool mt7932_host_data_allowed(struct mt792x_dev *dev, struct sk_buff *skb,
 	if (skb->len < offsetof(struct ieee80211_hdr, addr4))
 		return false;
 	if (ieee80211_has_protected(hdr->frame_control) &&
-	    ieee80211_is_robust_mgmt_frame(skb))
-		return !info->control.hw_key &&
-		       ether_addr_equal(hdr->addr3, vif->bss_conf.bssid) &&
-		       skb->len >= ieee80211_hdrlen(hdr->frame_control) +
+	    ieee80211_is_robust_mgmt_frame(skb)) {
+		if (!ether_addr_equal(hdr->addr3, vif->bss_conf.bssid))
+			return false;
+		if (info->control.hw_key)
+			return mt7932_host_hw_key_valid(info->control.hw_key,
+							wcid) &&
+			       skb->len >= ieee80211_hdrlen(hdr->frame_control) + 2;
+		return skb->len >= ieee80211_hdrlen(hdr->frame_control) +
 					   IEEE80211_CCMP_HDR_LEN +
 					   IEEE80211_CCMP_MIC_LEN + 2;
+	}
 	if (ieee80211_is_action(hdr->frame_control))
 		return !info->control.hw_key &&
 		       mt7932_host_block_ack(skb, vif->bss_conf.bssid);
@@ -1057,13 +1107,10 @@ bool mt7932_host_data_allowed(struct mt792x_dev *dev, struct sk_buff *skb,
 	 * succeeds. The WCID slot is committed only after the validated reply.
 	 */
 	if (info->control.hw_key &&
-	    (info->control.hw_key->cipher != WLAN_CIPHER_SUITE_CCMP ||
-	     info->control.hw_key->keylen != WLAN_KEY_LEN_CCMP ||
-	     !(info->control.hw_key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ||
-	     info->control.hw_key->keyidx || READ_ONCE(wcid->hw_key_idx)))
+	    !mt7932_host_hw_key_valid(info->control.hw_key, wcid))
 		return false;
 
-	/* Software CCMP includes IV/PN and MIC bytes in this skb. A verified
+	/* Software CCMP/GCMP includes IV/PN and MIC bytes in this skb. A verified
 	 * hardware PTK inserts those bytes in the radio instead.
 	 */
 	if (!info->control.hw_key &&
@@ -1296,8 +1343,57 @@ static void mt7932_host_regulatory(struct wiphy *wiphy,
 		mt7932_host_fail(dev);
 }
 
-/* A bounded first offload qualification. GTK and every other cipher/key ID
- * keep mac80211's software path; no firmware PSK or autonomous connect is used.
+void mt7932_host_clear_group_keys(struct mt792x_dev *dev,
+				  struct ieee80211_vif *vif)
+{
+	struct mt792x_vif *mvif = (void *)vif->drv_priv;
+	struct mt7932_vif *mvif_priv = mt7932_vif_priv(mvif);
+	unsigned int i;
+
+	lockdep_assert_held(&dev->mt76.mutex);
+	if (!mt7932_host_ready(dev)) {
+		mvif_priv->gtk_key_mask = 0;
+		mvif_priv->igtk_key_mask = 0;
+		return;
+	}
+
+	for (i = 0; i < 4; i++) {
+		struct mt7932_key_command request = {};
+
+		if (!(mvif_priv->gtk_key_mask & BIT(i)))
+			continue;
+		request.add = 0;
+		request.key_type = 0;
+		eth_broadcast_addr(request.peer);
+		request.bss_idx = mvif->bss_conf.mt76.idx;
+		request.key_id = i;
+		request.wlan_idx = MT7932_BMC_WCID;
+		mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_ADD_REMOVE_KEY,
+				  &request, sizeof(request), false);
+	}
+	mvif_priv->gtk_key_mask = 0;
+
+	for (i = 0; i < 2; i++) {
+		struct mt7932_key_command request = {};
+
+		if (!(mvif_priv->igtk_key_mask & BIT(i)))
+			continue;
+		request.add = 0;
+		request.key_type = 0;
+		eth_broadcast_addr(request.peer);
+		request.bss_idx = mvif->bss_conf.mt76.idx;
+		request.algorithm = mvif_priv->igtk_alg[i];
+		request.key_id = 4 + i;
+		request.wlan_idx = MT7932_BMC_WCID;
+		request.management_protection = 1;
+		mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_ADD_REMOVE_KEY,
+				  &request, sizeof(request), false);
+	}
+	mvif_priv->igtk_key_mask = 0;
+}
+
+/* Offload PTK, GTK (+ CMD 0x08), and IGTK across WPA2/WPA3/6 GHz ciphers
+ * (CCMP-128/256, GCMP-128/256, BIP-CMAC-128/256, BIP-GMAC-256).
  */
 int mt7932_host_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			struct ieee80211_vif *vif, struct ieee80211_sta *sta,
@@ -1305,58 +1401,129 @@ int mt7932_host_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 {
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 	struct mt792x_vif *mvif = (void *)vif->drv_priv;
+	struct mt7932_vif *mvif_priv = mt7932_vif_priv(mvif);
 	struct mt7932_host *host = mt7932_priv(dev)->host_auth;
 	struct mt792x_sta *msta;
 	struct mt76_wcid *wcid;
 	struct mt7932_key_command request = {};
-	int ret;
+	int alg, ret;
 
-	if (!sta && !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
-	    key->cipher == WLAN_CIPHER_SUITE_AES_CMAC &&
-	    key->keylen == WLAN_KEY_LEN_AES_CMAC &&
-	    (key->keyidx == 4 || key->keyidx == 5)) {
-		if (cmd != SET_KEY || vif->type != NL80211_IFTYPE_STATION ||
-		    mvif->bss_conf.mt76.idx != MT7932_HOST_BSS ||
-		    !vif->cfg.assoc)
-			return -EOPNOTSUPP;
-
-		mt792x_mutex_acquire(dev);
-		if (!mt7932_host_ready(dev)) {
-			ret = -ESHUTDOWN;
-			goto out;
-		}
-		request.add = 1;
-		request.key_type = 0;
-		eth_broadcast_addr(request.peer);
-		request.bss_idx = mvif->bss_conf.mt76.idx;
-		request.key_id = key->keyidx;
-		request.wlan_idx = MT7932_BMC_WCID;
-		request.management_protection = 1;
-		request.algorithm = MT_CIPHER_BIP_CMAC_128;
-		request.key_len = key->keylen;
-		memcpy(request.key, key->key, key->keylen);
-		ret = mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_ADD_REMOVE_KEY,
-					&request, sizeof(request), false);
-		memzero_explicit(&request, sizeof(request));
-		if (ret)
-			goto out;
-		mt792x_mutex_release(dev);
-		/* Keep mac80211 software BIP verification while arming firmware
-		 * PMF state so firmware-generated robust management frames
-		 * (such as ADDBA Request) are protected on MFP/WPA3 links.
-		 */
-		return -EOPNOTSUPP;
-	}
-
-	if (!sta || !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ||
-	    key->cipher != WLAN_CIPHER_SUITE_CCMP ||
-	    key->keylen != WLAN_KEY_LEN_CCMP || key->keyidx)
-		return -EOPNOTSUPP;
 	if (cmd != SET_KEY && cmd != DISABLE_KEY)
 		return -EINVAL;
 	if (vif->type != NL80211_IFTYPE_STATION ||
 	    mvif->bss_conf.mt76.idx != MT7932_HOST_BSS)
 		return -EINVAL;
+
+	/* IGTK (keyidx 4/5): install and remove cleanly on DISABLE_KEY. */
+	if (!sta && !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
+	    (key->keyidx == 4 || key->keyidx == 5)) {
+		u8 slot = key->keyidx - 4;
+
+		alg = mt7932_host_bip_cipher(key->cipher, key->keylen);
+		if (alg < 0)
+			return alg;
+		if (cmd == SET_KEY && !vif->cfg.assoc)
+			return -EINVAL;
+
+		mt792x_mutex_acquire(dev);
+		if (!mt7932_host_ready(dev)) {
+			ret = cmd == DISABLE_KEY ? 0 : -ESHUTDOWN;
+			goto unlock;
+		}
+		if (cmd == DISABLE_KEY &&
+		    !(mvif_priv->igtk_key_mask & BIT(slot))) {
+			ret = 0;
+			goto unlock;
+		}
+		request.add = cmd == SET_KEY;
+		request.key_type = 0;
+		eth_broadcast_addr(request.peer);
+		request.bss_idx = mvif->bss_conf.mt76.idx;
+		request.algorithm = alg;
+		request.key_id = key->keyidx;
+		request.wlan_idx = MT7932_BMC_WCID;
+		request.management_protection = 1;
+		if (cmd == SET_KEY) {
+			request.key_len = key->keylen;
+			memcpy(request.key, key->key, key->keylen);
+		}
+		ret = mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_ADD_REMOVE_KEY,
+					&request, sizeof(request), false);
+		memzero_explicit(&request, sizeof(request));
+		if (!ret) {
+			if (cmd == SET_KEY) {
+				mvif_priv->igtk_key_mask |= BIT(slot);
+				mvif_priv->igtk_alg[slot] = alg;
+			} else {
+				mvif_priv->igtk_key_mask &= ~BIT(slot);
+			}
+		}
+		goto out;
+	}
+
+	/* GTK (keyidx 0..3): install via CMD 0x07 + CMD 0x08 on BMC WCID. */
+	if (!sta && !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
+	    key->keyidx <= 3) {
+		alg = mt7932_host_data_cipher(key->cipher, key->keylen);
+		if (alg < 0)
+			return alg;
+		if (cmd == SET_KEY && !vif->cfg.assoc)
+			return -EINVAL;
+
+		mt792x_mutex_acquire(dev);
+		if (!mt7932_host_ready(dev)) {
+			ret = cmd == DISABLE_KEY ? 0 : -ESHUTDOWN;
+			goto unlock;
+		}
+		if (cmd == DISABLE_KEY &&
+		    !(mvif_priv->gtk_key_mask & BIT(key->keyidx))) {
+			ret = 0;
+			goto unlock;
+		}
+		request.add = cmd == SET_KEY;
+		request.tx_key = 0;
+		request.key_type = 0;
+		eth_broadcast_addr(request.peer);
+		request.bss_idx = mvif->bss_conf.mt76.idx;
+		request.algorithm = alg;
+		request.key_id = key->keyidx;
+		request.wlan_idx = MT7932_BMC_WCID;
+		if (cmd == SET_KEY) {
+			request.key_len = key->keylen;
+			memcpy(request.key, key->key, key->keylen);
+		}
+		ret = mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_ADD_REMOVE_KEY,
+					&request, sizeof(request), false);
+		memzero_explicit(&request, sizeof(request));
+		if (!ret && cmd == SET_KEY) {
+			struct mt7932_default_key_id def_key = {
+				.bss_idx = mvif->bss_conf.mt76.idx,
+				.key_id = key->keyidx,
+				.unicast = 0,
+				.multicast = 1,
+			};
+
+			ret = mt76_mcu_send_msg(&dev->mt76,
+						MT7932_CMD_DEFAULT_KEY_ID,
+						&def_key, sizeof(def_key),
+						false);
+		}
+		if (!ret) {
+			if (cmd == SET_KEY)
+				mvif_priv->gtk_key_mask |= BIT(key->keyidx);
+			else
+				mvif_priv->gtk_key_mask &= ~BIT(key->keyidx);
+		}
+		goto out;
+	}
+
+	/* PTK (pairwise unicast key on peer WCID). */
+	if (!sta || !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ||
+	    key->keyidx >= 2)
+		return -EOPNOTSUPP;
+	alg = mt7932_host_data_cipher(key->cipher, key->keylen);
+	if (alg < 0)
+		return alg;
 	/* mac80211 may clear association/BSSID before removing station keys.
 	 * Only installation needs the live BSSID; both paths validate the
 	 * owning station/WCID below, and removal checks the installed index.
@@ -1394,12 +1561,12 @@ int mt7932_host_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	request.key_type = 1;
 	ether_addr_copy(request.peer, sta->addr);
 	request.bss_idx = mvif->bss_conf.mt76.idx;
+	request.algorithm = alg;
 	request.key_id = key->keyidx;
 	request.wlan_idx = wcid->idx;
-	request.management_protection = sta->mfp;
+	request.management_protection = sta->mfp ? 1 : 0;
 	if (cmd == SET_KEY) {
 		request.tx_key = 1;
-		request.algorithm = MT_CIPHER_AES_CCMP;
 		request.key_len = key->keylen;
 		memcpy(request.key, key->key, key->keylen);
 		spin_lock_bh(&host->lock);
@@ -1437,11 +1604,22 @@ int mt7932_host_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	if (!ret && !mt7932_host_ready(dev))
 		ret = -ESHUTDOWN;
 	if (!ret) {
-		if (cmd == SET_KEY)
-			key->flags |= IEEE80211_KEY_FLAG_SW_MGMT_TX;
 		WRITE_ONCE(wcid->hw_key_idx, cmd == SET_KEY ? key->keyidx : -1);
 		mt76_wcid_key_setup(&dev->mt76, wcid,
 				    cmd == SET_KEY ? key : NULL);
+		if (cmd == SET_KEY) {
+			mvif_priv->enc_status =
+				(alg == MT_CIPHER_GCMP ||
+				 alg == MT_CIPHER_GCMP_256) ?
+					MT7932_ENC_GCMP :
+					MT7932_ENC_CCMP;
+			mvif_priv->auth_mode = MT7932_AUTH_WPA2_SAE;
+		} else {
+			mvif_priv->enc_status = MT7932_ENC_DISABLED;
+			mvif_priv->auth_mode = MT7932_AUTH_OPEN;
+		}
+		if (vif->cfg.assoc)
+			ret = mt7932_bss_update(dev, vif, true);
 	}
 out:
 	/* No software fallback over uncertain firmware state. */
@@ -1510,7 +1688,13 @@ static int mt7932_host_init_wiphy(struct mt76_dev *mdev)
 {
 	static const u32 sae_ciphers[] = {
 		WLAN_CIPHER_SUITE_CCMP,
+		WLAN_CIPHER_SUITE_CCMP_256,
+		WLAN_CIPHER_SUITE_GCMP,
+		WLAN_CIPHER_SUITE_GCMP_256,
 		WLAN_CIPHER_SUITE_AES_CMAC,
+		WLAN_CIPHER_SUITE_BIP_CMAC_256,
+		WLAN_CIPHER_SUITE_BIP_GMAC_128,
+		WLAN_CIPHER_SUITE_BIP_GMAC_256,
 	};
 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
 	struct ieee80211_hw *hw = mt76_hw(dev);

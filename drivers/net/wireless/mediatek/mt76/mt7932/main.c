@@ -494,6 +494,7 @@ void mt7932_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 	if (vif->type == NL80211_IFTYPE_STATION) {
 		struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
 
+		mt7932_host_clear_group_keys(dev, vif);
 		mvif->wep_sta = NULL;
 		mt7932_vif_priv(mvif)->roc_join_held = false;
 		mt7932_vif_priv(mvif)->enc_status = MT7932_ENC_DISABLED;
