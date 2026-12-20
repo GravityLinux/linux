@@ -154,6 +154,9 @@ int mt7932_register_device(struct mt792x_dev *dev)
 	dev->phy.mt76 = &dev->mt76.phy;
 	dev->mt76.phy.priv = &dev->phy;
 	dev->mt76.tx_worker.fn = mt792x_tx_worker;
+	mt7932_priv(dev)->pwr_mode_6g = MT7932_PWR_MODE_LPI;
+	memset(mt7932_priv(dev)->tpe_max_eirp_half_dbm, MT7932_POWER_UNSET,
+	       sizeof(mt7932_priv(dev)->tpe_max_eirp_half_dbm));
 
 	INIT_DELAYED_WORK(&dev->pm.ps_work, mt792x_pm_power_save_work);
 	INIT_WORK(&dev->pm.wake_work, mt792x_pm_wake_work);

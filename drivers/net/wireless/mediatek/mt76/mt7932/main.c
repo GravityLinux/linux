@@ -290,6 +290,30 @@ static void mt7932_bss_info_changed(struct ieee80211_hw *hw,
 	if (!ret && (changed & BSS_CHANGED_QOS))
 		ret = mt7932_mcu_set_tx(dev, vif);
 
+	if (!ret && (changed & (BSS_CHANGED_ASSOC | BSS_CHANGED_TPE))) {
+		if (mt7932_update_6g_power_state(dev, info, vif->cfg.assoc)) {
+			ret = mt7932_mcu_set_rate_txpower(dev);
+			if (!ret) {
+				struct mt7932_dev *priv = mt7932_priv(dev);
+				s8 cap = priv->tpe_max_eirp_half_dbm[0];
+				int bw;
+
+				for (bw = 1; bw < 4; bw++)
+					if (priv->tpe_max_eirp_half_dbm[bw] !=
+					    MT7932_POWER_UNSET)
+						cap = cap == MT7932_POWER_UNSET ?
+							      priv->tpe_max_eirp_half_dbm[bw] :
+							      max(cap,
+								  priv->tpe_max_eirp_half_dbm[bw]);
+				ret = mt7932_mcu_set_ap_power_limit(
+					dev,
+					vif->cfg.assoc &&
+						cap != MT7932_POWER_UNSET,
+					cap);
+			}
+		}
+	}
+
 	if (!ret && ((changed & BSS_CHANGED_ASSOC) ||
 		     (vif->cfg.assoc && changed & (BSS_CHANGED_BEACON_INFO |
 						   BSS_CHANGED_BEACON_INT))))
@@ -542,7 +566,7 @@ static int mt7932_set_antenna(struct ieee80211_hw *hw, int radio_idx,
 int mt7932_set_tx_sar_pwr(struct ieee80211_hw *hw,
 			  const struct cfg80211_sar_specs *sar)
 {
-	struct mt76_phy *mphy = hw->priv;
+	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 
 	if (sar) {
 		int err = mt76_init_sar_power(hw, sar);
@@ -551,7 +575,7 @@ int mt7932_set_tx_sar_pwr(struct ieee80211_hw *hw,
 			return err;
 	}
 
-	return mt76_connac_mcu_set_rate_txpower(mphy);
+	return mt7932_mcu_set_rate_txpower(dev);
 }
 
 static int mt7932_set_sar_specs(struct ieee80211_hw *hw,

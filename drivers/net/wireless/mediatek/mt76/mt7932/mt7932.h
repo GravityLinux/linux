@@ -56,6 +56,8 @@ struct mt7932_dev {
 	bool mt7932_probe_ready;
 	/* Host-managed station, calibration and key completion state. */
 	struct mt7932_host *host_auth;
+	u8 pwr_mode_6g;
+	s8 tpe_max_eirp_half_dbm[4];
 };
 
 static inline struct mt7932_dev *mt7932_priv(struct mt792x_dev *dev)
@@ -147,6 +149,11 @@ int mt7932_mcu_sta_update(struct mt792x_dev *dev, struct ieee80211_sta *sta,
 			  enum mt76_sta_info_state state);
 
 int mt7932_mcu_set_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif);
+int mt7932_mcu_set_rate_txpower(struct mt792x_dev *dev);
+int mt7932_mcu_set_ap_power_limit(struct mt792x_dev *dev, bool enable,
+				  int max_pwr_half_dbm);
+bool mt7932_update_6g_power_state(struct mt792x_dev *dev,
+				  struct ieee80211_bss_conf *info, bool assoc);
 int mt7932_mcu_set_eeprom(struct mt792x_dev *dev);
 
 void mt7932_mcu_rx_event(struct mt792x_dev *dev, struct sk_buff *skb);

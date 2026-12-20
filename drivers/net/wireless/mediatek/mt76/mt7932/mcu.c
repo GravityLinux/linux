@@ -450,6 +450,546 @@ int mt7932_mcu_set_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif)
 				 &req_mu, sizeof(req_mu), false);
 }
 
+static void mt7932_power_alpha2(struct mt76_dev *mdev, u8 alpha2[4])
+{
+	memset(alpha2, 0, 4);
+	if (mdev->alpha2[0] == '0' && mdev->alpha2[1] == '0') {
+		alpha2[0] = 'X';
+		alpha2[1] = 'Z';
+	} else {
+		alpha2[0] = mdev->alpha2[0];
+		alpha2[1] = mdev->alpha2[1];
+	}
+}
+
+static void mt7932_power_chan_span(enum nl80211_band band, u8 ch, u8 *first,
+				   u8 *last)
+{
+	*first = ch;
+	*last = ch;
+
+	if (band == NL80211_BAND_6GHZ) {
+		if (ch == 2 || (ch % 4) == 1)
+			return;
+		if ((ch % 32) == 15) {
+			*first = ch - 14;
+			*last = ch + 14;
+		} else if ((ch % 16) == 7) {
+			*first = ch - 6;
+			*last = ch + 6;
+		} else if ((ch % 4) == 3) {
+			*first = ch - 2;
+			*last = ch + 2;
+		}
+		return;
+	}
+
+	if (band == NL80211_BAND_5GHZ) {
+		switch (ch) {
+		case 50:
+		case 114:
+		case 163:
+			*first = ch - 14;
+			*last = ch + 14;
+			break;
+		case 42:
+		case 58:
+		case 106:
+		case 122:
+		case 138:
+		case 155:
+		case 171:
+			*first = ch - 6;
+			*last = ch + 6;
+			break;
+		case 38:
+		case 46:
+		case 54:
+		case 62:
+		case 102:
+		case 110:
+		case 118:
+		case 126:
+		case 134:
+		case 142:
+		case 151:
+		case 159:
+		case 167:
+		case 175:
+			*first = ch - 2;
+			*last = ch + 2;
+			break;
+		default:
+			break;
+		}
+	}
+}
+
+static s8 mt7932_clamp_half_dbm(int val)
+{
+	return clamp_t(int, val, MT7932_POWER_MIN_HALF_DBM,
+		       MT7932_POWER_MAX_HALF_DBM);
+}
+
+static void mt7932_fill_rate_group(s8 *dst, int limit_half_dbm, bool is_6ghz)
+{
+	/* 3 antenna configs (SISO, CDD, MIMO) x 3 MCS groups (L, M, H).
+	 * On 6 GHz apply the per-chain EIRP split (MIMO -3 dB, CDD -6 dB).
+	 */
+	s8 siso = mt7932_clamp_half_dbm(limit_half_dbm);
+	s8 cdd = mt7932_clamp_half_dbm(limit_half_dbm - (is_6ghz ? 12 : 6));
+	s8 mimo = mt7932_clamp_half_dbm(limit_half_dbm - 6);
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		dst[i] = siso;
+		dst[3 + i] = cdd;
+		dst[6 + i] = mimo;
+	}
+}
+
+static void mt7932_build_power_channel(struct mt792x_dev *dev,
+				       enum nl80211_band band, u8 ch_num,
+				       bool vlp,
+				       struct mt7932_power_channel *out,
+				       s8 *ofdm_limit_out)
+{
+	struct mt76_phy *mphy = &dev->mphy;
+	struct mt7932_dev *priv = mt7932_priv(dev);
+	struct ieee80211_supported_band *sband;
+	u8 first, last;
+	int tx_pwr, reg_limit = MT7932_POWER_MAX_HALF_DBM;
+	int min_psd = 127, i;
+	bool has_psd = false, found_enabled = false;
+	/* RU26..RU996x2 10*log10(BW_MHz) offsets in dB for PSD-limited 6 GHz */
+	static const int ru_psd_offset_db[7] = { 3, 6, 9, 13, 16, 19, 22 };
+	/* Map RU group index -> TPE BW index (0=20, 1=40, 2=80, 3=160 MHz) */
+	static const u8 ru_to_tpe_bw[7] = { 0, 0, 0, 0, 1, 2, 3 };
+	int ofdm_lim;
+
+	switch (band) {
+	case NL80211_BAND_2GHZ:
+		sband = &mphy->sband_2g.sband;
+		break;
+	case NL80211_BAND_5GHZ:
+		sband = &mphy->sband_5g.sband;
+		break;
+	default:
+		sband = &mphy->sband_6g.sband;
+		break;
+	}
+
+	tx_pwr = mphy->hw->conf.power_level > 0 ?
+			 2 * mphy->hw->conf.power_level :
+			 MT7932_POWER_MAX_HALF_DBM;
+	reg_limit = min(reg_limit, tx_pwr);
+
+	mt7932_power_chan_span(band, ch_num, &first, &last);
+	for (i = 0; i < sband->n_channels; i++) {
+		struct ieee80211_channel *c = &sband->channels[i];
+		int ch_lim;
+
+		if (c->hw_value < first || c->hw_value > last)
+			continue;
+		if (c->flags & IEEE80211_CHAN_DISABLED)
+			continue;
+		found_enabled = true;
+		ch_lim = 2 * c->max_reg_power;
+		ch_lim = mt76_get_sar_power(mphy, c, ch_lim);
+		reg_limit = min(reg_limit, ch_lim);
+		if (band == NL80211_BAND_6GHZ &&
+		    (c->flags & IEEE80211_CHAN_PSD)) {
+			has_psd = true;
+			min_psd = min_t(int, min_psd, c->psd);
+		}
+	}
+
+	if (!found_enabled)
+		reg_limit = min(reg_limit, 20);
+	if (vlp)
+		reg_limit = min(reg_limit, MT7932_POWER_VLP_MAX_HALF_DBM);
+
+	out->channel = ch_num;
+	memset(out->rate_limit, MT7932_POWER_UNSET, sizeof(out->rate_limit));
+
+	if (band == NL80211_BAND_2GHZ) {
+		s8 lim = mt7932_clamp_half_dbm(reg_limit);
+
+		out->rate_limit[0] = lim; /* CCK */
+		memset(&out->rate_limit[1], lim, 3); /* OFDM */
+		/* HT20, HT40 */
+		mt7932_fill_rate_group(&out->rate_limit[4], reg_limit, false);
+		mt7932_fill_rate_group(&out->rate_limit[13], reg_limit, false);
+		/* RU26..RU484 */
+		for (i = 0; i < 5; i++)
+			mt7932_fill_rate_group(&out->rate_limit[58 + i * 9],
+					       reg_limit, false);
+		ofdm_lim = reg_limit;
+	} else if (band == NL80211_BAND_5GHZ) {
+		s8 lim = mt7932_clamp_half_dbm(reg_limit);
+
+		memset(&out->rate_limit[1], lim, 3); /* OFDM */
+		/* HT20, HT40, VHT20..VHT160, RU26..RU996x2 (13 groups) */
+		for (i = 0; i < 13; i++)
+			mt7932_fill_rate_group(&out->rate_limit[4 + i * 9],
+					       reg_limit, false);
+		ofdm_lim = reg_limit;
+	} else {
+		/* 6 GHz: OFDM + RU26..RU996x2 only; CCK/HT/VHT stay UNSET. */
+		int lim_20 = reg_limit;
+
+		if (has_psd)
+			lim_20 = min(lim_20, 2 * (min_psd + 13));
+		if (!vlp && priv->tpe_max_eirp_half_dbm[0] != MT7932_POWER_UNSET)
+			lim_20 = min_t(int, lim_20,
+				       priv->tpe_max_eirp_half_dbm[0]);
+
+		memset(&out->rate_limit[1], mt7932_clamp_half_dbm(lim_20), 3);
+		for (i = 0; i < 7; i++) {
+			int ru_lim = reg_limit;
+			s8 tpe_cap = priv->tpe_max_eirp_half_dbm[ru_to_tpe_bw[i]];
+
+			if (has_psd)
+				ru_lim = min(ru_lim,
+					     2 * (min_psd + ru_psd_offset_db[i]));
+			if (!vlp && tpe_cap != MT7932_POWER_UNSET)
+				ru_lim = min_t(int, ru_lim, tpe_cap);
+
+			mt7932_fill_rate_group(&out->rate_limit[58 + i * 9],
+					       ru_lim, true);
+		}
+		ofdm_lim = lim_20;
+	}
+
+	if (ofdm_limit_out)
+		*ofdm_limit_out = mt7932_clamp_half_dbm(ofdm_lim);
+
+	if (!vlp && mphy->chandef.chan &&
+	    mphy->chandef.chan->band == band &&
+	    mphy->chandef.chan->hw_value == ch_num)
+		mt76_connac_set_txpower_cur(mphy,
+					    mt7932_clamp_half_dbm(ofdm_lim));
+}
+
+static int mt7932_mcu_send_power_band(struct mt792x_dev *dev,
+				      enum nl80211_band band,
+				      const u8 *ch_list, size_t n_chan,
+				      u8 fw_band, u8 flags, bool vlp)
+{
+	size_t i, batch_count = DIV_ROUND_UP(n_chan, MT7932_POWER_MAX_CHANNELS);
+	size_t idx = 0;
+
+	for (i = 0; i < batch_count; i++) {
+		size_t num_ch = min_t(size_t, MT7932_POWER_MAX_CHANNELS,
+				      n_chan - idx);
+		size_t len = sizeof(struct mt7932_power_limit_hdr) +
+			     num_ch * sizeof(struct mt7932_power_channel);
+		struct mt7932_power_limit_hdr *hdr;
+		struct mt7932_power_channel *chans;
+		struct sk_buff *skb;
+		size_t j;
+		int ret;
+
+		skb = mt76_mcu_msg_alloc(&dev->mt76, NULL, len);
+		if (!skb)
+			return -ENOMEM;
+
+		hdr = skb_put_zero(skb, len);
+		hdr->ver = MT7932_POWER_WIRE_VERSION;
+		hdr->flags = flags;
+		hdr->len = cpu_to_le16(len);
+		hdr->n_chan = num_ch;
+		hdr->band = fw_band;
+		hdr->last_msg = i == batch_count - 1;
+		hdr->sub_table = MT7932_PWR_SUBTABLE_PER_RATE;
+		mt7932_power_alpha2(&dev->mt76, hdr->alpha2);
+
+		chans = (void *)(hdr + 1);
+		for (j = 0; j < num_ch; j++, idx++)
+			mt7932_build_power_channel(dev, band, ch_list[idx], vlp,
+						   &chans[j], NULL);
+
+		ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+					    MCU_CE_CMD(SET_RATE_TX_POWER),
+					    false);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int mt7932_mcu_send_6g_unsupp(struct mt792x_dev *dev)
+{
+	struct mt7932_power_6g_unsupp *req;
+	int ret;
+
+	req = kzalloc(sizeof(*req), GFP_KERNEL);
+	if (!req)
+		return -ENOMEM;
+
+	req->hdr.ver = MT7932_POWER_WIRE_VERSION;
+	req->hdr.len = cpu_to_le16(sizeof(*req));
+	req->hdr.band = MT7932_BAND_6GHZ;
+	req->hdr.last_msg = 1;
+	req->hdr.sub_table = MT7932_PWR_SUBTABLE_6G_UNSUPP;
+	mt7932_power_alpha2(&dev->mt76, req->hdr.alpha2);
+
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_RATE_TX_POWER), req,
+				sizeof(*req), false);
+	kfree(req);
+	return ret;
+}
+
+static int mt7932_mcu_send_6g_legacy_power(struct mt792x_dev *dev,
+					   const u8 *ch_list, size_t n_chan)
+{
+	size_t i, batch_count = DIV_ROUND_UP(n_chan, MT7932_POWER_MAX_CHANNELS);
+	size_t idx = 0;
+
+	for (i = 0; i < batch_count; i++) {
+		size_t num_ch = min_t(size_t, MT7932_POWER_MAX_CHANNELS,
+				      n_chan - idx);
+		size_t len = sizeof(struct mt7932_power_limit_hdr) +
+			     num_ch * sizeof(struct mt7932_power_legacy_channel);
+		struct mt7932_power_limit_hdr *hdr;
+		struct mt7932_power_legacy_channel *chans;
+		struct sk_buff *skb;
+		size_t j;
+		int ret;
+
+		skb = mt76_mcu_msg_alloc(&dev->mt76, NULL, len);
+		if (!skb)
+			return -ENOMEM;
+
+		hdr = skb_put_zero(skb, len);
+		hdr->ver = MT7932_POWER_WIRE_VERSION;
+		hdr->flags = MT7932_PWR_FLAG_PER_RATE |
+			     FIELD_PREP(MT7932_PWR_MODE_MASK,
+					mt7932_priv(dev)->pwr_mode_6g);
+		hdr->len = cpu_to_le16(len);
+		hdr->n_chan = num_ch;
+		hdr->band = MT7932_BAND_6GHZ;
+		hdr->last_msg = i == batch_count - 1;
+		mt7932_power_alpha2(&dev->mt76, hdr->alpha2);
+
+		chans = (void *)(hdr + 1);
+		for (j = 0; j < num_ch; j++, idx++) {
+			struct mt7932_power_channel tmp;
+			s8 ofdm_lim;
+
+			mt7932_build_power_channel(dev, NL80211_BAND_6GHZ,
+						   ch_list[idx], false, &tmp,
+						   &ofdm_lim);
+			chans[j].channel = ch_list[idx];
+			memset(chans[j].rate_limit, ofdm_lim,
+			       sizeof(chans[j].rate_limit));
+		}
+
+		ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+					    MT7932_CMD_SET_6G_LEGACY_PWR,
+					    false);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+int mt7932_mcu_set_rate_txpower(struct mt792x_dev *dev)
+{
+	static const u8 ch_list_2g[] = {
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14
+	};
+	/* All 29 primary 20 MHz channels (incl. ch 181) + 24 wide-BW centers */
+	static const u8 ch_list_5g[] = {
+		36,  38,  40,  42,  44,  46,  48,  50,  52,  54,  56,
+		58,  60,  62,  64,  100, 102, 104, 106, 108, 110, 112,
+		114, 116, 118, 120, 122, 124, 126, 128, 132, 134, 136,
+		138, 140, 142, 144, 149, 151, 153, 155, 157, 159, 161,
+		163, 165, 167, 169, 171, 173, 175, 177, 181
+	};
+	/* All 110 6 GHz channels: ch 2 + 59 primary + 50 wide-BW centers */
+	static const u8 ch_list_6g[] = {
+		2,   1,   3,   5,   7,   9,   11,  13,  15,  17,  19,
+		21,  23,  25,  27,  29,  33,  35,  37,  39,  41,  43,
+		45,  47,  49,  51,  53,  55,  57,  59,  61,  65,  67,
+		69,  71,  73,  75,  77,  79,  81,  83,  85,  87,  89,
+		91,  93,  97,  99,  101, 103, 105, 107, 109, 111, 113,
+		115, 117, 119, 121, 123, 125, 129, 131, 133, 135, 137,
+		139, 141, 143, 145, 147, 149, 151, 153, 155, 157, 161,
+		163, 165, 167, 169, 171, 173, 175, 177, 179, 181, 183,
+		185, 187, 189, 193, 195, 197, 199, 201, 203, 205, 207,
+		209, 211, 213, 215, 217, 219, 221, 225, 227, 229, 233
+	};
+	struct mt76_phy *mphy = &dev->mphy;
+	struct mt7932_dev *priv = mt7932_priv(dev);
+	int ret;
+
+	static_assert(ARRAY_SIZE(ch_list_2g) == 14);
+	static_assert(ARRAY_SIZE(ch_list_5g) == 53);
+	static_assert(ARRAY_SIZE(ch_list_6g) == 110);
+
+	if (mphy->cap.has_2ghz) {
+		ret = mt7932_mcu_send_power_band(dev, NL80211_BAND_2GHZ,
+						 ch_list_2g,
+						 ARRAY_SIZE(ch_list_2g),
+						 MT7932_BAND_2GHZ,
+						 MT7932_PWR_FLAG_PER_RATE,
+						 false);
+		if (ret)
+			return ret;
+	}
+
+	if (mphy->cap.has_5ghz) {
+		ret = mt7932_mcu_send_power_band(dev, NL80211_BAND_5GHZ,
+						 ch_list_5g,
+						 ARRAY_SIZE(ch_list_5g),
+						 MT7932_BAND_5GHZ,
+						 MT7932_PWR_FLAG_PER_RATE,
+						 false);
+		if (ret)
+			return ret;
+	}
+
+	if (mphy->cap.has_6ghz) {
+		u8 flags_6g = MT7932_PWR_FLAG_PER_RATE |
+			      FIELD_PREP(MT7932_PWR_MODE_MASK,
+					 priv->pwr_mode_6g);
+		u8 flags_vlp = MT7932_PWR_FLAG_PER_RATE |
+			       MT7932_PWR_FLAG_VLP |
+			       FIELD_PREP(MT7932_PWR_MODE_MASK,
+					  MT7932_PWR_MODE_VLP);
+
+		ret = mt7932_mcu_send_6g_unsupp(dev);
+		if (ret)
+			return ret;
+
+		ret = mt7932_mcu_send_power_band(dev, NL80211_BAND_6GHZ,
+						 ch_list_6g,
+						 ARRAY_SIZE(ch_list_6g),
+						 MT7932_BAND_6GHZ, flags_6g,
+						 false);
+		if (ret)
+			return ret;
+
+		ret = mt7932_mcu_send_power_band(dev, NL80211_BAND_6GHZ,
+						 ch_list_6g,
+						 ARRAY_SIZE(ch_list_6g),
+						 MT7932_BAND_6GHZ, flags_vlp,
+						 true);
+		if (ret)
+			return ret;
+
+		ret = mt7932_mcu_send_6g_legacy_power(dev, ch_list_6g,
+						      ARRAY_SIZE(ch_list_6g));
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+int mt7932_mcu_set_ap_power_limit(struct mt792x_dev *dev, bool enable,
+				  int max_pwr_half_dbm)
+{
+	struct mt7932_ap_constraint_pwr req = {
+		.ver = 1,
+		.enable = enable ? 1 : 0,
+		.max_pwr = enable ? clamp_t(int, max_pwr_half_dbm, 16, 40) : 0,
+		.mode = 0x10,
+	};
+
+	return mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_SET_AP_CONSTRAINT_PWR,
+				 &req, sizeof(req), false);
+}
+
+bool mt7932_update_6g_power_state(struct mt792x_dev *dev,
+				  struct ieee80211_bss_conf *info, bool assoc)
+{
+	struct mt7932_dev *priv = mt7932_priv(dev);
+	u8 mode = MT7932_PWR_MODE_LPI;
+	s8 tpe[4];
+	int i;
+	bool changed;
+
+	memset(tpe, MT7932_POWER_UNSET, sizeof(tpe));
+
+	if (assoc) {
+		const struct ieee80211_parsed_tpe *ptpe = &info->tpe;
+		const struct ieee80211_parsed_tpe_eirp *eirp[2] = {
+			&ptpe->max_local[0],
+			&ptpe->max_reg_client[0],
+		};
+		const struct ieee80211_parsed_tpe_psd *psd[2] = {
+			&ptpe->psd_local[0],
+			&ptpe->psd_reg_client[0],
+		};
+		static const int bw_psd_offset_half_db[4] = { 26, 32, 38, 44 };
+		int k;
+
+		switch (info->power_type) {
+		case IEEE80211_REG_SP_AP:
+			mode = MT7932_PWR_MODE_SP;
+			break;
+		case IEEE80211_REG_VLP_AP:
+			mode = MT7932_PWR_MODE_VLP;
+			break;
+		case IEEE80211_REG_LPI_AP:
+		case IEEE80211_REG_UNSET_AP:
+		default:
+			mode = MT7932_PWR_MODE_LPI;
+			break;
+		}
+
+		for (k = 0; k < 2; k++) {
+			if (!eirp[k]->valid || !eirp[k]->count)
+				continue;
+			for (i = 0; i < 4; i++) {
+				u8 idx = min_t(u8, i, eirp[k]->count - 1);
+				s8 val = eirp[k]->power[idx];
+
+				if (val == MT7932_POWER_UNSET)
+					continue;
+				if (tpe[i] == MT7932_POWER_UNSET || val < tpe[i])
+					tpe[i] = val;
+			}
+		}
+
+		for (k = 0; k < 2; k++) {
+			s8 min_psd_half = MT7932_POWER_UNSET;
+
+			if (!psd[k]->valid || !psd[k]->count)
+				continue;
+			for (i = 0; i < psd[k]->count; i++) {
+				s8 val = psd[k]->power[i];
+
+				if (val == MT7932_POWER_UNSET)
+					continue;
+				if (min_psd_half == MT7932_POWER_UNSET ||
+				    val < min_psd_half)
+					min_psd_half = val;
+			}
+			if (min_psd_half == MT7932_POWER_UNSET)
+				continue;
+			for (i = 0; i < 4; i++) {
+				s8 val = mt7932_clamp_half_dbm(
+					(int)min_psd_half +
+					bw_psd_offset_half_db[i]);
+
+				if (tpe[i] == MT7932_POWER_UNSET || val < tpe[i])
+					tpe[i] = val;
+			}
+		}
+	}
+
+	changed = priv->pwr_mode_6g != mode ||
+		  memcmp(priv->tpe_max_eirp_half_dbm, tpe, sizeof(tpe));
+	priv->pwr_mode_6g = mode;
+	memcpy(priv->tpe_max_eirp_half_dbm, tpe, sizeof(tpe));
+	return changed;
+}
+
 int mt7932_mcu_set_roc(struct mt792x_phy *phy, struct mt792x_vif *vif,
 		       struct ieee80211_channel *chan, int duration,
 		       enum mt7932_roc_req type, u8 token_id)

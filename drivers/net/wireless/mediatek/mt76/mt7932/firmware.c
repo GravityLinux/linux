@@ -819,45 +819,6 @@ int mt7932_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb, int cmd,
 		}
 	}
 
-	if (running && cmd == MCU_CE_CMD(SET_RATE_TX_POWER)) {
-		struct mt76_connac_tx_power_limit_tlv *req = (void *)skb->data;
-		struct mt76_connac_sku_tlv *rates;
-		struct mt76_connac_tx_power_limit_tlv *header;
-		struct mt7932_power_channel *channels;
-		struct sk_buff *wire;
-		int i, j, len;
-
-		if (skb->len < sizeof(*req) ||
-		    req->n_chan > MT7932_POWER_MAX_CHANNELS ||
-		    skb->len != sizeof(*req) + req->n_chan * sizeof(*rates)) {
-			dev_kfree_skb(skb);
-			return -EINVAL;
-		}
-		len = sizeof(*header) + sizeof(*channels) * req->n_chan;
-		wire = mt76_mcu_msg_alloc(mdev, NULL, len);
-		if (!wire) {
-			dev_kfree_skb(skb);
-			return -ENOMEM;
-		}
-		header = skb_put_zero(wire, len);
-		memcpy(header, req, sizeof(*header));
-		header->ver = MT7932_POWER_WIRE_VERSION;
-		header->pad0 = MT7932_POWER_WIRE_FORMAT;
-		header->len = cpu_to_le16(len);
-		channels = (void *)(header + 1);
-		rates = (void *)(skb->data + sizeof(*req));
-		for (i = 0; i < req->n_chan; i++) {
-			s8 limit = MT7932_POWER_CEILING_HALF_DBM;
-
-			for (j = 0; j < ARRAY_SIZE(rates[i].pwr_limit); j++)
-				limit = min(limit, rates[i].pwr_limit[j]);
-			channels[i].channel = rates[i].channel;
-			memset(channels[i].rate_limit, limit,
-			       sizeof(channels[i].rate_limit));
-		}
-		dev_kfree_skb(skb);
-		skb = wire;
-	}
 	if (running && cmd == MT7932_CMD_PRECAL) {
 		ret = mt7932_cal_ack_shape(skb->data, skb->len, &cal_final);
 		cal_apply = ret > 0;

@@ -29,9 +29,11 @@ enum mt7932_mcu_command {
 	MT7932_CMD_TX_AMPDU = 0x1f,
 	MT7932_CMD_ADDBA_REJECT = 0x20,
 	MT7932_CMD_DBDC = 0x28,
+	MT7932_CMD_SET_AP_CONSTRAINT_PWR = 0x5b,
 	MT7932_CMD_QUEUE_MANAGEMENT = 0x6b,
 	MT7932_CMD_CUSTOMER_CONFIG = 0x70,
 	MT7932_CMD_RUNTIME_93 = 0x93, /* Meaning not established on this ABI. */
+	MT7932_CMD_SET_6G_LEGACY_PWR = 0x95,
 	MT7932_CMD_PROBE_PRIVACY = 0x9b,
 	MT7932_CMD_BEACON_PARSE = 0xaf,
 	MT7932_CMD_AIS_MAC = 0xb8,
@@ -259,15 +261,74 @@ static_assert(sizeof(struct mt7932_cal_record) == 20);
 #define MT7932_DISCONNECT_TRAILER 30
 #define MT7932_POWER_MAX_CHANNELS 8
 #define MT7932_POWER_RATE_ENTRIES 121
+#define MT7932_POWER_LEGACY_RATE_ENTRIES 32
 #define MT7932_POWER_WIRE_VERSION 3
-#define MT7932_POWER_WIRE_FORMAT 0x0a /* Individual format bits unknown. */
-/* Existing conservative 10 dBm bring-up ceiling; firmware units are 0.5 dBm. */
-#define MT7932_POWER_CEILING_HALF_DBM 20
+#define MT7932_POWER_MAX_HALF_DBM 63
+#define MT7932_POWER_MIN_HALF_DBM (-32)
+#define MT7932_POWER_VLP_MAX_HALF_DBM 28 /* 14 dBm */
+#define MT7932_POWER_UNSET 0x7f
+
+/* CMD 0x5D header byte 1 bitfield */
+#define MT7932_PWR_FLAG_PER_RATE BIT(1)
+#define MT7932_PWR_FLAG_VLP BIT(2)
+#define MT7932_PWR_FLAG_1SS_BITMAP BIT(3)
+#define MT7932_PWR_MODE_MASK GENMASK(6, 4)
+
+enum mt7932_6g_power_mode {
+	MT7932_PWR_MODE_SP = 0,
+	MT7932_PWR_MODE_LPI = 1,
+	MT7932_PWR_MODE_VLP = 2,
+};
+
+enum mt7932_pwr_subtable {
+	MT7932_PWR_SUBTABLE_PER_RATE = 0,
+	MT7932_PWR_SUBTABLE_SAR = 1,
+	MT7932_PWR_SUBTABLE_SDB = 2,
+	MT7932_PWR_SUBTABLE_TPE = 3,
+	MT7932_PWR_SUBTABLE_2G_COMMON = 4,
+	MT7932_PWR_SUBTABLE_6G_UNSUPP = 5,
+};
+
+struct mt7932_power_limit_hdr {
+	u8 ver;
+	u8 flags;
+	__le16 len;
+	u8 n_chan;
+	u8 band;
+	u8 last_msg;
+	u8 sub_table;
+	u8 alpha2[4];
+	u8 aux[32];
+} __packed;
 
 struct mt7932_power_channel {
 	u8 channel;
 	s8 rate_limit[MT7932_POWER_RATE_ENTRIES];
 } __packed;
+
+struct mt7932_power_legacy_channel {
+	u8 channel;
+	s8 rate_limit[MT7932_POWER_LEGACY_RATE_ENTRIES];
+} __packed;
+
+struct mt7932_power_6g_unsupp {
+	struct mt7932_power_limit_hdr hdr;
+	u8 bitmap[488];
+} __packed;
+
+struct mt7932_ap_constraint_pwr {
+	u8 ver;
+	u8 reserved_1[4];
+	u8 enable;
+	u8 max_pwr;
+	u8 mode;
+	u8 reserved_8[32];
+} __packed;
+
+static_assert(sizeof(struct mt7932_power_limit_hdr) == 44);
+static_assert(sizeof(struct mt7932_power_legacy_channel) == 33);
+static_assert(sizeof(struct mt7932_power_6g_unsupp) == 0x214);
+static_assert(sizeof(struct mt7932_ap_constraint_pwr) == 40);
 
 struct mt7932_basic_config {
 	u8 native_80211;
