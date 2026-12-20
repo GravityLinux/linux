@@ -48,6 +48,8 @@ static int mt7932_add_interface(struct ieee80211_hw *hw,
 	mvif->bss_conf.mt76.band_idx = 0;
 	mvif->bss_conf.mt76.wmm_idx =
 		mvif->bss_conf.mt76.idx % MT76_CONNAC_MAX_WMM_SETS;
+	mt7932_vif_priv(mvif)->enc_status = MT7932_ENC_DISABLED;
+	mt7932_vif_priv(mvif)->auth_mode = MT7932_AUTH_OPEN;
 
 	ret = mt7932_mcu_add_interface(dev, vif, mvif, true);
 	if (ret)
@@ -459,6 +461,8 @@ void mt7932_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 
 		mvif->wep_sta = NULL;
 		mt7932_vif_priv(mvif)->roc_join_held = false;
+		mt7932_vif_priv(mvif)->enc_status = MT7932_ENC_DISABLED;
+		mt7932_vif_priv(mvif)->auth_mode = MT7932_AUTH_OPEN;
 		ewma_rssi_init(&mvif->bss_conf.rssi);
 		mt7932_bss_update(dev, vif, false);
 	}

@@ -15,8 +15,29 @@
 #define MT7932_STA_RECORD_NONE 0xfe
 
 enum mt7932_rts_policy {
+	MT7932_RTS_AUTO = 0,
+	MT7932_RTS_STATIC_BW = 1,
+	MT7932_RTS_DYNAMIC_BW = 2,
 	MT7932_RTS_LEGACY = 3,
+	MT7932_RTS_NONE = 7,
 };
+
+enum mt7932_auth_mode {
+	MT7932_AUTH_OPEN = 0,
+	MT7932_AUTH_WPA2_SAE = 6,
+	MT7932_AUTH_WPA2_PSK = 7,
+	MT7932_AUTH_OWE = 12,
+};
+
+enum mt7932_enc_status {
+	MT7932_ENC_WEP = 0,
+	MT7932_ENC_DISABLED = 1,
+	MT7932_ENC_TKIP = 4,
+	MT7932_ENC_CCMP = 6,
+	MT7932_ENC_GCMP = 8,
+};
+
+#define MT7932_DBDC_BAND_AUTO 4
 
 enum mt7932_mcu_command {
 	MT7932_CMD_BASIC_CONFIG = 0x02,
@@ -339,18 +360,20 @@ struct mt7932_basic_config {
 	__le16 tx_checksum;
 	u8 segmentation;
 	u8 reserved[3];
-	u8 unknown_extension[12];
+	u8 unknown_extension[8];
+	u8 rx_max_mpdu_len; /* 0 = 3895 B, 1 = 7991 B, 2 = 11454 B */
+	u8 unknown_extension_tail[3];
 } __packed;
 
-/* MT7932 extends the legacy 12-byte config. Preserve the observed extension
- * while its individual controls remain unresolved. One shared initializer
- * keeps raw-802.11 startup and Ethernet-offload startup in sync.
+/* MT7932 extends the legacy 12-byte config. Byte 0x14 (rx_max_mpdu_len) is 0
+ * (3895 B) to match the MDP RX path limit.
  */
-#define MT7932_BASIC_CONFIG_INITIALIZER(_native)                       \
-	{                                                              \
-		.native_80211 = (_native),                             \
-		.unknown_3 = 3,                                        \
-		.unknown_extension = { 1, 0, 2, 3, 0, 0x20, 0, 0, 2 }, \
+#define MT7932_BASIC_CONFIG_INITIALIZER(_native)                      \
+	{                                                             \
+		.native_80211 = (_native),                            \
+		.unknown_3 = 3,                                       \
+		.unknown_extension = { 1, 0, 2, 3, 0, 0x20, 0, 0 },   \
+		.rx_max_mpdu_len = 0,                                 \
 	}
 
 /* Privacy bitmap: ordinary IE IDs occupy 256 bits, followed by 64 extension
@@ -843,6 +866,7 @@ static_assert(sizeof(struct mt7932_power_channel) == 122);
 static_assert(sizeof(struct mt7932_probe_privacy) == 60);
 static_assert(offsetof(struct mt7932_probe_privacy, bitmap) == 7);
 static_assert(offsetof(struct mt7932_basic_config, unknown_extension) == 12);
+static_assert(offsetof(struct mt7932_basic_config, rx_max_mpdu_len) == 0x14);
 static_assert(sizeof(struct mt7932_ais_mac) == 8);
 static_assert(sizeof(struct mt7932_rlm) == 22);
 static_assert(offsetof(struct mt7932_rlm, short_slot_time) == 14);

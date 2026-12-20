@@ -106,6 +106,14 @@ void mt7932_set_stream_he_caps(struct mt792x_phy *phy)
 		for (i = 0; i < NUM_NL80211_IFTYPES; i++) {
 			u8 *phy_cap = data[i].he_cap.he_cap_elem.phy_cap_info;
 
+			/* MT7932 disables HE STBC TX/RX; byte 2 advertises
+			 * UL_MU_FULL_MU_MIMO | UL_MU_PARTIAL_MU_MIMO (0xC0).
+			 */
+			phy_cap[2] &= ~(IEEE80211_HE_PHY_CAP2_NDP_4x_LTF_AND_3_2US |
+					IEEE80211_HE_PHY_CAP2_STBC_TX_UNDER_80MHZ |
+					IEEE80211_HE_PHY_CAP2_STBC_RX_UNDER_80MHZ);
+			phy_cap[7] &= ~(IEEE80211_HE_PHY_CAP7_STBC_TX_ABOVE_80MHZ |
+					IEEE80211_HE_PHY_CAP7_STBC_RX_ABOVE_80MHZ);
 			phy_cap[4] &= ~(IEEE80211_HE_PHY_CAP4_SU_BEAMFORMEE |
 					IEEE80211_HE_PHY_CAP4_BEAMFORMEE_MAX_STS_UNDER_80MHZ_MASK |
 					IEEE80211_HE_PHY_CAP4_BEAMFORMEE_MAX_STS_ABOVE_80MHZ_MASK);
@@ -117,6 +125,18 @@ void mt7932_set_stream_he_caps(struct mt792x_phy *phy)
 					IEEE80211_HE_PHY_CAP6_TRIG_MU_BEAMFORMING_PARTIAL_BW_FB |
 					IEEE80211_HE_PHY_CAP6_TRIG_CQI_FB);
 			phy_cap[9] &= ~IEEE80211_HE_PHY_CAP9_NON_TRIGGERED_CQI_FEEDBACK;
+
+			if (bands[b] == NL80211_BAND_6GHZ) {
+				u16 cap_6g =
+					IEEE80211_HE_6GHZ_CAP_MAX_AMPDU_LEN_EXP |
+					u16_encode_bits(
+						IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_3895,
+						IEEE80211_HE_6GHZ_CAP_MAX_MPDU_LEN) |
+					IEEE80211_HE_6GHZ_CAP_TX_ANTPAT_CONS |
+					IEEE80211_HE_6GHZ_CAP_RX_ANTPAT_CONS;
+
+				data[i].he_6ghz_capa.capa = cpu_to_le16(cap_6g);
+			}
 		}
 	}
 }
@@ -195,18 +215,16 @@ int mt7932_register_device(struct mt792x_dev *dev)
 	if (ret)
 		return ret;
 
-	/* Use the working flat-firmware RX BA window for all PHY modes.
-	 * Larger HE windows need separate firmware-path qualification.
-	 */
-	hw->max_rx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF_HT;
-
 	dev->mphy.sband_2g.sband.ht_cap.cap |= IEEE80211_HT_CAP_LDPC_CODING |
 					       IEEE80211_HT_CAP_MAX_AMSDU;
 	dev->mphy.sband_5g.sband.ht_cap.cap |= IEEE80211_HT_CAP_LDPC_CODING |
 					       IEEE80211_HT_CAP_MAX_AMSDU;
+	dev->mphy.sband_5g.sband.vht_cap.cap &= ~IEEE80211_VHT_CAP_MAX_MPDU_MASK;
 	dev->mphy.sband_5g.sband.vht_cap.cap |=
-		IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_11454 |
+		IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_3895 |
 		IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK |
+		IEEE80211_VHT_CAP_TX_ANTENNA_PATTERN |
+		IEEE80211_VHT_CAP_RX_ANTENNA_PATTERN |
 		IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
 		IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE |
 		(3 << IEEE80211_VHT_CAP_BEAMFORMEE_STS_SHIFT);

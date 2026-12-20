@@ -41,6 +41,8 @@ void mt7932_ba_event(struct mt792x_dev *dev, struct sk_buff *skb);
 struct mt7932_vif {
 	struct mt792x_vif mt792x;
 	bool roc_join_held;
+	u8 enc_status;
+	u8 auth_mode;
 };
 
 static inline struct mt7932_vif *mt7932_vif_priv(struct mt792x_vif *vif)

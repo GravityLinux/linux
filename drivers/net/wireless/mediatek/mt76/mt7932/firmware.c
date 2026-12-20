@@ -400,6 +400,7 @@ int mt7932_bss_update(struct mt792x_dev *dev, struct ieee80211_vif *vif,
 		      bool associated)
 {
 	struct mt792x_vif *mvif = (void *)vif->drv_priv;
+	struct mt7932_vif *mvif_priv = mt7932_vif_priv(mvif);
 	struct ieee80211_bss_conf *info = &vif->bss_conf;
 	const struct cfg80211_chan_def *ch;
 	struct mt7932_bss_info bss = {};
@@ -431,12 +432,25 @@ int mt7932_bss_update(struct mt792x_dev *dev, struct ieee80211_vif *vif,
 	bss.ap_sta_idx = mvif->wep_sta ?
 				 mvif->wep_sta->deflink.wcid.idx + sta_base :
 				 MT7932_STA_RECORD_NONE;
+	bss.default_fixed_rate = cpu_to_le16(
+		mt76_connac2_mac_tx_rate_val(&dev->mphy, info, false, false));
 	bss.non_ht_basic_phy = ch->chan->band == NL80211_BAND_2GHZ ? 1 : 2;
-	bss.phy_type_set = 0x7f;
+	bss.auth_mode = associated ? mvif_priv->auth_mode : MT7932_AUTH_OPEN;
+	/* Never leave enc_status == 0 (WEP_ENABLED) on a non-WEP BSS. */
+	bss.enc_status = (associated && mvif_priv->enc_status) ?
+				 mvif_priv->enc_status :
+				 MT7932_ENC_DISABLED;
+	if (ch->chan->band == NL80211_BAND_6GHZ)
+		bss.phy_type_set = BIT(3) | BIT(6); /* OFDM | HE (0x48) */
+	else if (ch->chan->band == NL80211_BAND_5GHZ)
+		bss.phy_type_set = BIT(3) | BIT(4) | BIT(5) | BIT(6);
+	else
+		bss.phy_type_set = BIT(0) | BIT(1) | BIT(2) | BIT(4);
 	bss.bmc_wlan_idx = MT7932_BMC_WCID;
 	ret = mt7932_fill_rlm(&dev->phy, ch, bss.bss_idx, &bss.rlm);
 	if (ret)
 		return ret;
+	bss.dbdc_band = MT7932_DBDC_BAND_AUTO;
 	bss.wmm_idx = mvif->bss_conf.mt76.wmm_idx;
 	bss.nss = hweight8(dev->mphy.antenna_mask);
 	put_unaligned_le24(info->he_oper.params, bss.he_oper_params);
@@ -581,7 +595,17 @@ int mt7932_sta_update(struct mt792x_dev *dev, struct ieee80211_sta *sta,
 		body.opmode = link->bandwidth |
 			      (max_t(u8, link->rx_nss, 1) - 1)
 				      << IEEE80211_OPMODE_NOTIF_RX_NSS_SHIFT;
-	body.rts_policy = MT7932_RTS_LEGACY;
+	body.rts_policy = (link->vht_cap.vht_supported || link->he_cap.has_he) ?
+				  MT7932_RTS_DYNAMIC_BW :
+				  MT7932_RTS_LEGACY;
+	if ((link->ht_cap.ht_supported &&
+	     (link->ht_cap.cap &
+	      (IEEE80211_HT_CAP_SGI_20 | IEEE80211_HT_CAP_SGI_40))) ||
+	    (link->vht_cap.vht_supported &&
+	     (link->vht_cap.cap &
+	      (IEEE80211_VHT_CAP_SHORT_GI_80 |
+	       IEEE80211_VHT_CAP_SHORT_GI_160))))
+		body.tx_sgi = 1;
 	body.default_rate = cpu_to_le16(mt76_connac2_mac_tx_rate_val(
 		&dev->mphy, &vif->bss_conf, false, false));
 	if (ieee80211_hw_check(dev->mphy.hw, AMPDU_AGGREGATION) &&
@@ -594,6 +618,33 @@ int mt7932_sta_update(struct mt792x_dev *dev, struct ieee80211_sta *sta,
 		body.rx_ampdu = 1;
 		body.rx_amsdu_in_ampdu =
 			ieee80211_hw_check(hw, SUPPORTS_AMSDU_IN_AMPDU);
+		if (body.rx_amsdu_in_ampdu &&
+		    (link->he_cap.has_he || link->vht_cap.vht_supported)) {
+			u32 max_amsdu = 0x2000;
+
+			if (band == NL80211_BAND_6GHZ && link->he_cap.has_he) {
+				u16 cap_6g = le16_to_cpu(link->he_6ghz_capa.capa);
+				u8 mpdu = FIELD_GET(
+					IEEE80211_HE_6GHZ_CAP_MAX_MPDU_LEN,
+					cap_6g);
+
+				if (mpdu == IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_3895)
+					max_amsdu = 3895;
+				else if (mpdu == IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_7991)
+					max_amsdu = 7991;
+			} else if (link->vht_cap.vht_supported) {
+				u8 mpdu = FIELD_GET(
+					IEEE80211_VHT_CAP_MAX_MPDU_MASK,
+					link->vht_cap.cap);
+
+				if (mpdu == IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_3895)
+					max_amsdu = 3895;
+				else if (mpdu == IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_7991)
+					max_amsdu = 7991;
+			}
+			body.tx_amsdu_in_ampdu = 1;
+			body.tx_max_amsdu_len = cpu_to_le32(max_amsdu);
+		}
 		if (link->he_cap.has_he) {
 			body.ba_window.he.tx = cpu_to_le16(tx);
 			body.ba_window.he.rx = cpu_to_le16(rx);
