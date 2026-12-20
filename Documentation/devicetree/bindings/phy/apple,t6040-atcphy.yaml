@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/phy/apple,t6040-atcphy.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Silicon CIO4 Type-C / HDMI PHY
+
+maintainers:
+  - Gravity Linux <dev@gravitylinux.org>
+
+description: >
+  Apple Silicon T6040/T6041 (M4 Pro/Max) and T6050 (M5 Pro/Max) SoCs use the
+  CIO4 Type-C / HDMI PHY architecture, which combines an RTKit-managed USB3/USB4
+  lane coprocessor, a multi-domain PHYMXWRAP power sequence, DisplayPort/HDMI
+  PLL/PMA controls, and the USB2 PHY / DWC3 PIPE interface.
+
+allOf:
+  - $ref: /schemas/usb/usb-switch.yaml#
+
+$defs:
+  apple,tunable:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: Register offset
+        - description: Mask to be applied to the register value
+        - description: Bits to be set after applying the mask
+
+properties:
+  compatible:
+    oneOf:
+      - const: apple,t6040-atcphy
+      - items:
+          - const: apple,t6050-atcphy
+          - const: apple,t6040-atcphy
+
+  reg:
+    minItems: 4
+    maxItems: 9
+
+  reg-names:
+    oneOf:
+      - items:
+          - const: core
+          - const: power
+          - const: fabric
+          - const: common
+      - items:
+          - const: core
+          - const: power
+          - const: fabric
+          - const: common
+          - const: coproc
+          - const: sram
+      - items:
+          - const: core
+          - const: power
+          - const: fabric
+          - const: common
+          - const: coproc
+          - const: sram
+          - const: usb2phy
+          - const: pipehandler
+          - const: pipe-clocks
+
+  "#phy-cells":
+    const: 1
+
+  "#reset-cells":
+    const: 0
+
+  mboxes:
+    maxItems: 1
+
+  mode-switch: true
+  orientation-switch: true
+
+  apple,fixed-dp:
+    type: boolean
+    description: PHY drives a fixed DisplayPort/HDMI output with no RTKit USB4/USB3 path.
+
+  apple,fixed-usb3:
+    type: boolean
+    description: PHY drives a fixed host-only USB3 port with no Type-C mux.
+
+  apple,fixed-lane-swap:
+    type: boolean
+    description: Fixed USB3 lane wiring is swapped.
+
+  power-domains:
+    minItems: 4
+    maxItems: 5
+    description: >
+      CIO4 power domains in hardware sequence order: usb_aon, pmp_report,
+      phymxwrap (index 2), common_dp, and optional usb domain.
+
+  ports:
+    $ref: /schemas/graph.yaml#/properties/ports
+
+  apple,tunable-cio4-fabric:
+    $ref: "#/$defs/apple,tunable"
+
+  apple,tunable-cio4-common:
+    $ref: "#/$defs/apple,tunable"
+
+  apple,tunable-cio4-analog:
+    $ref: "#/$defs/apple,tunable"
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - "#phy-cells"
+  - power-domains
+
+additionalProperties: false
+
+examples:
+  - |
+    phy@83000000 {
+      compatible = "apple,t6040-atcphy";
+      reg = <0x83000000 0x30000>,
+            <0x83200000 0x4000>,
+            <0x83244000 0x4000>,
+            <0x83250000 0x4000>,
+            <0x83140000 0x4000>,
+            <0x830c0000 0x10000>,
+            <0x82a90000 0x4000>,
+            <0x82a84000 0x4000>,
+            <0x82080000 0x4000>;
+      reg-names = "core", "power", "fabric", "common", "coproc", "sram",
+                  "usb2phy", "pipehandler", "pipe-clocks";
+      #phy-cells = <1>;
+      #reset-cells = <0>;
+      mode-switch;
+      orientation-switch;
+      mboxes = <&acio_phy0_mbox>;
+      power-domains = <&ps_atc0_usb_aon>, <&pmp_report_atc0>,
+                      <&ps_atc0_phymxwrap>, <&ps_atc0_common_dp>, <&ps_atc0_usb>;
+    };
