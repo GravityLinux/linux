@@ -46,6 +46,8 @@
 #include <linux/usb/typec_mux.h>
 #include <linux/usb/typec_tbt.h>
 
+#include "atc-pipe.h"
+
 #define AUSPLL_FSM_CTRL 0x1014
 
 #define AUSPLL_APB_CMD_OVERRIDE 0x2000
@@ -582,66 +584,6 @@ enum atcphy_lane_mode {
 #define LPDPTX_TXTERM_CODEMSB 0x400
 #define LPDPTX_TXTERM_CODE GENMASK(9, 5)
 
-/* pipehandler registers */
-#define PIPEHANDLER_OVERRIDE 0x00
-#define PIPEHANDLER_OVERRIDE_RXVALID BIT(0)
-#define PIPEHANDLER_OVERRIDE_RXDETECT BIT(2)
-
-#define PIPEHANDLER_OVERRIDE_VALUES 0x04
-#define PIPEHANDLER_OVERRIDE_VAL_RXDETECT0 BIT(1)
-#define PIPEHANDLER_OVERRIDE_VAL_RXDETECT1 BIT(2)
-#define PIPEHANDLER_OVERRIDE_VAL_PHY_STATUS BIT(4)
-
-#define PIPEHANDLER_MUX_CTRL 0x0c
-#define PIPEHANDLER_MUX_CTRL_CLK GENMASK(5, 3)
-#define PIPEHANDLER_MUX_CTRL_DATA GENMASK(2, 0)
-#define PIPEHANDLER_MUX_CTRL_CLK_OFF 0
-#define PIPEHANDLER_MUX_CTRL_CLK_USB3 1
-#define PIPEHANDLER_MUX_CTRL_CLK_USB4 2
-#define PIPEHANDLER_MUX_CTRL_CLK_DUMMY 4
-
-#define PIPEHANDLER_MUX_CTRL_DATA_USB3 0
-#define PIPEHANDLER_MUX_CTRL_DATA_USB4 1
-#define PIPEHANDLER_MUX_CTRL_DATA_DUMMY 2
-
-#define PIPEHANDLER_LOCK_REQ 0x10
-#define PIPEHANDLER_LOCK_ACK 0x14
-#define PIPEHANDLER_LOCK_EN BIT(0)
-
-#define PIPEHANDLER_AON_GEN 0x1C
-#define PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN BIT(4)
-#define PIPEHANDLER_AON_GEN_DWC3_RESET_N BIT(0)
-
-#define PIPEHANDLER_NONSELECTED_OVERRIDE 0x20
-#define PIPEHANDLER_NATIVE_RESET BIT(12)
-#define PIPEHANDLER_DUMMY_PHY_EN BIT(15)
-#define PIPEHANDLER_NATIVE_POWER_DOWN GENMASK(3, 0)
-
-#define PIPEHANDLER_LOCK_ACK_TIMEOUT_US 1000
-
-/* USB2 PHY regs */
-#define USB2PHY_USBCTL 0x00
-#define USB2PHY_USBCTL_USB_MODE 0x7
-#define USB2PHY_USBCTL_RUN 2
-#define USB2PHY_USBCTL_ISOLATION 4
-
-#define USB2PHY_CTL 0x04
-#define USB2PHY_CTL_RESET BIT(0)
-#define USB2PHY_CTL_PORT_RESET BIT(1)
-#define USB2PHY_CTL_APB_RESET_N BIT(2)
-#define USB2PHY_CTL_SIDDQ BIT(3)
-
-#define USB2PHY_SIG 0x08
-#define USB2PHY_SIG_VBUSDET_FORCE_VAL BIT(0)
-#define USB2PHY_SIG_VBUSDET_FORCE_EN BIT(1)
-#define USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL BIT(2)
-#define USB2PHY_SIG_VBUSVLDEXT_FORCE_EN BIT(3)
-#define USB2PHY_SIG_HOST (7 << 12)
-
-#define USB2PHY_MISCTUNE 0x1c
-#define USB2PHY_MISCTUNE_APBCLK_GATE_OFF BIT(29)
-#define USB2PHY_MISCTUNE_REFCLK_GATE_OFF BIT(30)
-
 enum atcphy_generation {
 	ATCPHY_GENERATION_T8103,
 	ATCPHY_GENERATION_T8122,
@@ -792,15 +734,14 @@ struct apple_atcphy {
 	enum atcphy_mode mode;
 	int dp_link_rate;
 	bool swap_lanes;
-	bool pipehandler_up;
 	bool fixed_usb3;
 	bool fixed_lane_swap;
+
+	struct apple_atc_pipe pipe;
 
 	struct {
 		void __iomem *core;
 		void __iomem *axi2af;
-		void __iomem *usb2phy;
-		void __iomem *pipehandler;
 		void __iomem *lpdptx;
 	} regs;
 
@@ -815,8 +756,6 @@ struct apple_atcphy {
 		struct phy *dp;
 	} phys;
 	struct phy_provider *phy_provider;
-
-	struct reset_controller_dev rcdev;
 
 	struct mutex lock;
 };
@@ -1043,33 +982,14 @@ static const struct {
 	},
 };
 
-static inline void mask32(void __iomem *reg, u32 mask, u32 set)
-{
-	u32 value = readl(reg);
-
-	value &= ~mask;
-	value |= set;
-	writel(value, reg);
-}
-
 static inline void core_mask32(struct apple_atcphy *atcphy, u32 reg, u32 mask, u32 set)
 {
 	mask32(atcphy->regs.core + reg, mask, set);
 }
 
-static inline void set32(void __iomem *reg, u32 set)
-{
-	mask32(reg, 0, set);
-}
-
 static inline void core_set32(struct apple_atcphy *atcphy, u32 reg, u32 set)
 {
 	core_mask32(atcphy, reg, 0, set);
-}
-
-static inline void clear32(void __iomem *reg, u32 clear)
-{
-	mask32(reg, clear, 0);
 }
 
 static inline void core_clear32(struct apple_atcphy *atcphy, u32 reg, u32 clear)
@@ -1135,70 +1055,6 @@ static void atcphy_apply_tunables(struct apple_atcphy *atcphy, enum atcphy_mode 
 	}
 }
 
-static int atcphy_pipehandler_lock(struct apple_atcphy *atcphy)
-{
-	int ret;
-	u32 reg;
-
-	if (readl(atcphy->regs.pipehandler + PIPEHANDLER_LOCK_REQ) & PIPEHANDLER_LOCK_EN) {
-		dev_warn(atcphy->dev, "Pipehandler already locked\n");
-		return 0;
-	}
-
-	set32(atcphy->regs.pipehandler + PIPEHANDLER_LOCK_REQ, PIPEHANDLER_LOCK_EN);
-
-	ret = readl_poll_timeout(atcphy->regs.pipehandler + PIPEHANDLER_LOCK_ACK, reg,
-				 reg & PIPEHANDLER_LOCK_EN, 10, PIPEHANDLER_LOCK_ACK_TIMEOUT_US);
-	if (ret) {
-		clear32(atcphy->regs.pipehandler + PIPEHANDLER_LOCK_REQ, 1);
-		dev_warn(atcphy->dev, "Pipehandler lock not acked.\n");
-	}
-
-	return ret;
-}
-
-static int atcphy_pipehandler_unlock(struct apple_atcphy *atcphy)
-{
-	int ret;
-	u32 reg;
-
-	clear32(atcphy->regs.pipehandler + PIPEHANDLER_LOCK_REQ, PIPEHANDLER_LOCK_EN);
-	ret = readl_poll_timeout(atcphy->regs.pipehandler + PIPEHANDLER_LOCK_ACK, reg,
-				 !(reg & PIPEHANDLER_LOCK_EN), 10, PIPEHANDLER_LOCK_ACK_TIMEOUT_US);
-	if (ret)
-		dev_warn(atcphy->dev, "Pipehandler lock release not acked.\n");
-
-	return ret;
-}
-
-static int atcphy_pipehandler_check(struct apple_atcphy *atcphy)
-{
-	int ret;
-
-	lockdep_assert_held(&atcphy->lock);
-
-	if (readl(atcphy->regs.pipehandler + PIPEHANDLER_LOCK_ACK) & PIPEHANDLER_LOCK_EN) {
-		dev_warn(atcphy->dev, "Pipehandler already locked\n");
-
-		ret = atcphy_pipehandler_unlock(atcphy);
-		if (ret) {
-			dev_err(atcphy->dev, "Failed to unlock pipehandler\n");
-			return ret;
-		}
-	}
-
-	return 0;
-}
-
-static void atcphy_clear_nonselected_phy_reset(struct apple_atcphy *atcphy)
-{
-	/* Clear reset for non-selected USB3 PHY (?) */
-	mask32(atcphy->regs.pipehandler + PIPEHANDLER_NONSELECTED_OVERRIDE,
-	       PIPEHANDLER_NATIVE_POWER_DOWN, FIELD_PREP(PIPEHANDLER_NATIVE_POWER_DOWN, 3));
-	clear32(atcphy->regs.pipehandler + PIPEHANDLER_NONSELECTED_OVERRIDE,
-		PIPEHANDLER_NATIVE_RESET);
-}
-
 static void atcphy_configure_pipehandler_usb3_host_t8122(struct apple_atcphy *atcphy)
 {
 	int ret;
@@ -1248,7 +1104,7 @@ static void atcphy_configure_pipehandler_usb3_host_t8122(struct apple_atcphy *at
 	udelay(10);
 	core_clear32(atcphy, ACIOPHY_BIST_CFG2, ACIOPHY_BIST_CFG2_LN0_PHY_STATUS_RE);
 
-	atcphy_clear_nonselected_phy_reset(atcphy);
+	apple_atc_pipe_clear_nonselected_reset(&atcphy->pipe);
 
 	core_clear32(atcphy, ACIOPHY_BIST_MAC_USBPHY_CFG_OV2,
 		     ACIOPHY_BIST_MAC_USBPHY_CFG_OV2_LN0_RESET_N_OV | ACIOPHY_BIST_MAC_USBPHY_CFG_OV2_LN0_PWR_DOWN_OV);
@@ -1305,7 +1161,7 @@ static void atcphy_configure_pipehandler_usb3_host_t8103(struct apple_atcphy *at
 		dev_warn(atcphy->dev,
 			 "timed out waiting for ACIOPHY_TOP_PHY_STAT_LN0_UNK23\n");
 
-	atcphy_clear_nonselected_phy_reset(atcphy);
+	apple_atc_pipe_clear_nonselected_reset(&atcphy->pipe);
 
 	/* More BIST stuff (?) */
 	writel(0, atcphy->regs.core + ACIOPHY_TOP_BIST_OV_CFG);
@@ -1315,24 +1171,14 @@ static void atcphy_configure_pipehandler_usb3_host_t8103(struct apple_atcphy *at
 		   ACIOPHY_TOP_BIST_CIOPHY_CFG1_BIST_EN);
 }
 
-static void atcphy_pipehandler_set_mux(struct apple_atcphy *atcphy, u32 data, u32 clk)
-{
-	mask32(atcphy->regs.pipehandler + PIPEHANDLER_MUX_CTRL, PIPEHANDLER_MUX_CTRL_CLK,
-	       FIELD_PREP(PIPEHANDLER_MUX_CTRL_CLK, PIPEHANDLER_MUX_CTRL_CLK_OFF));
-	udelay(10);
-	mask32(atcphy->regs.pipehandler + PIPEHANDLER_MUX_CTRL, PIPEHANDLER_MUX_CTRL_DATA,
-	       FIELD_PREP(PIPEHANDLER_MUX_CTRL_DATA, data));
-	udelay(10);
-	mask32(atcphy->regs.pipehandler + PIPEHANDLER_MUX_CTRL, PIPEHANDLER_MUX_CTRL_CLK,
-	       FIELD_PREP(PIPEHANDLER_MUX_CTRL_CLK, clk));
-	udelay(10);
-}
-
 static int atcphy_configure_pipehandler_usb3(struct apple_atcphy *atcphy, bool host)
 {
+	struct apple_atc_pipe *pipe = &atcphy->pipe;
 	int ret;
 
-	ret = atcphy_pipehandler_check(atcphy);
+	lockdep_assert_held(&atcphy->lock);
+
+	ret = apple_atc_pipe_check(pipe);
 	if (ret)
 		return ret;
 
@@ -1342,14 +1188,12 @@ static int atcphy_configure_pipehandler_usb3(struct apple_atcphy *atcphy, bool h
 	 */
 	if (host) {
 		/* Force disable link detection */
-		clear32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE_VALUES,
+		clear32(pipe->pipehandler + PIPEHANDLER_OVERRIDE_VALUES,
 			PIPEHANDLER_OVERRIDE_VAL_RXDETECT0 | PIPEHANDLER_OVERRIDE_VAL_RXDETECT1);
-		set32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE,
-		      PIPEHANDLER_OVERRIDE_RXVALID);
-		set32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE,
-		      PIPEHANDLER_OVERRIDE_RXDETECT);
+		set32(pipe->pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXVALID);
+		set32(pipe->pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXDETECT);
 
-		ret = atcphy_pipehandler_lock(atcphy);
+		ret = apple_atc_pipe_lock(pipe);
 		if (ret) {
 			dev_err(atcphy->dev, "Failed to lock pipehandler");
 			return ret;
@@ -1363,103 +1207,19 @@ static int atcphy_configure_pipehandler_usb3(struct apple_atcphy *atcphy, bool h
 	}
 
 	/* Configure PIPE mux to USB3 PHY */
-	atcphy_pipehandler_set_mux(atcphy, PIPEHANDLER_MUX_CTRL_DATA_USB3,
-				   PIPEHANDLER_MUX_CTRL_CLK_USB3);
+	apple_atc_pipe_set_mux(pipe, PIPEHANDLER_MUX_CTRL_DATA_USB3,
+			       PIPEHANDLER_MUX_CTRL_CLK_USB3);
 
 	/* Remove link detection override */
-	clear32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXVALID);
-	clear32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXDETECT);
+	clear32(pipe->pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXVALID);
+	clear32(pipe->pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXDETECT);
 
 	/* Pipehandler was only locked when the BIST sequence was applied for host mode */
 	if (host) {
-		ret = atcphy_pipehandler_unlock(atcphy);
+		ret = apple_atc_pipe_unlock(pipe);
 		if (ret)
 			dev_warn(atcphy->dev, "Failed to unlock pipehandler");
 	}
-
-	return 0;
-}
-
-static int atcphy_configure_pipehandler_usb4(struct apple_atcphy *atcphy)
-{
-	int ret;
-
-	ret = atcphy_pipehandler_check(atcphy);
-	if (ret)
-		return ret;
-
-	/* Force disable link detection */
-	clear32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE_VALUES,
-		PIPEHANDLER_OVERRIDE_VAL_RXDETECT0 | PIPEHANDLER_OVERRIDE_VAL_RXDETECT1);
-	set32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXVALID);
-	set32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXDETECT);
-
-	ret = atcphy_pipehandler_lock(atcphy);
-	if (ret) {
-		dev_err(atcphy->dev, "Failed to lock pipehandler\n");
-		return ret;
-	}
-
-	/* Configure PIPE mux to the USB4/Thunderbolt controller */
-	atcphy_pipehandler_set_mux(atcphy, PIPEHANDLER_MUX_CTRL_DATA_USB4,
-				   PIPEHANDLER_MUX_CTRL_CLK_USB4);
-
-	/* Remove link detection override */
-	clear32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXVALID);
-	clear32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXDETECT);
-
-	ret = atcphy_pipehandler_unlock(atcphy);
-	if (ret)
-		dev_warn(atcphy->dev, "Failed to unlock pipehandler\n");
-
-	return 0;
-}
-
-static int atcphy_configure_pipehandler_dummy(struct apple_atcphy *atcphy,
-					    bool teardown)
-{
-	int ret;
-	u32 old_override, old_values;
-
-	ret = atcphy_pipehandler_check(atcphy);
-	if (ret)
-		return ret;
-
-	old_override = readl(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE);
-	old_values = readl(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE_VALUES);
-
-	/* Force disable link detection */
-	clear32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE_VALUES,
-		PIPEHANDLER_OVERRIDE_VAL_RXDETECT0 | PIPEHANDLER_OVERRIDE_VAL_RXDETECT1);
-	set32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXVALID);
-	set32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE, PIPEHANDLER_OVERRIDE_RXDETECT);
-
-	ret = atcphy_pipehandler_lock(atcphy);
-	if (ret) {
-		if (!teardown) {
-			writel(old_values, atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE_VALUES);
-			writel(old_override, atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE);
-		}
-		dev_warn(atcphy->dev, "Failed to lock pipehandler");
-		if (!teardown)
-			return ret;
-	}
-
-	/* Switch to dummy PHY */
-	atcphy_pipehandler_set_mux(atcphy, PIPEHANDLER_MUX_CTRL_DATA_DUMMY,
-				   PIPEHANDLER_MUX_CTRL_CLK_DUMMY);
-
-	ret = atcphy_pipehandler_unlock(atcphy);
-	if (ret) {
-		dev_warn(atcphy->dev, "Failed to unlock pipehandler");
-		if (!teardown)
-			return ret;
-	}
-
-	mask32(atcphy->regs.pipehandler + PIPEHANDLER_NONSELECTED_OVERRIDE,
-	       PIPEHANDLER_NATIVE_POWER_DOWN, FIELD_PREP(PIPEHANDLER_NATIVE_POWER_DOWN, 2));
-	set32(atcphy->regs.pipehandler + PIPEHANDLER_NONSELECTED_OVERRIDE,
-	      PIPEHANDLER_NATIVE_RESET);
 
 	return 0;
 }
@@ -1473,28 +1233,22 @@ static int atcphy_configure_pipehandler(struct apple_atcphy *atcphy, bool host)
 	switch (atcphy_modes[atcphy->mode].pipehandler_state) {
 	case ATCPHY_PIPEHANDLER_STATE_USB3:
 		ret = atcphy_configure_pipehandler_usb3(atcphy, host);
-		atcphy->pipehandler_up = true;
+		if (!ret)
+			atcphy->pipe.pipehandler_up = true;
 		break;
 	case ATCPHY_PIPEHANDLER_STATE_USB4:
-		ret = atcphy_configure_pipehandler_usb4(atcphy);
-		atcphy->pipehandler_up = true;
+		ret = apple_atc_pipe_configure_usb4(&atcphy->pipe);
+		if (!ret)
+			atcphy->pipe.pipehandler_up = true;
 		break;
 	case ATCPHY_PIPEHANDLER_STATE_DUMMY:
-		ret = atcphy_configure_pipehandler_dummy(atcphy, false);
+		ret = apple_atc_pipe_configure_dummy(&atcphy->pipe, false);
 		if (!ret)
-			atcphy->pipehandler_up = false;
+			atcphy->pipe.pipehandler_up = false;
 		break;
 	}
 
 	return ret;
-}
-
-static void atcphy_setup_pipehandler(struct apple_atcphy *atcphy)
-{
-	lockdep_assert_held(&atcphy->lock);
-
-	atcphy_pipehandler_set_mux(atcphy, PIPEHANDLER_MUX_CTRL_DATA_DUMMY,
-				   PIPEHANDLER_MUX_CTRL_CLK_DUMMY);
 }
 
 static void atcphy_configure_lanes(struct apple_atcphy *atcphy, enum atcphy_mode mode)
@@ -2351,25 +2105,13 @@ static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_
 	return 0;
 }
 
-static void atcphy_usb2_power_off(struct apple_atcphy *atcphy)
+static void atcphy_usb2_post_port_reset_t8122(struct apple_atc_pipe *pipe)
 {
-	/* Disable the PHY, this clears USB2PHY_USBCTL_RUN */
-	mask32(atcphy->regs.usb2phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE, USB2PHY_USBCTL_ISOLATION);
-	udelay(10);
+	struct apple_atcphy *atcphy = container_of(pipe, struct apple_atcphy, pipe);
 
-	/* Switch the PHY to low power mode */
-	set32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+	core_set32(atcphy, ATCPHY_EVT_USB2_CTL,
+		   ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN);
 	udelay(10);
-
-	/* Enable all resets */
-	set32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
-	udelay(10);
-	set32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_RESET);
-	udelay(10);
-	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
-	udelay(10);
-	set32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_APBCLK_GATE_OFF);
-	set32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
 }
 
 static int atcphy_power_off(struct apple_atcphy *atcphy)
@@ -2404,44 +2146,12 @@ static int atcphy_power_off(struct apple_atcphy *atcphy)
 	return 0;
 }
 
-static void atcphy_usb2_power_on(struct apple_atcphy *atcphy)
-{
-	set32(atcphy->regs.usb2phy + USB2PHY_SIG,
-	      USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN |
-		      USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL | USB2PHY_SIG_VBUSVLDEXT_FORCE_EN);
-	udelay(10);
-
-	/* Take the PHY out of its low power state */
-	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
-	udelay(10);
-
-	/* Release reset */
-	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_RESET);
-	udelay(10);
-	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
-	udelay(10);
-
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122) {
-		core_set32(atcphy, ATCPHY_EVT_USB2_CTL, ATCPHY_EVT_USB2_CTL_LOAD_CNT |
-			ATCPHY_EVT_USB2_CTL_EVT_EN);
-		udelay(10);
-	}
-
-	set32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
-	udelay(10);
-	clear32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_APBCLK_GATE_OFF);
-	clear32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
-
-	/* Enable the PHY */
-	writel(USB2PHY_USBCTL_RUN, atcphy->regs.usb2phy + USB2PHY_USBCTL);
-}
-
 static int atcphy_power_on(struct apple_atcphy *atcphy)
 {
 	u32 reg;
 	int ret;
 
-	atcphy_usb2_power_on(atcphy);
+	apple_atc_usb2_power_on(&atcphy->pipe);
 
 	core_set32(atcphy, ATCPHY_MISC, ATCPHY_MISC_RESET_N);
 
@@ -2589,18 +2299,7 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 
 	guard(mutex)(&atcphy->lock);
 
-	switch (mode) {
-	case PHY_MODE_USB_HOST:
-		set32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
-		break;
-	case PHY_MODE_USB_DEVICE:
-		clear32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	return 0;
+	return apple_atc_usb2_set_mode(&atcphy->pipe, mode);
 }
 
 static const struct phy_ops apple_atc_usb2_phy_ops = {
@@ -2616,11 +2315,11 @@ static int atcphy_usb3_power_off(struct phy *phy)
 	guard(mutex)(&atcphy->lock);
 
 	/* The controller is stopped: do not leave its clock on the dying PHY. */
-	ret = atcphy_configure_pipehandler_dummy(atcphy, true);
+	ret = apple_atc_pipe_configure_dummy(&atcphy->pipe, true);
 	if (ret)
 		dev_warn(atcphy->dev, "Failed to switch pipe to dummy: %d", ret);
 
-	atcphy->pipehandler_up = false;
+	atcphy->pipe.pipehandler_up = false;
 
 	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
 		atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
@@ -2640,7 +2339,7 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	 * driver and then another one from the generic xhci code) but must only configure the
 	 * PIPE handler once.
 	 */
-	if (atcphy->pipehandler_up)
+	if (atcphy->pipe.pipehandler_up)
 		return 0;
 
 	if (atcphy->fixed_usb3 && atcphy->mode == APPLE_ATCPHY_MODE_OFF) {
@@ -2792,51 +2491,42 @@ static int atcphy_probe_phy(struct apple_atcphy *atcphy)
 	return 0;
 }
 
-static void _atcphy_dwc3_reset_assert(struct apple_atcphy *atcphy)
-{
-	lockdep_assert_held(&atcphy->lock);
-
-	clear32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
-	set32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
-	      PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
-}
-
 static int atcphy_dwc3_reset_assert(struct reset_controller_dev *rcdev, unsigned long id)
 {
-	struct apple_atcphy *atcphy = container_of(rcdev, struct apple_atcphy, rcdev);
+	struct apple_atc_pipe *pipe = container_of(rcdev, struct apple_atc_pipe, rcdev);
+	struct apple_atcphy *atcphy = container_of(pipe, struct apple_atcphy, pipe);
 	int ret;
 
 	guard(mutex)(&atcphy->lock);
 
-	_atcphy_dwc3_reset_assert(atcphy);
+	apple_atc_pipe_dwc3_reset_assert_hw(pipe);
 
-	if (atcphy->pipehandler_up) {
-		ret = atcphy_configure_pipehandler_dummy(atcphy, false);
+	if (pipe->pipehandler_up) {
+		ret = apple_atc_pipe_configure_dummy(pipe, false);
 		if (ret)
 			dev_warn(atcphy->dev, "Failed to switch PIPE to dummy: %d\n", ret);
 		else
-			atcphy->pipehandler_up = false;
+			pipe->pipehandler_up = false;
 	}
 
-	atcphy_usb2_power_off(atcphy);
+	apple_atc_usb2_power_off(pipe);
 
 	return 0;
 }
 
 static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsigned long id)
 {
-	struct apple_atcphy *atcphy = container_of(rcdev, struct apple_atcphy, rcdev);
+	struct apple_atc_pipe *pipe = container_of(rcdev, struct apple_atc_pipe, rcdev);
+	struct apple_atcphy *atcphy = container_of(pipe, struct apple_atcphy, pipe);
 
 	guard(mutex)(&atcphy->lock);
 
 	if (atcphy->fixed_usb3) {
-		atcphy_usb2_power_on(atcphy);
-		set32(atcphy->regs.usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
+		apple_atc_usb2_power_on(pipe);
+		set32(pipe->usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
 	}
 
-	clear32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
-		PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
-	set32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+	apple_atc_pipe_dwc3_reset_deassert_hw(pipe);
 
 	return 0;
 }
@@ -2846,22 +2536,10 @@ static const struct reset_control_ops atcphy_dwc3_reset_ops = {
 	.deassert = atcphy_dwc3_reset_deassert,
 };
 
-static int atcphy_reset_xlate(struct reset_controller_dev *rcdev,
-			      const struct of_phandle_args *reset_spec)
-{
-	return 0;
-}
-
 static int atcphy_probe_rcdev(struct apple_atcphy *atcphy)
 {
-	atcphy->rcdev.owner = THIS_MODULE;
-	atcphy->rcdev.nr_resets = 1;
-	atcphy->rcdev.ops = &atcphy_dwc3_reset_ops;
-	atcphy->rcdev.of_node = atcphy->dev->of_node;
-	atcphy->rcdev.of_reset_n_cells = 0;
-	atcphy->rcdev.of_xlate = atcphy_reset_xlate;
-
-	return devm_reset_controller_register(atcphy->dev, &atcphy->rcdev);
+	return apple_atc_pipe_register_reset(&atcphy->pipe, THIS_MODULE,
+					     &atcphy_dwc3_reset_ops);
 }
 
 static int atcphy_sw_set(struct typec_switch_dev *sw, enum typec_orientation orientation)
@@ -2984,7 +2662,7 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
 	 * complain loudly. We can still try to switch modes and hope for the best though,
 	 * in the worst case the hardware will fall back to USB2-only.
 	 */
-	WARN_ON_ONCE(atcphy->pipehandler_up);
+	WARN_ON_ONCE(atcphy->pipe.pipehandler_up);
 	return atcphy_configure(atcphy, target_mode);
 }
 
@@ -3057,8 +2735,8 @@ static int atcphy_map_resources(struct platform_device *pdev, struct apple_atcph
 		{ "core", &atcphy->regs.core, &atcphy->res.core },
 		{ "lpdptx", &atcphy->regs.lpdptx, NULL },
 		{ "axi2af", &atcphy->regs.axi2af, &atcphy->res.axi2af },
-		{ "usb2phy", &atcphy->regs.usb2phy, NULL },
-		{ "pipehandler", &atcphy->regs.pipehandler, NULL },
+		{ "usb2phy", &atcphy->pipe.usb2phy, NULL },
+		{ "pipehandler", &atcphy->pipe.pipehandler, NULL },
 	};
 	struct resource *res;
 	void __iomem *addr;
@@ -3085,12 +2763,12 @@ static int atcphy_probe_finalize(struct apple_atcphy *atcphy)
 	guard(mutex)(&atcphy->lock);
 
 	/* Reset dwc3 on probe, let dwc3 (consumer) deassert it */
-	_atcphy_dwc3_reset_assert(atcphy);
+	apple_atc_pipe_dwc3_reset_assert_hw(&atcphy->pipe);
 
 	/* Reset atcphy to clear any state potentially left by the bootloader */
-	atcphy_usb2_power_off(atcphy);
+	apple_atc_usb2_power_off(&atcphy->pipe);
 	atcphy_power_off(atcphy);
-	atcphy_setup_pipehandler(atcphy);
+	apple_atc_pipe_setup(&atcphy->pipe);
 
 	ret = atcphy_probe_rcdev(atcphy);
 	if (ret)
@@ -3126,6 +2804,9 @@ static int atcphy_probe(struct platform_device *pdev)
 
 	atcphy->dev = dev;
 	atcphy->np = dev->of_node;
+	atcphy->pipe.dev = dev;
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122)
+		atcphy->pipe.usb2_post_port_reset = atcphy_usb2_post_port_reset_t8122;
 	mutex_init(&atcphy->lock);
 	platform_set_drvdata(pdev, atcphy);
 
@@ -3138,7 +2819,7 @@ static int atcphy_probe(struct platform_device *pdev)
 
 	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
 	atcphy->dp_link_rate = ATCPHY_DP_LINK_RATE_IDLE;
-	atcphy->pipehandler_up = false;
+	atcphy->pipe.pipehandler_up = false;
 	atcphy->fixed_usb3 = device_property_read_bool(dev, "apple,fixed-usb3");
 	atcphy->fixed_lane_swap = device_property_read_bool(dev, "apple,fixed-lane-swap");
 
@@ -3187,14 +2868,13 @@ static int atcphy_suspend(struct device *dev)
 	guard(mutex)(&atcphy->lock);
 
 	/*
-	 * The USB4/Thunderbolt host router only lets suspend-to-idle proceed with a link up
-	 * when it keeps that link, and it can only do so while the PHY carrying it stays
-	 * configured. Keep our power domain on in that case instead of relying on the DWC3
-	 * controller that shares it, which a USB4 device without a USB 2.0 connection leaves
-	 * unused.
+	 * Keep any actively configured PHY powered across suspend-to-idle so
+	 * live USB4/Thunderbolt, DisplayPort, and USB3 lane/PLL state is not
+	 * lost when genpd runs. Empty ports (APPLE_ATCPHY_MODE_OFF) stay
+	 * powered down.
 	 */
 	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
-	    (atcphy->mode == APPLE_ATCPHY_MODE_USB4 || atcphy->mode == APPLE_ATCPHY_MODE_TBT))
+	    atcphy->mode != APPLE_ATCPHY_MODE_OFF)
 		device_set_awake_path(dev);
 
 	return 0;
