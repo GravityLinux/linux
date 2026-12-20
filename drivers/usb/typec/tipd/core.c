@@ -637,18 +637,34 @@ static void cd321x_typec_update_mode(struct tps6598x *tps, struct cd321x_status 
 			return;
 		}
 
-		if (cd321x->state.alt == cd321x->port_altmode_dp &&
-		   cd321x->state.mode == mode) {
-			return;
-		}
+		bool same_assignment = cd321x->state.alt == cd321x->port_altmode_dp &&
+				       cd321x->state.mode == mode;
 
 		dp_data.status = le32_to_cpu(st->dp_sid_status.status_rx);
+		/*
+		 * HPD can change without a new pin assignment. Forward every
+		 * snapshot to the HPD consumer; avoid tearing down the USB role
+		 * when the pin assignment itself did not change.
+		 */
+		dp_data.status &= ~(DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD);
+		if (st->data_status & CD321X_DATA_STATUS_HPD_LEVEL)
+			dp_data.status |= DP_STATUS_HPD_STATE;
+		if ((st->data_status & CD321X_DATA_STATUS_HPD_IRQ) &&
+		    !cd321x->hpd_irq_asserted)
+			dp_data.status |= DP_STATUS_IRQ_HPD;
+		cd321x->hpd_irq_asserted =
+			!!(st->data_status & CD321X_DATA_STATUS_HPD_IRQ);
 		dp_data.conf = le32_to_cpu(st->dp_sid_status.configure);
 		cd321x->state.alt = cd321x->port_altmode_dp;
 		cd321x->state.data = &dp_data;
 		cd321x->state.mode = mode;
 		typec_thunderbolt_switch_set(cd321x->tbt_switch, &tbt_switch_data);
-		cd321x_mux_set(tps);
+		if (same_assignment) {
+			typec_mux_set(cd321x->mux, &cd321x->state);
+		} else if (cd321x_mux_set(tps)) {
+			cd321x->state.alt = NULL;
+			cd321x->state.mode = TYPEC_STATE_SAFE;
+		}
 	} else if (!cd321x->tbt_switch &&
 		   (st->data_status & (TPS_DATA_STATUS_TBT_CONNECTION |
 				       CD321X_DATA_STATUS_USB4_CONNECTION))) {
@@ -807,6 +823,8 @@ static void cd321x_update_work(struct work_struct *work)
 		cd321x->state.mode = TYPEC_STATE_SAFE;
 		cd321x->state.data = NULL;
 		typec_set_mode(tps->port, TYPEC_STATE_SAFE);
+		cd321x->hpd_irq_asserted = false;
+		typec_mux_set(cd321x->mux, &cd321x->state);
 	}
 
 	/* Update Type-C properties */
@@ -828,8 +846,11 @@ static void cd321x_update_work(struct work_struct *work)
 		desc.usb_pd = is_pd;
 		desc.accessory = TYPEC_ACCESSORY_NONE; /* XXX: handle accessories */
 
-		if (desc.usb_pd)
-			desc.identity = &st.partner_identity;
+		if (desc.usb_pd) {
+			/* The Type-C core retains this pointer after work returns. */
+			cd321x->cur_partner_identity = st.partner_identity;
+			desc.identity = &cd321x->cur_partner_identity;
+		}
 
 		tps->partner = typec_register_partner(tps->port, &desc);
 		if (IS_ERR(tps->partner)) {
@@ -1855,6 +1876,11 @@ int tipd_init(struct tps6598x *tps)
 			goto err_unregister_port;
 		if (!tps->data->read_data_status(tps))
 			goto err_unregister_port;
+		if (TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD) {
+			ret = tps6598x_read_partner_identity(tps);
+			if (ret)
+				goto err_unregister_port;
+		}
 		ret = tps->data->connect(tps, status);
 		if (ret)
 			dev_err(tps->dev, "failed to register partner\n");
@@ -1874,6 +1900,10 @@ int tipd_init(struct tps6598x *tps)
 
 	if (ret)
 		goto err_disconnect;
+
+	/* Drain any edge-triggered event latched before the IRQ handler existed. */
+	if (tps->irq && tps->data->drain_irq_on_probe)
+		tps->data->irq_handler(tps->irq, tps);
 
 	fwnode_handle_put(fwnode);
 
@@ -2066,6 +2096,7 @@ static const struct tipd_data tipd_sn201202x_data = {
 	.reset = cd321x_reset,
 	.switch_power_state = cd321x_switch_power_state,
 	.connect = cd321x_connect,
+	.drain_irq_on_probe = true,
 };
 
 const struct tipd_data *tipd_hw_variants[] = {

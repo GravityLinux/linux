@@ -306,6 +306,7 @@ struct tipd_data {
 	bool (*read_power_status)(struct tps6598x *tps);
 	int (*reset)(struct tps6598x *tps);
 	int (*connect)(struct tps6598x *tps, u32 status);
+	bool drain_irq_on_probe;
 };
 
 struct tps6598x {
@@ -388,6 +389,7 @@ struct cd321x {
 	struct cd321x_status update_status;
 	struct delayed_work update_work;
 	struct usb_pd_identity cur_partner_identity;
+	bool hpd_irq_asserted;
 };
 
 struct sn201202x {
