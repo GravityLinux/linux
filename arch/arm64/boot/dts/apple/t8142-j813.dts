@@ -431,3 +431,6 @@
 &mesa {
 	status = "okay";
 };
+
+/* USB4/Thunderbolt on ATC0 and ATC1 (acio0, acio1). */
+#include "t8142-usb4.dtsi"
