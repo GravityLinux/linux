@@ -162,8 +162,18 @@
  * @nhi_boot_status: Status returned by the NHI bringup
  * @tbt_switch: USB4/Thunderbolt switch triggered by the Type-C PD driver
  */
+struct apple_cio_hw {
+	bool m3_start_after_rtkit;
+	bool early_crashlog;
+};
+
+struct apple_nhi_hw {
+	bool no_pdf;
+};
+
 struct apple_cio {
 	struct device *dev;
+	const struct apple_cio_hw *hw;
 	struct device_node *np;
 	struct apple_rtkit *rtk;
 
@@ -453,7 +463,8 @@ static void apple_nhi_ring_configure(struct tb_ring *ring, u32 flags, u32 e2e_fl
 
 		sof_eof_mask = ring->sof_mask << 16 | ring->eof_mask;
 		writel(sof_eof_mask, options + 4);
-		writel(sof_eof_mask, anhi->pdf_base + ring->hop * APPLE_CIO_NHI_PDF_STRIDE);
+		if (anhi->pdf_base)
+			writel(sof_eof_mask, anhi->pdf_base + ring->hop * APPLE_CIO_NHI_PDF_STRIDE);
 	}
 
 	/*
@@ -520,11 +531,18 @@ static int apple_nhi_probe(struct platform_device *pdev)
 	}
 	apple_tunable_apply(anhi->nhi_base, tunable);
 
+	const struct apple_nhi_hw *nhi_hw = device_get_match_data(&pdev->dev);
+
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pdf");
-	anhi->pdf_base = devm_ioremap_resource(&pdev->dev, res);
-	if (IS_ERR(anhi->pdf_base)) {
-		ret = dev_err_probe(&pdev->dev, PTR_ERR(anhi->pdf_base),
-				    "Unable to map PDF regs\n");
+	if (res) {
+		anhi->pdf_base = devm_ioremap_resource(&pdev->dev, res);
+		if (IS_ERR(anhi->pdf_base)) {
+			ret = dev_err_probe(&pdev->dev, PTR_ERR(anhi->pdf_base),
+					    "Unable to map PDF regs\n");
+			goto err;
+		}
+	} else if (!nhi_hw || !nhi_hw->no_pdf) {
+		ret = dev_err_probe(&pdev->dev, -EINVAL, "Missing PDF resource\n");
 		goto err;
 	}
 
@@ -658,9 +676,20 @@ static int apple_nhi_resume(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(apple_nhi_pm_ops, apple_nhi_suspend, apple_nhi_resume);
 
+static const struct apple_nhi_hw apple_nhi_t8103_hw = {};
+
+static const struct apple_nhi_hw apple_nhi_t6040_hw = {
+	.no_pdf = true,
+};
+
 static const struct of_device_id apple_nhi_match[] = {
 	{
+		.compatible = "apple,t6040-usb4-nhi",
+		.data = &apple_nhi_t6040_hw,
+	},
+	{
 		.compatible = "apple,t8103-usb4-nhi",
+		.data = &apple_nhi_t8103_hw,
 	},
 	{},
 };
@@ -755,13 +784,16 @@ static int apple_cio_start(struct apple_cio *acio)
 	}
 
 	/* Start and wait for the co-processor to boot */
-	writel(APPLE_CIO_M3_CTRL_START, acio->rc_base + APPLE_CIO_M3_CTRL);
+	if (!acio->hw->m3_start_after_rtkit)
+		writel(APPLE_CIO_M3_CTRL_START, acio->rc_base + APPLE_CIO_M3_CTRL);
 	acio->rtk = apple_rtkit_init(acio->dev, acio, NULL, 0, &apple_cio_rtkit_ops);
 	if (IS_ERR(acio->rtk)) {
 		ret = PTR_ERR(acio->rtk);
 		dev_err(acio->dev, "Failed to initialize RTKit: %d\n", ret);
 		goto remove_links;
 	}
+	if (acio->hw->early_crashlog)
+		apple_rtkit_set_early_crashlog(acio->rtk);
 
 	ret = apple_rtkit_boot(acio->rtk);
 	if (ret) {
@@ -769,10 +801,13 @@ static int apple_cio_start(struct apple_cio *acio)
 		goto err_free_rtkit;
 	}
 
+	if (acio->hw->m3_start_after_rtkit)
+		writel(APPLE_CIO_M3_CTRL_START, acio->rc_base + APPLE_CIO_M3_CTRL);
+
 	ret = readl_poll_timeout(acio->rc_base + APPLE_CIO_M3_STAT, state,
 				 state & APPLE_CIO_M3_STAT_STATE, 100, 500000);
 	if (ret < 0) {
-		dev_err(acio->dev, "M3 firmware failed to get ready: %d\n", ret);
+		dev_err(acio->dev, "M3 firmware failed to get ready (stat=%#x): %d\n", state, ret);
 		goto err_shutdown_rtkit;
 	}
 
@@ -972,6 +1007,7 @@ static int apple_cio_probe(struct platform_device *pdev)
 	init_completion(&acio->nhi_boot_completion);
 	acio->dev = &pdev->dev;
 	acio->np = dev->of_node;
+	acio->hw = device_get_match_data(dev);
 
 	acio->sram_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sram");
 	if (!acio->sram_res)
@@ -1101,9 +1137,21 @@ static const struct dev_pm_ops apple_cio_pm_ops = {
 	.suspend = apple_cio_suspend,
 };
 
+static const struct apple_cio_hw apple_cio_t8103_hw = {};
+
+static const struct apple_cio_hw apple_cio_t8142_hw = {
+	.m3_start_after_rtkit = true,
+	.early_crashlog = true,
+};
+
 static const struct of_device_id apple_acio_match[] = {
 	{
+		.compatible = "apple,t8142-usb4-acio",
+		.data = &apple_cio_t8142_hw,
+	},
+	{
 		.compatible = "apple,t8103-usb4-acio",
+		.data = &apple_cio_t8103_hw,
 	},
 	{},
 };
