@@ -2507,6 +2507,12 @@ static int bcm4377_suspend(struct device *dev)
 	if (ret)
 		return ret;
 
+	/*
+	 * TODO: Investigate why bcm4377_hw_reinit() cold firmware reload times
+	 * out after s2idle on BCM4388 (J713/M4 family) so we can drop this
+	 * SoC-gated PCI_DEV_FLAGS_NO_D3 retention workaround and use the
+	 * universal cold-reload path before upstreaming.
+	 */
 	if ((of_machine_is_compatible("apple,t8132") ||
 	     of_machine_is_compatible("apple,t6040") ||
 	     of_machine_is_compatible("apple,t6041")) &&
