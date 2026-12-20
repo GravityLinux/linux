@@ -80,12 +80,6 @@
 #define CIO4_CPU_RESET				0x28
 #define CIO4_CPU_CTRL				0x40
 
-/* CIO4 PIPE clock gate offsets */
-#define CIO4_PIPE_CLK_GATE0			0x08
-#define CIO4_PIPE_CLK_GATE1			0x14
-#define CIO4_PIPE_CLK_GATE2			0x20
-#define CIO4_PIPE_CLK_GATE_BIT			BIT(15)
-
 enum cio4_mode {
 	APPLE_CIO4_MODE_OFF,
 	APPLE_CIO4_MODE_USB3,
@@ -1554,9 +1548,7 @@ static int cio4_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsigned
 	apple_atc_usb2_power_on(pipe);
 	set32(pipe->usb2phy + USB2PHY_SIG, USB2PHY_SIG_HOST);
 
-	clear32(cio4->regs.pipe_clocks + CIO4_PIPE_CLK_GATE0, CIO4_PIPE_CLK_GATE_BIT);
-	clear32(cio4->regs.pipe_clocks + CIO4_PIPE_CLK_GATE1, CIO4_PIPE_CLK_GATE_BIT);
-	clear32(cio4->regs.pipe_clocks + CIO4_PIPE_CLK_GATE2, CIO4_PIPE_CLK_GATE_BIT);
+	apple_atc_pipe_ungate_clocks(cio4->regs.pipe_clocks);
 
 	apple_atc_pipe_dwc3_reset_deassert_hw(pipe);
 	return 0;

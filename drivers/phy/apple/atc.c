@@ -692,13 +692,22 @@ struct atcphy_dp_ops {
 	int (*stop)(struct apple_atcphy *atcphy);
 };
 
+enum atcphy_pipe_clocks {
+	ATCPHY_PIPE_CLOCKS_NONE,
+	ATCPHY_PIPE_CLOCKS_T8130,
+	ATCPHY_PIPE_CLOCKS_UNGATE,
+};
+
 struct atcphy_hw {
 	void (*configure_post_tunable)(struct apple_atcphy *, enum atcphy_mode);
 	const struct atcphy_dp_ops *dp;
 	enum atcphy_generation gen;
 	int aciophy_lane_mode;
 	int aciophy_crossbar;
-	bool has_pipe_clocks;
+	enum atcphy_pipe_clocks pipe_clocks;
+	u8 pipehandler_clk_shift;
+	bool dummy_phy_en;
+	bool set_default_bit;
 	bool has_lpdptx_tunable;
 	bool has_misc_unk3;
 	bool skip_evt_usb2_ctl;
@@ -2833,14 +2842,23 @@ static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsign
 	}
 
 	if (atcphy->regs.pipe_clocks) {
-		writel(T8130_PIPE_CLOCK_CFG0_NATIVE,
-		       atcphy->regs.pipe_clocks + T8130_PIPE_CLOCK_CFG0);
-		writel(T8130_PIPE_CLOCK_CFG1_NATIVE,
-		       atcphy->regs.pipe_clocks + T8130_PIPE_CLOCK_CFG1);
-		writel(T8130_PIPE_CLOCK_CFG2_NATIVE,
-		       atcphy->regs.pipe_clocks + T8130_PIPE_CLOCK_CFG2);
-		writel(T8130_PIPE_CLOCK_CFG3_NATIVE,
-		       atcphy->regs.pipe_clocks + T8130_PIPE_CLOCK_CFG3);
+		switch (atcphy->hw->pipe_clocks) {
+		case ATCPHY_PIPE_CLOCKS_T8130:
+			writel(T8130_PIPE_CLOCK_CFG0_NATIVE,
+			       atcphy->regs.pipe_clocks + T8130_PIPE_CLOCK_CFG0);
+			writel(T8130_PIPE_CLOCK_CFG1_NATIVE,
+			       atcphy->regs.pipe_clocks + T8130_PIPE_CLOCK_CFG1);
+			writel(T8130_PIPE_CLOCK_CFG2_NATIVE,
+			       atcphy->regs.pipe_clocks + T8130_PIPE_CLOCK_CFG2);
+			writel(T8130_PIPE_CLOCK_CFG3_NATIVE,
+			       atcphy->regs.pipe_clocks + T8130_PIPE_CLOCK_CFG3);
+			break;
+		case ATCPHY_PIPE_CLOCKS_UNGATE:
+			apple_atc_pipe_ungate_clocks(atcphy->regs.pipe_clocks);
+			break;
+		case ATCPHY_PIPE_CLOCKS_NONE:
+			break;
+		}
 	}
 
 	apple_atc_pipe_dwc3_reset_deassert_hw(pipe);
@@ -3104,7 +3122,7 @@ static int atcphy_map_resources(struct platform_device *pdev, struct apple_atcph
 			*resources[i].res = res;
 	}
 
-	if (atcphy->hw->has_pipe_clocks) {
+	if (atcphy->hw->pipe_clocks != ATCPHY_PIPE_CLOCKS_NONE) {
 		atcphy->regs.pipe_clocks = devm_platform_ioremap_resource_byname(pdev,
 										 "pipe-clocks");
 		if (IS_ERR(atcphy->regs.pipe_clocks))
@@ -3164,13 +3182,13 @@ static int atcphy_probe(struct platform_device *pdev)
 	atcphy->dev = dev;
 	atcphy->np = dev->of_node;
 	atcphy->pipe.dev = dev;
+	atcphy->pipe.clk_shift = atcphy->hw->pipehandler_clk_shift;
+	atcphy->pipe.dummy_phy_en = atcphy->hw->dummy_phy_en;
+	atcphy->pipe.set_default_bit = atcphy->hw->set_default_bit;
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122 && !atcphy->hw->skip_evt_usb2_ctl)
 		atcphy->pipe.usb2_post_port_reset = atcphy_usb2_post_port_reset_t8122;
-	if (atcphy->hw->has_pipe_clocks) {
+	if (atcphy->hw->pipe_clocks == ATCPHY_PIPE_CLOCKS_T8130)
 		atcphy->pipe.lock_timeout_us = T8130_PIPEHANDLER_LOCK_ACK_TIMEOUT_US;
-		atcphy->pipe.dummy_phy_en = true;
-		atcphy->pipe.set_default_bit = true;
-	}
 	mutex_init(&atcphy->lock);
 	platform_set_drvdata(pdev, atcphy);
 
@@ -3238,7 +3256,9 @@ static const struct atcphy_hw atcphy_hw_t8130 = {
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
 	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
-	.has_pipe_clocks = true,
+	.pipe_clocks = ATCPHY_PIPE_CLOCKS_T8130,
+	.dummy_phy_en = true,
+	.set_default_bit = true,
 	.has_lpdptx_tunable = true,
 	.has_misc_unk3 = true,
 	.skip_evt_usb2_ctl = true,
@@ -3254,7 +3274,9 @@ static const struct atcphy_hw atcphy_hw_t8140 = {
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
 	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
-	.has_pipe_clocks = true,
+	.pipe_clocks = ATCPHY_PIPE_CLOCKS_T8130,
+	.dummy_phy_en = true,
+	.set_default_bit = true,
 	.has_lpdptx_tunable = true,
 	.has_misc_unk3 = true,
 	.skip_evt_usb2_ctl = true,
@@ -3269,11 +3291,25 @@ static const struct atcphy_hw atcphy_hw_t8140 = {
 	},
 };
 
+static const struct atcphy_hw atcphy_hw_t8142 = {
+	.dp = &atcphy_dp_ops_t8122,
+	.gen = ATCPHY_GENERATION_T8122,
+	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
+	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
+	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
+	.pipe_clocks = ATCPHY_PIPE_CLOCKS_UNGATE,
+	.pipehandler_clk_shift = 4,
+	.dummy_phy_en = true,
+	.set_default_bit = true,
+	.skip_evt_usb2_ctl = true,
+};
+
 static const struct of_device_id atcphy_match[] = {
 	{ .compatible = "apple,t8103-atcphy", .data = &atcphy_hw_t8103 },
 	{ .compatible = "apple,t8122-atcphy", .data = &atcphy_hw_t8122 },
 	{ .compatible = "apple,t8130-atcphy", .data = &atcphy_hw_t8130 },
 	{ .compatible = "apple,t8140-atcphy", .data = &atcphy_hw_t8140 },
+	{ .compatible = "apple,t8142-atcphy", .data = &atcphy_hw_t8142 },
 	{},
 };
 MODULE_DEVICE_TABLE(of, atcphy_match);
