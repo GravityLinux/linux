@@ -248,29 +248,18 @@ static void mt7932_configure_filter(struct ieee80211_hw *hw,
 				    unsigned int changed_flags,
 				    unsigned int *total_flags, u64 multicast)
 {
-#define MT7932_FILTER_FCSFAIL BIT(2)
-#define MT7932_FILTER_CONTROL BIT(5)
-#define MT7932_FILTER_OTHER_BSS BIT(6)
-#define MT7932_FILTER_ENABLE BIT(31)
-
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
-	u32 flags = MT7932_FILTER_ENABLE;
+	u32 flags = MT7932_RXFILTER_DIRECTED | MT7932_RXFILTER_MCAST |
+		    MT7932_RXFILTER_BCAST;
 
-#define MT7932_FILTER(_fif, _type)                      \
-	do {                                            \
-		if (*total_flags & (_fif))              \
-			flags |= MT7932_FILTER_##_type; \
-	} while (0)
-
-	MT7932_FILTER(FIF_FCSFAIL, FCSFAIL);
-	MT7932_FILTER(FIF_CONTROL, CONTROL);
-	MT7932_FILTER(FIF_OTHER_BSS, OTHER_BSS);
+	if ((*total_flags & FIF_ALLMULTI) || multicast)
+		flags |= MT7932_RXFILTER_ALL_MCAST;
 
 	mt792x_mutex_acquire(dev);
 	mt7932_mcu_set_rxfilter(dev, flags, 0, 0);
 	mt792x_mutex_release(dev);
 
-	*total_flags &= (FIF_OTHER_BSS | FIF_FCSFAIL | FIF_CONTROL);
+	*total_flags &= FIF_ALLMULTI;
 }
 
 static int mt7932_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,

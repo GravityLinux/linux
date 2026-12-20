@@ -140,8 +140,11 @@ static int mt7932_host_build_fc0(const struct cfg80211_chan_def *ch,
 		request->channel_width = IEEE80211_VHT_CHANWIDTH_USE_HT;
 		break;
 	}
-	/* Public CMD_MONITOR_SET_INFO uses SCO only for the 20/40 code. */
-	if (ch->width == NL80211_CHAN_WIDTH_40) {
+	/* Populate primary-40 MHz SCO on 40, 80, and 160 MHz channels so
+	 * CMD 0xFC matches CMD 0x19 (SET_RLM) and CMD 0x1C (CH_PRIVILEGE).
+	 */
+	if (ch->width != NL80211_CHAN_WIDTH_20 &&
+	    ch->width != NL80211_CHAN_WIDTH_20_NOHT) {
 		int center = cfg80211_chandef_primary(ch, NL80211_CHAN_WIDTH_40,
 						      NULL);
 
@@ -1761,8 +1764,8 @@ static int mt7932_host_init_wiphy(struct mt76_dev *mdev)
 	wiphy->features = 0;
 	memset(wiphy->ext_features, 0, sizeof(wiphy->ext_features));
 	wiphy->flags &= ~(WIPHY_FLAG_HAS_CHANNEL_SWITCH |
-			  WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL |
-			  WIPHY_FLAG_SPLIT_SCAN_6GHZ);
+			  WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL);
+	wiphy->flags |= WIPHY_FLAG_SPLIT_SCAN_6GHZ;
 	wiphy->features |= NL80211_FEATURE_SAE;
 	wiphy->cipher_suites = sae_ciphers;
 	wiphy->n_cipher_suites = ARRAY_SIZE(sae_ciphers);

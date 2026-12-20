@@ -64,6 +64,7 @@ struct mt7932_dev {
 	struct mt7932_host *host_auth;
 	u8 pwr_mode_6g;
 	s8 tpe_max_eirp_half_dbm[4];
+	u32 rx_filter;
 };
 
 static inline struct mt7932_dev *mt7932_priv(struct mt792x_dev *dev)

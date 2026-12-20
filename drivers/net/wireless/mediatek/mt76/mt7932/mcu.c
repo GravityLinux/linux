@@ -1180,13 +1180,22 @@ int mt7932_mcu_sta_update(struct mt792x_dev *dev, struct ieee80211_sta *sta,
 int mt7932_mcu_set_rxfilter(struct mt792x_dev *dev, u32 fif, u8 bit_op,
 			    u32 bit_map)
 {
-	struct mt7932_rx_filter filter = {
-		.filter = cpu_to_le32(0x6000000f),
-	};
+	struct mt7932_dev *priv = mt7932_priv(dev);
+	u32 policy = priv->rx_filter & MT7932_RXFILTER_POLICY_MASK;
+	u32 low = fif ? (fif & MT7932_RXFILTER_LOW_MASK) :
+			(priv->rx_filter & MT7932_RXFILTER_LOW_MASK);
+	struct mt7932_rx_filter filter = {};
 
-	/* Preserve the qualified mask; the high bits remain undecoded. */
-	return mt76_mcu_send_msg(&dev->mt76, 0x0a, &filter, sizeof(filter),
-				 false);
+	if (!policy)
+		policy = MT7932_RXFILTER_POLICY_DEFAULT;
+	if (!low)
+		low = MT7932_RXFILTER_LOW_MASK;
+
+	priv->rx_filter = policy | low;
+	filter.filter = cpu_to_le32(priv->rx_filter);
+
+	return mt76_mcu_send_msg(&dev->mt76, MT7932_CMD_SET_RX_FILTER, &filter,
+				 sizeof(filter), false);
 }
 
 /* Public gen4m EVENT_RX_ADDBA/EVENT_RX_DELBA, not ED25 station TLVs. */
