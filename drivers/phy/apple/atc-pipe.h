@@ -59,6 +59,12 @@ struct module;
 
 #define PIPEHANDLER_LOCK_ACK_TIMEOUT_US		1000
 
+/* PIPE clock gate registers (T6040/T8142/T6050) */
+#define PIPE_CLK_GATE0				0x08
+#define PIPE_CLK_GATE1				0x14
+#define PIPE_CLK_GATE2				0x20
+#define PIPE_CLK_GATE_BIT			BIT(15)
+
 /* USB2 PHY registers */
 #define USB2PHY_USBCTL				0x00
 #define USB2PHY_USBCTL_USB_MODE			0x7
@@ -128,6 +134,7 @@ int apple_atc_pipe_configure_dummy(struct apple_atc_pipe *pipe, bool teardown);
 int apple_atc_pipe_configure_usb4(struct apple_atc_pipe *pipe);
 void apple_atc_pipe_dwc3_reset_assert_hw(struct apple_atc_pipe *pipe);
 void apple_atc_pipe_dwc3_reset_deassert_hw(struct apple_atc_pipe *pipe);
+void apple_atc_pipe_ungate_clocks(void __iomem *pipe_clocks);
 int apple_atc_pipe_register_reset(struct apple_atc_pipe *pipe, struct module *owner,
 				  const struct reset_control_ops *ops);
 

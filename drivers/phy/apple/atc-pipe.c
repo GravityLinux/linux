@@ -218,6 +218,14 @@ void apple_atc_pipe_dwc3_reset_deassert_hw(struct apple_atc_pipe *pipe)
 }
 EXPORT_SYMBOL_GPL(apple_atc_pipe_dwc3_reset_deassert_hw);
 
+void apple_atc_pipe_ungate_clocks(void __iomem *pipe_clocks)
+{
+	clear32(pipe_clocks + PIPE_CLK_GATE0, PIPE_CLK_GATE_BIT);
+	clear32(pipe_clocks + PIPE_CLK_GATE1, PIPE_CLK_GATE_BIT);
+	clear32(pipe_clocks + PIPE_CLK_GATE2, PIPE_CLK_GATE_BIT);
+}
+EXPORT_SYMBOL_GPL(apple_atc_pipe_ungate_clocks);
+
 static int apple_atc_pipe_reset_xlate(struct reset_controller_dev *rcdev,
 				      const struct of_phandle_args *reset_spec)
 {

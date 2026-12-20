@@ -58,10 +58,7 @@ properties:
       - items:
           - enum:
               - apple,t8132-atcphy
-          - const: apple,t8122-atcphy
-      - items:
-          - const: apple,t8142-atcphy
-          - const: apple,t8132-atcphy
+              - apple,t8142-atcphy
           - const: apple,t8122-atcphy
       - const: apple,t8122-atcphy
       - items:
@@ -77,7 +74,7 @@ properties:
       - description: Type-C PHY AXI to Apple Fabric interconnect controls
       - description: USB2 PHY specific controls
       - description: USB3 PIPE interface controls
-      - description: USB/PIPE clock controls (T8130/T8140)
+      - description: USB/PIPE clock controls (T8130/T8140/T8142)
 
   reg-names:
     minItems: 5
