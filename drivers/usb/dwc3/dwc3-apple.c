@@ -8,9 +8,12 @@
  *  - dwc3-of-simple.c Copyright (c) 2015 Texas Instruments Incorporated - https://www.ti.com
  */
 
-#include <linux/of.h>
+#include <linux/bitfield.h>
+#include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 
@@ -75,12 +78,82 @@ enum dwc3_apple_state {
 	DWC3_APPLE_DEVICE, /* Cable connected, dwc3 in device mode */
 };
 
+struct dwc3_apple_reg_write {
+	u32 offset;
+	u32 mask;
+	u32 value;
+};
+
+struct dwc3_apple_hw {
+	const struct dwc3_apple_reg_write *host_writes;
+	size_t num_host_writes;
+	const struct dwc3_apple_reg_write *cfg_writes;
+	size_t num_cfg_writes;
+	u32 pwrdnscale;
+	bool has_t6040_host_regs;
+};
+
+/*
+ * Static SoC-level DWC3 global host tuning shared by T8132 (M4), T8140
+ * (A18 Pro), T8142 (M5), T6040 (M4 Pro/Max), and T6050 (M5 Pro/Max),
+ * relative to DWC3_GLOBALS_REGS_START (0xc100).
+ */
+static const struct dwc3_apple_reg_write dwc3_apple_t8132_host_writes[] = {
+	/* DRD_USB31_GBL_DEFAULT */
+	{ 0x0064, 0x00000002, 0x00000000 },
+	/* DRD_USB31_GBL_HOST */
+	{ 0x0004, 0x0001ef00, 0x00002f00 },
+	{ 0x001c, 0x00000100, 0x00000000 },
+	{ 0x002c, 0x000a07ff, 0x000800c8 },
+	{ 0x0100, 0x02000100, 0x02000100 },
+	{ 0x0504, 0x00001000, 0x00000000 },
+	{ 0x0528, 0xff0000ff, 0x06000006 },
+	{ 0x052c, 0xff0000ff, 0x08000008 },
+	{ 0x0538, 0x00000800, 0x00000800 },
+	{ 0x0580, 0xffffffff, 0x6f000006 },
+};
+
+static const struct dwc3_apple_reg_write dwc3_apple_t8132_cfg_writes[] = {
+	{ 0x0020, 0x000000ff, 0x0000001b },
+};
+
+static const struct dwc3_apple_reg_write dwc3_apple_t8140_cfg_writes[] = {
+	{ 0x0024, 0x000000ff, 0x0000001b },
+};
+
+static const struct dwc3_apple_reg_write dwc3_apple_t6040_link_writes[] = {
+	{ 0x0020, 0x000000ff, 0x0000001b },
+};
+
+static const struct dwc3_apple_reg_write dwc3_apple_t6040_bulk_writes[] = {
+	{ 0x000c, 0x0000001f, 0x00000000 },
+};
+
+static void dwc3_apple_apply_writes(void __iomem *base,
+				    const struct dwc3_apple_reg_write *writes,
+				    size_t count)
+{
+	if (!base || !writes)
+		return;
+
+	for (size_t i = 0; i < count; i++) {
+		u32 val = readl(base + writes[i].offset);
+
+		val = (val & ~writes[i].mask) | writes[i].value;
+		writel(val, base + writes[i].offset);
+	}
+}
+
 /**
  * struct dwc3_apple - Apple-specific DWC3 USB controller
  * @dwc: Core DWC3 structure
  * @dev: Pointer to the device structure
+ * @hw: Per-SoC static configuration
  * @mmio_resource: Resource to be passed to dwc3_core_probe
  * @apple_regs: Apple-specific DWC3 registers
+ * @cfg_regs: Optional SoC-specific DWC3 configuration registers
+ * @link_regs: Optional T6040+ host link registers
+ * @bulk_regs: Optional T6040+ host bulk registers
  * @reset: Reset control
  * @role_sw: USB role switch
  * @lock: Mutex for synchronizing access
@@ -90,8 +163,12 @@ struct dwc3_apple {
 	struct dwc3 dwc;
 
 	struct device *dev;
+	const struct dwc3_apple_hw *hw;
 	struct resource *mmio_resource;
 	void __iomem *apple_regs;
+	void __iomem *cfg_regs;
+	void __iomem *link_regs;
+	void __iomem *bulk_regs;
 
 	struct reset_control *reset;
 	struct usb_role_switch *role_sw;
@@ -126,6 +203,14 @@ struct dwc3_apple {
 #define APPLE_DWC3_CIO_PM_LC_TIMER_VALUE 0xa
 #define APPLE_DWC3_CIO_PM_ENTRY_TIMER GENMASK(7, 0)
 #define APPLE_DWC3_CIO_PM_ENTRY_TIMER_VALUE 0x10
+
+/* T6040/T6050 host protocol controls */
+#define APPLE_DWC3_T6040_LINK_HOST 0x20
+#define APPLE_DWC3_T6040_LINK_HOST_VALUE 0xc0018000
+#define APPLE_DWC3_T6040_CFG_60 0x60
+#define APPLE_DWC3_T6040_CFG_60_VALUE 0x600
+#define APPLE_DWC3_T6040_CFG_800 0x800
+#define APPLE_DWC3_T6040_CFG_800_VALUE 8
 
 static inline void dwc3_apple_writel(struct dwc3_apple *appledwc, u32 offset, u32 value)
 {
@@ -224,6 +309,56 @@ static int dwc3_apple_core_init(struct dwc3_apple *appledwc)
 	return ret;
 }
 
+/*
+ * TODO: Replace this static GCTL.PWRDNSCALE fallback with a real DT suspend
+ * clock provider (clocks / clock-names = "suspend") once the exact suspend_clk
+ * source and frequency are empirically verified, so generic dwc3_core_init()
+ * calculates PWRDNSCALE automatically.
+ */
+static void dwc3_apple_setup_suspend_scale(struct dwc3_apple *appledwc)
+{
+	void __iomem *gctl;
+	u32 reg;
+
+	if (!appledwc->hw->pwrdnscale || appledwc->dwc.susp_clk)
+		return;
+
+	/* The core mapping starts at the global registers, not the xHCI area. */
+	gctl = appledwc->dwc.regs + DWC3_GCTL - DWC3_GLOBALS_REGS_START;
+	reg = readl(gctl);
+	reg &= ~DWC3_GCTL_PWRDNSCALE_MASK;
+	reg |= FIELD_PREP(DWC3_GCTL_PWRDNSCALE_MASK, appledwc->hw->pwrdnscale);
+	writel(reg, gctl);
+}
+
+static void dwc3_apple_setup_soc(struct dwc3_apple *appledwc,
+				 enum dwc3_apple_state state)
+{
+	const struct dwc3_apple_hw *hw = appledwc->hw;
+
+	dwc3_apple_setup_suspend_scale(appledwc);
+
+	dwc3_apple_apply_writes(appledwc->dwc.regs,
+				hw->host_writes, hw->num_host_writes);
+	dwc3_apple_apply_writes(appledwc->cfg_regs,
+				hw->cfg_writes, hw->num_cfg_writes);
+
+	if (appledwc->link_regs && state == DWC3_APPLE_HOST) {
+		writel(APPLE_DWC3_T6040_LINK_HOST_VALUE,
+		       appledwc->link_regs + APPLE_DWC3_T6040_LINK_HOST);
+		dwc3_apple_apply_writes(appledwc->link_regs,
+					dwc3_apple_t6040_link_writes,
+					ARRAY_SIZE(dwc3_apple_t6040_link_writes));
+		dwc3_apple_apply_writes(appledwc->bulk_regs,
+					dwc3_apple_t6040_bulk_writes,
+					ARRAY_SIZE(dwc3_apple_t6040_bulk_writes));
+		writel(APPLE_DWC3_T6040_CFG_800_VALUE,
+		       appledwc->cfg_regs + APPLE_DWC3_T6040_CFG_800);
+		writel(APPLE_DWC3_T6040_CFG_60_VALUE,
+		       appledwc->cfg_regs + APPLE_DWC3_T6040_CFG_60);
+	}
+}
+
 static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state state)
 {
 	int ret, ret_reset;
@@ -260,9 +395,10 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		goto reset_assert;
 
 	/*
-	 * Now that the core is initialized and already went through dwc3_core_soft_reset we can
-	 * configure some unknown Apple-specific settings and then bring up xhci or gadget mode.
+	 * Apply SoC-specific host tuning and Apple CIO settings after
+	 * dwc3_core_soft_reset() before bringing up xhci or gadget mode.
 	 */
+	dwc3_apple_setup_soc(appledwc, state);
 	dwc3_apple_setup_cio(appledwc);
 
 	switch (state) {
@@ -450,6 +586,9 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	appledwc->dev = &pdev->dev;
+	appledwc->hw = of_device_get_match_data(dev);
+	if (!appledwc->hw)
+		return -ENODEV;
 	mutex_init(&appledwc->lock);
 	dr_mode = usb_get_dr_mode(dev);
 	appledwc->dwc.dr_mode = dr_mode;
@@ -469,6 +608,30 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	if (!appledwc->mmio_resource) {
 		dev_err(dev, "Failed to get DWC3 MMIO\n");
 		return -EINVAL;
+	}
+
+	if (appledwc->hw->has_t6040_host_regs) {
+		appledwc->cfg_regs = devm_platform_ioremap_resource_byname(pdev, "dwc3-cfg");
+		if (IS_ERR(appledwc->cfg_regs))
+			return dev_err_probe(dev, PTR_ERR(appledwc->cfg_regs),
+					     "Failed to map DWC3 config MMIO\n");
+		appledwc->link_regs = devm_platform_ioremap_resource_byname(pdev, "link");
+		if (IS_ERR(appledwc->link_regs))
+			return dev_err_probe(dev, PTR_ERR(appledwc->link_regs),
+					     "Failed to map DWC3 link MMIO\n");
+		appledwc->bulk_regs = devm_platform_ioremap_resource_byname(pdev, "bulk");
+		if (IS_ERR(appledwc->bulk_regs))
+			return dev_err_probe(dev, PTR_ERR(appledwc->bulk_regs),
+					     "Failed to map DWC3 bulk MMIO\n");
+	} else if (appledwc->hw->num_cfg_writes) {
+		struct resource *cfg = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+								    "dwc3-cfg");
+
+		if (cfg) {
+			appledwc->cfg_regs = devm_ioremap_resource(dev, cfg);
+			if (IS_ERR(appledwc->cfg_regs))
+				return PTR_ERR(appledwc->cfg_regs);
+		}
 	}
 
 	appledwc->apple_regs = devm_platform_ioremap_resource_byname(pdev, "dwc3-apple");
@@ -525,8 +688,37 @@ static void dwc3_apple_remove(struct platform_device *pdev)
 		dwc3_core_remove(&appledwc->dwc);
 }
 
+static const struct dwc3_apple_hw dwc3_apple_t8103_hw = {};
+
+static const struct dwc3_apple_hw dwc3_apple_t8132_hw = {
+	.host_writes = dwc3_apple_t8132_host_writes,
+	.num_host_writes = ARRAY_SIZE(dwc3_apple_t8132_host_writes),
+	.cfg_writes = dwc3_apple_t8132_cfg_writes,
+	.num_cfg_writes = ARRAY_SIZE(dwc3_apple_t8132_cfg_writes),
+};
+
+static const struct dwc3_apple_hw dwc3_apple_t8140_hw = {
+	.host_writes = dwc3_apple_t8132_host_writes,
+	.num_host_writes = ARRAY_SIZE(dwc3_apple_t8132_host_writes),
+	.cfg_writes = dwc3_apple_t8140_cfg_writes,
+	.num_cfg_writes = ARRAY_SIZE(dwc3_apple_t8140_cfg_writes),
+	/* TODO: replace with DT suspend clock once clock source/rate is verified */
+	.pwrdnscale = 13,
+};
+
+static const struct dwc3_apple_hw dwc3_apple_t6040_hw = {
+	.host_writes = dwc3_apple_t8132_host_writes,
+	.num_host_writes = ARRAY_SIZE(dwc3_apple_t8132_host_writes),
+	/* TODO: replace with DT suspend clock once clock source/rate is verified */
+	.pwrdnscale = 13,
+	.has_t6040_host_regs = true,
+};
+
 static const struct of_device_id dwc3_apple_of_match[] = {
-	{ .compatible = "apple,t8103-dwc3" },
+	{ .compatible = "apple,t8103-dwc3", .data = &dwc3_apple_t8103_hw },
+	{ .compatible = "apple,t8132-dwc3", .data = &dwc3_apple_t8132_hw },
+	{ .compatible = "apple,t8140-dwc3", .data = &dwc3_apple_t8140_hw },
+	{ .compatible = "apple,t6040-dwc3", .data = &dwc3_apple_t6040_hw },
 	{}
 };
 MODULE_DEVICE_TABLE(of, dwc3_apple_of_match);

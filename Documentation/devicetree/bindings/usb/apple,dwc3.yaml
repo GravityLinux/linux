@@ -23,22 +23,49 @@ properties:
           - enum:
               - apple,t6000-dwc3
               - apple,t6020-dwc3
+              - apple,t6040-dwc3
               - apple,t8112-dwc3
+              - apple,t8132-dwc3
+              - apple,t8140-dwc3
+          - const: apple,t8103-dwc3
+      - items:
+          - const: apple,t8142-dwc3
+          - const: apple,t8132-dwc3
+          - const: apple,t8103-dwc3
+      - items:
+          - const: apple,t6050-dwc3
+          - const: apple,t6040-dwc3
           - const: apple,t8103-dwc3
       - const: apple,t8103-dwc3
 
   reg:
+    minItems: 2
     items:
       - description: Core DWC3 region
       - description: Apple-specific DWC3 region
+      - description: SoC-specific DWC3 configuration region
+      - description: T6040/T6050 host link region
+      - description: T6040/T6050 host bulk region
 
   reg-names:
+    minItems: 2
     items:
       - const: dwc3-core
       - const: dwc3-apple
+      - const: dwc3-cfg
+      - const: link
+      - const: bulk
 
   interrupts:
-    maxItems: 1
+    minItems: 1
+    maxItems: 2
+
+  interrupt-names:
+    items:
+      - const: host
+      - const: peripheral
+
+  wakeup-source: true
 
   iommus:
     maxItems: 2
