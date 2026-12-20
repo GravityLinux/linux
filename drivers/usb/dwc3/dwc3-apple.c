@@ -288,6 +288,7 @@ static void dwc3_apple_set_ptrcap(struct dwc3_apple *appledwc, u32 mode)
 static int dwc3_apple_core_probe(struct dwc3_apple *appledwc)
 {
 	struct dwc3_probe_data probe_data = {};
+	void *group;
 	int ret;
 
 	lockdep_assert_held(&appledwc->lock);
@@ -301,6 +302,16 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc)
 	probe_data.properties = DWC3_DEFAULT_PROPERTIES;
 
 	/*
+	 * dwc3_core_probe() allocates managed resources (such as the core
+	 * MMIO region) against appledwc->dev. Open a devres group so any
+	 * failed initial probe unwinds cleanly and later cable events can
+	 * retry without hitting -EBUSY.
+	 */
+	group = devres_open_group(appledwc->dev, dwc3_apple_core_probe, GFP_KERNEL);
+	if (!group)
+		return -ENOMEM;
+
+	/*
 	 * dwc3_core_probe() calls pm_runtime_set_active(), pm_runtime_enable(),
 	 * and pm_runtime_forbid() on dwc->dev. Temporarily disable our runtime
 	 * PM enablement around dwc3_core_probe() to keep disable_depth balanced,
@@ -310,9 +321,11 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc)
 	pm_runtime_disable(appledwc->dev);
 	ret = dwc3_core_probe(&probe_data);
 	if (ret) {
+		devres_release_group(appledwc->dev, group);
 		pm_runtime_enable(appledwc->dev);
 		return ret;
 	}
+	devres_remove_group(appledwc->dev, group);
 	pm_runtime_allow(appledwc->dev);
 
 	/*
