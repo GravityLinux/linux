@@ -55,6 +55,8 @@
 #define USB_PRODUCT_USB4913			0x4913
 #define USB_PRODUCT_USB4914			0x4914
 #define USB_PRODUCT_USB4915			0x4915
+#define USB_VENDOR_VIA_LABS			0x2109
+#define USB_PRODUCT_VIA_VL2122			0x2122
 #define HUB_QUIRK_CHECK_PORT_AUTOSUSPEND	BIT(0)
 #define HUB_QUIRK_DISABLE_AUTOSUSPEND		BIT(1)
 #define HUB_QUIRK_REDUCE_FRAME_INTR_BINTERVAL	BIT(2)
@@ -6059,6 +6061,14 @@ static const struct usb_device_id hub_id_table[] = {
 	  .idVendor = USB_VENDOR_MICROCHIP,
 	  .idProduct = USB_PRODUCT_USB4915,
 	  .driver_info = HUB_QUIRK_REDUCE_FRAME_INTR_BINTERVAL},
+	{ .match_flags = USB_DEVICE_ID_MATCH_DEVICE_AND_VERSION
+			| USB_DEVICE_ID_MATCH_INT_CLASS,
+	  .idVendor = USB_VENDOR_VIA_LABS,
+	  .idProduct = USB_PRODUCT_VIA_VL2122,
+	  .bcdDevice_lo = 0x0425,
+	  .bcdDevice_hi = 0x0425,
+	  .bInterfaceClass = USB_CLASS_HUB,
+	  .driver_info = HUB_QUIRK_DISABLE_AUTOSUSPEND},
     { .match_flags = USB_DEVICE_ID_MATCH_DEV_CLASS,
       .bDeviceClass = USB_CLASS_HUB},
     { .match_flags = USB_DEVICE_ID_MATCH_INT_CLASS,
