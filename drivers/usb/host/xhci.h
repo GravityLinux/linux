@@ -1648,6 +1648,7 @@ struct xhci_hcd {
 #define XHCI_ETRON_HOST	BIT_ULL(49)
 #define XHCI_LIMIT_ENDPOINT_INTERVAL_9 BIT_ULL(50)
 #define XHCI_ASMEDIA_FW_QUIRK	BIT_ULL(51)
+#define XHCI_KEEP_RUNNING_S2IDLE BIT_ULL(52)
 
 	unsigned int		num_active_eps;
 	unsigned int		limit_active_eps;

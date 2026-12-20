@@ -9,13 +9,16 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/suspend.h>
 
 #include "glue.h"
 
@@ -175,6 +178,9 @@ struct dwc3_apple {
 
 	struct mutex lock;
 
+	int irq;
+	bool irq_wake_enabled;
+
 	enum dwc3_apple_state state;
 };
 
@@ -268,15 +274,27 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc)
 	probe_data.skip_core_init_mode = true;
 	probe_data.properties = DWC3_DEFAULT_PROPERTIES;
 
+	/*
+	 * dwc3_core_probe() calls pm_runtime_set_active(), pm_runtime_enable(),
+	 * and pm_runtime_forbid() on dwc->dev. Temporarily disable our runtime
+	 * PM enablement around dwc3_core_probe() to keep disable_depth balanced,
+	 * then allow runtime suspend again so dwc3_apple_exit() can power-gate
+	 * the controller and its ATC USB domain when the cable is unplugged.
+	 */
+	pm_runtime_disable(appledwc->dev);
 	ret = dwc3_core_probe(&probe_data);
-	if (ret)
+	if (ret) {
+		pm_runtime_enable(appledwc->dev);
 		return ret;
+	}
+	pm_runtime_allow(appledwc->dev);
 
 	/*
 	 * Started interrupt IN transfers stop all IN traffic on this core
 	 * (seen on T8132, reported on M3); run interrupt endpoints as bulk.
 	 */
 	appledwc->dwc.int_as_bulk = 1;
+	appledwc->dwc.xhci_keep_running_s2idle = 1;
 
 	appledwc->state = DWC3_APPLE_NO_CABLE;
 	return 0;
@@ -365,6 +383,10 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 
 	lockdep_assert_held(&appledwc->lock);
 
+	ret = pm_runtime_resume_and_get(appledwc->dev);
+	if (ret < 0)
+		return ret;
+
 	/*
 	 * The USB2 PHY on this platform must be configured for host or device mode while it is
 	 * still powered off and before dwc3 tries to access it. Otherwise, the new configuration
@@ -381,13 +403,14 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		break;
 	default:
 		/* Unreachable unless there's a bug in this driver */
-		return -EINVAL;
+		ret = -EINVAL;
+		goto pm_put;
 	}
 
 	ret = reset_control_deassert(appledwc->reset);
 	if (ret) {
 		dev_err(appledwc->dev, "Failed to deassert reset, err=%d\n", ret);
-		return ret;
+		goto pm_put;
 	}
 
 	ret = dwc3_apple_core_init(appledwc);
@@ -451,6 +474,8 @@ reset_assert:
 	ret_reset = reset_control_assert(appledwc->reset);
 	if (ret_reset)
 		dev_warn(appledwc->dev, "Failed to assert reset, err=%d\n", ret_reset);
+pm_put:
+	pm_runtime_put_sync(appledwc->dev);
 
 	return ret;
 }
@@ -484,12 +509,11 @@ static int dwc3_apple_exit(struct dwc3_apple *appledwc)
 	appledwc->state = DWC3_APPLE_NO_CABLE;
 
 	ret = reset_control_assert(appledwc->reset);
-	if (ret) {
+	if (ret)
 		dev_err(appledwc->dev, "Failed to assert reset, err=%d\n", ret);
-		return ret;
-	}
 
-	return 0;
+	pm_runtime_put_sync(appledwc->dev);
+	return ret;
 }
 
 static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role role)
@@ -586,6 +610,8 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	appledwc->dev = &pdev->dev;
+	/* PM/remove must also work before the first cable starts the core. */
+	platform_set_drvdata(pdev, &appledwc->dwc);
 	appledwc->hw = of_device_get_match_data(dev);
 	if (!appledwc->hw)
 		return -ENODEV;
@@ -639,6 +665,12 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(appledwc->apple_regs),
 				     "Failed to map Apple-specific MMIO\n");
 
+	ret = platform_get_irq_optional(pdev, 0);
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	appledwc->irq = ret > 0 ? ret : 0;
+	device_init_wakeup(dev, of_property_read_bool(dev->of_node, "wakeup-source"));
+
 	/*
 	 * On this platform, DWC3 can only be brought up after parts of the PHY have been
 	 * initialized with knowledge of the target mode and cable orientation from typec_set_mux.
@@ -647,6 +679,9 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	 * details.
 	 */
 	appledwc->state = DWC3_APPLE_PROBE_PENDING;
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+
 	if (dr_mode == USB_DR_MODE_HOST) {
 		/*
 		 * Host-only instances have no cable event to start the core. Mark
@@ -656,14 +691,18 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 		appledwc->dwc.current_dr_role = DWC3_GCTL_PRTCAP_HOST;
 		guard(mutex)(&appledwc->lock);
 		ret = dwc3_apple_init(appledwc, DWC3_APPLE_HOST);
-		if (ret)
+		if (ret) {
+			pm_runtime_disable(dev);
 			return dev_err_probe(dev, ret, "Failed to start fixed host controller\n");
+		}
 		return 0;
 	}
 
 	ret = dwc3_apple_setup_role_switch(appledwc);
-	if (ret)
+	if (ret) {
+		pm_runtime_disable(dev);
 		return dev_err_probe(&pdev->dev, ret, "Failed to setup role switch\n");
+	}
 
 	return 0;
 }
@@ -684,9 +723,66 @@ static void dwc3_apple_remove(struct platform_device *pdev)
 	 * dwc3_apple_exit can be called unconditionally because it checks the state itself.
 	 */
 	dwc3_apple_exit(appledwc);
-	if (appledwc->state != DWC3_APPLE_PROBE_PENDING)
+	if (appledwc->state != DWC3_APPLE_PROBE_PENDING) {
+		pm_runtime_forbid(&pdev->dev);
 		dwc3_core_remove(&appledwc->dwc);
+	} else {
+		pm_runtime_disable(&pdev->dev);
+	}
 }
+
+static int dwc3_apple_suspend(struct device *dev)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
+
+	guard(mutex)(&appledwc->lock);
+
+	/*
+	 * No system-PM context save/restore exists in this glue yet. Letting
+	 * genpd cut power loses an active host or gadget controller across
+	 * s2idle. Keep initialized controllers and their PHY dependency
+	 * powered during s2idle; empty ports remain runtime-suspended.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	    (appledwc->state == DWC3_APPLE_HOST ||
+	     appledwc->state == DWC3_APPLE_DEVICE)) {
+		device_set_wakeup_path(dev);
+		if (appledwc->state == DWC3_APPLE_HOST &&
+		    device_may_wakeup(dev) &&
+		    appledwc->irq > 0) {
+			int err = enable_irq_wake(appledwc->irq);
+
+			if (err) {
+				dev_warn(dev, "s2idle: enable_irq_wake(%d) failed: %d\n",
+					 appledwc->irq, err);
+			} else {
+				appledwc->irq_wake_enabled = true;
+				dev_dbg(dev, "s2idle: armed USB wakeup irq %d\n",
+					appledwc->irq);
+			}
+		}
+	}
+
+	return 0;
+}
+
+static int dwc3_apple_resume(struct device *dev)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
+
+	guard(mutex)(&appledwc->lock);
+
+	if (appledwc->irq_wake_enabled) {
+		disable_irq_wake(appledwc->irq);
+		appledwc->irq_wake_enabled = false;
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dwc3_apple_pm_ops, dwc3_apple_suspend, dwc3_apple_resume);
 
 static const struct dwc3_apple_hw dwc3_apple_t8103_hw = {};
 
@@ -729,6 +825,7 @@ static struct platform_driver dwc3_apple_driver = {
 	.driver		= {
 		.name	= "dwc3-apple",
 		.of_match_table	= dwc3_apple_of_match,
+		.pm	= pm_sleep_ptr(&dwc3_apple_pm_ops),
 	},
 };
 

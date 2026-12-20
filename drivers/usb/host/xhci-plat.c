@@ -20,6 +20,7 @@
 #include <linux/acpi.h>
 #include <linux/usb/of.h>
 #include <linux/reset.h>
+#include <linux/suspend.h>
 #include <linux/usb/xhci-sideband.h>
 
 #include "xhci.h"
@@ -277,6 +278,9 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 		if (device_property_read_bool(tmpdev, "xhci-skip-phy-init-quirk"))
 			xhci->quirks |= XHCI_SKIP_PHY_INIT;
 
+		if (device_property_read_bool(tmpdev, "xhci-keep-running-s2idle-quirk"))
+			xhci->quirks |= XHCI_KEEP_RUNNING_S2IDLE;
+
 		device_property_read_u32(tmpdev, "imod-interval-ns",
 					 &xhci->imod_interval);
 		device_property_read_u16(tmpdev, "num-hc-interrupters",
@@ -505,6 +509,26 @@ static int xhci_plat_suspend(struct device *dev)
 		return 0;
 	}
 
+#ifdef CONFIG_PM_SLEEP
+	if ((hcd_to_xhci(hcd)->quirks & XHCI_KEEP_RUNNING_S2IDLE) &&
+	    device_may_wakeup(dev) &&
+	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+
+		if (pm_runtime_suspended(dev))
+			pm_runtime_resume(dev);
+		clear_bit(HCD_FLAG_POLL_RH, &hcd->flags);
+		timer_delete_sync(&hcd->rh_timer);
+		if (xhci->shared_hcd) {
+			clear_bit(HCD_FLAG_POLL_RH, &xhci->shared_hcd->flags);
+			timer_delete_sync(&xhci->shared_hcd->rh_timer);
+		}
+		priv->kept_running_s2idle = 1;
+		dev_dbg(dev, "s2idle: keeping xHC running in U3 for USB wakeup\n");
+		return 0;
+	}
+#endif
+
 	return xhci_plat_suspend_common(dev);
 }
 
@@ -567,6 +591,11 @@ static int xhci_plat_resume(struct device *dev)
 	if (priv->sideband_at_suspend) {
 		priv->sideband_at_suspend = 0;
 		dev_dbg(dev, "sideband instance active, skip resume.\n");
+		return 0;
+	}
+
+	if (priv->kept_running_s2idle) {
+		priv->kept_running_s2idle = 0;
 		return 0;
 	}
 
