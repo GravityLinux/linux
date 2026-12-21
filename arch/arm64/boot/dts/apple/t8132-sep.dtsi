@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T8132 "M4" SoC: Secure Enclave Processor (SEP), mailbox, and DART.
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+/ {
+	aliases {
+		sep = &sep;
+	};
+};
+
+&soc {
+	sep_dart: iommu@3a8c80000 {
+		compatible = "apple,t8132-dart", "apple,t8110-dart";
+		reg = <0x3 0xa8c80000 0x0 0x20000>;
+		#iommu-cells = <5>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 399 IRQ_TYPE_LEVEL_HIGH>;
+		status = "disabled";
+	};
+
+	sep_mbox: mailbox@3aa608000 {
+		compatible = "apple,t8132-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0xaa608000 0x0 0x4000>;
+		#mbox-cells = <0>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 389 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 390 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 391 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 392 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		status = "disabled";
+	};
+
+	sep: sep@3aa600000 {
+		compatible = "apple,t8132-sep", "apple,sep";
+		reg = <0x3 0xaa600000 0x0 0x1000>;
+		iommus = <&sep_dart 0 0x100 0x00004000 0x0 0xffff0000>;
+		mboxes = <&sep_mbox>;
+		mbox-names = "mbox";
+		status = "disabled";
+	};
+};
