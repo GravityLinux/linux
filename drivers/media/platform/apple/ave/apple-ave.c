@@ -2735,9 +2735,6 @@ static const struct v4l2_file_operations ave_fops = {
 
 static int ave_probe_transport(struct platform_device *pdev, struct apple_ave *ave)
 {
-	const struct dev_pm_domain_attach_data pd_data = {
-		.pd_flags = PD_FLAG_DEV_LINK_ON,
-	};
 	struct dev_pm_domain_list *domains;
 	struct device *dev = &pdev->dev;
 	int ret;
@@ -2764,7 +2761,7 @@ static int ave_probe_transport(struct platform_device *pdev, struct apple_ave *a
 	if (!ave->boot || !ave->work || !ave->scratch.cpu)
 		return -ENOMEM;
 
-	ret = devm_pm_domain_attach_list(dev, &pd_data, &domains);
+	ret = devm_pm_domain_attach_list(dev, NULL, &domains);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to attach power domains\n");
 	if (ret != 4)
