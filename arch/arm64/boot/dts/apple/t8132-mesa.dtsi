@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T8132 "M4" SoC: Touch ID (Mesa) biometric sensor on SPI2.
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+
+/ {
+	vdd_mesa: regulator-mesa {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd-mesa";
+		gpio = <&pinctrl_nub 28 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <15000>;
+		regulator-boot-on;
+		regulator-always-on;
+		status = "disabled";
+	};
+};
+
+&spi2 {
+	mesa: biosensor@0 {
+		compatible = "apple,t8132-mesa", "apple,mesa";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		spi-cpha;
+		vdd-supply = <&vdd_mesa>;
+		interrupt-parent = <&pinctrl_ap>;
+		interrupts = <199 IRQ_TYPE_LEVEL_HIGH>;
+		status = "disabled";
+	};
+};
