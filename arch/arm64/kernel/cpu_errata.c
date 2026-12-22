@@ -311,6 +311,10 @@ static bool has_impdef_pmuv3(const struct arm64_cpu_capabilities *entry, int sco
 static const struct midr_range apple_broken_seis_cpus[] = {
 	MIDR_ALL_VERSIONS(MIDR_APPLE_M4_DONAN_ECORE),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_M4_DONAN_PCORE),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M4_BRAVA_CHOP_ECORE),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M4_BRAVA_CHOP_PCORE),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M4_BRAVA_ECORE),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M4_BRAVA_PCORE),
 	{},
 };
 
