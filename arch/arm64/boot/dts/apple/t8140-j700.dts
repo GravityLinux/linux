@@ -301,3 +301,9 @@
 &pmp_report_dispext {
 	apple,boot-on;
 };
+
+&aop {
+	als {
+		compatible = "apple,aop-als";
+	};
+};
