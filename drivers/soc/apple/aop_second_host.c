@@ -1,33 +1,38 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Apple T8140/T8142 AOP second-host mailbox transport and PMP supplier helper.
+ * Apple T8140/T8142/T6050 AOP second-host mailbox transport and PMP supplier helper.
  *
- * On T8140 (MacBook Neo) and T8142 (M5), resident AOP firmware requires a
- * second host mailbox handshake before AFK endpoints announce services, and
- * T8142 may also declare a PMP power-policy supplier. This module provides
- * those helpers to the unified Apple AOP driver (drivers/soc/apple/aop.rs).
+ * On T8140 (MacBook Neo), T8142 (M5), and T6050 (M5 Pro), resident AOP firmware
+ * requires a second host mailbox handshake before AFK endpoints announce services,
+ * and uses second-host endpoints (such as ep 0x21 for Exclave ALS calibration) for
+ * auxiliary RPCs. This module provides those helpers to the unified Apple AOP
+ * driver (drivers/soc/apple/aop.rs).
  */
 
 #include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
+#include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/mailbox.h>
+#include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
 #define AOP_SECOND_HOST_ENDPOINTS 0x40
+#define AOP_SECOND_HOST_TX_SIZE 0x4000
 
 struct aop_second_host_hw {
 	bool canonical_16byte_address;
 };
 
 static const struct aop_second_host_hw aop_sh_t8140_hw = {
-	.canonical_16byte_address = false,
+	.canonical_16byte_address = true,
 };
 
 static const struct aop_second_host_hw aop_sh_t8142_hw = {
@@ -35,11 +40,20 @@ static const struct aop_second_host_hw aop_sh_t8142_hw = {
 };
 
 struct aop_second_host_buffer {
-	void *rx;
 	void *tx;
-	dma_addr_t rx_iova;
+	void *rx;
 	dma_addr_t tx_iova;
-	size_t size;
+	dma_addr_t rx_iova;
+	size_t tx_size;
+	size_t rx_size;
+	struct mutex call_lock;
+	spinlock_t rx_lock;
+	struct completion alloc_done;
+	struct completion rx_done;
+	void *caller_rx;
+	size_t caller_rx_cap;
+	size_t caller_rx_len;
+	bool waiting;
 };
 
 struct apple_aop_second_host {
@@ -70,38 +84,58 @@ static int aop_sh_send(struct apple_aop_second_host *s, u8 ep, u64 value)
 static int aop_sh_allocate(struct apple_aop_second_host *s, u8 ep, size_t size)
 {
 	struct aop_second_host_buffer *b = &s->buffers[ep];
-	u64 rx, tx;
+	size_t tx_size, rx_size;
+	u64 tx, rx;
 	int error;
 
-	if (!size || size > 0x10000 || size % 1024 || b->size)
+	if (!size || size > 0x10000 || size % 1024 || b->rx_size)
 		return -EINVAL;
-	b->size = size;
-	b->rx = dma_alloc_coherent(s->dev, size, &b->rx_iova, GFP_KERNEL);
-	b->tx = dma_alloc_coherent(s->dev, size, &b->tx_iova, GFP_KERNEL);
-	if (!b->rx || !b->tx)
+
+	/*
+	 * Firmware requests size in 16-byte units (e.g. 0x400 -> 16 KiB,
+	 * 0x1000 -> 64 KiB). 0x5041 configures the host->AOP TX page and
+	 * 0x5000|(size/1024) configures the AOP->host RX buffer.
+	 */
+	tx_size = PAGE_ALIGN(AOP_SECOND_HOST_TX_SIZE);
+	rx_size = PAGE_ALIGN(size << 4);
+	b->tx = dma_alloc_coherent(s->dev, tx_size, &b->tx_iova, GFP_KERNEL);
+	b->rx = dma_alloc_coherent(s->dev, rx_size, &b->rx_iova, GFP_KERNEL);
+	if (!b->tx || !b->rx) {
+		if (b->tx) {
+			dma_free_coherent(s->dev, tx_size, b->tx, b->tx_iova);
+			b->tx = NULL;
+		}
+		if (b->rx) {
+			dma_free_coherent(s->dev, rx_size, b->rx, b->rx_iova);
+			b->rx = NULL;
+		}
 		return -ENOMEM;
-	if ((b->rx_iova >> 36) != 0x20 || (b->tx_iova >> 36) != 0x20)
+	}
+	b->tx_size = tx_size;
+	b->rx_size = rx_size;
+
+	if ((b->tx_iova >> 36) != 0x20 || (b->rx_iova >> 36) != 0x20)
 		return -ERANGE;
 
 	if (s->hw->canonical_16byte_address) {
-		/* T8142 addresses queues in 16-byte units. */
-		rx = b->rx_iova >> 4;
 		tx = b->tx_iova >> 4;
+		rx = b->rx_iova >> 4;
 	} else {
-		/* T8140 uses a 36-bit offset plus host window selector. */
-		rx = 0x2000000000ULL | (b->rx_iova & GENMASK_ULL(35, 0));
 		tx = 0x2000000000ULL | (b->tx_iova & GENMASK_ULL(35, 0));
+		rx = 0x2000000000ULL | (b->rx_iova & GENMASK_ULL(35, 0));
 	}
 
-	dev_dbg(s->dev, "second-host queue ep=%x size=%zx rx=%pad tx=%pad\n",
-		ep, size, &b->rx_iova, &b->tx_iova);
+	dev_dbg(s->dev, "second-host queue ep=%x size=%zx tx=%pad(%zx) rx=%pad(%zx)\n",
+		ep, size, &b->tx_iova, b->tx_size, &b->rx_iova, b->rx_size);
 
 	error = aop_sh_send(s, ep, 0x1200ULL << 48);
 	if (!error)
-		error = aop_sh_send(s, ep, (0x5041ULL << 48) | rx);
+		error = aop_sh_send(s, ep, (0x5041ULL << 48) | tx);
 	if (!error)
 		error = aop_sh_send(s, ep,
-				    ((0x5000ULL | (size / 1024)) << 48) | tx);
+				    ((0x5000ULL | (size / 1024)) << 48) | rx);
+	if (!error)
+		complete_all(&b->alloc_done);
 	return error;
 }
 
@@ -138,7 +172,7 @@ static void aop_sh_work(struct work_struct *work)
 		case 0xb:
 			if ((value & 0xffff) != 0x20)
 				error = -EPROTO;
-			complete(&s->ready);
+			complete_all(&s->ready);
 			break;
 		default:
 			error = -EPROTO;
@@ -146,14 +180,35 @@ static void aop_sh_work(struct work_struct *work)
 		}
 	} else if (ep < AOP_SECOND_HOST_ENDPOINTS &&
 		   (s->endpoints & BIT_ULL(ep))) {
+		struct aop_second_host_buffer *b = &s->buffers[ep];
+
 		switch (type) {
 		case 0x1200:
 			error = aop_sh_allocate(s, ep, value & 0xffffffff);
 			break;
-		case 0x2000:
+		case 0x2000: {
+			size_t mlen = value & 0xffffffff;
+			unsigned long flags;
+			bool wake = false;
+
 			dma_rmb();
+			spin_lock_irqsave(&b->rx_lock, flags);
+			if (b->waiting && b->rx) {
+				size_t copy_len = min3(mlen, b->caller_rx_cap,
+						       b->rx_size);
+				if (b->caller_rx && copy_len)
+					memcpy(b->caller_rx, b->rx, copy_len);
+				b->caller_rx_len = min(mlen, b->rx_size);
+				b->waiting = false;
+				wake = true;
+			}
+			spin_unlock_irqrestore(&b->rx_lock, flags);
+
 			error = aop_sh_send(s, ep, 0x4000ULL << 48);
+			if (wake)
+				complete(&b->rx_done);
 			break;
+		}
 		default:
 			error = -EPROTO;
 			break;
@@ -199,16 +254,19 @@ static void aop_sh_cleanup(void *cookie)
 	for (i = 0; i < AOP_SECOND_HOST_ENDPOINTS; i++) {
 		struct aop_second_host_buffer *b = &s->buffers[i];
 
-		if (b->rx)
-			dma_free_coherent(s->dev, b->size, b->rx, b->rx_iova);
 		if (b->tx)
-			dma_free_coherent(s->dev, b->size, b->tx, b->tx_iova);
+			dma_free_coherent(s->dev, b->tx_size, b->tx, b->tx_iova);
+		if (b->rx)
+			dma_free_coherent(s->dev, b->rx_size, b->rx, b->rx_iova);
 	}
 }
 
 int apple_aop_link_pmp(struct device *dev);
 struct apple_aop_second_host *apple_aop_second_host_get(struct device *dev);
 int apple_aop_second_host_wait(struct apple_aop_second_host *s);
+int apple_aop_second_host_call(struct apple_aop_second_host *s, u8 ep,
+			       const void *tx, size_t tx_len,
+			       void *rx, size_t rx_cap, size_t *rx_len);
 
 int apple_aop_link_pmp(struct device *dev)
 {
@@ -269,10 +327,74 @@ int apple_aop_second_host_wait(struct apple_aop_second_host *s)
 }
 EXPORT_SYMBOL_GPL(apple_aop_second_host_wait);
 
+int apple_aop_second_host_call(struct apple_aop_second_host *s, u8 ep,
+			       const void *tx, size_t tx_len,
+			       void *rx, size_t rx_cap, size_t *rx_len)
+{
+	struct aop_second_host_buffer *b;
+	unsigned long flags;
+	int ret;
+
+	if (!s)
+		return -ENODEV;
+	if (ep == 0 || ep >= AOP_SECOND_HOST_ENDPOINTS || !tx || !tx_len)
+		return -EINVAL;
+
+	ret = apple_aop_second_host_wait(s);
+	if (ret)
+		return ret;
+	if (!(s->endpoints & BIT_ULL(ep)))
+		return -ENOENT;
+
+	b = &s->buffers[ep];
+	if (!wait_for_completion_timeout(&b->alloc_done, msecs_to_jiffies(5000)))
+		return -ETIMEDOUT;
+	if (s->error)
+		return s->error;
+	if (!b->tx || !b->rx || tx_len > b->tx_size)
+		return -EINVAL;
+
+	mutex_lock(&b->call_lock);
+
+	memcpy(b->tx, tx, tx_len);
+	reinit_completion(&b->rx_done);
+
+	spin_lock_irqsave(&b->rx_lock, flags);
+	b->caller_rx = rx;
+	b->caller_rx_cap = rx_cap;
+	b->caller_rx_len = 0;
+	b->waiting = true;
+	spin_unlock_irqrestore(&b->rx_lock, flags);
+
+	ret = aop_sh_send(s, ep, (0x3000ULL << 48) | tx_len);
+	if (ret) {
+		spin_lock_irqsave(&b->rx_lock, flags);
+		b->waiting = false;
+		spin_unlock_irqrestore(&b->rx_lock, flags);
+		mutex_unlock(&b->call_lock);
+		return ret;
+	}
+
+	if (!wait_for_completion_timeout(&b->rx_done, msecs_to_jiffies(5000))) {
+		spin_lock_irqsave(&b->rx_lock, flags);
+		b->waiting = false;
+		spin_unlock_irqrestore(&b->rx_lock, flags);
+		mutex_unlock(&b->call_lock);
+		return -ETIMEDOUT;
+	}
+
+	if (rx_len)
+		*rx_len = b->caller_rx_len;
+
+	mutex_unlock(&b->call_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_aop_second_host_call);
+
 static int aop_sh_probe(struct platform_device *pdev)
 {
 	struct apple_aop_second_host *s;
-	int error;
+	int error, i;
 
 	s = devm_kzalloc(&pdev->dev, sizeof(*s), GFP_KERNEL);
 	if (!s)
@@ -284,6 +406,13 @@ static int aop_sh_probe(struct platform_device *pdev)
 		return -ENODEV;
 
 	init_completion(&s->ready);
+	for (i = 0; i < AOP_SECOND_HOST_ENDPOINTS; i++) {
+		mutex_init(&s->buffers[i].call_lock);
+		spin_lock_init(&s->buffers[i].rx_lock);
+		init_completion(&s->buffers[i].alloc_done);
+		init_completion(&s->buffers[i].rx_done);
+	}
+
 	error = dma_set_mask_and_coherent(s->dev, DMA_BIT_MASK(42));
 	if (error)
 		return error;

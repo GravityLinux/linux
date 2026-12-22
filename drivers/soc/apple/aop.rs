@@ -696,6 +696,15 @@ unsafe extern "C" {
     fn apple_aop_link_pmp(dev: *mut bindings::device) -> i32;
     fn apple_aop_second_host_get(dev: *mut bindings::device) -> *mut core::ffi::c_void;
     fn apple_aop_second_host_wait(sh: *mut core::ffi::c_void) -> i32;
+    fn apple_aop_second_host_call(
+        sh: *mut core::ffi::c_void,
+        ep: u8,
+        tx: *const u8,
+        tx_len: usize,
+        rx: *mut u8,
+        rx_cap: usize,
+        rx_len: *mut usize,
+    ) -> i32;
 }
 
 struct ListenerEntry {
@@ -708,6 +717,7 @@ unsafe impl Send for ListenerEntry {}
 #[pin_data]
 struct AopData {
     dev: ARef<device::Device>,
+    second_host: *mut core::ffi::c_void,
     crashed: Atomic<bool>,
     #[pin]
     rtkit: Mutex<Option<AopRtKit>>,
@@ -797,11 +807,15 @@ impl WorkItem for AopServiceRegisterWork {
 }
 
 impl AopData {
-    fn new(dev: &platform::Device<Core<'_>>) -> Result<Arc<AopData>> {
+    fn new(
+        dev: &platform::Device<Core<'_>>,
+        second_host: *mut core::ffi::c_void,
+    ) -> Result<Arc<AopData>> {
         Arc::pin_init(
             pin_init!(
                 AopData {
                     dev: dev.as_ref().into(),
+                    second_host,
                     crashed: Atomic::new(false),
                     rtkit <- new_mutex!(None),
                     endpoints <- pin_init::pin_init_array_from_fn(|i| {
@@ -1018,6 +1032,33 @@ impl AOP for AopData {
         }
         false
     }
+    fn second_host_call(&self, ep: u8, tx: &[u8], rx_cap: usize) -> Result<KVec<u8>> {
+        if self.second_host.is_null() {
+            return Err(ENODEV);
+        }
+        let mut rx = KVec::new();
+        rx.resize(rx_cap, 0, GFP_KERNEL)?;
+        let mut rx_len: usize = 0;
+        // SAFETY: `self.second_host` is kept alive by the supplier device link
+        // registered in `apple_aop_second_host_get()`.
+        let ret = unsafe {
+            apple_aop_second_host_call(
+                self.second_host,
+                ep,
+                tx.as_ptr(),
+                tx.len(),
+                rx.as_mut_ptr(),
+                rx.len(),
+                &mut rx_len,
+            )
+        };
+        if ret < 0 {
+            return Err(Error::from_errno(ret));
+        }
+        rx.truncate(rx_len.min(rx_cap));
+        Ok(rx)
+    }
+
     fn is_healthy(&self) -> bool {
         !self.crashed.load(Relaxed)
     }
@@ -1196,7 +1237,7 @@ impl platform::Driver for AopDriver {
         };
 
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<42>())? };
-        let data = AopData::new(pdev)?;
+        let data = AopData::new(pdev, second_host)?;
         let asc_idx = if cfg.has_bootargs {
             let aop_req = pdev.io_request_by_index(0).ok_or(EINVAL)?;
             let aop_mmio = aop_req.iomap_sized::<AOP_MMIO_SIZE>()?;

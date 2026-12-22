@@ -41,6 +41,11 @@ pub trait AOP: Send + Sync {
     ) -> Result<()>;
     /// Remove the listener for the specified service
     fn remove_fakehid_listener(&self, svc: &EPICService) -> bool;
+    /// Sends a synchronous RPC over the AOP second-host (Exclave) mailbox.
+    fn second_host_call(&self, ep: u8, tx: &[u8], rx_cap: usize) -> Result<KVec<u8>> {
+        let _ = (ep, tx, rx_cap);
+        Err(ENODEV)
+    }
     /// Returns false if the AOP firmware has crashed.
     fn is_healthy(&self) -> bool;
     /// Internal method to detach the device.
