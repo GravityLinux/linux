@@ -195,17 +195,41 @@ impl platform::Driver for AnePlatformDriver {
     }
 
     #[cfg(CONFIG_PM_SLEEP)]
-    fn suspend<'bound>(
+    fn prepare<'bound>(
         _pdev: &'bound platform::Device<Core<'_>>,
         this: Pin<&Self::Data<'bound>>,
     ) -> Result {
         if let Some(ref fw) = this.firmware {
             if !Domains::is_s2idle() {
-                return Err(EOPNOTSUPP);
+                fw.lock().prepare_for_s2r()?;
             }
-            fw.lock().retain_for_s2idle();
         }
         Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        if let Some(ref fw) = this.firmware {
+            if Domains::is_s2idle() {
+                fw.lock().retain_for_s2idle();
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn complete<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) {
+        if let Some(ref fw) = this.firmware {
+            if let Err(err) = fw.lock().complete_from_s2r() {
+                dev_err!(pdev.as_ref(), "ANE S2R resume failed: {:?}\n", err);
+            }
+        }
     }
 }
 

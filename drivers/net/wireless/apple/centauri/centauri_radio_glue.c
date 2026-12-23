@@ -64,6 +64,7 @@ struct centauri_radio {
 	bool d3cold_was_disabled;
 	bool pm_suspended;
 	bool pm_was_up;
+	bool pm_lost;
 	struct wiphy *wiphy;
 	struct wireless_dev wdev;
 	struct net_device *netdev;
@@ -1451,7 +1452,7 @@ static void centauri_radio_free(struct centauri_radio *radio)
 	 * this lock; the final IRQ/work drain below also covers previously queued
 	 * callbacks which passed the running check before removal started.
 	 */
-	if (radio->state) {
+	if (radio->state && !radio->pm_lost) {
 		int error;
 
 		mutex_lock(&radio->state_lock);
@@ -1460,8 +1461,12 @@ static void centauri_radio_free(struct centauri_radio *radio)
 		if (error)
 			dev_dbg(&radio->pdev->dev, "interface stop failed: %d\n", error);
 	}
-	pci_clear_master(radio->pdev);
-	drained = pci_wait_for_pending_transaction(radio->pdev);
+	if (!radio->pm_lost) {
+		pci_clear_master(radio->pdev);
+		drained = pci_wait_for_pending_transaction(radio->pdev);
+	} else {
+		drained = true;
+	}
 	for (int i = 0; i < radio->requested_irqs; i++)
 		free_irq(pci_irq_vector(radio->pdev, i), radio);
 	/* No IRQ can queue work after synchronization. The worker cannot retain
@@ -1565,11 +1570,26 @@ static int centauri_pm_resume(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct centauri_radio *radio = pci_get_drvdata(pdev);
+	u32 id = 0xffffffff;
 	int error;
 
 	mutex_lock(&radio->state_lock);
 	if (!radio->pm_suspended) {
 		mutex_unlock(&radio->state_lock);
+		return 0;
+	}
+	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) ||
+	    id != (((u32)pdev->device << 16) | pdev->vendor)) {
+		dev_info(&pdev->dev,
+			 "PM resume: radio inaccessible/reset (0x%08x); scheduling cold reset\n",
+			 id);
+		radio->pm_lost = true;
+		radio->pm_was_up = false;
+		radio->pm_suspended = false;
+		mutex_unlock(&radio->state_lock);
+		for (int i = 0; i < radio->requested_irqs; i++)
+			enable_irq(pci_irq_vector(pdev, i));
+		centauri_reset_request(pdev);
 		return 0;
 	}
 	/* The PCI core has restored D0, configuration space and MSI state. */

@@ -50,6 +50,7 @@ struct centauri_bluetooth {
 	bool d3cold_was_disabled;
 	bool pm_suspended;
 	bool pm_was_running;
+	bool pm_lost;
 };
 
 void centauri_bt_queue_rx(void *glue, u8 type, const u8 *frame, size_t length)
@@ -224,8 +225,12 @@ static void centauri_bt_free(struct centauri_bluetooth *priv)
 {
 	bool drained;
 
-	pci_clear_master(priv->pdev);
-	drained = pci_wait_for_pending_transaction(priv->pdev);
+	if (!priv->pm_lost) {
+		pci_clear_master(priv->pdev);
+		drained = pci_wait_for_pending_transaction(priv->pdev);
+	} else {
+		drained = true;
+	}
 	if (priv->rust)
 		centauri_bt_rust_destroy(priv->rust);
 	/* A failed drain is a hardware fault. Keep coherent allocations alive
@@ -381,10 +386,22 @@ static int centauri_bt_resume(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct centauri_bluetooth *priv = pci_get_drvdata(pdev);
+	u32 id = 0xffffffff;
 
 	if (!priv || !priv->pm_suspended)
 		return 0;
 	priv->pm_suspended = false;
+	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) ||
+	    id != (((u32)pdev->device << 16) | pdev->vendor)) {
+		dev_info(&pdev->dev,
+			 "PM resume: Bluetooth inaccessible/reset (0x%08x); scheduling cold reset\n",
+			 id);
+		priv->pm_lost = true;
+		priv->pm_was_running = false;
+		WRITE_ONCE(priv->shutting_down, true);
+		centauri_reset_request(pdev);
+		return 0;
+	}
 	pci_set_master(pdev);
 	if (priv->pm_was_running && !READ_ONCE(priv->shutting_down)) {
 		WRITE_ONCE(priv->running, true);

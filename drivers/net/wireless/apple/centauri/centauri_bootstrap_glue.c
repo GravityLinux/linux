@@ -45,6 +45,7 @@ struct centauri_boot {
 	bool dma_published;
 	bool d3cold_was_disabled;
 	bool pm_suspended;
+	bool pm_lost;
 	u64 serviced_events;
 	int vectors;
 	int requested_irqs;
@@ -367,8 +368,12 @@ static void centauri_boot_free(struct centauri_boot *boot)
 	 * Do not use devm DMA allocation: teardown ordering is explicit here.
 	 */
 	smp_store_release(&boot->service_running, false);
-	pci_clear_master(boot->pdev);
-	drained = pci_wait_for_pending_transaction(boot->pdev);
+	if (!boot->pm_lost) {
+		pci_clear_master(boot->pdev);
+		drained = pci_wait_for_pending_transaction(boot->pdev);
+	} else {
+		drained = true;
+	}
 	for (int i = 0; i < boot->requested_irqs; i++)
 		free_irq(pci_irq_vector(boot->pdev, i), boot);
 	/* IRQs can no longer queue work. Drain before returning Rust bookkeeping
@@ -621,10 +626,20 @@ static int centauri_boot_resume(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct centauri_boot *boot = pci_get_drvdata(pdev);
+	u32 id = 0xffffffff;
 
 	if (!boot || !boot->pm_suspended)
 		return 0;
 	boot->pm_suspended = false;
+	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) ||
+	    id != (((u32)pdev->device << 16) | pdev->vendor)) {
+		dev_info(&pdev->dev,
+			 "PM resume: device inaccessible/reset (0x%08x); scheduling cold reset\n",
+			 id);
+		boot->pm_lost = true;
+		centauri_reset_request(pdev);
+		return 0;
+	}
 	pci_set_master(pdev);
 	/* Publish resumed bus-master state to IRQ/work acquire loads. */
 	smp_store_release(&boot->service_running, true);

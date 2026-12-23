@@ -27,6 +27,7 @@ struct macsmc_input {
 	struct apple_smc *smc;
 	struct input_dev *input;
 	struct notifier_block nb;
+	bool have_lid;
 	bool wakeup_mode;
 };
 
@@ -125,6 +126,7 @@ static int macsmc_input_probe(struct platform_device *pdev)
 
 	smcin->dev = &pdev->dev;
 	smcin->smc = smc;
+	smcin->have_lid = have_lid;
 	platform_set_drvdata(pdev, smcin);
 
 	smcin->input = devm_input_allocate_device(&pdev->dev);
@@ -186,8 +188,16 @@ static int macsmc_input_pm_prepare(struct device *dev)
 static void macsmc_input_pm_complete(struct device *dev)
 {
 	struct macsmc_input *smcin = dev_get_drvdata(dev);
+	u8 val;
 
 	smcin->wakeup_mode = false;
+
+	if (smcin->have_lid) {
+		if (apple_smc_read_u8(smcin->smc, SMC_KEY(MSLD), &val) >= 0) {
+			input_report_switch(smcin->input, SW_LID, !!val);
+			input_sync(smcin->input);
+		}
+	}
 }
 
 static const struct dev_pm_ops macsmc_input_pm_ops = {

@@ -138,11 +138,42 @@ impl<T: Driver> Adapter<T> {
             ops.suspend_late = Some(Self::suspend_callback);
             ops.resume_early = Some(Self::resume_callback);
         } else {
+            ops.prepare = Some(Self::prepare_callback);
+            ops.complete = Some(Self::complete_callback);
             ops.suspend = Some(Self::suspend_callback);
             ops.resume = Some(Self::resume_callback);
         }
         ops
     };
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    extern "C" fn prepare_callback(dev: *mut bindings::device) -> kernel::ffi::c_int {
+        // SAFETY: The PM core invokes `prepare` only on a bound `platform_device`.
+        let pdev = unsafe {
+            &*container_of!(dev, bindings::platform_device, dev)
+                .cast::<Device<device::CoreInternal<'_>>>()
+        };
+        // SAFETY: `probe_callback` stored `Pin<KBox<T::Data<'_>>>` via `set_drvdata()`.
+        let data = unsafe { pdev.as_ref().drvdata_borrow::<T::Data<'_>>() };
+
+        from_result(|| {
+            T::prepare(pdev, data)?;
+            Ok(0)
+        })
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    extern "C" fn complete_callback(dev: *mut bindings::device) {
+        // SAFETY: The PM core invokes `complete` only on a bound `platform_device`.
+        let pdev = unsafe {
+            &*container_of!(dev, bindings::platform_device, dev)
+                .cast::<Device<device::CoreInternal<'_>>>()
+        };
+        // SAFETY: `probe_callback` stored `Pin<KBox<T::Data<'_>>>` via `set_drvdata()`.
+        let data = unsafe { pdev.as_ref().drvdata_borrow::<T::Data<'_>>() };
+
+        T::complete(pdev, data);
+    }
 
     #[cfg(CONFIG_PM_SLEEP)]
     extern "C" fn suspend_callback(dev: *mut bindings::device) -> kernel::ffi::c_int {
@@ -301,6 +332,27 @@ pub trait Driver {
     ///
     /// Otherwise, release operations for driver resources should be performed in `Drop`.
     fn unbind<'bound>(dev: &'bound Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) {
+        let _ = (dev, this);
+    }
+
+    /// Platform driver system sleep prepare (invoked only when [`Self::HAS_PM`] is `true`
+    /// and [`Self::HAS_LATE_PM`] is `false`).
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn prepare<'bound>(
+        dev: &'bound Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        let _ = (dev, this);
+        Ok(())
+    }
+
+    /// Platform driver system sleep complete (invoked only when [`Self::HAS_PM`] is `true`
+    /// and [`Self::HAS_LATE_PM`] is `false`).
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn complete<'bound>(
+        dev: &'bound Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) {
         let _ = (dev, this);
     }
 

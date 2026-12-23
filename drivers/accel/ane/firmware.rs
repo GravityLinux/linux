@@ -160,6 +160,8 @@ pub(crate) struct Firmware<'bound> {
     channels: [Channel; CHANNELS.len()],
     running: bool,
     disabled: bool,
+    #[cfg(CONFIG_PM_SLEEP)]
+    s2r_suspended: bool,
     local_configured: usize,
     resident: Option<Resident>,
     active: Option<ActiveJob>,
@@ -331,6 +333,8 @@ impl<'bound> Firmware<'bound> {
             channels: [Channel::default(); CHANNELS.len()],
             running: false,
             disabled: false,
+            #[cfg(CONFIG_PM_SLEEP)]
+            s2r_suspended: false,
             local_configured: 0,
             resident: None,
             active: None,
@@ -1058,6 +1062,83 @@ impl<'bound> Firmware<'bound> {
             self.power.set_awake_path();
         }
     }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn prepare_for_s2r(&mut self) -> Result {
+        if self.s2r_suspended {
+            return Ok(());
+        }
+        if self.running {
+            if !self.disabled {
+                let _ = self.terminate_resident();
+            }
+            self.reset_hardware()?;
+            // SAFETY: Reset quiesced DMA, including to the firmware data segment.
+            unsafe { self.data.restore() };
+            self.shared.clear();
+            self.next_iova = DYNAMIC_IOVA;
+            self.channels.fill(Channel::default());
+            self.active = None;
+            self.retired = None;
+            self.resident = None;
+            // SAFETY: Reset quiesced DMA to the entire boot arena.
+            unsafe { self.boot.as_ptr().write_bytes(0, self.boot.size() / 8) };
+            dma_mb(Write);
+        }
+        /*
+         * Runs during PM prepare (before genpd_prepare raises prepared_count) so
+         * pmp_report_ane ("system") actually powers off before pmp-report's
+         * suspend_late snapshots its target mask.
+         */
+        let _ = self.power.deactivate_named(c"system");
+        if let Ok(io) = self.io() {
+            set_pwgate(self.pwgate_regs, false);
+            for &offset in &self.access[..self.local_configured] {
+                let _ = io.try_write64(2, offset);
+            }
+        }
+        self.local_configured = 0;
+        for name in [c"memory", c"task", c"cpu"] {
+            let _ = self.power.deactivate_named(name);
+        }
+        self.s2r_suspended = true;
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn complete_from_s2r(&mut self) -> Result {
+        if !self.s2r_suspended {
+            return Ok(());
+        }
+        self.s2r_suspended = false;
+        for name in [c"cpu", c"task", c"memory"] {
+            self.power.activate_named(name)?;
+        }
+        for &offset in self.access {
+            self.io()?.try_write64(3, offset)?;
+            self.local_configured += 1;
+        }
+        self.power.activate_named(c"system")?;
+        set_pwgate(self.pwgate_regs, true);
+        if self.pwgate_regs.is_some() {
+            for &offset in self.access {
+                self.io()?.try_write64(3, offset)?;
+            }
+        }
+        self.io()?.try_write32(0, CPU_CONTROL)?;
+        if self.pwgate_regs.is_some() {
+            let _ = self.reset[0].reset();
+        }
+        if !self.disabled {
+            if let Err(err) = self.bootstrap() {
+                dev_err!(self.dev, "ANE resume bootstrap failed: {:?}\n", err);
+                let _ = self.reset_hardware();
+                self.disabled = true;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) trait Tensor {
@@ -1067,6 +1148,11 @@ pub(crate) trait Tensor {
 
 impl Drop for Firmware<'_> {
     fn drop(&mut self) {
+        #[cfg(CONFIG_PM_SLEEP)]
+        if self.s2r_suspended {
+            drop(self.irq.take());
+            return;
+        }
         if self.running {
             if !self.disabled {
                 let _ = self.terminate_resident();

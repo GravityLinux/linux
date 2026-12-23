@@ -72,6 +72,7 @@ struct apple_pmp_report {
 	u64 valid_mask;
 	u64 ack_mask;
 	u64 saved_tgt;
+	bool suspended;
 };
 
 static int apple_pmp_report_read_device_flags(struct apple_pmp_report *rep)
@@ -467,6 +468,7 @@ static int apple_pmp_report_suspend_late(struct device *dev)
 	apple_pmp_cpu_vote_suspend(rep->cpu_vote);
 	spin_lock_irqsave(&rep->lock, flags);
 	rep->saved_tgt = readq(rep->base + rep->offsets->tgt_read);
+	rep->suspended = true;
 	spin_unlock_irqrestore(&rep->lock, flags);
 	return 0;
 }
@@ -485,6 +487,7 @@ static int apple_pmp_report_resume_early(struct device *dev)
 			 status);
 
 	spin_lock_irqsave(&rep->lock, flags);
+	rep->suspended = false;
 	writeq(rep->saved_tgt, rep->base + rep->offsets->tgt_write);
 	spin_unlock_irqrestore(&rep->lock, flags);
 
@@ -532,6 +535,10 @@ static int apple_pmp_report_set_state(struct generic_pm_domain *genpd, bool enab
 	unsigned long flags;
 
 	spin_lock_irqsave(&rep->lock, flags);
+	if (rep->suspended) {
+		spin_unlock_irqrestore(&rep->lock, flags);
+		return 0;
+	}
 	old = val = readq(rep->base + rep->offsets->tgt_read);
 	val &= ~bit_val;
 	if (enable)
