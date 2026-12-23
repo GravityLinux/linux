@@ -9,6 +9,7 @@
  */
 
 #include <linux/vmalloc.h>
+#include <linux/execmem.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/highmem.h>
@@ -3507,7 +3508,10 @@ void vfree(const void *addr)
 	if (unlikely(vm->flags & VM_FLUSH_RESET_PERMS))
 		vm_reset_perms(vm);
 
-	vm_area_free_pages(vm, 0, vm->nr_pages);
+	if (unlikely(vm->flags & VM_EXECMEM_POOL))
+		execmem_pool_free_pages(vm->pages, vm->nr_pages);
+	else
+		vm_area_free_pages(vm, 0, vm->nr_pages);
 	kvfree(vm->pages);
 	kfree(vm);
 }
