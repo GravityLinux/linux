@@ -269,6 +269,7 @@ struct apple_dart {
 
 	u32 save_tcr[DART_MAX_STREAMS];
 	u32 save_ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
+	bool state_saved;
 
 	u64 *locked_ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
 };
@@ -2346,9 +2347,8 @@ int apple_dart_retained_state(struct device *dev, u32 *enabled)
 }
 EXPORT_SYMBOL_GPL(apple_dart_retained_state);
 
-static __maybe_unused int apple_dart_suspend(struct device *dev)
+static __maybe_unused void apple_dart_save_state(struct apple_dart *dart)
 {
-	struct apple_dart *dart = dev_get_drvdata(dev);
 	unsigned int sid, idx;
 
 	/*
@@ -2366,8 +2366,92 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 			dart->save_ttbr[sid][idx] =
 				readl(dart->regs + DART_TTBR(dart, sid, idx));
 	}
+}
+
+static __maybe_unused int apple_dart_pm_prepare(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	/*
+	 * DARTs without a Linux power-domain (e.g. sep_dart, whose power domain
+	 * is autonomously power-gated by SEP firmware during consumer suspend)
+	 * may already be power-gated by the time suspend_noirq runs. Snapshot
+	 * their TCR/TTBR early in prepare while the hardware is guaranteed on.
+	 */
+	if (!dev->pm_domain && !pm_runtime_status_suspended(dev)) {
+		apple_dart_save_state(dart);
+		dart->state_saved = true;
+	}
 
 	return 0;
+}
+
+static __maybe_unused void apple_dart_pm_complete(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	dart->state_saved = false;
+}
+
+static __maybe_unused int apple_dart_suspend(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	if (!dart->state_saved)
+		apple_dart_save_state(dart);
+
+	return 0;
+}
+
+static __maybe_unused bool apple_dart_state_retained(struct apple_dart *dart)
+{
+	unsigned int sid, idx, i;
+	bool any_active = false;
+
+	if (dart->dapf)
+		return false;
+
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		u32 cur_tcr = readl(dart->regs + DART_TCR(dart, sid));
+
+		if (dart->sid_remap && dart->sid_remap[sid] != sid) {
+			u32 expected = DART_T8110_TCR_REMAP_ENABLE |
+				FIELD_PREP(DART_T8110_TCR_REMAP,
+					   dart->sid_remap[sid]);
+			if (cur_tcr != expected)
+				return false;
+			continue;
+		}
+
+		if (cur_tcr != dart->save_tcr[sid])
+			return false;
+		if (cur_tcr)
+			any_active = true;
+
+		for (idx = 0; idx < dart->hw->ttbr_count; idx++) {
+			u32 cur_ttbr = readl(dart->regs + DART_TTBR(dart, sid, idx));
+
+			if (cur_ttbr != dart->save_ttbr[sid][idx])
+				return false;
+			if (cur_ttbr)
+				any_active = true;
+		}
+	}
+
+	if (!any_active)
+		return false;
+
+	if (dart->hw->type == DART_T8110) {
+		for (i = 0; i < BITS_TO_U32(dart->num_streams); i++) {
+			unsigned int rem = dart->num_streams - i * 32;
+			u32 mask = rem >= 32 ? U32_MAX : (BIT(rem) - 1);
+
+			if ((readl(dart->regs + dart->hw->enable_streams + 4 * i) & mask) != mask)
+				return false;
+		}
+	}
+
+	return true;
 }
 
 static __maybe_unused int apple_dart_resume(struct device *dev)
@@ -2375,6 +2459,8 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	struct apple_dart *dart = dev_get_drvdata(dev);
 	unsigned int sid, idx;
 	int ret;
+
+	dart->state_saved = false;
 
 	/*
 	 * If a locked DART remained locked across suspend (e.g. AON or s2idle),
@@ -2407,6 +2493,13 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 		dev_info(dev, "DART resume: unlocked after S2R (lock=%#x), restoring TCR0=%#x TTBR0=%#x\n",
 			 readl(dart->regs + dart->hw->lock),
 			 dart->save_tcr[0], dart->save_ttbr[0][0]);
+	} else if (apple_dart_state_retained(dart)) {
+		/*
+		 * Always-On (AON) DARTs such as aop_dart stay powered across S2R
+		 * while their coprocessor remains live. Resetting them would
+		 * briefly clear TCRs/TTBRs and fault active AON DMA.
+		 */
+		return 0;
 	}
 
 	ret = apple_dart_hw_reset(dart);
@@ -2438,6 +2531,8 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops apple_dart_pm_ops = {
+	.prepare = pm_sleep_ptr(apple_dart_pm_prepare),
+	.complete = pm_sleep_ptr(apple_dart_pm_complete),
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
 				  pm_runtime_force_resume)
 	RUNTIME_PM_OPS(apple_dart_suspend, apple_dart_resume, NULL)
