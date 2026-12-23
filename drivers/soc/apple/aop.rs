@@ -1114,7 +1114,7 @@ impl AOP for AopData {
             self.suspending.store(false, Relaxed);
             return Ok(());
         }
-        let ret = {
+        let ret = (|| -> Result<()> {
             let mut guard = self.rtkit.lock();
             if let Some(mut rtk) = guard.as_mut().as_pin_mut() {
                 rtk.as_mut().resume_mbox()?;
@@ -1127,11 +1127,9 @@ impl AOP for AopData {
                         return Err(Error::from_errno(r));
                     }
                 }
-                Ok(())
-            } else {
-                Ok(())
             }
-        };
+            Ok(())
+        })();
         self.suspending.store(false, Relaxed);
         if ret.is_ok() {
             {

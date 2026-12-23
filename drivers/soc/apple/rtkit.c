@@ -397,8 +397,8 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 	return 0;
 
 error:
-	dev_err(rtk->dev, "RTKit: failed buffer request for 0x%zx bytes (%d)\n",
-		buffer->size, err);
+	dev_err(rtk->dev, "RTKit: failed buffer request for 0x%zx bytes at %pad (%d)\n",
+		buffer->size, &buffer->iova, err);
 
 	buffer->buffer = NULL;
 	buffer->iomem = NULL;

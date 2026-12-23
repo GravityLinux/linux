@@ -106,6 +106,9 @@ struct admac_chan {
 	struct tasklet_struct tasklet;
 
 	u32 carveout;
+	u32 bus_width;
+	u32 fifoctl;
+	bool configured;
 
 	spinlock_t lock;
 	struct admac_tx *current_tx;
@@ -498,11 +501,29 @@ static void admac_start_current_tx(struct admac_chan *adchan)
 	admac_reset_rings(adchan);
 	writel_relaxed(0, adchan->regs + REG_CHAN_CTL);
 	if (ad->split_channels) {
+		/* Restore split-bank controller enable and SRAM carveout after S2R/power-gate. */
+		writel_relaxed(0x18080001, ad->base + REG_CTL);
+		ad->ctl_initialized = true;
+		if (adchan->carveout)
+			writel_relaxed(adchan->carveout,
+				       adchan->regs + REG_CHAN_SRAM_CARVEOUT);
 		/* T8132 separates the memory and peripheral sides of a channel. */
 		writel_relaxed(0x29b0000, adchan->regs + REG_CHAN_CONFIG);
 		writel_relaxed(0x302, adchan->regs + REG_CHAN_BURST);
 		writel_relaxed(CHAN_ENABLE_MEMORY | CHAN_ENABLE_PERIPHERAL,
 			       adchan->regs + REG_CHAN_ENABLE);
+	} else if (adchan->carveout) {
+		writel_relaxed(adchan->carveout,
+			       adchan->regs + REG_CHAN_SRAM_CARVEOUT);
+	}
+
+	if (ad->set_unk28) {
+		writel_relaxed(T603X_UNK_28_VAL, ad->base + REG_UNK_28);
+		writel_relaxed(T603X_UNK_28_VAL, ad->base + REG_UNK_2C);
+	}
+	if (adchan->configured) {
+		writel_relaxed(adchan->bus_width, adchan->regs + REG_BUS_WIDTH);
+		writel_relaxed(adchan->fifoctl, adchan->regs + REG_CHAN_FIFOCTL);
 	}
 
 	admac_cyclic_write_one_desc(ad, ch, adchan->current_tx);
@@ -786,6 +807,17 @@ static int admac_device_config(struct dma_chan *chan,
 	u32 bus_width = readl_relaxed(adchan->regs + REG_BUS_WIDTH) &
 		~(BUS_WIDTH_WORD_SIZE | BUS_WIDTH_FRAME_SIZE);
 
+	if (ad->split_channels) {
+		writel_relaxed(0x18080001, ad->base + REG_CTL);
+		ad->ctl_initialized = true;
+		if (adchan->carveout)
+			writel_relaxed(adchan->carveout,
+				       adchan->regs + REG_CHAN_SRAM_CARVEOUT);
+	} else if (adchan->carveout) {
+		writel_relaxed(adchan->carveout,
+			       adchan->regs + REG_CHAN_SRAM_CARVEOUT);
+	}
+
 	if (ad->set_unk28) {
 		writel_relaxed(T603X_UNK_28_VAL, ad->base + REG_UNK_28);
 		writel_relaxed(T603X_UNK_28_VAL, ad->base + REG_UNK_2C);
@@ -828,7 +860,12 @@ static int admac_device_config(struct dma_chan *chan,
 		return -EINVAL;
 	}
 
-	writel_relaxed(bus_width, adchan->regs + REG_BUS_WIDTH);
+	adchan->bus_width = bus_width;
+	adchan->fifoctl = FIELD_PREP(CHAN_FIFOCTL_LIMIT, 0x30 * wordsize)
+		| FIELD_PREP(CHAN_FIFOCTL_THRESHOLD, 0x18 * wordsize);
+	adchan->configured = true;
+
+	writel_relaxed(adchan->bus_width, adchan->regs + REG_BUS_WIDTH);
 
 	/*
 	 * By FIFOCTL_LIMIT we seem to set the maximal number of bytes allowed to be
@@ -837,9 +874,7 @@ static int admac_device_config(struct dma_chan *chan,
 	 *
 	 * The numbers we set are more or less arbitrary.
 	 */
-	writel_relaxed(FIELD_PREP(CHAN_FIFOCTL_LIMIT, 0x30 * wordsize)
-		       | FIELD_PREP(CHAN_FIFOCTL_THRESHOLD, 0x18 * wordsize),
-		       adchan->regs + REG_CHAN_FIFOCTL);
+	writel_relaxed(adchan->fifoctl, adchan->regs + REG_CHAN_FIFOCTL);
 
 	return 0;
 }
@@ -1028,10 +1063,31 @@ static const struct of_device_id admac_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, admac_of_match);
 
+static int admac_pm_suspend(struct device *dev)
+{
+	struct admac_data *ad = dev_get_drvdata(dev);
+
+	ad->ctl_initialized = false;
+	return 0;
+}
+
+static int admac_pm_resume(struct device *dev)
+{
+	/*
+	 * Defer REG_CTL and REG_CHAN_SRAM_CARVEOUT restoration until the audio
+	 * client has woken AOP (PW0) and calls device_config / issue_pending,
+	 * avoiding MMIO access while AOP-gated LEAP banks may still be idle.
+	 */
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(admac_pm_ops, admac_pm_suspend, admac_pm_resume);
+
 static struct platform_driver apple_admac_driver = {
 	.driver = {
 		.name = "apple-admac",
 		.of_match_table = admac_of_match,
+		.pm = pm_sleep_ptr(&admac_pm_ops),
 	},
 	.probe = admac_probe,
 	.remove = admac_remove,

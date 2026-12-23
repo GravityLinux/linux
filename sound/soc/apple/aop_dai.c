@@ -1837,9 +1837,65 @@ static int aop_dai_child_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int aop_dai_child_suspend(struct device *dev)
+{
+	struct aop_dai_priv *d = dev_get_drvdata(dev);
+	unsigned long flags;
+
+	if (!d)
+		return 0;
+
+	spin_lock_irqsave(&d->dma_lock, flags);
+	aop_spkr_dma_stop_atomic(d);
+	spin_unlock_irqrestore(&d->dma_lock, flags);
+	hrtimer_cancel(&d->poll_timer);
+	cancel_delayed_work_sync(&d->notify_work);
+	if (d->dma)
+		dmaengine_terminate_sync(d->dma);
+
+	mutex_lock(&d->lock);
+	if (d->spkr_pwrd)
+		aop_spkr_stop_pwrd_locked(d);
+	if (d->raw_mic) {
+		d->raw_mic->running = false;
+		d->raw_mic->powered = false;
+	}
+	mutex_unlock(&d->lock);
+	return 0;
+}
+
+static int aop_dai_child_resume(struct device *dev)
+{
+	struct aop_dai_priv *d = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (!d)
+		return 0;
+
+	mutex_lock(&d->lock);
+	if (d->speaker_warm_held || d->pwr_users > 0 || d->powered) {
+		ret = aop_spkr_power_locked(d, APPLE_AOP_PWR_PW0, 0);
+		if (!ret && (d->flags & APPLE_AOP_DAI_F_PROP701))
+			ret = apple_aop_audio_configure_prop701(d->context,
+								d->channels,
+								d->has_sense_rx);
+		if (ret)
+			dev_warn(dev, "failed to restore AOP speaker PW0 on resume: %d\n",
+				 ret);
+	}
+	mutex_unlock(&d->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(aop_dai_child_pm_ops,
+				aop_dai_child_suspend, aop_dai_child_resume);
+
 static struct platform_driver aop_dai_child_driver = {
 	.probe = aop_dai_child_probe,
-	.driver = { .name = "apple-aop-dai" },
+	.driver = {
+		.name = "apple-aop-dai",
+		.pm = pm_sleep_ptr(&aop_dai_child_pm_ops),
+	},
 };
 static DEFINE_MUTEX(aop_dai_driver_lock);
 static unsigned int aop_dai_driver_users;
