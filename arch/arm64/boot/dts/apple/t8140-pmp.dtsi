@@ -92,6 +92,14 @@
 			power-domains = <&ps_venc0_sys>;
 		};
 
+		pmp_report_ave1: report@10 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <16>;
+			label = "pmp-ave1";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_venc1_sys>;
+		};
+
 		pmp_report_avd: report@11 {
 			compatible = "apple,t6000-pmp-v2-report-entry";
 			reg = <17>;
