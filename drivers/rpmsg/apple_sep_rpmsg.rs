@@ -15,7 +15,10 @@
 use core::{
     arch::asm,
     pin::Pin,
-    sync::atomic::AtomicBool, //
+    sync::atomic::{
+        AtomicBool,
+        AtomicU8, //
+    },
 };
 #[cfg(CONFIG_PM_SLEEP)]
 use core::sync::atomic::Ordering;
@@ -67,7 +70,13 @@ use kernel::{
     }, //
 };
 #[cfg(CONFIG_PM_SLEEP)]
-use kernel::pm;
+use kernel::{
+    pm,
+    time::{
+        delay::fsleep,
+        Delta, //
+    },
+};
 
 const SEP_EP_CNTL: u8 = 0x00;
 const SEP_EP_DISCOVER: u8 = 0xfd;
@@ -84,7 +93,17 @@ const SEP_CNTL_SET_OOL_IN_ADDR: u8 = 0x02;
 const SEP_CNTL_SET_OOL_OUT_ADDR: u8 = 0x03;
 const SEP_CNTL_SET_OOL_IN_SIZE: u8 = 0x04;
 const SEP_CNTL_SET_OOL_OUT_SIZE: u8 = 0x05;
+#[cfg(CONFIG_PM_SLEEP)]
+const SEP_CNTL_SLEEP: u8 = 0x0c;
+#[cfg(CONFIG_PM_SLEEP)]
+const SEP_CNTL_SLEEP_DEEP: u8 = 0x02;
 const SEP_CNTL_ACTIVE: u8 = 0x0d;
+
+const SEP_SUSP_NONE: u8 = 0;
+#[cfg(CONFIG_PM_SLEEP)]
+const SEP_SUSP_S2IDLE: u8 = 1;
+#[cfg(CONFIG_PM_SLEEP)]
+const SEP_SUSP_DEEP: u8 = 2;
 const SEP_CNTL_KEYWRAP_ACTIVE: u8 = 0x10;
 const SEP_CNTL_NAP_REQ: u8 = 0x11;
 const SEP_CNTL_NAP_OK: u8 = 0x12;
@@ -98,6 +117,8 @@ const SEP_MAX_OOL_BYTES: usize = 16 * SEP_PAGE_16K; // 256 KiB sanity cap
 const SEP_EARLY_RX_MAX: usize = 32;
 const SEP_RX_FIFO_SIZE: usize = 128;
 const SEP_CNTL_TIMEOUT_MS: u32 = 5000;
+#[cfg(CONFIG_PM_SLEEP)]
+const SEP_CNTL_SLEEP_TIMEOUT_MS: u32 = 15000;
 
 #[inline]
 fn sep_msg_ep(m: u64) -> u8 {
@@ -188,6 +209,7 @@ struct CntlWait {
     next_tag: u8,
     waiting_tag: Option<u8>,
     reply_data: Option<u32>,
+    active_seq: u32,
 }
 
 impl CntlWait {
@@ -196,6 +218,7 @@ impl CntlWait {
             next_tag: 0,
             waiting_tag: None,
             reply_data: None,
+            active_seq: 0,
         }
     }
 }
@@ -306,8 +329,12 @@ struct SepState {
     shmem: Mutex<Option<Coherent<[u8]>>>,
     #[pin]
     chrdev: Mutex<Option<Pin<KBox<ChrdevHost<SepEndpoint>>>>>,
+    #[pin]
+    pending_epts: Mutex<KVec<(u8, [u8; 4], usize)>>,
     #[allow(dead_code)]
-    suspended: AtomicBool,
+    suspending: AtomicBool,
+    #[allow(dead_code)]
+    suspend_mode: AtomicU8,
     eps: KVec<Arc<EpState>>,
 }
 
@@ -350,7 +377,9 @@ impl SepState {
                 mbox <- new_mutex!(None),
                 shmem <- new_mutex!(None),
                 chrdev <- new_mutex!(None),
-                suspended: AtomicBool::new(false),
+                pending_epts <- new_mutex!(KVec::new()),
+                suspending: AtomicBool::new(false),
+                suspend_mode: AtomicU8::new(SEP_SUSP_NONE),
                 eps,
             }),
             GFP_KERNEL,
@@ -364,6 +393,10 @@ impl SepState {
     }
 
     fn cntl_rpc(&self, typ: u8, param: u8, data: u32) -> Result {
+        self.cntl_rpc_timeout(typ, param, data, SEP_CNTL_TIMEOUT_MS)
+    }
+
+    fn cntl_rpc_timeout(&self, typ: u8, param: u8, data: u32, timeout_ms: u32) -> Result {
         let _rpc_guard = self.cntl_rpc_lock.lock();
 
         let tag = {
@@ -385,7 +418,7 @@ impl SepState {
         }
 
         let mut wait = self.cntl_wait.lock();
-        let mut rem = msecs_to_jiffies(SEP_CNTL_TIMEOUT_MS);
+        let mut rem = msecs_to_jiffies(timeout_ms);
         while wait.reply_data.is_none() {
             match self.cntl_cv.wait_interruptible_timeout(&mut wait, rem) {
                 CondVarTimeoutResult::Woken { jiffies } => {
@@ -510,6 +543,29 @@ impl SepState {
         Ok(())
     }
 
+    fn register_eptdev(&self, ep_id: u8, name_bytes: [u8; 4], name_len: usize) {
+        let name = core::str::from_utf8(&name_bytes[..name_len]).unwrap_or("?");
+        let mut ch_buf = [0u8; 24];
+        let prefix = b"apple-sep-";
+        let total_len = prefix.len() + name_len;
+        ch_buf[..prefix.len()].copy_from_slice(prefix);
+        ch_buf[prefix.len()..total_len].copy_from_slice(&name_bytes[..name_len]);
+        let ch_name = core::str::from_utf8(&ch_buf[..total_len]).unwrap_or("apple-sep");
+
+        let chrdev_guard = self.chrdev.lock();
+        if let Some(host) = chrdev_guard.as_ref() {
+            if let Err(e) = host.as_ref().create_eptdev(ch_name, ep_id as u32, ep_id as u32) {
+                dev_err!(
+                    self.dev,
+                    "failed to create rpmsg_char for ep {:#04x} ({}): {:?}\n",
+                    ep_id,
+                    name,
+                    e
+                );
+            }
+        }
+    }
+
     fn handle_discover(&self, msg0: u64) {
         let typ = sep_msg_type(msg0);
         let ep_id = sep_msg_param(msg0);
@@ -607,25 +663,16 @@ impl SepState {
             return;
         }
 
-        let mut ch_buf = [0u8; 24];
-        let prefix = b"apple-sep-";
-        let total_len = prefix.len() + name_len;
-        ch_buf[..prefix.len()].copy_from_slice(prefix);
-        ch_buf[prefix.len()..total_len].copy_from_slice(&name_bytes[..name_len]);
-        let ch_name = core::str::from_utf8(&ch_buf[..total_len]).unwrap_or("apple-sep");
-
-        let chrdev_guard = self.chrdev.lock();
-        if let Some(host) = chrdev_guard.as_ref() {
-            if let Err(e) = host.as_ref().create_eptdev(ch_name, ep_id as u32, ep_id as u32) {
-                dev_err!(
-                    self.dev,
-                    "failed to create rpmsg_char for ep {:#04x} ({}): {:?}\n",
-                    ep_id,
-                    name,
-                    e
-                );
-            }
+        #[cfg(CONFIG_PM_SLEEP)]
+        if self.suspending.load(Ordering::Acquire) {
+            let _ = self
+                .pending_epts
+                .lock()
+                .push((ep_id, name_bytes, name_len), GFP_KERNEL);
+            return;
         }
+
+        self.register_eptdev(ep_id, name_bytes, name_len);
     }
 
     fn handle_cntl(&self, msg0: u64) {
@@ -654,6 +701,11 @@ impl SepState {
                 SEP_CNTL_REPLY => return, // unsolicited NOP
                 SEP_CNTL_ACTIVE => {
                     dev_info!(self.dev, "SEP active (boot complete)\n");
+                    {
+                        let mut wait = self.cntl_wait.lock();
+                        wait.active_seq = wait.active_seq.wrapping_add(1);
+                    }
+                    self.cntl_cv.notify_all();
                     return;
                 }
                 SEP_CNTL_KEYWRAP_ACTIVE => {
@@ -819,23 +871,117 @@ impl SepState {
     fn suspend_s2idle(&self) -> Result {
         // Under s2idle the SoC does not power-collapse and SEP stays powered
         // with its TZ0 RAM and mailbox state intact (sending cntl Sleep 0x0c
-        // param=2 halts SEP OS for SoC power-off and requires a Boot ROM
-        // reset/RAM-resume to wake). Synchronize with any in-flight cntl RPC
-        // and leave SEP running; SEP manages idle nap autonomously via 0x11/0x12.
+        // param=2 halts SEP OS for SoC power-off). Synchronize with any
+        // in-flight cntl RPC and leave SEP running; SEP manages idle nap
+        // autonomously via 0x11/0x12.
         let _rpc_guard = self.cntl_rpc_lock.lock();
-        self.suspended.store(true, Ordering::Release);
+        self.suspending.store(true, Ordering::Release);
+        self.suspend_mode.store(SEP_SUSP_S2IDLE, Ordering::Release);
         dev_dbg!(self.dev, "SEP retained for s2idle\n");
         Ok(())
     }
 
     #[cfg(CONFIG_PM_SLEEP)]
-    fn resume_s2idle(&self) -> Result {
-        if !self.suspended.swap(false, Ordering::AcqRel) {
-            return Ok(());
+    fn suspend_deep(&self) -> Result {
+        // Defer any late rpmsg_char device_add() while parent is suspending,
+        // then request SEP OS to halt cleanly for SoC power collapse (cntl
+        // Sleep 0x0c, param=2) and clear I2A FIFO ENABLE so SEP autonomously
+        // power-gates PS_SEP while retaining its TZ0 RAM image.
+        self.suspending.store(true, Ordering::Release);
+        if let Err(e) = self.cntl_rpc_timeout(
+            SEP_CNTL_SLEEP,
+            SEP_CNTL_SLEEP_DEEP,
+            0,
+            SEP_CNTL_SLEEP_TIMEOUT_MS,
+        ) {
+            self.suspending.store(false, Ordering::Release);
+            self.flush_pending_epts();
+            return Err(e);
         }
+        {
+            let guard = self.mbox.lock();
+            if let Some(mbox) = guard.as_ref() {
+                mbox.stop_retained();
+            }
+        }
+        self.suspend_mode.store(SEP_SUSP_DEEP, Ordering::Release);
+        // Allow SEP hardware sequencer to complete its autonomous power-gate
+        // before PSCI/A2M teardown checks PS_SEP.
+        fsleep(Delta::from_millis(50));
+        dev_info!(self.dev, "SEP suspended (deep)\n");
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn flush_pending_epts(&self) {
+        let pending: KVec<(u8, [u8; 4], usize)> = {
+            let mut guard = self.pending_epts.lock();
+            core::mem::take(&mut *guard)
+        };
+        for (ep_id, name_bytes, name_len) in pending {
+            self.register_eptdev(ep_id, name_bytes, name_len);
+        }
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume_s2idle(&self) -> Result {
         self.cntl_rpc(SEP_CNTL_NOP, 0, 0)?;
         dev_info!(self.dev, "SEP resumed (s2idle)\n");
         Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn wait_active(&self, prev_seq: u32, timeout_ms: u32) -> Result {
+        let mut wait = self.cntl_wait.lock();
+        let mut rem = msecs_to_jiffies(timeout_ms);
+        while wait.active_seq == prev_seq {
+            match self.cntl_cv.wait_interruptible_timeout(&mut wait, rem) {
+                CondVarTimeoutResult::Woken { jiffies } => {
+                    rem = jiffies;
+                    if rem == 0 && wait.active_seq == prev_seq {
+                        return Err(ETIMEDOUT);
+                    }
+                }
+                CondVarTimeoutResult::Timeout => return Err(ETIMEDOUT),
+                CondVarTimeoutResult::Signal { .. } => return Err(ERESTARTSYS),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume_deep(&self) -> Result {
+        let prev_active = self.cntl_wait.lock().active_seq;
+        {
+            let guard = self.mbox.lock();
+            if let Some(mbox) = guard.as_ref() {
+                mbox.start_retained()?;
+            }
+        }
+
+        // Clearing DEV_DISABLE and raising PS_SEP on M2A wake restores SEP power,
+        // and sending a host Wake doorbell (cntl 0x0d, tag=0) wakes SEP from
+        // retained TZ0 RAM. Wait for SEP_CNTL_ACTIVE (~2-3 ms) before probing
+        // bidirectional liveness via cntl NOP.
+        self.send_raw(sep_make_msg(SEP_EP_CNTL, 0, SEP_CNTL_ACTIVE, 0, 0), false)?;
+        self.wait_active(prev_active, SEP_CNTL_TIMEOUT_MS)?;
+
+        self.cntl_rpc(SEP_CNTL_NOP, 0, 0)?;
+        dev_info!(self.dev, "SEP resumed (deep)\n");
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume(&self) -> Result {
+        let mode = self.suspend_mode.swap(SEP_SUSP_NONE, Ordering::AcqRel);
+        let ret = match mode {
+            SEP_SUSP_S2IDLE => self.resume_s2idle(),
+            SEP_SUSP_DEEP => self.resume_deep(),
+            _ => Ok(()),
+        };
+        self.suspending.store(false, Ordering::Release);
+        self.flush_pending_epts();
+        ret
     }
 }
 
@@ -972,10 +1118,11 @@ impl platform::Driver for SepDriver {
         _pdev: &'bound platform::Device<Core<'_>>,
         this: Pin<&Self::Data<'bound>>,
     ) -> Result {
-        if !pm::DomainAttachments::is_s2idle() {
-            return Err(EOPNOTSUPP);
+        if pm::DomainAttachments::is_s2idle() {
+            this.sep.suspend_s2idle()
+        } else {
+            this.sep.suspend_deep()
         }
-        this.sep.suspend_s2idle()
     }
 
     #[cfg(CONFIG_PM_SLEEP)]
@@ -983,7 +1130,7 @@ impl platform::Driver for SepDriver {
         _pdev: &'bound platform::Device<Core<'_>>,
         this: Pin<&Self::Data<'bound>>,
     ) -> Result {
-        this.sep.resume_s2idle()
+        this.sep.resume()
     }
 }
 

@@ -85,6 +85,18 @@ impl<T: MailCallback> Mailbox<T> {
         // SAFETY: Calling the c function, `mbox` is a valid pointer
         to_result(unsafe { bindings::apple_mbox_send(self.mbox, msg, atomic) })
     }
+
+    /// Stops the mailbox for retained sleep, clearing the I2A FIFO enable bit.
+    pub fn stop_retained(&self) {
+        // SAFETY: `mbox` is a valid pointer owned by `self`.
+        unsafe { bindings::apple_mbox_stop_retained(self.mbox) };
+    }
+
+    /// Restarts the mailbox after retained sleep, resetting and enabling the I2A FIFO.
+    pub fn start_retained(&self) -> Result<()> {
+        // SAFETY: `mbox` is a valid pointer owned by `self`.
+        to_result(unsafe { bindings::apple_mbox_start_retained(self.mbox) })
+    }
 }
 
 impl<T: MailCallback> Drop for Mailbox<T> {

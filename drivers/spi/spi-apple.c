@@ -500,6 +500,7 @@ static int apple_spi_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return ret;
 
+	platform_set_drvdata(pdev, ctlr);
 	apple_spi_init(spi);
 
 	ret = devm_spi_register_controller(&pdev->dev, ctlr);
@@ -516,11 +517,30 @@ static const struct of_device_id apple_spi_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, apple_spi_of_match);
 
+static int apple_spi_suspend(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+
+	return spi_controller_suspend(ctlr);
+}
+
+static int apple_spi_resume(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
+
+	apple_spi_init(spi);
+	return spi_controller_resume(ctlr);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_spi_pm_ops, apple_spi_suspend, apple_spi_resume);
+
 static struct platform_driver apple_spi_driver = {
 	.probe = apple_spi_probe,
 	.driver = {
 		.name = "apple-spi",
 		.of_match_table = apple_spi_of_match,
+		.pm = pm_sleep_ptr(&apple_spi_pm_ops),
 	},
 };
 module_platform_driver(apple_spi_driver);
