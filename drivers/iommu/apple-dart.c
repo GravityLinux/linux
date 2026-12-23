@@ -626,8 +626,8 @@ apple_dart_t8110_hw_invalidate_range_locked(struct apple_dart_stream_map *stream
 			DART_STREAM_COMMAND_BUSY_TIMEOUT);
 		if (ret) {
 			dev_err(dart->dev,
-				"changed range invalidation timed out for SID %d\n",
-				sid);
+				"changed range invalidation timed out for SID %d (cmd=%#x)\n",
+				sid, val);
 			return ret;
 		}
 	}

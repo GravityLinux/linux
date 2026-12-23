@@ -1111,6 +1111,12 @@ impl<'bound> Firmware<'bound> {
             return Ok(());
         }
         self.s2r_suspended = false;
+        /*
+         * Flush genpd_complete()'s asynchronous power_off_work on pm_wq so
+         * suspended PM/PMP domains transition cleanly to OFF before we
+         * re-activate them (avoiding a stale ON state from resume_noirq).
+         */
+        Domains::flush_pm_wq();
         for name in [c"cpu", c"task", c"memory"] {
             self.power.activate_named(name)?;
         }
@@ -1125,6 +1131,8 @@ impl<'bound> Firmware<'bound> {
                 self.io()?.try_write64(3, offset)?;
             }
         }
+        /* Wait briefly for PMP/PMGR power-rail settle on warm S2R resume. */
+        fsleep(Delta::from_millis(5));
         self.io()?.try_write32(0, CPU_CONTROL)?;
         if self.pwgate_regs.is_some() {
             let _ = self.reset[0].reset();

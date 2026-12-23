@@ -581,6 +581,10 @@ impl PowerController {
 
     /// Re-enable power/DVFS management after system S2R resume.
     pub(crate) fn resume_after_s2r(self: &Arc<Self>) {
+        self.boosted_fast.store(false, Ordering::Release);
+        self.boost_pending.store(false, Ordering::Release);
+        self.submit_count.store(0, Ordering::Relaxed);
+        self.burst_start_ns.store(0, Ordering::Relaxed);
         self.state.lock().stopped = false;
         self.apply_initial_idle();
     }
@@ -589,6 +593,10 @@ impl PowerController {
     pub(crate) fn shutdown(&self, fw: Option<&mut FirmwareSession>) {
         let mut st = self.state.lock();
         st.stopped = true;
+        self.boosted_fast.store(false, Ordering::Release);
+        self.boost_pending.store(false, Ordering::Release);
+        self.submit_count.store(0, Ordering::Relaxed);
+        self.burst_start_ns.store(0, Ordering::Relaxed);
         match self.spec {
             PowerSpec::FirmwareAutonomous => {}
             PowerSpec::PmpActivityVoteOnly => {

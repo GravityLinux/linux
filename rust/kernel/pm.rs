@@ -153,6 +153,20 @@ impl<'bound> DomainAttachments<'bound> {
         // suspend callbacks run (`PM_SUSPEND_TO_IDLE == 1`).
         unsafe { bindings::pm_suspend_target_state == 1 }
     }
+
+    /// Flush pending asynchronous genpd/runtime-PM work queued on `pm_wq`
+    /// (for example `genpd_queue_power_off_work` from `genpd_complete`).
+    #[cfg(CONFIG_PM_SLEEP)]
+    #[inline(never)]
+    pub fn flush_pm_wq() {
+        // SAFETY: `pm_wq` is initialized during early boot and valid for the
+        // lifetime of the kernel; callers are in sleepable PM context.
+        unsafe {
+            if !bindings::pm_wq.is_null() {
+                bindings::__flush_workqueue(bindings::pm_wq);
+            }
+        }
+    }
 }
 
 impl Drop for DomainAttachments<'_> {
