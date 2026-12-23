@@ -60,6 +60,10 @@ use kernel::{
         CondVar,
         Mutex, //
     },
+    time::{
+        delay::fsleep,
+        Delta, //
+    },
     types::ForeignOwnable,
     workqueue::{
         self,
@@ -86,12 +90,14 @@ const AFK_OPC_INIT_TX: u64 = 0x8a;
 const AFK_OPC_INIT_UNK: u64 = 0x8c;
 const AFK_OPC_SEND: u64 = 0xa2;
 const AFK_OPC_START_ACK: u64 = 0x86;
+const AFK_OPC_SLEEP_ACK: u64 = 0x87;
 const AFK_OPC_SHUTDOWN_ACK: u64 = 0xc1;
 const AFK_OPC_RECV: u64 = 0x85;
 const AFK_MSG_GET_BUF_ACK: u64 = 0xa1 << 48;
 const AFK_MSG_INIT: u64 = AFK_OPC_INIT << 48;
 const AFK_MSG_INIT_ACK: u64 = 0xa0 << 48;
 const AFK_MSG_START: u64 = 0xa3 << 48;
+const AFK_MSG_SLEEP: u64 = 0xa4 << 48;
 const AFK_MSG_SHUTDOWN: u64 = 0xc0 << 48;
 const AFK_RB_BLOCK_STEP: usize = 0x40;
 const EPIC_TYPE_NOTIFY: u32 = 0;
@@ -248,7 +254,7 @@ impl AFKEndpoint {
                 self.recv_get_buf(client.dev.clone(), rtkit, msg)?;
             }
             AFK_OPC_INIT_UNK => {} // no-op
-            AFK_OPC_START_ACK => {}
+            AFK_OPC_START_ACK | AFK_OPC_SLEEP_ACK => {}
             AFK_OPC_INIT_RX => {
                 if self.rxbuf.is_some() {
                     dev_err!(
@@ -689,6 +695,38 @@ impl AopRtKit {
             Self::OslogNoSize(r) => unsafe { Pin::new_unchecked(r) }.send_message(ep, msg),
         }
     }
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn idle_ap(self: Pin<&mut Self>) -> Result<()> {
+        // SAFETY: Structural pin projection; inner RtKit is never moved out.
+        match unsafe { self.get_unchecked_mut() } {
+            Self::Standard(r) => unsafe { Pin::new_unchecked(r) }.idle_ap(),
+            Self::OslogNoSize(r) => unsafe { Pin::new_unchecked(r) }.idle_ap(),
+        }
+    }
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn wake_ap(self: Pin<&mut Self>) -> Result<()> {
+        // SAFETY: Structural pin projection; inner RtKit is never moved out.
+        match unsafe { self.get_unchecked_mut() } {
+            Self::Standard(r) => unsafe { Pin::new_unchecked(r) }.wake_ap(),
+            Self::OslogNoSize(r) => unsafe { Pin::new_unchecked(r) }.wake_ap(),
+        }
+    }
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend_mbox(self: Pin<&mut Self>) {
+        // SAFETY: Structural pin projection; inner RtKit is never moved out.
+        match unsafe { self.get_unchecked_mut() } {
+            Self::Standard(r) => unsafe { Pin::new_unchecked(r) }.suspend_mbox(),
+            Self::OslogNoSize(r) => unsafe { Pin::new_unchecked(r) }.suspend_mbox(),
+        }
+    }
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume_mbox(self: Pin<&mut Self>) -> Result<()> {
+        // SAFETY: Structural pin projection; inner RtKit is never moved out.
+        match unsafe { self.get_unchecked_mut() } {
+            Self::Standard(r) => unsafe { Pin::new_unchecked(r) }.resume_mbox(),
+            Self::OslogNoSize(r) => unsafe { Pin::new_unchecked(r) }.resume_mbox(),
+        }
+    }
 }
 
 #[allow(improper_ctypes)]
@@ -696,6 +734,8 @@ unsafe extern "C" {
     fn apple_aop_link_pmp(dev: *mut bindings::device) -> i32;
     fn apple_aop_second_host_get(dev: *mut bindings::device) -> *mut core::ffi::c_void;
     fn apple_aop_second_host_wait(sh: *mut core::ffi::c_void) -> i32;
+    fn apple_aop_second_host_suspend(sh: *mut core::ffi::c_void) -> i32;
+    fn apple_aop_second_host_resume(sh: *mut core::ffi::c_void) -> i32;
 }
 
 struct ListenerEntry {
@@ -708,7 +748,9 @@ unsafe impl Send for ListenerEntry {}
 #[pin_data]
 struct AopData {
     dev: ARef<device::Device>,
+    second_host: *mut core::ffi::c_void,
     crashed: Atomic<bool>,
+    suspending: Atomic<bool>,
     #[pin]
     rtkit: Mutex<Option<AopRtKit>>,
     #[pin]
@@ -797,12 +839,17 @@ impl WorkItem for AopServiceRegisterWork {
 }
 
 impl AopData {
-    fn new(dev: &platform::Device<Core<'_>>) -> Result<Arc<AopData>> {
+    fn new(
+        dev: &platform::Device<Core<'_>>,
+        second_host: *mut core::ffi::c_void,
+    ) -> Result<Arc<AopData>> {
         Arc::pin_init(
             pin_init!(
                 AopData {
                     dev: dev.as_ref().into(),
+                    second_host,
                     crashed: Atomic::new(false),
+                    suspending: Atomic::new(false),
                     rtkit <- new_mutex!(None),
                     endpoints <- pin_init::pin_init_array_from_fn(|i| {
                         new_mutex!(AFKEndpoint::new(AFK_ENDPOINT_START + i as u8))
@@ -1021,6 +1068,88 @@ impl AOP for AopData {
     fn is_healthy(&self) -> bool {
         !self.crashed.load(Relaxed)
     }
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend(&self) -> Result<()> {
+        if self.crashed.load(Relaxed) {
+            return Ok(());
+        }
+        {
+            let mut guard = self.rtkit.lock();
+            if let Some(mut rtk) = guard.as_mut().as_pin_mut() {
+                for ep in 0..AFK_ENDPOINT_COUNT {
+                    let rtk_ep_num = AFK_ENDPOINT_START + ep;
+                    if rtk.as_mut().has_endpoint(rtk_ep_num) {
+                        let _ = rtk.as_mut().send_message(rtk_ep_num, AFK_MSG_SLEEP);
+                    }
+                }
+            }
+        }
+        /* Let AOP process AFK sleep notifications and drain replies before AP=0x201. */
+        fsleep(Delta::from_millis(50));
+
+        self.suspending.store(true, Relaxed);
+        let mut guard = self.rtkit.lock();
+        let Some(mut rtk) = guard.as_mut().as_pin_mut() else {
+            return Ok(());
+        };
+        let sh_ret = if !self.second_host.is_null() {
+            // SAFETY: second_host is linked as a supplier of this device;
+            // quiesce the AOP proxy mailbox before idling primary AOP.
+            let r = unsafe { apple_aop_second_host_suspend(self.second_host) };
+            if r < 0 {
+                Err(Error::from_errno(r))
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        let ret = rtk.as_mut().idle_ap();
+        rtk.as_mut().suspend_mbox();
+        ret.and(sh_ret)
+    }
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume(&self) -> Result<()> {
+        if self.crashed.load(Relaxed) {
+            self.suspending.store(false, Relaxed);
+            return Ok(());
+        }
+        let ret = {
+            let mut guard = self.rtkit.lock();
+            if let Some(mut rtk) = guard.as_mut().as_pin_mut() {
+                rtk.as_mut().resume_mbox()?;
+                rtk.as_mut().wake_ap()?;
+                if !self.second_host.is_null() {
+                    // SAFETY: wake primary AOP first so the second-host proxy
+                    // mailbox fabric (0x3d067c000) is powered before MMIO access.
+                    let r = unsafe { apple_aop_second_host_resume(self.second_host) };
+                    if r < 0 {
+                        return Err(Error::from_errno(r));
+                    }
+                }
+                Ok(())
+            } else {
+                Ok(())
+            }
+        };
+        self.suspending.store(false, Relaxed);
+        if ret.is_ok() {
+            {
+                let mut guard = self.rtkit.lock();
+                if let Some(mut rtk) = guard.as_mut().as_pin_mut() {
+                    for ep in 0..AFK_ENDPOINT_COUNT {
+                        let rtk_ep_num = AFK_ENDPOINT_START + ep;
+                        if rtk.as_mut().has_endpoint(rtk_ep_num) {
+                            let _ = rtk.as_mut().send_message(rtk_ep_num, AFK_MSG_START);
+                        }
+                    }
+                }
+            }
+            /* Let AOP process AFK start notifications before userspace resumes EPIC calls. */
+            fsleep(Delta::from_millis(20));
+        }
+        ret
+    }
     fn remove(&self) {
         if !self.crashed.load(Relaxed) {
             if let Err(e) = self.stop() {
@@ -1049,6 +1178,9 @@ impl rtkit::Buffer for NoBuffer {
 
 impl AopData {
     fn handle_rtkit_message(data: ArcBorrow<'_, AopData>, ep: u8, msg: u64) {
+        if data.suspending.load(Relaxed) {
+            return;
+        }
         if ep < AFK_ENDPOINT_START || ep >= AFK_ENDPOINT_START + AFK_ENDPOINT_COUNT {
             dev_warn!(data.dev, "Ignoring message on out-of-range ep {:#x}", ep);
             return;
@@ -1177,6 +1309,25 @@ impl platform::Driver for AopDriver {
 
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
 
+    #[cfg(CONFIG_PM_SLEEP)]
+    const HAS_PM: bool = true;
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend<'bound>(
+        _dev: &'bound platform::Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        this.0.suspend()
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume<'bound>(
+        _dev: &'bound platform::Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        this.0.resume()
+    }
+
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
@@ -1196,7 +1347,7 @@ impl platform::Driver for AopDriver {
         };
 
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::new::<42>())? };
-        let data = AopData::new(pdev)?;
+        let data = AopData::new(pdev, second_host)?;
         let asc_idx = if cfg.has_bootargs {
             let aop_req = pdev.io_request_by_index(0).ok_or(EINVAL)?;
             let aop_mmio = aop_req.iomap_sized::<AOP_MMIO_SIZE>()?;

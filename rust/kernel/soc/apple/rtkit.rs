@@ -295,6 +295,42 @@ impl<T: Operations> RtKit<T> {
         to_result(unsafe { bindings::apple_rtkit_shutdown(self.rtk) })
     }
 
+    /// Transitions AP and IOP to RTKit IDLE (0x201) state.
+    pub fn idle(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_idle(self.rtk) })
+    }
+
+    /// Transitions only AP to RTKit IDLE (0x201) state (for AON coprocessors).
+    pub fn idle_ap(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_idle_ap(self.rtk) })
+    }
+
+    /// Transitions only AP back to RTKit ON (0x20) state (for AON coprocessors).
+    pub fn wake_ap(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_wake_ap(self.rtk) })
+    }
+
+    /// Reinitializes RTKit state and restarts its mailbox after coprocessor stop.
+    pub fn reinit(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_reinit(self.rtk) })
+    }
+
+    /// Stops the RTKit mailbox and flushes pending work across system suspend.
+    pub fn suspend_mbox(self: Pin<&mut Self>) {
+        // SAFETY: `rtk` is valid per the type invariant.
+        unsafe { bindings::apple_rtkit_suspend_mbox(self.rtk) }
+    }
+
+    /// Restarts the RTKit mailbox on system resume.
+    pub fn resume_mbox(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_resume_mbox(self.rtk) })
+    }
+
     /// Starts a non-system endpoint.
     pub fn start_endpoint(self: Pin<&mut Self>, endpoint: u8) -> Result {
         // SAFETY: `rtk` is valid per the type invariant.

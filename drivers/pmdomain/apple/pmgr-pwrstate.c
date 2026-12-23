@@ -18,6 +18,9 @@
 #include <linux/mfd/syscon.h>
 #include <linux/reset-controller.h>
 #include <linux/module.h>
+#include <linux/list.h>
+#include <linux/spinlock.h>
+#include <linux/syscore_ops.h>
 #include <linux/soc/apple/pmgr.h>
 
 #define APPLE_PMGR_RESET        BIT(31)
@@ -57,7 +60,14 @@ struct apple_pmgr_ps {
 	bool force_reset;
 	bool externally_clocked;
 	bool no_auto_enable;
+	bool preserve_clkgated;
+	bool has_min_state;
+	bool saved_active;
+	struct list_head syscore_node;
 };
+
+static DEFINE_SPINLOCK(apple_pmgr_list_lock);
+static LIST_HEAD(apple_pmgr_ps_list);
 
 /* T8132's ADT supplies a per-domain gate sequencer independently of the
  * power-state aperture. Only described domains use it. The display lifecycle
@@ -428,9 +438,11 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	ps->genpd.power_off = apple_pmgr_ps_power_off;
 
 	ret = of_property_read_u32(node, "apple,min-state", &ps->min_state);
-	if (ret == 0 && ps->min_state <= APPLE_PMGR_PS_ACTIVE)
+	if (ret == 0 && ps->min_state <= APPLE_PMGR_PS_ACTIVE) {
+		ps->has_min_state = true;
 		regmap_update_bits(regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_PS_MIN,
 				   FIELD_PREP(APPLE_PMGR_PS_MIN, ps->min_state));
+	}
 
 	if (of_property_read_bool(node, "apple,force-disable"))
 		ps->force_disable = true;
@@ -461,6 +473,7 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 		    FIELD_GET(APPLE_PMGR_PS_ACTUAL, boot_state) == APPLE_PMGR_PS_CLKGATE &&
 		    !(boot_state & (APPLE_PMGR_RESET | APPLE_PMGR_DEV_DISABLE))) {
 			preserve_clkgated = true;
+			ps->preserve_clkgated = true;
 			active = true;
 			dev_info(dev, "preserving boot clock-gated always-on domain %s (PS %#x)\n",
 				 name, boot_state);
@@ -536,12 +549,77 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	if (ret < 0)
 		goto err_remove;
 
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&apple_pmgr_list_lock, flags);
+		list_add_tail(&ps->syscore_node, &apple_pmgr_ps_list);
+		spin_unlock_irqrestore(&apple_pmgr_list_lock, flags);
+	}
+
 	return 0;
 err_remove:
 	of_genpd_del_provider(node);
 	pm_genpd_remove(&ps->genpd);
 	return ret;
 }
+
+#ifdef CONFIG_PM_SLEEP
+static int apple_pmgr_syscore_suspend(void *data)
+{
+	struct apple_pmgr_ps *ps;
+
+	list_for_each_entry(ps, &apple_pmgr_ps_list, syscore_node) {
+		u32 reg = 0;
+
+		if (regmap_read(ps->regmap, ps->offset, &reg) == 0)
+			ps->saved_active = apple_pmgr_ps_is_active(reg);
+		else
+			ps->saved_active = false;
+	}
+
+	return 0;
+}
+
+static void apple_pmgr_syscore_resume(void *data)
+{
+	struct apple_pmgr_ps *ps;
+
+	/* Probe order is topological (parents before children via EPROBE_DEFER). */
+	list_for_each_entry(ps, &apple_pmgr_ps_list, syscore_node) {
+		u32 cur = 0;
+
+		if (ps->has_min_state)
+			regmap_update_bits(ps->regmap, ps->offset,
+					   APPLE_PMGR_FLAGS | APPLE_PMGR_PS_MIN,
+					   FIELD_PREP(APPLE_PMGR_PS_MIN, ps->min_state));
+
+		if (!ps->saved_active || ps->preserve_clkgated)
+			continue;
+
+		if (regmap_read(ps->regmap, ps->offset, &cur) < 0)
+			continue;
+
+		if (!apple_pmgr_ps_is_active(cur)) {
+			apple_pmgr_ps_power_on(&ps->genpd);
+		} else if (!ps->no_auto_enable && !ps->auto_map &&
+			   !(cur & APPLE_PMGR_AUTO_ENABLE)) {
+			regmap_update_bits(ps->regmap, ps->offset,
+					   APPLE_PMGR_FLAGS | APPLE_PMGR_AUTO_ENABLE,
+					   APPLE_PMGR_AUTO_ENABLE);
+		}
+	}
+}
+
+static const struct syscore_ops apple_pmgr_syscore_ops = {
+	.suspend = apple_pmgr_syscore_suspend,
+	.resume = apple_pmgr_syscore_resume,
+};
+
+static struct syscore apple_pmgr_syscore = {
+	.ops = &apple_pmgr_syscore_ops,
+};
+#endif
 
 static const struct of_device_id apple_pmgr_ps_of_match[] = {
 	{ .compatible = "apple,t8103-pmgr-pwrstate" },
@@ -559,7 +637,11 @@ static struct platform_driver apple_pmgr_ps_driver = {
 	},
 };
 
-MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
-MODULE_DESCRIPTION("PMGR power state driver for Apple SoCs");
-
-module_platform_driver(apple_pmgr_ps_driver);
+static int __init apple_pmgr_ps_init(void)
+{
+#ifdef CONFIG_PM_SLEEP
+	register_syscore(&apple_pmgr_syscore);
+#endif
+	return platform_driver_register(&apple_pmgr_ps_driver);
+}
+module_init(apple_pmgr_ps_init);

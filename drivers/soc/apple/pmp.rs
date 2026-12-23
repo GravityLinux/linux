@@ -94,6 +94,7 @@ struct PmpState {
     value_buf: Option<u64>,
     ioreg_entries: KVec<u32>,
     ioreg_advertisements: usize,
+    sram_backup: KVec<u32>,
 }
 
 struct PmpHwConfig {
@@ -152,6 +153,7 @@ impl PmpState {
             value_buf: None,
             ioreg_entries: KVec::with_capacity(340, GFP_KERNEL)?,
             ioreg_advertisements: 0,
+            sram_backup: KVec::new(),
         })
     }
     fn find_alloc(&self, addr: u64) -> Option<usize> {
@@ -213,11 +215,72 @@ impl PmpData {
         io.write32(val | CPU_RUN, CPU_CONTROL);
         Ok(())
     }
+    fn stop_cpu(&self) -> Result<()> {
+        let asc = self.asc_mmio.try_access().ok_or(ENODEV)?;
+        let io = asc.as_view().relaxed();
+        let val = io.read32(CPU_CONTROL);
+        io.write32(val & !CPU_RUN, CPU_CONTROL);
+        Ok(())
+    }
     fn start(&self) -> Result<()> {
         let mut guard = self.rtkit.lock();
         let mut rtk = guard.as_mut().as_pin_mut().unwrap();
         rtk.as_mut().wake()?;
         rtk.start_endpoint(PMP_ENDPOINT)
+    }
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend(&self) -> Result<()> {
+        {
+            let mut guard = self.rtkit.lock();
+            if let Some(mut rtk) = guard.as_mut().as_pin_mut() {
+                let _ = rtk.as_mut().idle();
+                rtk.as_mut().suspend_mbox();
+            }
+        }
+        let _ = self.stop_cpu();
+        let mut state = self.state.lock();
+        state.value_buf = None;
+        state.allocs.clear();
+        state.ioreg_entries.clear();
+        state.ioreg_advertisements = 0;
+        Ok(())
+    }
+    fn save_sram_backup(&self) -> Result<()> {
+        let pmp = self.pmp_mmio.try_access().ok_or(ENODEV)?;
+        let io = pmp.as_view().relaxed();
+        let words = io.size() / 4;
+        let mut buf = KVec::with_capacity(words, GFP_KERNEL)?;
+        for i in 0..words {
+            buf.push(io.try_read32(i * 4)?, GFP_KERNEL)?;
+        }
+        self.state.lock().sram_backup = buf;
+        Ok(())
+    }
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn restore_sram_backup(&self) -> Result<()> {
+        let state = self.state.lock();
+        if state.sram_backup.is_empty() {
+            return Ok(());
+        }
+        let pmp = self.pmp_mmio.try_access().ok_or(ENODEV)?;
+        let io = pmp.as_view().relaxed();
+        for (i, &w) in state.sram_backup.iter().enumerate() {
+            io.try_write32(w, i * 4)?;
+        }
+        Ok(())
+    }
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume(&self) -> Result<()> {
+        /* Restore clean cold-boot SRAM image before cold-booting PMP after S2R */
+        self.restore_sram_backup()?;
+        {
+            let mut guard = self.rtkit.lock();
+            if let Some(rtk) = guard.as_mut().as_pin_mut() {
+                rtk.reinit()?;
+            }
+        }
+        self.start_cpu()?;
+        self.start()
     }
     fn patch_bootargs(&self, patches: &[(u32, u32)]) -> Result<()> {
         let pmp = self.pmp_mmio.try_access().ok_or(ENODEV)?;
@@ -252,9 +315,8 @@ impl PmpData {
     }
     fn get_iova_table(&self) -> Result<u64> {
         let mut state = self.state.lock();
-        if state.iova_table.is_some() {
-            dev_err!(self.dev, "Asked for iova table with existing buffer");
-            return Err(EIO);
+        if let Some(ref table) = state.iova_table {
+            return Ok((OPC_GET_IOVA_TABLE | OPC_ACK_MASK) << OPC_SHIFT | table.dma_address());
         }
         let node = self.dev.fwnode().ok_or(EIO)?;
         let mut pio_base = PIO_VM_BASE;
@@ -615,6 +677,25 @@ impl platform::Driver for PmpDriver {
 
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
 
+    #[cfg(CONFIG_PM_SLEEP)]
+    const HAS_LATE_PM: bool = true;
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend<'bound>(
+        _dev: &'bound platform::Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        this.0.suspend()
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume<'bound>(
+        _dev: &'bound platform::Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        this.0.resume()
+    }
+
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
@@ -683,6 +764,7 @@ impl platform::Driver for PmpDriver {
         }
         let rtkit = rtkit::RtKit::<PmpData>::new(&dev, None, 0, data.clone())?;
         data.rtkit.lock().as_mut().set(Some(rtkit));
+        data.save_sram_backup()?;
         data.start_cpu()?;
         data.start()?;
         Ok(PmpDriver(data))

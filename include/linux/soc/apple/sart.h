@@ -50,4 +50,6 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 				     size_t size);
 
+void apple_sart_restore(struct apple_sart *sart);
+
 #endif /* _LINUX_SOC_APPLE_SART_H_ */

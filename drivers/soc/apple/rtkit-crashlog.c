@@ -306,9 +306,48 @@ void apple_rtkit_crashlog_dump(struct apple_rtkit *rtk, u8 *bfr, size_t size)
 		memcpy(&section_fourcc, bfr + offset, 4);
 		memcpy(&section_size, bfr + offset + 12, 4);
 		if (section_size < 16 || section_size > size - offset) {
+			/* v2/CL4K crashlogs: scan for Cstr sections or print ASCII runs */
+			size_t p;
+
 			dev_warn(rtk->dev,
-				 "RTKit: Invalid crashlog section size 0x%x at 0x%zx",
-				 section_size, offset);
+				 "RTKit: Invalid crashlog section size 0x%x at 0x%zx (hdr ver=%#x sz=%#x)",
+				 section_size, offset, header.version, header.size);
+			for (p = 0; p + 20 <= size; p += 4) {
+				u32 tag, sz;
+
+				memcpy(&tag, bfr + p, 4);
+				memcpy(&sz, bfr + p + 12, 4);
+				if (tag == APPLE_RTKIT_CRASHLOG_STR &&
+				    sz >= 20 && sz <= size - p) {
+					apple_rtkit_crashlog_dump_str(
+						rtk, bfr + p + 16, sz - 16);
+					p += (sz - 4) & ~3UL;
+				} else if (tag == APPLE_RTKIT_CRASHLOG_REGS &&
+					   sz >= 32 && sz <= size - p) {
+					if (sz >= 16 + sizeof(struct apple_rtkit_crashlog_regs)) {
+						apple_rtkit_crashlog_dump_regs(
+							rtk, bfr + p + 16, sz - 16);
+					} else {
+						u64 pc = 0, far = 0, esr = 0;
+						if (sz >= 16 + 0x110)
+							memcpy(&pc, bfr + p + 16 + 0x108, 8);
+						if (sz >= 16 + 0x20) {
+							memcpy(&far, bfr + p + sz - 24, 8);
+							memcpy(&esr, bfr + p + sz - 16, 8);
+						}
+						dev_warn(rtk->dev,
+							 "RTKit: Crg8 sz=%#x pc=%#llx tail(-24)=%#llx tail(-16)=%#llx\n",
+							 sz, pc, far, esr);
+					}
+					p += (sz - 4) & ~3UL;
+				} else if (tag == APPLE_RTKIT_CRASHLOG_ASYNC_ERROR &&
+					   sz >= 16 + sizeof(struct apple_rtkit_crashlog_async_error) &&
+					   sz <= size - p) {
+					apple_rtkit_crashlog_dump_async_error(
+						rtk, bfr + p + 16, sz - 16);
+					p += (sz - 4) & ~3UL;
+				}
+			}
 			return;
 		}
 		payload_size = section_size - 16;

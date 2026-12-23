@@ -21,6 +21,11 @@
 	#address-cells = <2>;
 	#size-cells = <2>;
 
+	psci {
+		compatible = "arm,psci-1.0", "arm,psci-0.2";
+		method = "hvc";
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -67,8 +72,7 @@
 			compatible = "apple,t8142-e", "arm,armv8";
 			device_type = "cpu";
 			reg = <0x0 0x0>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* To be filled by loader */
+			enable-method = "psci";
 			operating-points-v2 = <&t8142_e_opp>;
 			performance-domains = <&cpufreq_e>;
 			capacity-dmips-mhz = <600>;
@@ -81,8 +85,7 @@
 			compatible = "apple,t8142-e", "arm,armv8";
 			device_type = "cpu";
 			reg = <0x0 0x1>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* To be filled by loader */
+			enable-method = "psci";
 			operating-points-v2 = <&t8142_e_opp>;
 			performance-domains = <&cpufreq_e>;
 			capacity-dmips-mhz = <600>;
@@ -95,8 +98,7 @@
 			compatible = "apple,t8142-e", "arm,armv8";
 			device_type = "cpu";
 			reg = <0x0 0x2>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* To be filled by loader */
+			enable-method = "psci";
 			operating-points-v2 = <&t8142_e_opp>;
 			performance-domains = <&cpufreq_e>;
 			capacity-dmips-mhz = <600>;
@@ -109,8 +111,7 @@
 			compatible = "apple,t8142-e", "arm,armv8";
 			device_type = "cpu";
 			reg = <0x0 0x3>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* To be filled by loader */
+			enable-method = "psci";
 			operating-points-v2 = <&t8142_e_opp>;
 			performance-domains = <&cpufreq_e>;
 			capacity-dmips-mhz = <600>;
@@ -123,8 +124,7 @@
 			compatible = "apple,t8142-e", "arm,armv8";
 			device_type = "cpu";
 			reg = <0x0 0x4>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* To be filled by loader */
+			enable-method = "psci";
 			operating-points-v2 = <&t8142_e_opp>;
 			performance-domains = <&cpufreq_e>;
 			capacity-dmips-mhz = <600>;
@@ -137,8 +137,7 @@
 			compatible = "apple,t8142-e", "arm,armv8";
 			device_type = "cpu";
 			reg = <0x0 0x5>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* To be filled by loader */
+			enable-method = "psci";
 			operating-points-v2 = <&t8142_e_opp>;
 			performance-domains = <&cpufreq_e>;
 			capacity-dmips-mhz = <600>;
@@ -151,8 +150,7 @@
 			compatible = "apple,t8142-p", "arm,armv8";
 			device_type = "cpu";
 			reg = <0x0 0x10100>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* To be filled by loader */
+			enable-method = "psci";
 			operating-points-v2 = <&t8142_p_opp>;
 			performance-domains = <&cpufreq_p>;
 			capacity-dmips-mhz = <1024>;
@@ -165,8 +163,7 @@
 			compatible = "apple,t8142-p", "arm,armv8";
 			device_type = "cpu";
 			reg = <0x0 0x10101>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* To be filled by loader */
+			enable-method = "psci";
 			operating-points-v2 = <&t8142_p_opp>;
 			performance-domains = <&cpufreq_p>;
 			capacity-dmips-mhz = <1024>;
@@ -179,8 +176,7 @@
 			compatible = "apple,t8142-p", "arm,armv8";
 			device_type = "cpu";
 			reg = <0x0 0x10102>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* To be filled by loader */
+			enable-method = "psci";
 			operating-points-v2 = <&t8142_p_opp>;
 			performance-domains = <&cpufreq_p>;
 			capacity-dmips-mhz = <1024>;
@@ -193,8 +189,7 @@
 			compatible = "apple,t8142-p", "arm,armv8";
 			device_type = "cpu";
 			reg = <0x0 0x10103>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* To be filled by loader */
+			enable-method = "psci";
 			operating-points-v2 = <&t8142_p_opp>;
 			performance-domains = <&cpufreq_p>;
 			capacity-dmips-mhz = <1024>;
@@ -1154,8 +1149,8 @@
 
 			smc_rtc: rtc {
 				compatible = "apple,smc-rtc";
-				nvmem-cells = <&rtc_offset>;
-				nvmem-cell-names = "rtc_offset";
+				nvmem-cells = <&rtc_offset>, <&rtc_ctrl>, <&rtc_counter>, <&rtc_alarm>;
+				nvmem-cell-names = "rtc_offset", "rtc_ctrl", "rtc_counter", "rtc_alarm";
 			};
 
 			smc_gpio: gpio {
@@ -1206,8 +1201,20 @@
 					#address-cells = <1>;
 					#size-cells = <1>;
 
+					rtc_ctrl: rtc-ctrl@2000 {
+						reg = <0x2000 0x1>;
+					};
+
 					pm_setting: pm-setting@2001 {
 						reg = <0x2001 0x1>;
+					};
+
+					rtc_counter: rtc-counter@2002 {
+						reg = <0x2002 0x6>;
+					};
+
+					rtc_alarm: rtc-alarm@2008 {
+						reg = <0x2008 0x7>;
 					};
 
 					rtc_offset: rtc-offset@2100 {

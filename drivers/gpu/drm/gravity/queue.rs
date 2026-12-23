@@ -853,6 +853,20 @@ impl<'drm> Queue<'drm> {
         }
     }
 
+    /// Clear cached Scheduled-lane indices and dependency tokens before S2R
+    /// firmware teardown so the next post-resume submission lazily allocates
+    /// fresh firmware lanes in the new [`FirmwareSession`].
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn reset_scheduled_for_s2r(&self) {
+        let mut inner = self.inner.lock();
+        if let QueueBackend::Scheduled(ref mut s) = inner.backend {
+            s.compute_lane_idx = None;
+            s.render_lane_idx = None;
+        }
+        inner.last_compute_dep = None;
+        inner.last_render_dep = None;
+    }
+
     /// Returns `true` while any `GravityJob`, `ActiveJob`, or `QuarantinedJob`
     /// still holds a [`QueueJobRef`] or `JobQueue` still has pending/running jobs.
     #[inline]

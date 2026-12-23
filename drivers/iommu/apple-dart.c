@@ -2351,10 +2351,11 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 	struct apple_dart *dart = dev_get_drvdata(dev);
 	unsigned int sid, idx;
 
-	/* Locked DARTs can't be restored so skip saving their registers. */
-	if (dart->locked)
-		return 0;
-
+	/*
+	 * Always save TCR/TTBR (including for locked DARTs): reading is safe
+	 * while locked, and a full S2R power-cut may reset & unlock the DART
+	 * so we must restore its page-table configuration on warm resume.
+	 */
 	for (sid = 0; sid < dart->num_streams; sid++) {
 		/* Reset owns alias TCRs and keeps their TTBRs empty. */
 		if (dart->sid_remap && dart->sid_remap[sid] != sid)
@@ -2375,9 +2376,38 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	unsigned int sid, idx;
 	int ret;
 
-	/* Locked DARTs can't be restored, and they should not need it */
-	if (dart->locked)
+	/*
+	 * If a locked DART remained locked across suspend (e.g. AON or s2idle),
+	 * we cannot rewrite TCR/TTBR; only re-enable T8110 streams if cleared.
+	 * If S2R power-cut reset & unlocked it, restore the saved TCR/TTBR!
+	 */
+	if (dart->locked && apple_dart_is_locked(dart)) {
+		if (dart->hw->type == DART_T8110) {
+			u32 err = readl(dart->regs + dart->hw->error);
+			unsigned int i;
+
+			writel(err, dart->regs + dart->hw->error);
+			writel(0, dart->regs + DART_T8110_ERROR_MASK);
+			for (i = 0; i < BITS_TO_U32(dart->num_streams); i++)
+				writel(U32_MAX, dart->regs + dart->hw->enable_streams + 4 * i);
+			{
+				struct apple_dart_stream_map map = { .dart = dart };
+
+				bitmap_zero(map.sidmap, DART_MAX_STREAMS);
+				for (sid = 0; sid < dart->num_streams; sid++)
+					if (dart->sid2group[sid])
+						set_bit(sid, map.sidmap);
+				if (!bitmap_empty(map.sidmap, dart->num_streams))
+					dart->hw->invalidate_tlb(&map);
+			}
+		}
 		return 0;
+	}
+	if (dart->locked) {
+		dev_info(dev, "DART resume: unlocked after S2R (lock=%#x), restoring TCR0=%#x TTBR0=%#x\n",
+			 readl(dart->regs + dart->hw->lock),
+			 dart->save_tcr[0], dart->save_ttbr[0][0]);
+	}
 
 	ret = apple_dart_hw_reset(dart);
 	if (ret) {
@@ -2395,10 +2425,23 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 		writel(dart->save_tcr[sid], dart->regs + DART_TCR(dart, sid));
 	}
 
+	{
+		struct apple_dart_stream_map stream_map;
+
+		stream_map.dart = dart;
+		bitmap_zero(stream_map.sidmap, DART_MAX_STREAMS);
+		bitmap_set(stream_map.sidmap, 0, dart->num_streams);
+		dart->hw->invalidate_tlb(&stream_map);
+	}
+
 	return 0;
 }
 
-static DEFINE_RUNTIME_DEV_PM_OPS(apple_dart_pm_ops, apple_dart_suspend, apple_dart_resume, NULL);
+static const struct dev_pm_ops apple_dart_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				  pm_runtime_force_resume)
+	RUNTIME_PM_OPS(apple_dart_suspend, apple_dart_resume, NULL)
+};
 
 static const struct of_device_id apple_dart_of_match[] = {
 	{ .compatible = "apple,t8103-dart", .data = &apple_dart_hw_t8103 },

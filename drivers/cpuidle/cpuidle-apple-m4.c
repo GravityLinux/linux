@@ -35,6 +35,7 @@
 
 #include <asm/cpuidle.h>
 #include <asm/cputype.h>
+#include <asm/virt.h>
 
 enum idle_state {
 	STATE_POLL,
@@ -307,6 +308,17 @@ static int __init apple_m4_cpuidle_init(void)
 
 	if (!apple_cpu_has_lossy_wfi())
 		return 0;
+
+	/*
+	 * Lossy WFI powers down the core and clobbers EL2 hypervisor state
+	 * (VBAR_EL2, HCR_EL2, VTTBR_EL2, etc.), so it is only safe when the
+	 * kernel owns EL2 directly. Keep polling idle when running at EL1
+	 * under an EL2 hypervisor (e.g. Graviton HV).
+	 */
+	if (!is_kernel_in_hyp_mode()) {
+		pr_info("running at EL1 under hypervisor: keeping poll idle\n");
+		return 0;
+	}
 
 	/*
 	 * "hlt" undoes the poll idle that setup_arch() forces on lossy-WFI

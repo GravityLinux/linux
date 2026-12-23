@@ -20,12 +20,15 @@
 #include <linux/irq.h>
 #include <linux/irqchip/chained_irq.h>
 #include <linux/irqdomain.h>
+#include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/spinlock.h>
 #include <linux/spmi.h>
+#include <linux/syscore_ops.h>
 
 #define SPMI_NUM_PERIPHERAL_IRQS 256
 #define SPMI_NUM_IRQS (SPMI_NUM_PERIPHERAL_IRQS + 32)
@@ -84,7 +87,11 @@ struct apple_spmi {
 	int irq;
 	bool notify_irq;
 	bool prev_fail;
+	struct list_head syscore_node;
 };
+
+static DEFINE_SPINLOCK(apple_spmi_list_lock);
+static LIST_HEAD(apple_spmi_list);
 
 #define poll_reg(spmi, reg, val, cond) \
 	readl_poll_timeout((spmi)->regs + (reg), (val), (cond), \
@@ -425,8 +432,12 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
 			handled = true;
 		}
 	}
-	if (!handled)
+	if (!handled) {
+		/* Clear any uncached/firmware-enabled bits to prevent level IRQ storms */
+		for (offset = 0; offset < SPMI_NUM_IRQS / 8; offset += 4)
+			writel(U32_MAX, spmi->regs + hw->irq_ack_base + offset);
 		handle_bad_irq(desc);
+	}
 	chained_irq_exit(chip, desc);
 }
 
@@ -517,8 +528,89 @@ static int apple_spmi_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret,
 				     "spmi_controller_add failed\n");
 
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&apple_spmi_list_lock, flags);
+		list_add_tail(&spmi->syscore_node, &apple_spmi_list);
+		spin_unlock_irqrestore(&apple_spmi_list_lock, flags);
+	}
+
 	return 0;
 }
+
+static void apple_spmi_restore_hw(struct apple_spmi *spmi)
+{
+	const struct apple_spmi_hw *hw = spmi->hw;
+	unsigned long flags;
+	size_t i;
+
+	apple_spmi_flush_rx_fifo(spmi);
+	spmi->prev_fail = false;
+
+	if (spmi->irq >= 0) {
+		raw_spin_lock_irqsave(&spmi->irq_mask_lock, flags);
+		for (i = 0; i < SPMI_NUM_PERIPHERAL_IRQS / 32; i++) {
+			u32 mask = (u32)(spmi->irq_mask_cache[i / 2] >> ((i & 1) * 32));
+
+			writel(mask, spmi->regs + hw->irq_mask_base + i * 4);
+			writel(U32_MAX, spmi->regs + hw->irq_ack_base + i * 4);
+		}
+		writel(0, spmi->regs + hw->irq_mask_base + (SPMI_IRQ_NOTIFY / 32) * 4);
+		writel(U32_MAX, spmi->regs + hw->irq_ack_base + (SPMI_IRQ_NOTIFY / 32) * 4);
+		if (spmi->notify_irq)
+			apple_spmi_irq_unmask_raw(spmi, SPMI_IRQ_NOTIFY);
+		raw_spin_unlock_irqrestore(&spmi->irq_mask_lock, flags);
+	}
+}
+
+#ifdef CONFIG_PM_SLEEP
+static int apple_spmi_syscore_suspend(void *data)
+{
+	struct apple_spmi *spmi;
+
+	list_for_each_entry(spmi, &apple_spmi_list, syscore_node)
+		apple_spmi_flush_rx_fifo(spmi);
+	return 0;
+}
+
+static void apple_spmi_syscore_resume(void *data)
+{
+	struct apple_spmi *spmi;
+
+	list_for_each_entry(spmi, &apple_spmi_list, syscore_node)
+		apple_spmi_restore_hw(spmi);
+}
+
+static const struct syscore_ops apple_spmi_syscore_ops = {
+	.suspend = apple_spmi_syscore_suspend,
+	.resume = apple_spmi_syscore_resume,
+};
+
+static struct syscore apple_spmi_syscore = {
+	.ops = &apple_spmi_syscore_ops,
+};
+#endif
+
+static int apple_spmi_suspend_noirq(struct device *dev)
+{
+	struct apple_spmi *spmi = dev_get_drvdata(dev);
+
+	apple_spmi_flush_rx_fifo(spmi);
+	return 0;
+}
+
+static int apple_spmi_resume_noirq(struct device *dev)
+{
+	struct apple_spmi *spmi = dev_get_drvdata(dev);
+
+	apple_spmi_restore_hw(spmi);
+	return 0;
+}
+
+static DEFINE_NOIRQ_DEV_PM_OPS(apple_spmi_pm_ops,
+			       apple_spmi_suspend_noirq,
+			       apple_spmi_resume_noirq);
 
 static const struct of_device_id apple_spmi_match_table[] = {
 	{ .compatible = "apple,t8142-spmi", .data = &apple_spmi_gen4 },
@@ -533,9 +625,18 @@ static struct platform_driver apple_spmi_driver = {
 	.driver		= {
 		.name	= "apple-spmi",
 		.of_match_table = apple_spmi_match_table,
+		.pm	= pm_sleep_ptr(&apple_spmi_pm_ops),
 	},
 };
-module_platform_driver(apple_spmi_driver);
+
+static int __init apple_spmi_init(void)
+{
+#ifdef CONFIG_PM_SLEEP
+	register_syscore(&apple_spmi_syscore);
+#endif
+	return platform_driver_register(&apple_spmi_driver);
+}
+module_init(apple_spmi_init);
 
 MODULE_AUTHOR("Jean-Francois Bortolotti <jeff@borto.fr>");
 MODULE_DESCRIPTION("Apple SoC SPMI driver");

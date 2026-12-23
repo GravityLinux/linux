@@ -80,7 +80,7 @@ unsafe impl<T: Driver> driver::RegistrationOps for Adapter<T> {
             (*pdrv.get()).driver.of_match_table = of_table;
             (*pdrv.get()).driver.acpi_match_table = acpi_table;
             #[cfg(CONFIG_PM_SLEEP)]
-            if T::HAS_PM {
+            if T::HAS_PM || T::HAS_LATE_PM {
                 (*pdrv.get()).driver.pm = &Self::PM_OPS;
             }
         }
@@ -134,8 +134,13 @@ impl<T: Driver> Adapter<T> {
     const PM_OPS: bindings::dev_pm_ops = {
         // SAFETY: `dev_pm_ops` is a plain C struct of nullable function pointers.
         let mut ops: bindings::dev_pm_ops = unsafe { core::mem::zeroed() };
-        ops.suspend = Some(Self::suspend_callback);
-        ops.resume = Some(Self::resume_callback);
+        if T::HAS_LATE_PM {
+            ops.suspend_late = Some(Self::suspend_callback);
+            ops.resume_early = Some(Self::resume_callback);
+        } else {
+            ops.suspend = Some(Self::suspend_callback);
+            ops.resume = Some(Self::resume_callback);
+        }
         ops
     };
 
@@ -271,6 +276,10 @@ pub trait Driver {
     /// Opt in to registering system-sleep `dev_pm_ops` (`suspend`/`resume`).
     #[cfg(CONFIG_PM_SLEEP)]
     const HAS_PM: bool = false;
+
+    /// Opt in to registering late/early system-sleep `dev_pm_ops` (`suspend_late`/`resume_early`).
+    #[cfg(CONFIG_PM_SLEEP)]
+    const HAS_LATE_PM: bool = false;
 
     /// Platform driver probe.
     ///

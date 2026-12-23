@@ -174,6 +174,7 @@ int apple_rtkit_poweroff(struct apple_rtkit *rtk);
  */
 int apple_rtkit_idle(struct apple_rtkit *rtk);
 int apple_rtkit_idle_ap(struct apple_rtkit *rtk);
+int apple_rtkit_wake_ap(struct apple_rtkit *rtk);
 int apple_rtkit_idle_iop(struct apple_rtkit *rtk);
 void apple_rtkit_power_state(struct apple_rtkit *rtk, u32 *ap, u32 *iop);
 
@@ -200,15 +201,9 @@ int apple_rtkit_idle_with_peer(struct apple_rtkit *rtk,
  * Return: zero on success or a negative error.
  */
 int apple_rtkit_suspend_retained(struct apple_rtkit *rtk);
-/**
- * apple_rtkit_prepare_retained_resume() - prepare an existing RTKit session
- * @rtk: idle instance with a stopped coprocessor CPU
- *
- * Retains all endpoint buffers. The client restarts its CPU afterwards and
- * calls apple_rtkit_boot() to complete the retained handshake.
- * Return: zero on success or a negative error.
- */
 int apple_rtkit_prepare_retained_resume(struct apple_rtkit *rtk);
+void apple_rtkit_suspend_mbox(struct apple_rtkit *rtk);
+int apple_rtkit_resume_mbox(struct apple_rtkit *rtk);
 
 /*
  * Checks if RTKit is running and ready to handle messages.

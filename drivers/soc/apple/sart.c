@@ -22,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/types.h>
 
 #define APPLE_SART_MAX_ENTRIES  16
@@ -90,6 +91,12 @@ struct apple_sart {
 
 	DECLARE_BITMAP(protected_entries, APPLE_SART4_MAX_ENTRIES);
 	DECLARE_BITMAP(used_entries, APPLE_SART4_MAX_ENTRIES);
+
+	struct {
+		u8 flags;
+		phys_addr_t paddr;
+		size_t size;
+	} saved[APPLE_SART4_MAX_ENTRIES];
 };
 
 static void sart0_get_entry(struct apple_sart *sart, int index, u8 *flags,
@@ -253,6 +260,9 @@ static int apple_sart_probe(struct platform_device *pdev)
 			"SART bootloader entry: index %02d; flags: 0x%02x; paddr: %pa; size: 0x%zx\n",
 			i, flags, &paddr, size);
 		set_bit(i, sart->protected_entries);
+		sart->saved[i].flags = flags;
+		sart->saved[i].paddr = paddr;
+		sart->saved[i].size = size;
 	}
 
 	platform_set_drvdata(pdev, sart);
@@ -315,6 +325,12 @@ static int sart_set_entry(struct apple_sart *sart, int index, u8 flags,
 	if (size > sart->ops->size_max)
 		return -EINVAL;
 
+	sart->saved[index].flags = flags;
+	sart->saved[index].paddr = paddr << sart->ops->paddr_shift;
+	sart->saved[index].size = (flags && sart->ops->inclusive_size)
+		? ((size + 1) << sart->ops->size_shift)
+		: (size << sart->ops->size_shift);
+
 	sart->ops->set_entry(sart, index, flags, paddr, size);
 	return 0;
 }
@@ -376,6 +392,7 @@ int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 			continue;
 
 		sart->ops->set_entry(sart, i, 0, 0, 0);
+		sart->saved[i].flags = 0;
 
 		clear_bit(i, sart->used_entries);
 		dev_dbg(sart->dev, "cleared entry %d\n", i);
@@ -402,6 +419,66 @@ static void apple_sart_shutdown(struct platform_device *pdev)
 	}
 }
 
+static int apple_sart_suspend_noirq(struct device *dev)
+{
+	struct apple_sart *sart = dev_get_drvdata(dev);
+	int i;
+
+	for (i = 0; i < sart->ops->max_entries; ++i) {
+		u8 flags = 0;
+		phys_addr_t paddr = 0;
+		size_t size = 0;
+
+		if (!test_bit(i, sart->used_entries) &&
+		    !test_bit(i, sart->protected_entries))
+			continue;
+		sart->ops->get_entry(sart, i, &flags, &paddr, &size);
+		if (flags) {
+			sart->saved[i].flags = flags;
+			sart->saved[i].paddr = paddr;
+			sart->saved[i].size = size;
+		}
+	}
+	return 0;
+}
+
+void apple_sart_restore(struct apple_sart *sart)
+{
+	int i, restored = 0;
+
+	for (i = 0; i < sart->ops->max_entries; ++i) {
+		u8 cur_flags = 0;
+		phys_addr_t cur_paddr = 0;
+		size_t cur_size = 0;
+
+		if (!sart->saved[i].flags)
+			continue;
+		sart->ops->get_entry(sart, i, &cur_flags, &cur_paddr, &cur_size);
+		if (cur_flags == sart->saved[i].flags &&
+		    cur_paddr == sart->saved[i].paddr &&
+		    cur_size == sart->saved[i].size)
+			continue;
+		sart_set_entry(sart, i, sart->saved[i].flags,
+			       sart->saved[i].paddr, sart->saved[i].size);
+		restored++;
+	}
+	if (restored)
+		dev_info(sart->dev, "SART restored %d entries after S2R\n", restored);
+}
+EXPORT_SYMBOL_GPL(apple_sart_restore);
+
+static int apple_sart_resume_noirq(struct device *dev)
+{
+	struct apple_sart *sart = dev_get_drvdata(dev);
+
+	apple_sart_restore(sart);
+	return 0;
+}
+
+static DEFINE_NOIRQ_DEV_PM_OPS(apple_sart_pm_ops,
+			       apple_sart_suspend_noirq,
+			       apple_sart_resume_noirq);
+
 static const struct of_device_id apple_sart_of_match[] = {
 	{
 		.compatible = "apple,t6050-sart",
@@ -427,6 +504,7 @@ static struct platform_driver apple_sart_driver = {
 	.driver = {
 		.name = "apple-sart",
 		.of_match_table = apple_sart_of_match,
+		.pm = pm_sleep_ptr(&apple_sart_pm_ops),
 	},
 	.probe = apple_sart_probe,
 	.shutdown = apple_sart_shutdown,

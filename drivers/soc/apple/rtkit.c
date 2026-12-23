@@ -208,8 +208,11 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 		reply |= APPLE_RTKIT_MGMT_EPMAP_REPLY_MORE;
 
 	/* Retained reconnect echoes the advertised map, including its bitmap. */
-	if (rtk->retained_boot)
+	if (rtk->retained_boot) {
 		reply = msg & ~APPLE_RTKIT_MGMT_TYPE;
+		if (!base)
+			reply |= BIT_ULL(APPLE_RTKIT_EP_CRASHLOG);
+	}
 	apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_EPMAP_REPLY, reply);
 
 	if (!(msg & APPLE_RTKIT_MGMT_EPMAP_LAST))
@@ -918,6 +921,19 @@ int apple_rtkit_prepare_retained_resume(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_prepare_retained_resume);
 
+void apple_rtkit_suspend_mbox(struct apple_rtkit *rtk)
+{
+	apple_mbox_stop(rtk->mbox);
+	flush_workqueue(rtk->wq);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_suspend_mbox);
+
+int apple_rtkit_resume_mbox(struct apple_rtkit *rtk)
+{
+	return apple_mbox_start(rtk->mbox);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_resume_mbox);
+
 int apple_rtkit_reinit(struct apple_rtkit *rtk)
 {
 	/* make sure we don't handle any messages while reinitializing */
@@ -1150,11 +1166,7 @@ int apple_rtkit_boot(struct apple_rtkit *rtk)
 	}
 
 	ret = apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_ON);
-	if (ret)
-		dev_err(rtk->dev,
-			"RTKit: failed waiting for AP power ACK (state %#x): %d\n",
-			rtk->ap_power_state, ret);
-	else
+	if (!ret)
 		rtk->retained_resume = false;
 	return ret;
 }
@@ -1201,6 +1213,12 @@ int apple_rtkit_idle_ap(struct apple_rtkit *rtk)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_idle_ap);
+
+int apple_rtkit_wake_ap(struct apple_rtkit *rtk)
+{
+	return apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_ON);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_wake_ap);
 
 int apple_rtkit_idle_iop(struct apple_rtkit *rtk)
 {

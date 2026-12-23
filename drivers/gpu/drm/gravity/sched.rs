@@ -1175,6 +1175,39 @@ impl<'drm> GravityExecShared<'drm> {
         self.reserved_cmds_live.fetch_sub(batch_len, Ordering::AcqRel);
     }
 
+    /// Returns `true` if any GPU jobs are currently queued or active.
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn has_active_jobs(&self) -> bool {
+        if !self.ready_queue.lock().0.is_empty() {
+            return true;
+        }
+        let st = self.state.lock();
+        !st.active.is_empty() || !st.deferred_ready.is_empty()
+    }
+
+    /// Pause IRQ-driven completion work across S2R so `dwork` cannot run while
+    /// firmware resources are torn down or while the ASCs are cold-booting.
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn pause_for_s2r(&self) {
+        self.notify_hub.unregister_completion_work();
+        // SAFETY: `self.dwork` is pinned and unregistered from `notify_hub`, so
+        // no new completion work can be queued while we synchronize.
+        unsafe {
+            bindings::cancel_delayed_work_sync(self.dwork.get());
+        }
+    }
+
+    /// Re-enable IRQ-driven completion work after S2R firmware cold-boot.
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn resume_after_s2r(&self) {
+        if !self.stopped_flag.load(Ordering::Acquire) {
+            // SAFETY: `self.dwork` is pinned inside `Arc` and unregistered on `stop()`.
+            unsafe {
+                self.notify_hub.register_completion_work(self.dwork.get());
+            }
+        }
+    }
+
     /// Stop IRQ callbacks, cancel pending completion work synchronously, and
     /// fail any currently queued or executing hardware jobs with `ECANCELED`.
     pub(crate) fn stop(&self) {

@@ -43,6 +43,14 @@ pub trait AOP: Send + Sync {
     fn remove_fakehid_listener(&self, svc: &EPICService) -> bool;
     /// Returns false if the AOP firmware has crashed.
     fn is_healthy(&self) -> bool;
+    /// Suspends the AP link to AOP across system sleep.
+    fn suspend(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Resumes the AP link to AOP after system sleep.
+    fn resume(&self) -> Result<()> {
+        Ok(())
+    }
     /// Internal method to detach the device.
     fn remove(&self);
 }

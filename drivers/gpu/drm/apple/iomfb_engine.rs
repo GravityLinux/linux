@@ -2284,6 +2284,16 @@ impl IomfbEngine {
     }
 
     pub fn retained_display_off(&mut self, prepare_display: bool, settle_ms: u32) -> c_int {
+        let select_tag = if matches!(self.chip, ChipProfile::M5) {
+            *b"A461"
+        } else {
+            *b"A411"
+        };
+        let power_tag = if matches!(self.chip, ChipProfile::M5) {
+            *b"A550"
+        } else {
+            *b"A500"
+        };
         if prepare_display {
             let cookie = unsafe { dcp_host_wait_new() };
             if cookie.is_null() {
@@ -2292,7 +2302,7 @@ impl IomfbEngine {
             unsafe { dcp_host_wait_get(cookie) };
             let selector = Le32::new(1);
             let m = MethodSpec {
-                tag: *b"A411",
+                tag: select_tag,
                 name: "IOMFB::retained_select_off",
                 c_name: b"retained_select_off\0",
             };
@@ -2325,7 +2335,7 @@ impl IomfbEngine {
         unsafe { dcp_host_wait_get(cookie) };
         let req = [0u8, 0, 0xaa, 0xaa];
         let m = MethodSpec {
-            tag: *b"A500",
+            tag: power_tag,
             name: "IOMFB::retained_dcp_power",
             c_name: b"retained_dcp_power\0",
         };
@@ -2346,6 +2356,11 @@ impl IomfbEngine {
     }
 
     pub fn panel_prepare_idle(&mut self) -> c_int {
+        let power_tag = if matches!(self.chip, ChipProfile::M5) {
+            *b"A550"
+        } else {
+            *b"A500"
+        };
         let cookie = unsafe { dcp_host_wait_new() };
         if cookie.is_null() {
             return -12;
@@ -2353,7 +2368,7 @@ impl IomfbEngine {
         unsafe { dcp_host_wait_get(cookie) };
         let req = [0u8, 0, 0xaa, 0xaa];
         let m = MethodSpec {
-            tag: *b"A500",
+            tag: power_tag,
             name: "IOMFB::panel_prepare_idle",
             c_name: b"dcpep_panel_prepare_idle\0",
         };

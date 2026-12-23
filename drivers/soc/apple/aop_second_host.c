@@ -48,8 +48,10 @@ struct apple_aop_second_host {
 	struct apple_mbox *mbox;
 	struct workqueue_struct *wq;
 	struct completion ready;
+	struct completion pwr_ack;
 	struct aop_second_host_buffer buffers[AOP_SECOND_HOST_ENDPOINTS];
 	u64 endpoints;
+	u16 pwr_state;
 	int error;
 };
 
@@ -136,9 +138,12 @@ static void aop_sh_work(struct work_struct *work)
 				error = aop_sh_send(s, 0, 0xb0000000000220ULL);
 			break;
 		case 0xb:
-			if ((value & 0xffff) != 0x20)
+			s->pwr_state = value & 0xffff;
+			complete(&s->pwr_ack);
+			if (s->pwr_state == 0x20)
+				complete(&s->ready);
+			else if (s->pwr_state != 0x201)
 				error = -EPROTO;
-			complete(&s->ready);
 			break;
 		default:
 			error = -EPROTO;
@@ -209,6 +214,8 @@ static void aop_sh_cleanup(void *cookie)
 int apple_aop_link_pmp(struct device *dev);
 struct apple_aop_second_host *apple_aop_second_host_get(struct device *dev);
 int apple_aop_second_host_wait(struct apple_aop_second_host *s);
+int apple_aop_second_host_suspend(struct apple_aop_second_host *s);
+int apple_aop_second_host_resume(struct apple_aop_second_host *s);
 
 int apple_aop_link_pmp(struct device *dev)
 {
@@ -284,6 +291,7 @@ static int aop_sh_probe(struct platform_device *pdev)
 		return -ENODEV;
 
 	init_completion(&s->ready);
+	init_completion(&s->pwr_ack);
 	error = dma_set_mask_and_coherent(s->dev, DMA_BIT_MASK(42));
 	if (error)
 		return error;
@@ -311,6 +319,48 @@ static int aop_sh_probe(struct platform_device *pdev)
 	dev_info(s->dev, "AOP second-host transport ready\n");
 	return 0;
 }
+
+int apple_aop_second_host_suspend(struct apple_aop_second_host *s)
+{
+	int error;
+
+	if (!s)
+		return 0;
+
+	reinit_completion(&s->pwr_ack);
+	error = aop_sh_send(s, 0, 0x00b0000000000201ULL);
+	if (!error &&
+	    !wait_for_completion_timeout(&s->pwr_ack, msecs_to_jiffies(1000))) {
+		dev_warn(s->dev, "second-host suspend AP idle ACK timed out\n");
+		error = -ETIMEDOUT;
+	}
+	apple_mbox_stop(s->mbox);
+	flush_workqueue(s->wq);
+	return error;
+}
+EXPORT_SYMBOL_GPL(apple_aop_second_host_suspend);
+
+int apple_aop_second_host_resume(struct apple_aop_second_host *s)
+{
+	int error;
+
+	if (!s)
+		return 0;
+
+	error = apple_mbox_start(s->mbox);
+	if (error)
+		return error;
+
+	reinit_completion(&s->pwr_ack);
+	error = aop_sh_send(s, 0, 0x00b0000000000220ULL);
+	if (!error &&
+	    !wait_for_completion_timeout(&s->pwr_ack, msecs_to_jiffies(1000))) {
+		dev_warn(s->dev, "second-host resume AP wake ACK timed out\n");
+		return -ETIMEDOUT;
+	}
+	return error;
+}
+EXPORT_SYMBOL_GPL(apple_aop_second_host_resume);
 
 static const struct of_device_id aop_sh_of_match[] = {
 	{ .compatible = "apple,t6050-aop-second-host", .data = &aop_sh_t8142_hw },

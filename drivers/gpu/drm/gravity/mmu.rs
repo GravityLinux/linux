@@ -387,25 +387,82 @@ impl MmuSlots {
         }
     }
 
-    /// Release all cached upper-root render operand pools during driver unbind
-    /// while `firmware` is still live.
+    /// Release all cached upper-root render operand pools while `firmware` is still live.
     pub(crate) fn release_cached_render_operands(&self, fw: &mut FirmwareSession) {
-        let mut entries = {
+        let mut entries = KVec::new();
+        {
             let mut cache = self.cached_render_operands.lock();
-            core::mem::replace(&mut *cache, KVec::new())
-        };
-        while let Some(slot) = entries.pop() {
-            if let Some(entry) = slot {
-                if entry.support_va != 0 {
-                    fw.unmap_and_free_fw(entry.support_va, uat::PAGE_SIZE);
-                    let _ = self.free_fw_va(entry.support_va, uat::PAGE_SIZE as u64);
+            for slot in cache.iter_mut() {
+                if let Some(entry) = slot.take() {
+                    let _ = entries.push(entry, GFP_KERNEL);
                 }
-                if entry.aux_va != 0 {
-                    fw.unmap_and_free_fw(entry.aux_va, uat::PAGE_SIZE);
-                    let _ = self.free_fw_va(entry.aux_va, uat::PAGE_SIZE as u64);
-                }
-                let _ = self.operand_banks().lock().free(entry.operand_bank);
             }
+        }
+        while let Some(entry) = entries.pop() {
+            if entry.support_va != 0 {
+                fw.unmap_and_free_fw(entry.support_va, uat::PAGE_SIZE);
+                let _ = self.free_fw_va(entry.support_va, uat::PAGE_SIZE as u64);
+            }
+            if entry.aux_va != 0 {
+                fw.unmap_and_free_fw(entry.aux_va, uat::PAGE_SIZE);
+                let _ = self.free_fw_va(entry.aux_va, uat::PAGE_SIZE as u64);
+            }
+            let _ = self.operand_banks().lock().free(entry.operand_bank);
+        }
+    }
+
+    /// Release the device-wide shared compute/render operand backing across S2R
+    /// so it is freshly mapped into the new `FirmwareSession` after resume.
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn release_shared_compute(&self, fw: &mut FirmwareSession) {
+        if let Some(backing) = self.shared_compute.lock().take() {
+            for va in [
+                backing.support_va,
+                backing.aux_va,
+                backing.render_support_va,
+                backing.render_aux_va,
+            ] {
+                if va != 0 {
+                    fw.unmap_and_free_fw(va, uat::PAGE_SIZE);
+                    let _ = self.free_fw_va(va, uat::PAGE_SIZE as u64);
+                }
+            }
+        }
+    }
+
+    /// Clear cached hardware operand-bank tags across S2R firmware reboot.
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn clear_operand_bank_tags(&self) {
+        let mut tags = self.operand_bank_tags.lock();
+        for slot in tags.iter_mut() {
+            *slot = None;
+        }
+    }
+
+    /// Reset all firmware-session allocators (`asids`, `grids`, `pb_slots`,
+    /// `operand_banks`, `fw_arena`) to clean cold-boot state after all
+    /// firmware-mapped objects have been released prior to S2R teardown.
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn reset_fw_allocators(&self, chip: &crate::hw::ChipConfig) {
+        let uat_cfg = &chip.uat;
+        {
+            let mut asids = AsidAllocator::new();
+            for boot_asid in 1..=uat_cfg.reserved_boot_asids {
+                let _ = asids.reserve_boot_asid(boot_asid);
+            }
+            *self.asids.lock() = asids;
+        }
+        *self.grids.lock() = EventGridAllocator::new();
+        *self.pb_slots.lock() = PbSlotAllocator::new(layout::MAX_PB_SLOTS);
+        {
+            let mut operand_banks = OperandBankAllocator::new(layout::MAX_OPERAND_BANKS);
+            for _ in 0..chip.operand_pool.reserved_boot_banks() {
+                let _ = operand_banks.alloc();
+            }
+            *self.operand_banks.lock() = operand_banks;
+        }
+        if let Ok(fw_arena) = VaAllocator::new(uat_cfg.fw_arena_base, uat_cfg.fw_arena_size) {
+            *self.fw_arena.lock() = fw_arena;
         }
     }
 
@@ -660,6 +717,48 @@ impl<'drm> MmuManager<'drm> {
             GFP_KERNEL,
         )?;
         Ok(())
+    }
+
+    /// Returns `true` if any live VM still has in-flight GPU work.
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn any_vm_in_flight(&self) -> bool {
+        self.vms.lock().iter().any(|e| e.vm.has_in_flight_work())
+    }
+
+    /// Release all firmware-mapped resources (lanes, per-VM TVB/operand pools,
+    /// cached TVBs/operands, shared compute backing, and sticky ASIDs) before
+    /// S2R firmware teardown while preserving all user VMs, BO mappings, and
+    /// queues so post-resume submissions rebuild cleanly in the new session.
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn suspend_fw_resources(
+        &self,
+        fw: &mut FirmwareSession,
+        sgx: Option<&crate::driver::SgxIoMem<'_>>,
+    ) {
+        {
+            let queues = self.queues.lock();
+            for e in queues.iter() {
+                e.queue.reset_scheduled_for_s2r();
+            }
+        }
+        {
+            let retiring = self.retiring_queues.lock();
+            for q in retiring.iter() {
+                q.reset_scheduled_for_s2r();
+            }
+        }
+        self.slots.release_lane_pool(fw);
+        {
+            let vms = self.vms.lock();
+            for e in vms.iter() {
+                e.vm.suspend_fw_resources(fw, sgx);
+            }
+        }
+        self.slots.release_cached_tvbs(fw, sgx);
+        self.slots.release_cached_render_operands(fw);
+        self.slots.release_shared_compute(fw);
+        self.slots.clear_operand_bank_tags();
+        self.slots.reset_fw_allocators(fw.chip());
     }
 
     /// Look up a [`Queue`] belonging to `file_id`.
@@ -3686,6 +3785,98 @@ impl<'drm> Vm<'drm> {
     }
 
     /// Returns `true` if any GPU work is currently in flight on this VM.
+    /// Release firmware-bound pools, sticky ASID, and kernel/upper scratch
+    /// mappings across S2R while keeping all userspace BO mappings intact.
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn suspend_fw_resources(
+        &self,
+        fw: &mut FirmwareSession,
+        sgx: Option<&crate::driver::SgxIoMem<'_>>,
+    ) {
+        let (render_pools, operand_pool, render_pb_slot) = {
+            let mut inner = self.inner.lock();
+            inner.compute_scratch = None;
+            (
+                inner.render_pools.take(),
+                inner.operand_pool.take(),
+                inner.render_pb_slot.take(),
+            )
+        };
+        if render_pools.is_some() || operand_pool.is_some() {
+            fw.quiesce_before_asid_clear();
+        }
+        if let Ok(Some(rel_asid)) = self.slots.release_vm_asid(self.vm_id) {
+            let _ = fw.clear_user_context(rel_asid);
+        }
+        if let Some(pools) = render_pools {
+            pools.lock().release(&self.slots, fw, sgx);
+        }
+        if let Some(slot) = render_pb_slot {
+            let _ = self.slots.pb_slots().lock().free(slot);
+        }
+        if let Some(pool) = operand_pool {
+            if pool.owns_support_pages {
+                if pool.support_va != 0 {
+                    fw.unmap_and_free_fw(pool.support_va, uat::PAGE_SIZE);
+                    let _ = self.slots.free_fw_va(pool.support_va, uat::PAGE_SIZE as u64);
+                }
+                if pool.aux_va != 0 {
+                    fw.unmap_and_free_fw(pool.aux_va, uat::PAGE_SIZE);
+                    let _ = self.slots.free_fw_va(pool.aux_va, uat::PAGE_SIZE as u64);
+                }
+            }
+            if pool.owns_operand_bank {
+                let _ = self.slots.operand_banks().lock().free(pool.operand_bank);
+            }
+        }
+
+        let mut inner = self.inner.lock();
+        while let Some((va, len)) = inner.aliased_render_ranges.pop() {
+            let _ = inner.pgtable.unmap_range(va, len);
+        }
+        while let Some((va, len)) = inner.upper_aliased_ranges.pop() {
+            if let Some(ref mut upper) = inner.upper_pgtable {
+                let _ = upper.unmap_range(va, len);
+            }
+        }
+        while let Some(r) = inner.kernel_regions.pop() {
+            if !r.pages.is_empty() {
+                let _ = inner.pgtable.unmap_range(r.va, r.size);
+            }
+        }
+        while let Some(r) = inner.upper_regions.pop() {
+            if let Some(ref mut upper) = inner.upper_pgtable {
+                if !r.pages.is_empty() {
+                    let _ = upper.unmap_range(r.va, r.size);
+                }
+            }
+        }
+        inner.compact_high_allocs.clear();
+        if let Ok(kva) = VaAllocator::new(self.kernel_start, self.kernel_end - self.kernel_start) {
+            inner.kernel_va = kva;
+        }
+        let compact_size = self.compact_reserved_end.saturating_sub(COMPACT_DYNAMIC_BASE);
+        if let Ok(cva) = VaAllocator::new(COMPACT_DYNAMIC_BASE, compact_size) {
+            inner.compact_va = cva;
+        }
+        if inner.compact_high_va.is_some() {
+            if let Ok(chva) = VaAllocator::new(COMPACT_HIGH_OVERFLOW_BASE, COMPACT_HIGH_OVERFLOW_SIZE)
+            {
+                inner.compact_high_va = Some(chva);
+            }
+        }
+        self.device_shared_operand_mapped.store(false, Ordering::Release);
+        self.has_extra_user_exclusions.store(false, Ordering::Release);
+        self.evictable_pages.store(0, Ordering::Release);
+        self.has_evicted.store(false, Ordering::Release);
+        let dummy_bytes = if inner._dummy_unk_page.is_some() {
+            uat::PAGE_SIZE as u64
+        } else {
+            0
+        };
+        self.kernel_pool_bytes.store(dummy_bytes, Ordering::Release);
+    }
+
     pub(crate) fn has_in_flight_work(&self) -> bool {
         self.inner.lock().in_flight_works != 0
     }

@@ -579,6 +579,12 @@ impl PowerController {
         }
     }
 
+    /// Re-enable power/DVFS management after system S2R resume.
+    pub(crate) fn resume_after_s2r(self: &Arc<Self>) {
+        self.state.lock().stopped = false;
+        self.apply_initial_idle();
+    }
+
     /// Release PMP bandwidth vote & restore GPU base pstate on driver teardown.
     pub(crate) fn shutdown(&self, fw: Option<&mut FirmwareSession>) {
         let mut st = self.state.lock();

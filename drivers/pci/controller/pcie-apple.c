@@ -279,8 +279,10 @@ struct apple_pcie_port {
 	struct irq_domain	*domain;
 	struct list_head	entry;
 	unsigned long		*sid_map;
+	u32			*sid_vals;
 	int			sid_map_sz;
 	int			idx;
+	u32			saved_intmsk;
 	unsigned long		link_events;
 	bool			recovering;
 };
@@ -623,12 +625,40 @@ static void apple_pcie_port_cleanup(void *data)
 	irq_domain_remove(port->domain);
 }
 
+static void apple_pcie_port_configure_msi(struct apple_pcie_port *port)
+{
+	struct apple_pcie *pcie = port->pcie;
+	u32 val = 0;
+
+	/* Configure MSI base address */
+	BUILD_BUG_ON(upper_32_bits(DOORBELL_ADDR));
+	writel_relaxed(lower_32_bits(DOORBELL_ADDR),
+		       port->base + pcie->hw->port_msiaddr);
+	if (pcie->hw->port_msiaddr_hi)
+		writel_relaxed(0, port->base + pcie->hw->port_msiaddr_hi);
+
+	/* Enable MSIs, shared between all ports */
+	if (pcie->hw->port_msimap) {
+		for (int i = 0; i < pcie->nvecs; i++) {
+			u32 vector = pcie->msi_vector_base + i;
+
+			writel_relaxed(FIELD_PREP(PORT_MSIMAP_TARGET, vector) |
+				       PORT_MSIMAP_ENABLE,
+				       port->base + pcie->hw->port_msimap + 4 * vector);
+		}
+	} else {
+		writel_relaxed(0, port->base + PORT_MSIBASE);
+		val = ilog2(pcie->nvecs) << PORT_MSICFG_L2MSINUM_SHIFT;
+	}
+
+	writel_relaxed(val | PORT_MSICFG_EN, port->base + PORT_MSICFG);
+}
+
 static int apple_pcie_port_setup_irq(struct apple_pcie_port *port)
 {
 	struct fwnode_handle *fwnode = &port->np->fwnode;
 	struct apple_pcie *pcie = port->pcie;
 	unsigned int irq;
-	u32 val = 0;
 
 	/* FIXME: consider moving each interrupt under each port */
 	irq = irq_of_parse_and_map(to_of_node(dev_fwnode(port->pcie->dev)),
@@ -656,28 +686,7 @@ static int apple_pcie_port_setup_irq(struct apple_pcie_port *port)
 			return ret;
 	}
 
-	/* Configure MSI base address */
-	BUILD_BUG_ON(upper_32_bits(DOORBELL_ADDR));
-	writel_relaxed(lower_32_bits(DOORBELL_ADDR),
-		       port->base + pcie->hw->port_msiaddr);
-	if (pcie->hw->port_msiaddr_hi)
-		writel_relaxed(0, port->base + pcie->hw->port_msiaddr_hi);
-
-	/* Enable MSIs, shared between all ports */
-	if (pcie->hw->port_msimap) {
-		for (int i = 0; i < pcie->nvecs; i++) {
-			u32 vector = pcie->msi_vector_base + i;
-
-			writel_relaxed(FIELD_PREP(PORT_MSIMAP_TARGET, vector) |
-				       PORT_MSIMAP_ENABLE,
-				       port->base + pcie->hw->port_msimap + 4 * vector);
-		}
-	} else {
-		writel_relaxed(0, port->base + PORT_MSIBASE);
-		val = ilog2(pcie->nvecs) << PORT_MSICFG_L2MSINUM_SHIFT;
-	}
-
-	writel_relaxed(val | PORT_MSICFG_EN, port->base + PORT_MSICFG);
+	apple_pcie_port_configure_msi(port);
 	return 0;
 }
 
@@ -837,6 +846,7 @@ static int apple_pcie_setup_link(struct apple_pcie *pcie,
 					      GPIOD_OUT_HIGH, "PERST#");
 		if (IS_ERR(reset))
 			return PTR_ERR(reset);
+		port->reset = reset;
 	}
 	// HACK: use additional "reset-gpios" until pci-pwrctrl gains PERST# support.
 	for (u32 idx = 0; idx < MAX_AUX_PERST; idx++) {
@@ -1000,6 +1010,10 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 
 	port->sid_map = devm_bitmap_zalloc(pcie->dev, pcie->hw->max_rid2sid, GFP_KERNEL);
 	if (!port->sid_map)
+		return -ENOMEM;
+	port->sid_vals = devm_kcalloc(pcie->dev, pcie->hw->max_rid2sid,
+				      sizeof(u32), GFP_KERNEL);
+	if (!port->sid_vals)
 		return -ENOMEM;
 
 	ret = of_property_read_u32_index(np, "reg", 0, &idx);
@@ -1236,9 +1250,11 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 
 	idx = bitmap_find_free_region(port->sid_map, port->sid_map_sz, 0);
 	if (idx >= 0) {
-		apple_pcie_rid2sid_write(port, idx,
-					 PORT_RID2SID_VALID |
-					 (sid << PORT_RID2SID_SID_SHIFT) | rid);
+		u32 val = PORT_RID2SID_VALID |
+			  (sid << PORT_RID2SID_SID_SHIFT) | rid;
+
+		port->sid_vals[idx] = val;
+		apple_pcie_rid2sid_write(port, idx, val);
 
 		dev_dbg(&pdev->dev, "mapping RID%x to SID%x (index %d)\n",
 			rid, sid, idx);
@@ -1266,6 +1282,7 @@ static void apple_pcie_disable_device(struct pci_host_bridge *bridge, struct pci
 
 		val = readl_relaxed(port_rid2sid_addr(port, idx));
 		if ((val & 0xffff) == rid) {
+			port->sid_vals[idx] = 0;
 			apple_pcie_rid2sid_write(port, idx, 0);
 			bitmap_release_region(port->sid_map, idx, 0);
 			dev_dbg(&pdev->dev, "Released %x (%d)\n", val, idx);
@@ -1517,15 +1534,137 @@ static int apple_pcie_enable_axi_idle(void __iomem *axi)
 	return 0;
 }
 
+static int apple_pcie_suspend_noirq(struct device *dev)
+{
+	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
+	struct apple_pcie *pcie = pci_host_bridge_priv(bridge);
+	struct apple_pcie_port *port;
+
+	list_for_each_entry(port, &pcie->ports, entry)
+		port->saved_intmsk = readl_relaxed(port->base + PORT_INTMSK);
+
+	return 0;
+}
+
+static int apple_pcie_setup_refclk_atomic(struct apple_pcie *pcie,
+					  struct apple_pcie_port *port)
+{
+	u32 stat;
+	int res;
+
+	if (pcie->hw->phy_lane_ctl)
+		rmw_set(PHY_LANE_CTL_CFGACC, port->phy + pcie->hw->phy_lane_ctl);
+
+	rmw_set(PHY_LANE_CFG_REFCLK0REQ, port->phy + PHY_LANE_CFG);
+	res = readl_relaxed_poll_timeout_atomic(port->phy + PHY_LANE_CFG,
+						stat,
+						stat & PHY_LANE_CFG_REFCLK0ACK,
+						10, 50000);
+	if (res < 0)
+		return res;
+
+	rmw_set(PHY_LANE_CFG_REFCLK1REQ, port->phy + PHY_LANE_CFG);
+	res = readl_relaxed_poll_timeout_atomic(port->phy + PHY_LANE_CFG,
+						stat,
+						stat & PHY_LANE_CFG_REFCLK1ACK,
+						10, 50000);
+	if (res < 0)
+		return res;
+
+	if (pcie->hw->phy_lane_ctl)
+		rmw_clear(PHY_LANE_CTL_CFGACC, port->phy + pcie->hw->phy_lane_ctl);
+
+	rmw_set(PHY_LANE_CFG_REFCLKEN, port->phy + PHY_LANE_CFG);
+
+	if (pcie->hw->port_refclk)
+		rmw_set(PORT_REFCLK_EN, port->base + pcie->hw->port_refclk);
+
+	return 0;
+}
+
 static int apple_pcie_resume_noirq(struct device *dev)
 {
 	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
 	struct apple_pcie *pcie = pci_host_bridge_priv(bridge);
+	struct apple_pcie_port *port;
+	int idx, ret;
 
-	return apple_pcie_enable_axi_idle(pcie->axi);
+	ret = apple_pcie_enable_axi_idle(pcie->axi);
+	if (ret)
+		return ret;
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		bool need_link = !pcie->hw->tunneled &&
+				 !(readl_relaxed(port->base + PORT_LINKSTS) &
+				   PORT_LINKSTS_UP);
+
+		if (!pcie->hw->tunneled) {
+			rmw_set(PORT_APPCLK_EN, port->base + PORT_APPCLK);
+			if (need_link) {
+				u32 stat;
+
+				rmw_clear(PORT_PERST_OFF,
+					  port->base + pcie->hw->port_perst);
+				if (port->reset)
+					gpiod_set_value(port->reset, 1);
+				ret = apple_pcie_setup_refclk_atomic(pcie, port);
+				if (ret < 0)
+					dev_warn(pcie->dev,
+						 "%pOF refclk setup failed on resume (%d)\n",
+						 port->np, ret);
+				udelay(200);
+				rmw_set(PORT_PERST_OFF,
+					port->base + pcie->hw->port_perst);
+				if (port->reset)
+					gpiod_set_value(port->reset, 0);
+				mdelay(100);
+				if (readl_relaxed_poll_timeout_atomic(
+					    port->base + PORT_STATUS, stat,
+					    stat & PORT_STATUS_READY,
+					    100, 250000))
+					dev_warn(pcie->dev,
+						 "%pOF ready wait timeout on resume (%#x)\n",
+						 port->np, stat);
+			}
+			if (pcie->hw->port_refclk)
+				rmw_clear(PORT_REFCLK_CGDIS,
+					  port->base + pcie->hw->port_refclk);
+			else
+				rmw_set(PHY_LANE_CFG_REFCLKCGEN,
+					port->phy + PHY_LANE_CFG);
+			rmw_clear(PORT_APPCLK_CGDIS, port->base + PORT_APPCLK);
+		}
+
+		writel_relaxed(~0, port->base + PORT_INTSTAT);
+		writel_relaxed(~0, port->base + PORT_LINKCMDSTS);
+		apple_pcie_port_configure_msi(port);
+		writel_relaxed(port->saved_intmsk, port->base + PORT_INTMSK);
+
+		for (idx = 0; idx < port->sid_map_sz; idx++) {
+			u32 val = test_bit(idx, port->sid_map) ? port->sid_vals[idx] : 0;
+
+			apple_pcie_rid2sid_write(port, idx, val);
+		}
+
+		if (need_link) {
+			u32 stat;
+
+			writel_relaxed(PORT_LTSSMCTL_START, port->base + PORT_LTSSMCTL);
+			if (readl_relaxed_poll_timeout_atomic(port->base + PORT_LINKSTS, stat,
+							      stat & PORT_LINKSTS_UP,
+							      100, 250000))
+				dev_warn(pcie->dev, "%pOF link not up on resume (%#x)\n",
+					 port->np, stat);
+			else
+				dev_info(pcie->dev, "%pOF link up on resume\n",
+					 port->np);
+		}
+	}
+
+	return 0;
 }
 
-static DEFINE_NOIRQ_DEV_PM_OPS(apple_pcie_pm_ops, NULL,
+static DEFINE_NOIRQ_DEV_PM_OPS(apple_pcie_pm_ops, apple_pcie_suspend_noirq,
 			     apple_pcie_resume_noirq);
 
 static int apple_pcie_probe(struct platform_device *pdev)

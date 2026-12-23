@@ -71,6 +71,7 @@ struct apple_pmp_report {
 	spinlock_t lock;
 	u64 valid_mask;
 	u64 ack_mask;
+	u64 saved_tgt;
 };
 
 static int apple_pmp_report_read_device_flags(struct apple_pmp_report *rep)
@@ -458,24 +459,48 @@ static const struct of_device_id apple_pmp_report_of_match[] = {
 	{}
 };
 
-static int apple_pmp_report_suspend(struct device *dev)
+static int apple_pmp_report_suspend_late(struct device *dev)
 {
 	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	unsigned long flags;
 
 	apple_pmp_cpu_vote_suspend(rep->cpu_vote);
+	spin_lock_irqsave(&rep->lock, flags);
+	rep->saved_tgt = readq(rep->base + rep->offsets->tgt_read);
+	spin_unlock_irqrestore(&rep->lock, flags);
 	return 0;
 }
 
-static int apple_pmp_report_resume(struct device *dev)
+static int apple_pmp_report_resume_early(struct device *dev)
 {
 	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	u64 status = 0, actual = 0, want_ack;
+	unsigned long flags;
+	int ret;
 
+	ret = readq_poll_timeout(rep->base + rep->offsets->status, status,
+				 status & PMP_REPORT_READY, 1000, 5000000);
+	if (ret)
+		dev_warn(dev, "PMP report resume: PMP not ready (status=%#llx)\n",
+			 status);
+
+	spin_lock_irqsave(&rep->lock, flags);
+	writeq(rep->saved_tgt, rep->base + rep->offsets->tgt_write);
+	spin_unlock_irqrestore(&rep->lock, flags);
+
+	want_ack = rep->saved_tgt & rep->ack_mask;
+	if (!ret && want_ack) {
+		readq_poll_timeout(rep->base + rep->offsets->actual, actual,
+				   (actual & want_ack) == want_ack, 1000, 500000);
+	}
 	apple_pmp_cpu_vote_resume(rep->cpu_vote);
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(apple_pmp_report_pm_ops,
-			       apple_pmp_report_suspend, apple_pmp_report_resume);
+static const struct dev_pm_ops apple_pmp_report_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(apple_pmp_report_suspend_late,
+				 apple_pmp_report_resume_early)
+};
 
 static struct platform_driver apple_pmp_report_driver = {
 	.probe = apple_pmp_report_probe,

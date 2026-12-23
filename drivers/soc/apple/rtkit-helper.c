@@ -149,6 +149,34 @@ static void apple_rtkit_helper_remove(struct platform_device *pdev)
 	writel_relaxed(0, helper->asc_base + APPLE_ASC_CPU_CONTROL);
 }
 
+static int apple_rtkit_helper_suspend(struct device *dev)
+{
+	struct apple_rtkit_helper *helper = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (apple_rtkit_is_running(helper->rtk))
+		ret = apple_rtkit_idle_ap(helper->rtk);
+
+	apple_rtkit_suspend_mbox(helper->rtk);
+	return ret;
+}
+
+static int apple_rtkit_helper_resume(struct device *dev)
+{
+	struct apple_rtkit_helper *helper = dev_get_drvdata(dev);
+	int ret;
+
+	ret = apple_rtkit_resume_mbox(helper->rtk);
+	if (ret)
+		return ret;
+
+	return apple_rtkit_wake_ap(helper->rtk);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_rtkit_helper_pm_ops,
+				apple_rtkit_helper_suspend,
+				apple_rtkit_helper_resume);
+
 static const struct of_device_id apple_rtkit_helper_of_match[] = {
 	{ .compatible = "apple,rtk-helper-asc4" },
 	{},
@@ -159,6 +187,7 @@ static struct platform_driver apple_rtkit_helper_driver = {
 	.driver = {
 		.name = "rtkit-helper",
 		.of_match_table = apple_rtkit_helper_of_match,
+		.pm = pm_sleep_ptr(&apple_rtkit_helper_pm_ops),
 	},
 	.probe = apple_rtkit_helper_probe,
 	.remove = apple_rtkit_helper_remove,

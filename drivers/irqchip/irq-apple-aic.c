@@ -59,6 +59,7 @@
 #include <linux/sched/topology.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
+#include <linux/syscore_ops.h>
 #include <asm/apple_m1_pmu.h>
 #include <asm/cputype.h>
 #include <asm/exception.h>
@@ -352,6 +353,12 @@ struct aic_irq_chip {
 	int max_die;
 
 	struct aic_info info;
+
+#ifdef CONFIG_PM_SLEEP
+	unsigned long *unmasked;
+	u32 *saved_irq_cfg;
+	u32 saved_config;
+#endif
 };
 
 static DEFINE_PER_CPU(uint32_t, aic_fiq_unmasked);
@@ -382,6 +389,10 @@ static void aic_irq_mask(struct irq_data *d)
 	u32 off = AIC_HWIRQ_DIE(hwirq) * ic->info.die_stride;
 	u32 irq = AIC_HWIRQ_IRQ(hwirq);
 
+#ifdef CONFIG_PM_SLEEP
+	if (ic->unmasked && irq < ic->nr_irq && AIC_HWIRQ_DIE(hwirq) < ic->nr_die)
+		clear_bit(AIC_HWIRQ_DIE(hwirq) * ic->max_irq + irq, ic->unmasked);
+#endif
 	aic_ic_write(ic, ic->info.mask_set + off + MASK_REG(irq), MASK_BIT(irq));
 }
 
@@ -393,6 +404,10 @@ static void aic_irq_unmask(struct irq_data *d)
 	u32 off = AIC_HWIRQ_DIE(hwirq) * ic->info.die_stride;
 	u32 irq = AIC_HWIRQ_IRQ(hwirq);
 
+#ifdef CONFIG_PM_SLEEP
+	if (ic->unmasked && irq < ic->nr_irq && AIC_HWIRQ_DIE(hwirq) < ic->nr_die)
+		set_bit(AIC_HWIRQ_DIE(hwirq) * ic->max_irq + irq, ic->unmasked);
+#endif
 	aic_ic_write(ic, ic->info.mask_clr + off + MASK_REG(irq), MASK_BIT(irq));
 }
 
@@ -974,6 +989,73 @@ static struct notifier_block aic_cpu_pm_nb = {
 	.notifier_call = aic_cpu_pm_notify,
 };
 
+#ifdef CONFIG_PM_SLEEP
+static int aic_init_cpu(unsigned int cpu);
+
+static int aic_syscore_suspend(void *data)
+{
+	struct aic_irq_chip *ic = data;
+	u32 off = 0;
+	int die, i;
+
+	if (!ic || ic->info.version < 2)
+		return 0;
+
+	ic->saved_config = aic_ic_read(ic, AIC2_CONFIG);
+	if (ic->saved_irq_cfg) {
+		for (die = 0; die < ic->nr_die; die++) {
+			for (i = 0; i < ic->nr_irq; i++)
+				ic->saved_irq_cfg[die * ic->max_irq + i] =
+					aic_ic_read(ic, ic->info.irq_cfg + off + i * 4);
+			off += ic->info.die_stride;
+		}
+	}
+	return 0;
+}
+
+static void aic_syscore_resume(void *data)
+{
+	struct aic_irq_chip *ic = data;
+	u32 off = 0;
+	int die, i;
+
+	if (!ic || ic->info.version < 2)
+		return;
+
+	for (die = 0; die < ic->nr_die; die++) {
+		for (i = 0; i < BITS_TO_U32(ic->nr_irq); i++)
+			aic_ic_write(ic, ic->info.mask_set + off + i * 4, U32_MAX);
+		for (i = 0; i < BITS_TO_U32(ic->nr_irq); i++)
+			aic_ic_write(ic, ic->info.sw_clr + off + i * 4, U32_MAX);
+		if (ic->saved_irq_cfg) {
+			for (i = 0; i < ic->nr_irq; i++)
+				aic_ic_write(ic, ic->info.irq_cfg + off + i * 4,
+					     ic->saved_irq_cfg[die * ic->max_irq + i]);
+		}
+		if (ic->unmasked) {
+			for (i = 0; i < ic->nr_irq; i++) {
+				if (test_bit(die * ic->max_irq + i, ic->unmasked))
+					aic_ic_write(ic, ic->info.mask_clr + off + MASK_REG(i),
+						     MASK_BIT(i));
+			}
+		}
+		off += ic->info.die_stride;
+	}
+
+	aic_ic_write(ic, AIC2_CONFIG, ic->saved_config | AIC2_CONFIG_ENABLE);
+	aic_init_cpu(smp_processor_id());
+}
+
+static const struct syscore_ops aic_syscore_ops = {
+	.suspend = aic_syscore_suspend,
+	.resume = aic_syscore_resume,
+};
+
+static struct syscore aic_syscore = {
+	.ops = &aic_syscore_ops,
+};
+#endif
+
 static int aic_init_cpu(unsigned int cpu)
 {
 	/* Mask all hard-wired per-CPU IRQ/FIQ sources */
@@ -1196,6 +1278,13 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 		config &= ~AIC2_CONFIG_PREFER_PCPU;
 		config |= AIC2_CONFIG_ENABLE;
 		aic_ic_write(irqc, AIC2_CONFIG, config);
+
+#ifdef CONFIG_PM_SLEEP
+		irqc->unmasked = bitmap_zalloc(irqc->nr_die * irqc->max_irq, GFP_KERNEL);
+		irqc->saved_irq_cfg = kcalloc(irqc->nr_die * irqc->max_irq, sizeof(u32), GFP_KERNEL);
+		aic_syscore.data = irqc;
+		register_syscore(&aic_syscore);
+#endif
 	}
 
 	if (!is_kernel_in_hyp_mode())

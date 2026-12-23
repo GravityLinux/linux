@@ -120,19 +120,19 @@ pub(crate) mod boot_tables {
     }
 
     pub(crate) const PRIMARY_CHANNELS: [ChannelDesc; 17] = [
-        work_ch(0xffff_fc20_0002_00c0, 0xffff_fc20_c079_9640),
-        work_ch(0xffff_fc20_0002_01c0, 0xffff_fc20_c079_f640),
-        work_ch(0xffff_fc20_0002_02c0, 0xffff_fc20_c07a_5640),
-        work_ch(0xffff_fc20_0002_0080, 0xffff_fc20_c079_7e40),
-        work_ch(0xffff_fc20_0002_0180, 0xffff_fc20_c079_de40),
-        work_ch(0xffff_fc20_0002_0280, 0xffff_fc20_c07a_3e40),
-        work_ch(0xffff_fc20_0002_0040, 0xffff_fc20_c079_6640),
-        work_ch(0xffff_fc20_0002_0140, 0xffff_fc20_c079_c640),
-        work_ch(0xffff_fc20_0002_0240, 0xffff_fc20_c07a_2640),
-        work_ch(0xffff_fc20_0002_0000, 0xffff_fc20_c079_4e40),
-        work_ch(0xffff_fc20_0002_0100, 0xffff_fc20_c079_ae40),
-        work_ch(0xffff_fc20_0002_0200, 0xffff_fc20_c07a_0e40),
-        work_ch(0xffff_fc20_0002_0300, 0xffff_fc20_c07a_7300),
+        work_ch(0xffff_fc20_0002_00c0, 0xffff_fc20_c079_96c0),
+        work_ch(0xffff_fc20_0002_01c0, 0xffff_fc20_c079_f6c0),
+        work_ch(0xffff_fc20_0002_02c0, 0xffff_fc20_c07a_56c0),
+        work_ch(0xffff_fc20_0002_0080, 0xffff_fc20_c079_7ec0),
+        work_ch(0xffff_fc20_0002_0180, 0xffff_fc20_c079_dec0),
+        work_ch(0xffff_fc20_0002_0280, 0xffff_fc20_c07a_3ec0),
+        work_ch(0xffff_fc20_0002_0040, 0xffff_fc20_c079_66c0),
+        work_ch(0xffff_fc20_0002_0140, 0xffff_fc20_c079_c6c0),
+        work_ch(0xffff_fc20_0002_0240, 0xffff_fc20_c07a_26c0),
+        work_ch(0xffff_fc20_0002_0000, 0xffff_fc20_c079_4ec0),
+        work_ch(0xffff_fc20_0002_0100, 0xffff_fc20_c079_aec0),
+        work_ch(0xffff_fc20_0002_0200, 0xffff_fc20_c07a_0ec0),
+        work_ch(0xffff_fc20_0002_0300, 0xffff_fc20_c07a_7380),
         ch(
             [0xffff_fc20_0002_f1c0, 0xffff_fc20_0002_f440, 0xffff_fc20_0002_f200],
             0xffff_fc20_0003_3c40,
@@ -147,7 +147,7 @@ pub(crate) mod boot_tables {
 
     pub(crate) const SECONDARY_CHANNELS: [ChannelDesc; 17] = [
         EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY,
-        work_ch(0xffff_fc20_0019_7700, 0xffff_fc20_c07a_b7c0),
+        work_ch(0xffff_fc20_0019_7700, 0xffff_fc20_c07a_b840),
         ch(
             [0xffff_fc20_000e_3480, 0xffff_fc20_000e_3700, 0xffff_fc20_000e_34c0],
             0xffff_fc20_000e_7f00,
@@ -222,7 +222,7 @@ pub(crate) mod boot_tables {
         (0x2684, 8), (0x268c, 1), (0x26a8, 0x18_0000),
         (0x2710, 1), (0x2714, 150), (0x2718, 5000), (0x2724, 1), (0x272c, 1),
         (0x27e0, 1), (0x27e4, 1), (0x280c, 1000), (0x2814, 1),
-        (0x2840, 0x1_0000), (0x2844, 0x1_0000), (0x3ed8, u32::MAX), (0x3ef0, u32::MAX),
+        (0x283c, 0x1_0000), (0x2840, 0x1_0000), (0x3ed8, u32::MAX), (0x3ef0, u32::MAX),
     ];
 
     /// Firmware VA of the random auxiliary token inside `AUXILIARY_PAGE`.
@@ -335,18 +335,19 @@ pub(crate) mod boot_tables {
         // RegionC global configuration page (0xffff_fc20_001a_0000).
         BootPageSeed {
             va: 0xffff_fc20_001a_0000,
-            size: 0x0e64,
+            size: 0x0e78,
             u32s: &[
                 (0x0024, 3000), (0x0030, 1), (0x0034, 1), (0x0038, 1), (0x0040, 120),
                 (0x0058, 0x0028_ffff), (0x005c, 0xffff), (0x0060, 0x1_0000), (0x0064, 0x1_0000),
-                (0x0068, 0x3_0000), (0x006c, 0x1_0000), (0x007c, 1),
-                (0x0088, 24_240), (0x008c, 1200), (0x0090, 1200), (0x009c, 1200),
-                (0x07c8, 1250), (0x07cc, 0x3f80_0000), (0x07d0, 0x3f4c_cccd), (0x07d4, 0x3e4c_cccd),
-                (0x07d8, 0x3f66_6666), (0x07dc, 0x3dcc_cccd), (0x07e0, 0x3e80_0000), (0x07e4, 0x3f33_3333),
-                (0x07e8, 0x3f66_6666), (0x07ec, 6), (0x07f0, 1), (0x07f4, 1), (0x07f8, 100), (0x07fc, 100),
-                (0x099c, 40), (0x09a0, 10), (0x09a4, 250), (0x09a8, 1), (0x09ac, 0x333),
-                (0x09bc, 2), (0x09c0, 40), (0x09c4, 5), (0x09cc, 40), (0x09d0, 50), (0x09d4, 1), (0x09dc, 50),
-                (0x0e0c, 250), (0x0e20, 0x100), (0x0e5c, 0x300), (0x0e60, 0x100),
+                (0x0068, 0x78_0000), (0x006c, 0x1_0000), (0x0078, 0x1_0000),
+                (0x007c, 0x3_0000), (0x0080, 0x1_0000), (0x0090, 1),
+                (0x009c, 24_240), (0x00a0, 1200), (0x00a4, 1200), (0x00b0, 1200),
+                (0x07dc, 1250), (0x07e0, 0x3f80_0000), (0x07e4, 0x3f4c_cccd), (0x07e8, 0x3e4c_cccd),
+                (0x07ec, 0x3f66_6666), (0x07f0, 0x3dcc_cccd), (0x07f4, 0x3e80_0000), (0x07f8, 0x3f33_3333),
+                (0x07fc, 0x3f66_6666), (0x0800, 6), (0x0804, 1), (0x0808, 1), (0x080c, 100), (0x0810, 100),
+                (0x09b0, 40), (0x09b4, 10), (0x09b8, 250), (0x09bc, 1), (0x09c0, 0x333),
+                (0x09d0, 2), (0x09d4, 40), (0x09d8, 5), (0x09e0, 40), (0x09e4, 50), (0x09e8, 1), (0x09f0, 50),
+                (0x0e20, 250), (0x0e34, 0x100), (0x0e70, 0x300), (0x0e74, 0x100),
             ],
             u64s: &[],
             fill_scale_102: None,
@@ -490,7 +491,7 @@ pub(crate) const BOOT_COMPUTE_OPERAND_RING_VA: u64 = layout::FW_VA_BASE + 0x015f
 
 /// M5 (`G17G`) macOS `27.3` `InitRoot` / `MainConfig` / `HwData` layout constants.
 pub(crate) mod init_layout {
-    pub(crate) const INITDATA_VERSION_27_3: [u32; 4] = [0x04c0, 0x83a0, 0x6339, 0x0c8b];
+    pub(crate) const INITDATA_VERSION_27_3: [u32; 4] = [0x04c0, 0x83a4, 0x6339, 0x0c8b];
     pub(crate) const ROOT_PRIMARY_OFFSET: usize = 0x1a_8000;
     pub(crate) const ROOT_SECONDARY_OFFSET: usize = 0x1b_0000;
     pub(crate) const REGION_A_OFFSET: usize = 0x1b_8000;
@@ -499,8 +500,8 @@ pub(crate) mod init_layout {
     pub(crate) const STATUS_A_SECONDARY_OFFSET: usize = 0xe_3440;
     pub(crate) const STATUS_B_OFFSET: usize = 0x2_0340;
     pub(crate) const HWDATA_OFFSET: u64 = 0xc078_8000;
-    pub(crate) const MAIN_PRIMARY_OFFSET: usize = 0x1_ee40;
-    pub(crate) const MAIN_SECONDARY_OFFSET: usize = 0x2_3300;
+    pub(crate) const MAIN_PRIMARY_OFFSET: usize = 0x1_eec0;
+    pub(crate) const MAIN_SECONDARY_OFFSET: usize = 0x2_3380;
     pub(crate) const HWDATA_SIZE: usize = 0x3ef4;
     pub(crate) const MMIO_TABLE_SLOTS: usize = 59;
 }

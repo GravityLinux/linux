@@ -148,6 +148,8 @@ struct apple_dcp {
 
 	/* DCP has crashed */
 	bool crashed;
+	/* DCP cleanly idled and stopped for PM_SUSPEND_MEM */
+	bool s2r_suspended;
 
 	DECLARE_BITMAP(iomfb_surfaces, DCP_MAX_PLANES);
 

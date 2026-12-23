@@ -32,6 +32,7 @@
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/vmalloc.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 
 #include <drm/drm_fb_dma_helper.h>
@@ -1455,10 +1456,16 @@ static struct apple_dcp_afkep *neo_existing_afk(struct apple_dcp *dcp, u32 ep)
 		return dcp->dcpavservep;
 	case AV_ENDPOINT:
 		return dcp->avauxep ?: dcp->avep;
+	case DPTX_ENDPOINT:
+		return dcp->dptxep;
 	case HDCP_ENDPOINT:
 		return dcp->hdcpep;
 	case EPIC2C_ENDPOINT:
-		return dcp->phy ? dcp->dptxep : dcp->epicep2c;
+		if ((dcp->phy || dcp_typec_managed(dcp)) &&
+		    (dcp->hw.dptx_endpoint == EPIC2C_ENDPOINT ||
+		     dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140))
+			return dcp->dptxep;
+		return dcp->epicep2c;
 	case REMOTE_ALLOC_ENDPOINT:
 		return dcp->remoteallocep;
 	default:
@@ -2964,6 +2971,56 @@ static int dcp_platform_suspend(struct device *dev)
 	if (ret)
 		return ret < 0 ? ret : 0;
 
+	if (pm_suspend_target_state == PM_SUSPEND_MEM &&
+	    dcp->rtk && !dcp->crashed) {
+		u32 status, control;
+
+		if (dcp_fw_is_26_6(dcp)) {
+			ret = iomfb_panel_prepare_idle(dcp);
+			if (ret)
+				dev_warn(dev, "s2r: panel_prepare_idle=%d\n", ret);
+		}
+		for (int ep = IOMFB_ENDPOINT - 1; ep >= SYSTEM_ENDPOINT; ep--) {
+			struct apple_dcp_afkep *afk = neo_existing_afk(dcp, ep);
+
+			if (!afk)
+				afk = dcp->diag_aux_eps[ep - SYSTEM_ENDPOINT];
+			if (!afk)
+				continue;
+			ret = afk_set_idle(afk, true);
+			if (ret)
+				dev_warn(dev, "s2r: afk ep %#x idle=%d\n", ep, ret);
+			flush_workqueue(afk->wq);
+		}
+		ret = apple_rtkit_idle_ap(dcp->rtk);
+		if (ret) {
+			dev_err(dev, "s2r: DCP RTKit idle_ap failed: %d\n", ret);
+			return ret;
+		}
+		ret = apple_rtkit_idle_iop(dcp->rtk);
+		if (ret) {
+			dev_err(dev, "s2r: DCP RTKit idle_iop failed: %d\n", ret);
+			apple_rtkit_wake_ap(dcp->rtk);
+			return ret;
+		}
+		ret = apple_rtkit_park(dcp->rtk);
+		if (ret) {
+			dev_err(dev, "s2r: DCP RTKit park failed: %d\n", ret);
+			return ret;
+		}
+		readl_poll_timeout(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS,
+				   status,
+				   status & APPLE_DCP_COPROC_CPU_STATUS_STOPPED,
+				   10, APPLE_DCP_RETAINED_STOP_TIMEOUT_US);
+		control = readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+		writel(control & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN,
+		       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+		readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+		dcp->s2r_suspended = true;
+		dev_info(dev, "s2r: DCP cleanly idled (status=%#x)\n", status);
+		return 0;
+	}
+
 	if (dcp->avep) {
 		if (dcp->hdmi_hpd_irq)
 			av_service_unplug(dcp);
@@ -2998,6 +3055,40 @@ static int dcp_platform_resume(struct device *dev)
 
 	if (ret)
 		return ret < 0 ? ret : 0;
+
+	if (dcp->s2r_suspended) {
+		u32 control;
+
+		dcp->s2r_suspended = false;
+		ret = apple_rtkit_rearm_retained(dcp->rtk);
+		if (ret) {
+			dev_err(dev, "s2r: DCP rearm_retained=%d\n", ret);
+			return ret;
+		}
+		control = readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+		writel(control | APPLE_DCP_COPROC_CPU_CONTROL_RUN,
+		       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+		readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+		ret = apple_rtkit_boot_retained(dcp->rtk);
+		if (ret) {
+			dev_err(dev, "s2r: DCP retained boot failed: %d\n", ret);
+			return ret;
+		}
+		for (int ep = SYSTEM_ENDPOINT; ep < IOMFB_ENDPOINT; ep++) {
+			struct apple_dcp_afkep *afk = neo_existing_afk(dcp, ep);
+
+			if (!afk)
+				afk = dcp->diag_aux_eps[ep - SYSTEM_ENDPOINT];
+			if (!afk)
+				continue;
+			ret = afk_set_idle(afk, false);
+			if (ret)
+				dev_warn(dev, "s2r: afk ep %#x wake=%d\n", ep, ret);
+			flush_workqueue(afk->wq);
+		}
+		dev_info(dev, "s2r: DCP resumed cleanly\n");
+		return 0;
+	}
 
 	if (dcp->hdmi_hpd_irq)
 		enable_irq(dcp->hdmi_hpd_irq);

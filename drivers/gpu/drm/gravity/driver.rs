@@ -224,6 +224,10 @@ pub(crate) struct GravityRegistrationData<'drm> {
     pub(crate) sgx: Arc<SgxIoMem<'drm>>,
     pub(crate) asc_primary: Arc<AscIoMem<'drm>>,
     pub(crate) asc_secondary: Option<Arc<AscIoMem<'drm>>>,
+    /// Cold-boot snapshot of firmware `__DATA` and bootloader `pagetables`
+    /// carveouts so S2R resume can restore a clean initial state before cold-booting
+    /// the ASCs again.
+    fw_data_backup: KVVec<(crate::dt::MemoryRegion, KVVec<u8>)>,
     /// Points at `mmu`; declared before it so that it is unregistered first.
     pool_shrinker: PoolShrinker,
     #[pin]
@@ -441,6 +445,24 @@ impl GravityPlatformDriver {
             dt.max_freq_mhz(),
         );
 
+        let mut fw_data_backup = KVVec::new();
+        for region in [
+            Some(dt.regions.firmware),
+            dt.regions.firmware_secondary,
+            Some(dt.regions.pagetables),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let rm = crate::mem::ReservedMem::map(region)?;
+            let sz = rm.size();
+            rm.invalidate_range(0, sz)?;
+            let mut buf = KVVec::new();
+            buf.extend_with(sz, 0u8, GFP_KERNEL)?;
+            rm.read_bytes(0, &mut buf)?;
+            fw_data_backup.push((region, buf), GFP_KERNEL)?;
+        }
+
         let firmware = FirmwareSession::boot(
             pdev,
             chip,
@@ -481,6 +503,7 @@ impl GravityPlatformDriver {
             sgx,
             asc_primary,
             asc_secondary,
+            fw_data_backup,
             pool_shrinker,
             mmu <- MmuManager::new(slots),
             power,
@@ -527,6 +550,84 @@ impl platform::Driver for GravityPlatformDriver {
     type IdInfo = &'static ChipConfig;
     type Data<'bound> = GravityPlatformData<'bound>;
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    const HAS_PM: bool = true;
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        let reg_guard = this.reg.lock();
+        if let Some(ref reg) = *reg_guard {
+            if let Some(guard) = reg.device().registration_guard() {
+                guard.registration_data_with(|data| {
+                    for _ in 0..100 {
+                        if !data.mmu.any_vm_in_flight() && !data.exec.has_active_jobs() {
+                            break;
+                        }
+                        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(5));
+                    }
+                    data.exec.pause_for_s2r();
+                    data.power.stop_work();
+                    let _pm = data.power.runtime_get().ok();
+                    let mut fw = data.firmware.lock();
+                    data.mmu.suspend_fw_resources(&mut fw, Some(&*data.sgx));
+                    data.power.shutdown(Some(&mut fw));
+                    fw.suspend_s2r(&data.asc_primary, data.asc_secondary.as_deref());
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        let reg_guard = this.reg.lock();
+        let mut res = Ok(());
+        if let Some(ref reg) = *reg_guard {
+            if let Some(guard) = reg.device().registration_guard() {
+                guard.registration_data_with(|data| {
+                    let _pm = data.power.runtime_get().ok();
+                    let mut fw = data.firmware.lock();
+                    for (region, bytes) in data.fw_data_backup.iter() {
+                        if let Ok(mut rm) = crate::mem::ReservedMem::map(*region) {
+                            let _ = rm.write_bytes(0, bytes);
+                            let _ = rm.clean_invalidate_range(0, bytes.len());
+                        }
+                    }
+                    crate::mem::tlbi_vmalle1os();
+                    crate::mem::dsb_sy();
+                    let hub = fw.notify_hub();
+                    match FirmwareSession::boot_with_hub(
+                        data.pdev,
+                        data.chip,
+                        &data.dt,
+                        &data.hw_id,
+                        &data.sgx,
+                        &data.asc_primary,
+                        data.asc_secondary.as_deref(),
+                        Some(hub),
+                    ) {
+                        Ok(new_fw) => {
+                            *fw = new_fw;
+                            drop(fw);
+                            data.power.resume_after_s2r();
+                            data.exec.resume_after_s2r();
+                        }
+                        Err(e) => {
+                            res = Err(e);
+                        }
+                    }
+                });
+            }
+        }
+        res
+    }
 
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,

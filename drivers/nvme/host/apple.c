@@ -203,6 +203,7 @@ struct apple_nvme {
 	void __iomem *mmio_coproc;
 	void __iomem *mmio_nvme;
 	void __iomem *mmio_idle;
+	u32 saved_idle;
 	const struct apple_nvme_hw *hw;
 
 	struct device **pd_dev;
@@ -237,6 +238,7 @@ struct apple_nvme {
 	unsigned long last_flush;
 	struct delayed_work flush_dwork;
 	bool s2idle_retained;
+	bool s2r_suspended;
 };
 
 unsigned int flush_interval = 1000;
@@ -905,7 +907,8 @@ static int apple_nvme_init_request(struct blk_mq_tag_set *set,
 	return 0;
 }
 
-static void apple_nvme_disable(struct apple_nvme *anv, bool shutdown)
+static void apple_nvme_disable_ex(struct apple_nvme *anv, bool shutdown,
+				  bool wait_freeze, bool send_shn)
 {
 	enum nvme_ctrl_state state = nvme_ctrl_state(&anv->ctrl);
 	bool dead = false, freeze = false;
@@ -929,9 +932,9 @@ static void apple_nvme_disable(struct apple_nvme *anv, bool shutdown)
 
 	/*
 	 * Give the controller a chance to complete all entered requests if
-	 * doing a safe shutdown.
+	 * doing a safe shutdown or suspend.
 	 */
-	if (!dead && shutdown && freeze)
+	if (!dead && wait_freeze && freeze)
 		nvme_wait_freeze_timeout(&anv->ctrl);
 
 	nvme_quiesce_io_queues(&anv->ctrl);
@@ -955,9 +958,13 @@ static void apple_nvme_disable(struct apple_nvme *anv, bool shutdown)
 		 * Both U-Boot and m1n1 also use this convention (i.e. an ANS
 		 * NVMe controller is handed off with firmware shut down, in an
 		 * NVMe disabled state, after a clean shutdown).
+		 *
+		 * On T8132/T8142+ S2R suspend (send_shn == false), skip
+		 * NVME_CC_SHN_NORMAL so ANS keeps S6E NAND link state ready
+		 * for warm resume after RTKit 0x201 idle.
 		 */
-		if (shutdown)
-			nvme_disable_ctrl(&anv->ctrl, shutdown);
+		if (send_shn)
+			nvme_disable_ctrl(&anv->ctrl, true);
 		nvme_disable_ctrl(&anv->ctrl, false);
 	}
 
@@ -984,6 +991,11 @@ static void apple_nvme_disable(struct apple_nvme *anv, bool shutdown)
 		nvme_unquiesce_io_queues(&anv->ctrl);
 		nvme_unquiesce_admin_queue(&anv->ctrl);
 	}
+}
+
+static void apple_nvme_disable(struct apple_nvme *anv, bool shutdown)
+{
+	apple_nvme_disable_ex(anv, shutdown, shutdown, shutdown);
 }
 
 static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
@@ -1162,32 +1174,74 @@ static void apple_nvme_reset_work(struct work_struct *work)
 	 */
 	if (!(readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL) &
 		APPLE_ANS_COPROC_CPU_CONTROL_RUN)) {
+		bool retained_resume = anv->s2r_suspended;
 
-		ret = reset_control_assert(anv->reset);
-		if (ret)
-			goto out;
+		anv->s2r_suspended = false;
 
-		ret = apple_rtkit_reinit(anv->rtk);
-		if (ret)
-			goto out;
+		if (retained_resume) {
+			apple_sart_restore(anv->sart);
 
-		ret = reset_control_deassert(anv->reset);
-		if (ret)
-			goto out;
+			if (anv->mmio_idle && anv->saved_idle) {
+				u32 cur_idle = readl(anv->mmio_idle);
+				u32 want_idle = anv->saved_idle & ~(u32)APPLE_ANS_IDLE_ENABLE;
 
-		writel(APPLE_ANS_COPROC_CPU_CONTROL_RUN,
-		       anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+				if ((cur_idle & ~(u32)APPLE_ANS_IDLE_ENABLE) != want_idle) {
+					dev_info(anv->dev, "ANS idle reg %#x -> restoring %#x\n",
+						 cur_idle, want_idle);
+					writel(want_idle, anv->mmio_idle);
+				}
+			}
 
-		/* Before RTKit INIT, now that the CPU runs. */
-		apple_nvme_set_auto_idle(anv, true);
-		ret = apple_rtkit_boot(anv->rtk);
+			ret = apple_rtkit_rearm_retained(anv->rtk);
+			if (ret)
+				goto out;
+
+			writel(APPLE_ANS_COPROC_CPU_CONTROL_RUN,
+			       anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+
+			/* Before RTKit INIT, now that the CPU runs. */
+			apple_nvme_set_auto_idle(anv, true);
+			ret = apple_rtkit_boot_retained(anv->rtk);
+		} else {
+			ret = reset_control_assert(anv->reset);
+			if (ret)
+				goto out;
+
+			ret = apple_rtkit_reinit(anv->rtk);
+			if (ret)
+				goto out;
+
+			ret = reset_control_deassert(anv->reset);
+			if (ret)
+				goto out;
+
+			apple_sart_restore(anv->sart);
+
+			if (anv->mmio_idle && anv->saved_idle) {
+				u32 cur_idle = readl(anv->mmio_idle);
+				u32 want_idle = anv->saved_idle & ~(u32)APPLE_ANS_IDLE_ENABLE;
+
+				if ((cur_idle & ~(u32)APPLE_ANS_IDLE_ENABLE) != want_idle) {
+					dev_info(anv->dev, "ANS idle reg %#x -> restoring %#x\n",
+						 cur_idle, want_idle);
+					writel(want_idle, anv->mmio_idle);
+				}
+			}
+
+			writel(APPLE_ANS_COPROC_CPU_CONTROL_RUN,
+			       anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+
+			/* Before RTKit INIT, now that the CPU runs. */
+			apple_nvme_set_auto_idle(anv, true);
+			ret = apple_rtkit_boot(anv->rtk);
+		}
 	} else {
 		apple_nvme_set_auto_idle(anv, true);
 		ret = apple_rtkit_wake(anv->rtk);
 	}
 
 	if (ret) {
-		dev_err(anv->dev, "ANS did not boot");
+		dev_err(anv->dev, "ANS did not boot: %d\n", ret);
 		goto out;
 	}
 
@@ -1726,8 +1780,10 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 			anv->mmio_idle =
 				resource_size(idle_res) >= APPLE_ANS_IDLE_CTRL + sizeof(u32) ?
 				idle_base + APPLE_ANS_IDLE_CTRL : idle_base;
+			anv->saved_idle = readl(anv->mmio_idle);
 			apple_nvme_set_auto_idle(anv, false);
-			dev_info(dev, "Automatic ANS idle supported\n");
+			dev_info(dev, "Automatic ANS idle supported (boot=%#x)\n",
+				 anv->saved_idle);
 		}
 	}
 
@@ -1853,6 +1909,14 @@ static int apple_nvme_resume(struct device *dev)
 	return nvme_reset_ctrl(&anv->ctrl);
 }
 
+static void apple_nvme_complete(struct device *dev)
+{
+	struct apple_nvme *anv = dev_get_drvdata(dev);
+
+	if (!anv->s2idle_retained)
+		flush_work(&anv->ctrl.reset_work);
+}
+
 static int apple_nvme_suspend(struct device *dev)
 {
 	struct apple_nvme *anv = dev_get_drvdata(dev);
@@ -1886,11 +1950,23 @@ static int apple_nvme_suspend(struct device *dev)
 		return 0;
 	}
 
-	apple_nvme_disable(anv, true);
+	flush_delayed_work(&anv->flush_dwork);
+	if (anv->mmio_idle) {
+		apple_nvme_disable_ex(anv, false, true, false);
+	} else {
+		apple_nvme_disable(anv, true);
+	}
 
 	if (apple_rtkit_is_running(anv->rtk)) {
 		apple_nvme_set_auto_idle(anv, false);
-		ret = apple_rtkit_shutdown(anv->rtk);
+		if (anv->mmio_idle) {
+			ret = apple_rtkit_idle(anv->rtk);
+			if (!ret)
+				ret = apple_rtkit_park(anv->rtk);
+			anv->s2r_suspended = !ret;
+		} else {
+			ret = apple_rtkit_shutdown(anv->rtk);
+		}
 
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
 	}
@@ -1898,8 +1974,10 @@ static int apple_nvme_suspend(struct device *dev)
 	return ret;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(apple_nvme_pm_ops, apple_nvme_suspend,
-				apple_nvme_resume);
+static const struct dev_pm_ops apple_nvme_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(apple_nvme_suspend, apple_nvme_resume)
+	.complete = pm_sleep_ptr(apple_nvme_complete),
+};
 
 static const struct apple_nvme_hw apple_nvme_t8015_hw = {
 	.has_lsq_nvmmu = false,

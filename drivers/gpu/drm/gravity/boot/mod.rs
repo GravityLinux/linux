@@ -698,6 +698,19 @@ impl FirmwareSession {
         asc_primary: &AscIoMem<'_>,
         asc_secondary: Option<&AscIoMem<'_>>,
     ) -> Result<KBox<Self>> {
+        Self::boot_with_hub(pdev, chip, dt, hw_id, sgx_io, asc_primary, asc_secondary, None)
+    }
+
+    pub(crate) fn boot_with_hub(
+        pdev: &platform::Device<Bound>,
+        chip: &'static ChipConfig,
+        dt: &DeviceTreeConfig,
+        hw_id: &HardwareId,
+        sgx_io: &SgxIoMem<'_>,
+        asc_primary: &AscIoMem<'_>,
+        asc_secondary: Option<&AscIoMem<'_>>,
+        notify_hub: Option<Arc<AscNotifyHub>>,
+    ) -> Result<KBox<Self>> {
         let mut session = match chip.abi {
             ChipAbi::G13G
             | ChipAbi::G13S
@@ -720,7 +733,7 @@ impl FirmwareSession {
                 asc_primary,
                 asc_secondary.ok_or(ENODEV)?,
             )?,
-            ChipAbi::G17G => g17_dual::boot_g17g(
+            ChipAbi::G17G => g17_dual::boot_g17g_with_hub(
                 pdev,
                 chip,
                 dt,
@@ -728,6 +741,7 @@ impl FirmwareSession {
                 sgx_io,
                 asc_primary,
                 asc_secondary.ok_or(ENODEV)?,
+                notify_hub,
             )?,
             ChipAbi::G17S => g17_dual::boot_g17s(
                 pdev,
@@ -2116,12 +2130,71 @@ impl FirmwareSession {
         mem.clean_phys(h, uat::PAGE_SIZE)
     }
 
+    pub(crate) fn suspend_s2r(
+        &mut self,
+        asc_primary: &AscIoMem<'_>,
+        asc_secondary: Option<&AscIoMem<'_>>,
+    ) {
+        let mut all_stopped = true;
+        for peer in self.peers.iter_mut().rev() {
+            if !peer.started {
+                continue;
+            }
+            if !peer.data.crashed.load(Ordering::Acquire) {
+                if let Err(err) = peer.rtkit.as_mut().shutdown() {
+                    all_stopped = false;
+                    dev_err!(
+                        peer.data.dev.as_ref(),
+                        "gravity: s2r {} {} RTKit shutdown failed ({:?})\n",
+                        self.chip.name,
+                        peer.data.name,
+                        err
+                    );
+                }
+            }
+            peer.started = false;
+        }
+        use kernel::io::Io as _;
+        let ctrl = asc_primary.read(crate::hw::regs::asc::CPU_CONTROL);
+        asc_primary.write_reg(ctrl.with_run(false));
+        if let Some(sec) = asc_secondary {
+            let sctrl = sec.read(crate::hw::regs::asc::CPU_CONTROL);
+            sec.write_reg(sctrl.with_run(false));
+        }
+        crate::mem::dsb_sy();
+        self.peers.clear();
+        if all_stopped {
+            self.reap_retired_timestamps();
+            if let (Some(pt), Some(mut mem)) = (self.pt.take(), self.mem.take()) {
+                if let Err(err) = pt.teardown_restore(&mut mem) {
+                    pr_err!(
+                        "gravity: s2r {} page-table restore failed ({:?})\n",
+                        self.chip.name,
+                        err
+                    );
+                    core::mem::forget(mem);
+                }
+            }
+        }
+    }
+
     pub(super) fn make_empty_session(
         chip: &'static ChipConfig,
         dual_asc: bool,
         hwdata_bundle_va: u64,
         pb_table_va: u64,
         state: BootState,
+    ) -> Result<KBox<Self>> {
+        Self::make_empty_session_with_hub(chip, dual_asc, hwdata_bundle_va, pb_table_va, state, None)
+    }
+
+    pub(super) fn make_empty_session_with_hub(
+        chip: &'static ChipConfig,
+        dual_asc: bool,
+        hwdata_bundle_va: u64,
+        pb_table_va: u64,
+        state: BootState,
+        existing_hub: Option<Arc<AscNotifyHub>>,
     ) -> Result<KBox<Self>> {
         let empty = ChannelDesc::default();
         let work_tx =
@@ -2131,7 +2204,10 @@ impl FirmwareSession {
         } else {
             RxDrainer::new_single(empty, empty, &[])
         };
-        let notify_hub = AscNotifyHub::new()?;
+        let notify_hub = match existing_hub {
+            Some(hub) => hub,
+            None => AscNotifyHub::new()?,
+        };
         let ts_retire_queue = TimestampRetireQueue::new()?;
         let ts_aperture = TimestampAperture::from_spec(chip.timestamp);
         KBox::new(

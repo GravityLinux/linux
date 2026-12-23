@@ -123,6 +123,7 @@ struct apple_smc {
 
 	bool atomic_mode;
 	bool atomic_pending;
+	bool suspended;
 	struct completion cmd_done;
 	u64 cmd_ret;
 

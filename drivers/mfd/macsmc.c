@@ -18,6 +18,7 @@
 #include <linux/of_platform.h>
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/unaligned.h>
 
@@ -67,7 +68,7 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 
 	if (smc->boot_stage != APPLE_SMC_INITIALIZED)
 		return -EIO;
-	if (smc->atomic_mode)
+	if (smc->atomic_mode || smc->suspended)
 		return -EIO;
 
 	reinit_completion(&smc->cmd_done);
@@ -86,7 +87,7 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 	}
 
 	if (wait_for_completion_timeout(&smc->cmd_done, msecs_to_jiffies(SMC_TIMEOUT_MS)) <= 0) {
-		dev_err(smc->dev, "Command timed out (%llx)", msg);
+		dev_err(smc->dev, "Command timed out (%llx)\n", msg);
 		return -ETIMEDOUT;
 	}
 
@@ -487,6 +488,44 @@ static int apple_smc_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int apple_smc_suspend_late(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+	const u8 flag = 0;
+
+	guard(mutex)(&smc->mutex);
+
+	if (smc->boot_stage == APPLE_SMC_INITIALIZED && !smc->atomic_mode)
+		apple_smc_rw_locked(smc, SMC_KEY(NTAP), &flag, sizeof(flag), NULL, 0);
+
+	smc->suspended = true;
+	apple_rtkit_suspend_mbox(smc->rtk);
+	return 0;
+}
+
+static int apple_smc_resume_early(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+	const u8 flag = 1;
+	int ret;
+
+	guard(mutex)(&smc->mutex);
+
+	ret = apple_rtkit_resume_mbox(smc->rtk);
+	if (ret)
+		return ret;
+
+	smc->suspended = false;
+	if (smc->boot_stage == APPLE_SMC_INITIALIZED && !smc->atomic_mode)
+		apple_smc_rw_locked(smc, SMC_KEY(NTAP), &flag, sizeof(flag), NULL, 0);
+
+	return 0;
+}
+
+static const struct dev_pm_ops apple_smc_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(apple_smc_suspend_late, apple_smc_resume_early)
+};
+
 static const struct of_device_id apple_smc_of_match[] = {
 	{ .compatible = "apple,t8103-smc" },
 	{ .compatible = "apple,smc" },
@@ -498,6 +537,7 @@ static struct platform_driver apple_smc_driver = {
 	.driver = {
 		.name = "macsmc",
 		.of_match_table = apple_smc_of_match,
+		.pm = pm_sleep_ptr(&apple_smc_pm_ops),
 	},
 	.probe = apple_smc_probe,
 };
