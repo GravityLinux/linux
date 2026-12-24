@@ -22,6 +22,7 @@
 #include <linux/of_reserved_mem.h>
 #endif
 
+#include <asm/sections.h>
 #include <asm/tlbflush.h>
 
 #include "internal.h"
@@ -131,14 +132,26 @@ void execmem_pool_free_pages(struct page **pages, unsigned int nr_pages)
 
 static void __init execmem_pool_populate(void)
 {
+	phys_addr_t kstart = ALIGN_DOWN(__pa_symbol(_text), PAGE_SIZE);
+	phys_addr_t kend = PAGE_ALIGN(__pa_symbol(_end));
 	unsigned int i;
 
 	if (!execmem_pool_enabled)
 		return;
 
-	for (i = 0; i < execmem_pool_init_nr; i++)
-		execmem_pool_add_range(execmem_pool_init_regions[i].base,
-				       execmem_pool_init_regions[i].size);
+	for (i = 0; i < execmem_pool_init_nr; i++) {
+		phys_addr_t base = execmem_pool_init_regions[i].base;
+		phys_addr_t end = base + execmem_pool_init_regions[i].size;
+
+		if (kend <= base || kstart >= end) {
+			execmem_pool_add_range(base, end - base);
+		} else {
+			if (kstart > base)
+				execmem_pool_add_range(base, kstart - base);
+			if (end > kend)
+				execmem_pool_add_range(kend, end - kend);
+		}
+	}
 
 	pr_info("initialized restricted-exec-pool with %lu KiB (%lu pages)\n",
 		(execmem_pool_total_pages << PAGE_SHIFT) / SZ_1K,
