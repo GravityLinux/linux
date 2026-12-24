@@ -35,6 +35,15 @@ config CFG80211
 
 if CFG80211
 
+config RUST_CFG80211_ABSTRACTIONS
+	bool "Rust cfg80211 abstractions"
+	depends on RUST && CFG80211=y
+	help
+	  Enable scoped wireless notification and request-ownership abstractions
+	  for Rust drivers. cfg80211 must be built in because the common Rust
+	  kernel crate and C helpers may reference its symbols. The consuming
+	  wireless driver can still be a module.
+
 config NL80211_TESTMODE
 	bool "nl80211 testmode command"
 	help
