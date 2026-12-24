@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: BSD-3-Clause-Clear
+# Copyright (c) 2026 The Gravity Linux Contributors
+config MT7932E
+	tristate "MediaTek MT7932 (PCIe) support"
+	depends on MAC80211 && PCI
+	select MT792x_LIB
+	select WANT_DEV_COREDUMP
+	select CRYPTO_LIB_SHA256
+	help
+	  This adds support for MediaTek MT7932 802.11ax PCIe wireless
+	  devices, including the Apple MacBook Neo. Managed station mode
+	  uses mac80211 authentication, association and key management.
+
+	  To compile this driver as a module, choose M here.

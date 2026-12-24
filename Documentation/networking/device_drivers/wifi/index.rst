@@ -7,6 +7,7 @@ Contents:
 
 .. toctree::
    :maxdepth: 2
+   :glob:
 
-   intel/ipw2100
-   intel/ipw2200
+   intel/*
+   *
