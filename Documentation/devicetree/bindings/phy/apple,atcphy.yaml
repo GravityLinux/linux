@@ -55,22 +55,36 @@ properties:
               - apple,t8112-atcphy
           - const: apple,t8103-atcphy
       - const: apple,t8103-atcphy
+      - items:
+          - enum:
+              - apple,t8132-atcphy
+              - apple,t8142-atcphy
+          - const: apple,t8122-atcphy
+      - const: apple,t8122-atcphy
+      - items:
+          - const: apple,t8140-atcphy
+          - const: apple,t8130-atcphy
+      - const: apple,t8130-atcphy
 
   reg:
+    minItems: 5
     items:
       - description: Common controls for all PHYs (USB2/3/4, DisplayPort, TBT)
       - description: DisplayPort Alternate Mode PHY specific controls
       - description: Type-C PHY AXI to Apple Fabric interconnect controls
       - description: USB2 PHY specific controls
       - description: USB3 PIPE interface controls
+      - description: USB/PIPE clock controls (T8130/T8140/T8142)
 
   reg-names:
+    minItems: 5
     items:
       - const: core
       - const: lpdptx
       - const: axi2af
       - const: usb2phy
       - const: pipehandler
+      - const: pipe-clocks
 
   "#phy-cells":
     const: 1
@@ -150,6 +164,18 @@ properties:
 
       Note that lane here refers to a USB RX and TX pair re-used for DisplayPort
       and not to an individual DisplayPort differential lane.
+
+  apple,tunable-lpdptx:
+    $ref: "#/$defs/apple,tunable"
+    description: DisplayPort LPDPTX tunables applied to the lpdptx region (T8130/T8140).
+
+  apple,fixed-usb3:
+    type: boolean
+    description: PHY is wired to a fixed host-only USB3 port with no Type-C mux.
+
+  apple,fixed-lane-swap:
+    type: boolean
+    description: Fixed USB3 lane wiring is swapped.
 
 required:
   - compatible

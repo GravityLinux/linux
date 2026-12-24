@@ -1,13 +1,33 @@
 # SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
+config PHY_APPLE_ATC_PIPE
+	tristate
+
 config PHY_APPLE_ATC
 	tristate "Apple Type-C PHY"
 	depends on (ARM64 && ARCH_APPLE) || (COMPILE_TEST && !GENERIC_ATOMIC64)
 	depends on TYPEC
 	select GENERIC_PHY
 	select APPLE_TUNABLE
+	select PHY_APPLE_ATC_PIPE
 	help
 	  Enable this to add support for the Apple Type-C PHY found in
 	  Apple Silicon M-series SoCs. This PHY supports USB2,
 	  USB3, USB4, Thunderbolt, and DisplayPort.
 
 	  If M is selected the module will be called 'phy-apple-atc'.
+
+config PHY_APPLE_CIO4
+	tristate "Apple CIO4 Type-C / HDMI PHY"
+	depends on (ARM64 && ARCH_APPLE) || (COMPILE_TEST && !GENERIC_ATOMIC64)
+	depends on TYPEC
+	default PHY_APPLE_ATC
+	select GENERIC_PHY
+	select APPLE_TUNABLE
+	select APPLE_RTKIT
+	select PHY_APPLE_ATC_PIPE
+	help
+	  Enable this to add support for the Apple CIO4 Type-C and HDMI PHY
+	  found in Apple Silicon T6040/T6041 (M4 Pro/Max) and T6050 (M5 Pro/Max)
+	  SoCs.
+
+	  If M is selected the module will be called 'phy-apple-cio4'.
