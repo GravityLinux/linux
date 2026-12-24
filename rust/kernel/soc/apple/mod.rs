@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+
+//! Apple SoC drivers
+
+#[cfg(CONFIG_RUST_APPLE_RTKIT = "y")]
+pub mod rtkit;
+
+#[cfg(CONFIG_RUST_APPLE_AFK = "y")]
+pub mod afk;
+
+#[cfg(CONFIG_RUST_APPLE_SECOND_HOST = "y")]
+pub mod second_host;
