@@ -8,6 +8,7 @@ obj-y += isp/
 #
 # Apple AVD (video decoder)
 #
+obj-y += avd/
 
 #
 # Apple AVE (video encoder)
