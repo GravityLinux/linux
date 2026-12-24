@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+comment "Apple media platform drivers"
+
+#
+# Apple ISP (camera image signal processor)
+#
+source "drivers/media/platform/apple/isp/Kconfig"
+
+#
+# Apple AVD (video decoder)
+#
+
+#
+# Apple AVE (video encoder)
+#
