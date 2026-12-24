@@ -8,3 +8,6 @@ phy-apple-atc-y				:= atc.o
 
 obj-$(CONFIG_PHY_APPLE_CIO4)		+= phy-apple-cio4.o
 phy-apple-cio4-y			:= cio4.o
+
+obj-$(CONFIG_PHY_APPLE_DPTX)	+= phy-apple-dptx.o
+phy-apple-dptx-y		+= dptx.o
