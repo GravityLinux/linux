@@ -15,3 +15,4 @@ source "drivers/media/platform/apple/avd/Kconfig"
 #
 # Apple AVE (video encoder)
 #
+source "drivers/media/platform/apple/ave/Kconfig"
