@@ -316,7 +316,31 @@ SYM_INNER_LABEL(init_el2, SYM_L_LOCAL)
 	/* Set a sane SCTLR_EL1, the VHE way */
 	msr_s	SYS_SCTLR_EL12, x1
 	mov	x2, #BOOT_CPU_FLAG_E2H
-	b	3f
+
+	/*
+	 * Under hardware EL2-only execution ranges (restricted-exec-pool),
+	 * EL1 cannot execute inside the kernel image. Stay in EL2h with VHE
+	 * enabled instead of bouncing through EL1.
+	 */
+	adr_l	x0, arm64_vhe_direct_boot
+	ldrb	w0, [x0]
+	cbz	w0, 3f
+
+	mov_q	x0, HCR_HOST_VHE_FLAGS
+	msr_hcr_el2 x0
+
+	mrs	x0, mdcr_el2
+	bic	x0, x0, #MDCR_EL2_E2PB_MASK
+	bic	x0, x0, #MDCR_EL2_E2TB_MASK
+	msr	mdcr_el2, x0
+
+	isb
+	mov	x0, #INIT_PSTATE_EL2
+	msr	spsr_el2, x0
+
+	mov	w0, #BOOT_CPU_MODE_EL2
+	orr	x0, x0, x2
+	eret
 
 2:
 	msr	sctlr_el1, x1

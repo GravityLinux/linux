@@ -16,7 +16,13 @@
 #include <linux/set_memory.h>
 #include <linux/moduleloader.h>
 #include <linux/text-patching.h>
+#include <linux/spinlock.h>
+#ifdef CONFIG_OF_RESERVED_MEM
+#include <linux/of_fdt.h>
+#include <linux/of_reserved_mem.h>
+#endif
 
+#include <asm/sections.h>
 #include <asm/tlbflush.h>
 
 #include "internal.h"
@@ -25,7 +31,232 @@
 static struct execmem_info *execmem_info __ro_after_init;
 static struct execmem_info default_execmem_info __ro_after_init;
 
+#define EXECMEM_POOL_MAX_INIT_REGIONS 8
+
+struct execmem_pool_region {
+	phys_addr_t base;
+	size_t size;
+};
+
+static struct execmem_pool_region execmem_pool_init_regions[EXECMEM_POOL_MAX_INIT_REGIONS] __initdata;
+static unsigned int execmem_pool_init_nr __initdata;
+static bool execmem_pool_enabled __ro_after_init;
+static DEFINE_SPINLOCK(execmem_pool_lock);
+static LIST_HEAD(execmem_pool_free_list);
+static unsigned long execmem_pool_total_pages;
+static unsigned long execmem_pool_free_count;
+
+bool execmem_pool_active(void)
+{
+	return execmem_pool_enabled;
+}
+
+int execmem_pool_add_range(phys_addr_t base, size_t size)
+{
+	phys_addr_t start = PAGE_ALIGN(base);
+	phys_addr_t end = ALIGN_DOWN(base + size, PAGE_SIZE);
+	unsigned long pfn, end_pfn, added = 0;
+	unsigned long flags;
+
+	if (end <= start)
+		return 0;
+
+	pfn = start >> PAGE_SHIFT;
+	end_pfn = end >> PAGE_SHIFT;
+
+	spin_lock_irqsave(&execmem_pool_lock, flags);
+	for (; pfn < end_pfn; pfn++) {
+		struct page *page = pfn_to_page(pfn);
+
+		SetPageReserved(page);
+		list_add_tail(&page->lru, &execmem_pool_free_list);
+		added++;
+	}
+	execmem_pool_total_pages += added;
+	execmem_pool_free_count += added;
+	spin_unlock_irqrestore(&execmem_pool_lock, flags);
+
+	return 0;
+}
+
+static int execmem_pool_alloc_pages(struct page **pages, unsigned int nr_pages)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&execmem_pool_lock, flags);
+	if (execmem_pool_free_count < nr_pages) {
+		unsigned long free_cnt = execmem_pool_free_count;
+
+		spin_unlock_irqrestore(&execmem_pool_lock, flags);
+		pr_warn_ratelimited("restricted-exec-pool exhausted (requested %u pages, %lu free)\n",
+				    nr_pages, free_cnt);
+		return -ENOMEM;
+	}
+
+	for (i = 0; i < nr_pages; i++) {
+		struct page *page = list_first_entry(&execmem_pool_free_list,
+						     struct page, lru);
+		list_del_init(&page->lru);
+		pages[i] = page;
+	}
+	execmem_pool_free_count -= nr_pages;
+	spin_unlock_irqrestore(&execmem_pool_lock, flags);
+
+	return 0;
+}
+
+void execmem_pool_free_pages(struct page **pages, unsigned int nr_pages)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	if (!pages || !nr_pages)
+		return;
+
+	for (i = 0; i < nr_pages; i++) {
+		if (pages[i])
+			clear_page(page_address(pages[i]));
+	}
+
+	spin_lock_irqsave(&execmem_pool_lock, flags);
+	for (i = 0; i < nr_pages; i++) {
+		if (!pages[i])
+			continue;
+		SetPageReserved(pages[i]);
+		list_add_tail(&pages[i]->lru, &execmem_pool_free_list);
+		execmem_pool_free_count++;
+	}
+	spin_unlock_irqrestore(&execmem_pool_lock, flags);
+}
+
+static void __init execmem_pool_populate(void)
+{
+	phys_addr_t kstart = ALIGN_DOWN(__pa_symbol(_text), PAGE_SIZE);
+	phys_addr_t kend = PAGE_ALIGN(__pa_symbol(_end));
+	unsigned int i;
+
+	if (!execmem_pool_enabled)
+		return;
+
+	for (i = 0; i < execmem_pool_init_nr; i++) {
+		phys_addr_t base = execmem_pool_init_regions[i].base;
+		phys_addr_t end = base + execmem_pool_init_regions[i].size;
+
+		if (kend <= base || kstart >= end) {
+			execmem_pool_add_range(base, end - base);
+		} else {
+			if (kstart > base)
+				execmem_pool_add_range(base, kstart - base);
+			if (end > kend)
+				execmem_pool_add_range(kend, end - kend);
+		}
+	}
+
+	pr_info("initialized restricted-exec-pool with %lu KiB (%lu pages)\n",
+		(execmem_pool_total_pages << PAGE_SHIFT) / SZ_1K,
+		execmem_pool_total_pages);
+}
+
+#ifdef CONFIG_OF_RESERVED_MEM
+static int __init rmem_exec_setup(unsigned long node, struct reserved_mem *rmem)
+{
+
+	if (of_get_flat_dt_prop(node, "reusable", NULL) ||
+	    of_get_flat_dt_prop(node, "linux,cma-default", NULL) ||
+	    of_get_flat_dt_prop(node, "linux,dma-default", NULL) ||
+	    of_get_flat_dt_prop(node, "no-map", NULL))
+		return -EINVAL;
+
+	if (execmem_pool_init_nr >= EXECMEM_POOL_MAX_INIT_REGIONS) {
+		pr_warn("too many restricted-exec-pool regions, ignoring %pa\n",
+			&rmem->base);
+		return -ENOSPC;
+	}
+
+	execmem_pool_init_regions[execmem_pool_init_nr].base = rmem->base;
+	execmem_pool_init_regions[execmem_pool_init_nr].size = rmem->size;
+	execmem_pool_init_nr++;
+	execmem_pool_enabled = true;
+
+	pr_info("Reserved memory: created restricted exec pool at %pa, size %lu MiB\n",
+		&rmem->base, (unsigned long)(rmem->size / SZ_1M));
+	return 0;
+}
+
+static const struct reserved_mem_ops rmem_exec_ops = {
+	.node_init = rmem_exec_setup,
+};
+
+RESERVEDMEM_OF_DECLARE(exec, "restricted-exec-pool", &rmem_exec_ops);
+#endif /* CONFIG_OF_RESERVED_MEM */
+
 #ifdef CONFIG_MMU
+static void *execmem_pool_vmalloc(struct execmem_range *range, size_t size,
+				  pgprot_t pgprot, unsigned long vm_flags)
+{
+	bool kasan = range->flags & EXECMEM_KASAN_SHADOW;
+	gfp_t gfp_flags = GFP_KERNEL | __GFP_NOWARN;
+	unsigned int nr_pages = size >> PAGE_SHIFT;
+	unsigned int align = range->alignment;
+	unsigned long start = range->start;
+	unsigned long end = range->end;
+	struct vm_struct *area;
+	struct page **pages;
+
+	if (kasan)
+		vm_flags |= VM_DEFER_KMEMLEAK;
+
+	pages = kvcalloc(nr_pages, sizeof(*pages), gfp_flags);
+	if (!pages)
+		return NULL;
+
+	if (execmem_pool_alloc_pages(pages, nr_pages)) {
+		kvfree(pages);
+		return NULL;
+	}
+
+	area = __get_vm_area_node(size, align, PAGE_SHIFT,
+				  VM_ALLOC | VM_UNINITIALIZED |
+				  VM_EXECMEM_POOL | vm_flags,
+				  start, end, NUMA_NO_NODE, gfp_flags,
+				  __builtin_return_address(0));
+	if (!area && range->fallback_start) {
+		start = range->fallback_start;
+		end = range->fallback_end;
+		area = __get_vm_area_node(size, align, PAGE_SHIFT,
+					  VM_ALLOC | VM_UNINITIALIZED |
+					  VM_EXECMEM_POOL | vm_flags,
+					  start, end, NUMA_NO_NODE, gfp_flags,
+					  __builtin_return_address(0));
+	}
+	if (!area) {
+		execmem_pool_free_pages(pages, nr_pages);
+		kvfree(pages);
+		return NULL;
+	}
+
+	area->pages = pages;
+	area->nr_pages = nr_pages;
+
+	if (vmap_pages_range((unsigned long)area->addr,
+			     (unsigned long)area->addr + size,
+			     pgprot, pages, PAGE_SHIFT) < 0) {
+		clear_vm_uninitialized_flag(area);
+		vfree(area->addr);
+		return NULL;
+	}
+
+	clear_vm_uninitialized_flag(area);
+
+	if (kasan && (kasan_alloc_module_shadow(area->addr, size, GFP_KERNEL) < 0)) {
+		vfree(area->addr);
+		return NULL;
+	}
+
+	return area->addr;
+}
+
 static void *execmem_vmalloc(struct execmem_range *range, size_t size,
 			     pgprot_t pgprot, unsigned long vm_flags)
 {
@@ -79,6 +310,12 @@ struct vm_struct *execmem_vmap(size_t size)
 	return area;
 }
 #else
+static void *execmem_pool_vmalloc(struct execmem_range *range, size_t size,
+				  pgprot_t pgprot, unsigned long vm_flags)
+{
+	return NULL;
+}
+
 static void *execmem_vmalloc(struct execmem_range *range, size_t size,
 			     pgprot_t pgprot, unsigned long vm_flags)
 {
@@ -467,14 +704,17 @@ static bool execmem_cache_free(void *ptr)
 void *execmem_alloc(enum execmem_type type, size_t size)
 {
 	struct execmem_range *range = &execmem_info->ranges[type];
-	bool use_cache = range->flags & EXECMEM_ROX_CACHE;
+	bool use_pool = execmem_pool_active() && type != EXECMEM_MODULE_DATA;
+	bool use_cache = !use_pool && (range->flags & EXECMEM_ROX_CACHE);
 	unsigned long vm_flags = VM_FLUSH_RESET_PERMS;
 	pgprot_t pgprot = range->pgprot;
 	void *p = NULL;
 
 	size = PAGE_ALIGN(size);
 
-	if (use_cache)
+	if (use_pool)
+		p = execmem_pool_vmalloc(range, size, pgprot, vm_flags);
+	else if (use_cache)
 		p = execmem_cache_alloc(range, size);
 	else
 		p = execmem_vmalloc(range, size, pgprot, vm_flags);
@@ -511,6 +751,9 @@ void execmem_free(void *ptr)
 
 bool execmem_is_rox(enum execmem_type type)
 {
+	if (execmem_pool_active() && type != EXECMEM_MODULE_DATA)
+		return false;
+
 	return !!(execmem_info->ranges[type].flags & EXECMEM_ROX_CACHE);
 }
 
@@ -582,6 +825,7 @@ static void __init __execmem_init(void)
 	execmem_init_missing(info);
 
 	execmem_info = info;
+	execmem_pool_populate();
 }
 
 #ifdef CONFIG_ARCH_WANTS_EXECMEM_LATE
