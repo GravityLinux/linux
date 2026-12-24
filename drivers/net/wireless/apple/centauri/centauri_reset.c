@@ -214,7 +214,7 @@ void centauri_queue_transition(struct work_struct *work)
 int centauri_reset_init(void)
 {
 	centauri_stopping = false;
-	centauri_reset_wq = alloc_ordered_workqueue("centauri-reset", 0);
+	centauri_reset_wq = alloc_ordered_workqueue("centauri-reset", WQ_FREEZABLE);
 	return centauri_reset_wq ? 0 : -ENOMEM;
 }
 

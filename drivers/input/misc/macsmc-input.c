@@ -13,6 +13,7 @@
 #include <linux/mfd/macsmc.h>
 #include <linux/module.h>
 #include <linux/reboot.h>
+#include <linux/workqueue.h>
 
 /**
  * struct macsmc_input
@@ -27,6 +28,7 @@ struct macsmc_input {
 	struct apple_smc *smc;
 	struct input_dev *input;
 	struct notifier_block nb;
+	struct delayed_work wakeup_work;
 	bool have_lid;
 	bool wakeup_mode;
 };
@@ -107,6 +109,24 @@ static int macsmc_input_event(struct notifier_block *nb, unsigned long event, vo
 	}
 }
 
+static void macsmc_input_wakeup_work(struct work_struct *work)
+{
+	struct macsmc_input *smcin =
+		container_of(to_delayed_work(work), struct macsmc_input, wakeup_work);
+
+	input_report_key(smcin->input, KEY_UNKNOWN, 1);
+	input_sync(smcin->input);
+	input_report_key(smcin->input, KEY_UNKNOWN, 0);
+	input_sync(smcin->input);
+}
+
+static void macsmc_input_cancel_work(void *data)
+{
+	struct macsmc_input *smcin = data;
+
+	cancel_delayed_work_sync(&smcin->wakeup_work);
+}
+
 static int macsmc_input_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
@@ -140,6 +160,11 @@ static int macsmc_input_probe(struct platform_device *pdev)
 		input_set_capability(smcin->input, EV_SW, SW_LID);
 	if (have_power)
 		input_set_capability(smcin->input, EV_KEY, KEY_POWER);
+	input_set_capability(smcin->input, EV_KEY, KEY_UNKNOWN);
+	INIT_DELAYED_WORK(&smcin->wakeup_work, macsmc_input_wakeup_work);
+	error = devm_add_action_or_reset(&pdev->dev, macsmc_input_cancel_work, smcin);
+	if (error)
+		return error;
 
 	if (have_lid) {
 		u8 val;
@@ -181,6 +206,7 @@ static int macsmc_input_pm_prepare(struct device *dev)
 {
 	struct macsmc_input *smcin = dev_get_drvdata(dev);
 
+	cancel_delayed_work_sync(&smcin->wakeup_work);
 	smcin->wakeup_mode = true;
 	return 0;
 }
@@ -188,7 +214,7 @@ static int macsmc_input_pm_prepare(struct device *dev)
 static void macsmc_input_pm_complete(struct device *dev)
 {
 	struct macsmc_input *smcin = dev_get_drvdata(dev);
-	u8 val;
+	u8 val = 0;
 
 	smcin->wakeup_mode = false;
 
@@ -198,6 +224,18 @@ static void macsmc_input_pm_complete(struct device *dev)
 			input_sync(smcin->input);
 		}
 	}
+
+	/*
+	 * On deep S2R wake via keyboard/trackpad/power-button with the lid open,
+	 * firmware consumes the wake event before Linux resumes, so userspace
+	 * compositors (e.g. KWin) keep DPMS off until a second keypress (KWin's
+	 * DpmsInputEventFilter explicitly ignores KEY_WAKEUP). Emit KEY_UNKNOWN
+	 * (NoSymbol in xkb/TTY, swallowed by DpmsInputEventFilter) once userspace
+	 * and logind have finished thawing (~120 ms) so the display wakes
+	 * immediately on the first keypress without side effects.
+	 */
+	if (!smcin->have_lid || !val)
+		schedule_delayed_work(&smcin->wakeup_work, msecs_to_jiffies(120));
 }
 
 static const struct dev_pm_ops macsmc_input_pm_ops = {

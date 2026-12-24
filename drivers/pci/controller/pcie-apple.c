@@ -235,6 +235,7 @@ static const struct hw_info t8142_hw = {
 	.port_rid2sid		= PORT_T602X_RID2SID,
 	.port_msimap		= PORT_T602X_MSIMAP,
 	.max_rid2sid		= 512,
+	.perst_handshake	= true,
 	.reset_port		= apple_pcie_t8142_reset_port,
 };
 
@@ -1603,6 +1604,9 @@ static int apple_pcie_resume_noirq(struct device *dev)
 			if (need_link) {
 				u32 stat;
 
+				if (pcie->hw->perst_handshake)
+					rmw_set(PORT_T6050_PERST_PREP,
+						port->base + pcie->hw->port_perst);
 				rmw_clear(PORT_PERST_OFF,
 					  port->base + pcie->hw->port_perst);
 				if (port->reset)
@@ -1615,6 +1619,18 @@ static int apple_pcie_resume_noirq(struct device *dev)
 				udelay(200);
 				rmw_set(PORT_PERST_OFF,
 					port->base + pcie->hw->port_perst);
+				if (pcie->hw->perst_handshake) {
+					if (readl_relaxed_poll_timeout_atomic(
+						    port->base + PORT_T6050_RESET_STAT,
+						    stat,
+						    stat & PORT_T6050_RESET_STAT_READY,
+						    100, 250000))
+						dev_warn(pcie->dev,
+							 "%pOF reset handshake timeout on resume (%#x)\n",
+							 port->np, stat);
+					rmw_clear(PORT_T6050_PERST_PREP,
+						  port->base + pcie->hw->port_perst);
+				}
 				if (port->reset)
 					gpiod_set_value(port->reset, 0);
 				mdelay(20);

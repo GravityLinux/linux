@@ -5,6 +5,8 @@
  */
 
 #include "rtkit-internal.h"
+#include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/pm_runtime.h>
 
 enum {
@@ -352,6 +354,18 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 		buffer->size, &buffer->iova);
 
 	if (buffer->iova && !rtk->ops->shmem_setup) {
+		if (ep == APPLE_RTKIT_EP_CRASHLOG) {
+			struct iommu_domain *dom = iommu_get_domain_for_dev(rtk->dev);
+			phys_addr_t phys = dom ? iommu_iova_to_phys(dom, buffer->iova) : 0;
+
+			if (phys) {
+				buffer->iomem = ioremap_wc(phys, buffer->size);
+				if (buffer->iomem) {
+					buffer->is_mapped = true;
+					return 0;
+				}
+			}
+		}
 		err = -EINVAL;
 		goto error;
 	}
@@ -418,6 +432,8 @@ static void apple_rtkit_free_buffer(struct apple_rtkit *rtk,
 		rtk->ops->shmem_destroy(rtk->cookie, bfr);
 	else if (bfr->buffer)
 		dma_free_coherent(rtk->dev, bfr->size, bfr->buffer, bfr->iova);
+	else if (bfr->iomem)
+		iounmap(bfr->iomem);
 
 	bfr->buffer = NULL;
 	bfr->iomem = NULL;
