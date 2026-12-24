@@ -113,6 +113,7 @@ dtb-$(CONFIG_ARCH_APPLE) += t8140-j700.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t6040-j614s.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t6040-j616s.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t6040-j773s.dtb
+dtb-$(CONFIG_ARCH_APPLE) += t6041-j575c.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t6041-j614c.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t6041-j616c.dtb
 
