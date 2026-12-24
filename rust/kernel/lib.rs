@@ -145,6 +145,8 @@ pub mod pwm;
 pub mod rbtree;
 pub mod regulator;
 pub mod revocable;
+#[cfg(any(CONFIG_RPMSG_CHAR = "y", CONFIG_RPMSG_CHAR = "m"))]
+pub mod rpmsg;
 pub mod safety;
 pub mod scatterlist;
 pub mod security;

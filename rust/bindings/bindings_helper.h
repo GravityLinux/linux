@@ -99,6 +99,11 @@
 #include <linux/random.h>
 #include <linux/refcount.h>
 #include <linux/regulator/consumer.h>
+#if IS_ENABLED(CONFIG_RPMSG_CHAR)
+#include <linux/rpmsg.h>
+#include "../../drivers/rpmsg/rpmsg_char.h"
+#include "../../drivers/rpmsg/rpmsg_internal.h"
+#endif
 #include <linux/sched.h>
 #include <linux/security.h>
 #include <linux/serdev.h>
