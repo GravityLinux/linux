@@ -239,6 +239,7 @@ struct apple_nvme {
 	struct delayed_work flush_dwork;
 	bool s2idle_retained;
 	bool s2r_suspended;
+	bool reset_kicked;
 };
 
 unsigned int flush_interval = 1000;
@@ -1895,6 +1896,17 @@ static void apple_nvme_shutdown(struct platform_device *pdev)
 	}
 }
 
+static int apple_nvme_resume_early(struct device *dev)
+{
+	struct apple_nvme *anv = dev_get_drvdata(dev);
+
+	if (anv->s2r_suspended && !anv->s2idle_retained) {
+		anv->reset_kicked = true;
+		return nvme_reset_ctrl(&anv->ctrl);
+	}
+	return 0;
+}
+
 static int apple_nvme_resume(struct device *dev)
 {
 	struct apple_nvme *anv = dev_get_drvdata(dev);
@@ -1903,6 +1915,11 @@ static int apple_nvme_resume(struct device *dev)
 		nvme_unquiesce_io_queues(&anv->ctrl);
 		nvme_unfreeze(&anv->ctrl);
 		anv->s2idle_retained = false;
+		return 0;
+	}
+
+	if (anv->reset_kicked) {
+		anv->reset_kicked = false;
 		return 0;
 	}
 
@@ -1975,6 +1992,7 @@ static int apple_nvme_suspend(struct device *dev)
 }
 
 static const struct dev_pm_ops apple_nvme_pm_ops = {
+	.resume_early = pm_sleep_ptr(apple_nvme_resume_early),
 	SYSTEM_SLEEP_PM_OPS(apple_nvme_suspend, apple_nvme_resume)
 	.complete = pm_sleep_ptr(apple_nvme_complete),
 };

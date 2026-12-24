@@ -1617,7 +1617,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 					port->base + pcie->hw->port_perst);
 				if (port->reset)
 					gpiod_set_value(port->reset, 0);
-				mdelay(100);
+				mdelay(20);
 				if (readl_relaxed_poll_timeout_atomic(
 					    port->base + PORT_STATUS, stat,
 					    stat & PORT_STATUS_READY,
