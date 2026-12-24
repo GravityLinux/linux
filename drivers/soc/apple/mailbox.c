@@ -28,12 +28,14 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/soc/apple/mailbox.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
-#include "mailbox.h"
+
 
 #define APPLE_ASC_MBOX_CONTROL_FULL BIT(16)
 #define APPLE_ASC_MBOX_CONTROL_EMPTY BIT(17)
+#define APPLE_ASC_MBOX_CONTROL_ENABLE BIT(0)
 
 #define APPLE_ASC_MBOX_A2I_CONTROL 0x110
 #define APPLE_ASC_MBOX_A2I_SEND0 0x800
@@ -83,6 +85,7 @@
 struct apple_mbox_hw {
 	unsigned int control_full;
 	unsigned int control_empty;
+	unsigned int control_enable;
 
 	unsigned int a2i_control;
 	unsigned int a2i_send0;
@@ -103,9 +106,10 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 		    bool atomic)
 {
 	unsigned long flags;
+	unsigned long deadline = jiffies + msecs_to_jiffies(APPLE_MBOX_TX_TIMEOUT);
+	long remaining;
 	int ret;
 	u32 mbox_ctrl;
-	long t;
 
 	spin_lock_irqsave(&mbox->tx_lock, flags);
 	mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
@@ -125,6 +129,13 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 			break;
 		}
 		/*
+		 * Several contexts can wait for space at the same time (a
+		 * client's own thread and the RTKit receive work replying to
+		 * the firmware), so the send-empty interrupt is armed only by
+		 * the first of them. Every waiter sleeps until the interrupt
+		 * has disarmed it, then looks at the FIFO again under the
+		 * lock and re-arms it if another sender filled the FIFO first.
+		 *
 		 * The interrupt is level triggered and will keep firing as long as the
 		 * FIFO is empty. It will also keep firing if the FIFO was empty
 		 * at any point in the past until it has been acknowledged at the
@@ -133,30 +144,36 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 		 * If the FIFO is already empty before the ack it will fire again
 		 * immediately after the ack.
 		 */
-		if (mbox->hw->has_irq_controls) {
-			writel_relaxed(mbox->hw->irq_bit_send_empty,
-				       mbox->regs + mbox->hw->irq_ack);
+		if (!mbox->tx_irq_armed) {
+			if (mbox->hw->has_irq_controls) {
+				writel_relaxed(mbox->hw->irq_bit_send_empty,
+					       mbox->regs + mbox->hw->irq_ack);
+			}
+			mbox->tx_irq_armed = true;
+			enable_irq(mbox->irq_send_empty);
 		}
-		enable_irq(mbox->irq_send_empty);
-		reinit_completion(&mbox->tx_empty);
 		spin_unlock_irqrestore(&mbox->tx_lock, flags);
 
-		t = wait_for_completion_interruptible_timeout(
-			&mbox->tx_empty,
-			msecs_to_jiffies(APPLE_MBOX_TX_TIMEOUT));
-		if (t < 0)
-			return t;
-		else if (t == 0)
-			return -ETIMEDOUT;
+		remaining = time_after(deadline, jiffies) ? deadline - jiffies : 0;
+		if (remaining) {
+			remaining = wait_event_interruptible_timeout(
+				mbox->tx_wait, !READ_ONCE(mbox->tx_irq_armed),
+				remaining);
+			if (remaining < 0)
+				return remaining;
+		}
 
 		spin_lock_irqsave(&mbox->tx_lock, flags);
 		mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
+		if (!remaining && (mbox_ctrl & mbox->hw->control_full)) {
+			spin_unlock_irqrestore(&mbox->tx_lock, flags);
+			return -ETIMEDOUT;
+		}
 	}
 
 	writeq_relaxed(msg.msg0, mbox->regs + mbox->hw->a2i_send0);
 	writeq_relaxed(FIELD_PREP(APPLE_MBOX_MSG1_MSG, msg.msg1),
 		       mbox->regs + mbox->hw->a2i_send1);
-
 	spin_unlock_irqrestore(&mbox->tx_lock, flags);
 
 	return 0;
@@ -175,8 +192,11 @@ static irqreturn_t apple_mbox_send_empty_irq(int irq, void *data)
 	 * it at the main controller again.
 	 */
 	spin_lock(&mbox->tx_lock);
-	disable_irq_nosync(mbox->irq_send_empty);
-	complete(&mbox->tx_empty);
+	if (mbox->tx_irq_armed) {
+		disable_irq_nosync(mbox->irq_send_empty);
+		mbox->tx_irq_armed = false;
+	}
+	wake_up_all(&mbox->tx_wait);
 	spin_unlock(&mbox->tx_lock);
 
 	return IRQ_HANDLED;
@@ -194,7 +214,6 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 		msg.msg1 = FIELD_GET(
 			APPLE_MBOX_MSG1_MSG,
 			readq_relaxed(mbox->regs + mbox->hw->i2a_recv1));
-
 		mbox->rx(mbox, msg, mbox->cookie);
 		ret++;
 		mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
@@ -240,7 +259,7 @@ int apple_mbox_poll(struct apple_mbox *mbox)
 }
 EXPORT_SYMBOL(apple_mbox_poll);
 
-int apple_mbox_start(struct apple_mbox *mbox)
+static int __apple_mbox_start(struct apple_mbox *mbox, bool retained)
 {
 	int ret;
 
@@ -250,6 +269,21 @@ int apple_mbox_start(struct apple_mbox *mbox)
 	ret = pm_runtime_resume_and_get(mbox->dev);
 	if (ret)
 		return ret;
+
+	/*
+	 * A firmware handoff can leave the I2A FIFO enabled with stale read and
+	 * write pointers from the previous RTKit client.  T8132 DCP firmware does
+	 * not consume a new INIT message until the AP has reinitialized its receive
+	 * FIFO.  Native clients reset only OUTBOX (I2A) here; resetting A2I would
+	 * race the IOP-owned read pointer and could discard an AP message.
+	 */
+	if (retained || of_property_read_bool(mbox->dev->of_node,
+				  "apple,reset-recv-fifo-on-start")) {
+		writel_relaxed(APPLE_ASC_MBOX_CONTROL_EMPTY |
+			       APPLE_ASC_MBOX_CONTROL_ENABLE,
+			       mbox->regs + mbox->hw->i2a_control);
+		readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	}
 
 	/*
 	 * Only some variants of this mailbox HW provide interrupt control
@@ -269,7 +303,19 @@ int apple_mbox_start(struct apple_mbox *mbox)
 	mbox->active = true;
 	return 0;
 }
+int apple_mbox_start(struct apple_mbox *mbox)
+{
+	return __apple_mbox_start(mbox, false);
+}
 EXPORT_SYMBOL(apple_mbox_start);
+
+int apple_mbox_start_retained(struct apple_mbox *mbox)
+{
+	if (mbox->hw->i2a_control != APPLE_ASC_MBOX_I2A_CONTROL)
+		return -EOPNOTSUPP;
+	return __apple_mbox_start(mbox, true);
+}
+EXPORT_SYMBOL_GPL(apple_mbox_start_retained);
 
 void apple_mbox_stop(struct apple_mbox *mbox)
 {
@@ -282,6 +328,45 @@ void apple_mbox_stop(struct apple_mbox *mbox)
 	pm_runtime_put_autosuspend(mbox->dev);
 }
 EXPORT_SYMBOL(apple_mbox_stop);
+
+
+void apple_mbox_stop_retained(struct apple_mbox *mbox)
+{
+	u32 ctrl;
+
+	if (!mbox->active)
+		return;
+	/* Preserve the drained FIFO pointers; only clear ENABLE before RUN. */
+	ctrl = readl(mbox->regs + mbox->hw->i2a_control);
+	writel(ctrl & ~APPLE_ASC_MBOX_CONTROL_ENABLE,
+	       mbox->regs + mbox->hw->i2a_control);
+	readl(mbox->regs + mbox->hw->i2a_control);
+	mbox->active = false;
+	disable_irq(mbox->irq_recv_not_empty);
+	pm_runtime_mark_last_busy(mbox->dev);
+	pm_runtime_put_autosuspend(mbox->dev);
+}
+EXPORT_SYMBOL_GPL(apple_mbox_stop_retained);
+
+/*
+ * Called only after the client has quiesced the IOP. Disabling the IRQ
+ * alone leaves this FIFO enabled and prevents retained CPU stop on ASC v4.
+ */
+int apple_mbox_disable_recv_fifo(struct apple_mbox *mbox)
+{
+	u32 control;
+
+	if (mbox->active)
+		return -EBUSY;
+	if (!mbox->hw->control_enable)
+		return -EOPNOTSUPP;
+	control = readl(mbox->regs + mbox->hw->i2a_control);
+	writel(control & ~mbox->hw->control_enable,
+	       mbox->regs + mbox->hw->i2a_control);
+	readl(mbox->regs + mbox->hw->i2a_control);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_mbox_disable_recv_fifo);
 
 struct apple_mbox *apple_mbox_get(struct device *dev, int index)
 {
@@ -362,7 +447,7 @@ static int apple_mbox_probe(struct platform_device *pdev)
 
 	spin_lock_init(&mbox->rx_lock);
 	spin_lock_init(&mbox->tx_lock);
-	init_completion(&mbox->tx_empty);
+	init_waitqueue_head(&mbox->tx_wait);
 
 	irqname = devm_kasprintf(dev, GFP_KERNEL, "%s-recv", dev_name(dev));
 	if (!irqname)
@@ -408,6 +493,7 @@ static const struct apple_mbox_hw apple_mbox_t8015_hw = {
 };
 
 static const struct apple_mbox_hw apple_mbox_asc_hw = {
+	.control_enable = APPLE_ASC_MBOX_CONTROL_ENABLE,
 	.control_full = APPLE_ASC_MBOX_CONTROL_FULL,
 	.control_empty = APPLE_ASC_MBOX_CONTROL_EMPTY,
 
@@ -441,9 +527,22 @@ static const struct apple_mbox_hw apple_mbox_m3_hw = {
 	.irq_bit_send_empty = APPLE_M3_MBOX_IRQ_A2I_EMPTY,
 };
 
+
+static const struct apple_mbox_hw apple_mbox_neo_proxy_hw = {
+    .control_full = BIT(16), .control_empty = BIT(17),
+    .a2i_control = 0x0, .a2i_send0 = 0x180, .a2i_send1 = 0x188,
+    .i2a_control = 0x4, .i2a_recv0 = 0x1b0, .i2a_recv1 = 0x1b8,
+    .has_irq_controls = false,
+};
 static const struct of_device_id apple_mbox_of_match[] = {
+	{ .compatible = "apple,t8140-asc-proxy-mailbox",
+	  .data = &apple_mbox_neo_proxy_hw },
+	{ .compatible = "apple,neo-aop-proxy-mailbox",
+	  .data = &apple_mbox_neo_proxy_hw },
+
 	{ .compatible = "apple,asc-mailbox-v4", .data = &apple_mbox_asc_hw },
-	{ .compatible = "apple,t8015-asc-mailbox", .data = &apple_mbox_t8015_hw },
+	{ .compatible = "apple,t8015-asc-mailbox",
+	  .data = &apple_mbox_t8015_hw },
 	{ .compatible = "apple,m3-mailbox-v2", .data = &apple_mbox_m3_hw },
 	{}
 };
