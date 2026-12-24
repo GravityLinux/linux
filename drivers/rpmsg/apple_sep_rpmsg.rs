@@ -553,6 +553,14 @@ impl SepState {
         let ch_name = core::str::from_utf8(&ch_buf[..total_len]).unwrap_or("apple-sep");
 
         let chrdev_guard = self.chrdev.lock();
+        #[cfg(CONFIG_PM_SLEEP)]
+        if self.suspending.load(Ordering::Acquire) {
+            let _ = self
+                .pending_epts
+                .lock()
+                .push((ep_id, name_bytes, name_len), GFP_KERNEL);
+            return;
+        }
         if let Some(host) = chrdev_guard.as_ref() {
             if let Err(e) = host.as_ref().create_eptdev(ch_name, ep_id as u32, ep_id as u32) {
                 dev_err!(
@@ -660,15 +668,6 @@ impl SepState {
 
         // EP 0x00 (`cntl`) is owned exclusively by this driver for OOL provisioning.
         if ep_id == SEP_EP_CNTL {
-            return;
-        }
-
-        #[cfg(CONFIG_PM_SLEEP)]
-        if self.suspending.load(Ordering::Acquire) {
-            let _ = self
-                .pending_epts
-                .lock()
-                .push((ep_id, name_bytes, name_len), GFP_KERNEL);
             return;
         }
 
@@ -868,6 +867,25 @@ impl SepState {
     }
 
     #[cfg(CONFIG_PM_SLEEP)]
+    fn prepare(&self) -> Result {
+        // Gate child `device_add()` before `dpm_prepare()` marks the parent SEP
+        // device `is_prepared = true`, serializing with any in-flight
+        // `register_eptdev()` on `rx_queue` via `self.chrdev`.
+        let _chrdev_guard = self.chrdev.lock();
+        self.suspending.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn complete(&self) {
+        {
+            let _chrdev_guard = self.chrdev.lock();
+            self.suspending.store(false, Ordering::Release);
+        }
+        self.flush_pending_epts();
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
     fn suspend_s2idle(&self) -> Result {
         // Under s2idle the SoC does not power-collapse and SEP stays powered
         // with its TZ0 RAM and mailbox state intact (sending cntl Sleep 0x0c
@@ -875,7 +893,6 @@ impl SepState {
         // in-flight cntl RPC and leave SEP running; SEP manages idle nap
         // autonomously via 0x11/0x12.
         let _rpc_guard = self.cntl_rpc_lock.lock();
-        self.suspending.store(true, Ordering::Release);
         self.suspend_mode.store(SEP_SUSP_S2IDLE, Ordering::Release);
         dev_dbg!(self.dev, "SEP retained for s2idle\n");
         Ok(())
@@ -883,21 +900,15 @@ impl SepState {
 
     #[cfg(CONFIG_PM_SLEEP)]
     fn suspend_deep(&self) -> Result {
-        // Defer any late rpmsg_char device_add() while parent is suspending,
-        // then request SEP OS to halt cleanly for SoC power collapse (cntl
+        // Request SEP OS to halt cleanly for SoC power collapse (cntl
         // Sleep 0x0c, param=2) and clear I2A FIFO ENABLE so SEP autonomously
         // power-gates PS_SEP while retaining its TZ0 RAM image.
-        self.suspending.store(true, Ordering::Release);
-        if let Err(e) = self.cntl_rpc_timeout(
+        self.cntl_rpc_timeout(
             SEP_CNTL_SLEEP,
             SEP_CNTL_SLEEP_DEEP,
             0,
             SEP_CNTL_SLEEP_TIMEOUT_MS,
-        ) {
-            self.suspending.store(false, Ordering::Release);
-            self.flush_pending_epts();
-            return Err(e);
-        }
+        )?;
         {
             let guard = self.mbox.lock();
             if let Some(mbox) = guard.as_ref() {
@@ -974,14 +985,11 @@ impl SepState {
     #[cfg(CONFIG_PM_SLEEP)]
     fn resume(&self) -> Result {
         let mode = self.suspend_mode.swap(SEP_SUSP_NONE, Ordering::AcqRel);
-        let ret = match mode {
+        match mode {
             SEP_SUSP_S2IDLE => self.resume_s2idle(),
             SEP_SUSP_DEEP => self.resume_deep(),
             _ => Ok(()),
-        };
-        self.suspending.store(false, Ordering::Release);
-        self.flush_pending_epts();
-        ret
+        }
     }
 }
 
@@ -1111,6 +1119,22 @@ impl platform::Driver for SepDriver {
         _id_info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         Self::probe_inner(pdev)
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn prepare<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        this.sep.prepare()
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn complete<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) {
+        this.sep.complete();
     }
 
     #[cfg(CONFIG_PM_SLEEP)]
