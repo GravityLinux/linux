@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T6050 "M5 Pro" SoC: Apple Video Encoder (AVE0).
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+/ {
+	aliases {
+		ave0 = &ave0;
+	};
+};
+
+&soc {
+	ave0: video-encoder@2283050000 {
+		compatible = "apple,t6050-ave";
+		reg = <0x22 0x83050000 0x0 0x4000>,
+		      <0x22 0x83100000 0x0 0x45c000>,
+		      <0x22 0x83800000 0x0 0x800000>;
+		reg-names = "mbox", "codec", "coproc";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 2435 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 2790 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 2789 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 2792 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 2791 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&ave0_dart0 0>, <&ave0_dart1 0>;
+		power-domains = <&pmp_report_ave0>, <&ps_venc0_pipe4>,
+				<&ps_venc0_pipe5>, <&ps_venc0_me1>;
+		power-domain-names = "pmp", "pipe4", "pipe5", "me";
+		status = "disabled";
+	};
+
+	ave0_dart0: iommu@22830a0000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x22 0x830a0000 0x0 0xc000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 2432 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_venc0_dma>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
+		apple,bypass-sids = <12>;
+		status = "disabled";
+	};
+
+	ave0_dart1: iommu@2283080000 {
+		compatible = "apple,t6050-dart", "apple,t8110-dart";
+		reg = <0x22 0x83080000 0x0 0xc000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 2432 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_venc0_dma>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
+		status = "disabled";
+	};
+};

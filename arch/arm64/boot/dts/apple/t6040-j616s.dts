@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Apple MacBook Pro (16-inch, M4 Pro, 2024)
+ *
+ * target-type: J616s (Mac16,7)
+ *
+ * EXPERIMENTAL: T6040 (M4 Pro) SoC with the verified 16-inch J616 board
+ * layout (dcpext0 HDMI, hostomel radio, AID35 6-amp AOP speakers).
+ */
+/dts-v1/;
+#include <dt-bindings/leds/common.h>
+#include "t6040.dtsi"
+#include "t6041-pmgr.dtsi"
+#include "t6041-nvme.dtsi"
+#include "t6041-pmp.dtsi"
+#include "t6041-avd.dtsi"
+#include "t6040-ave.dtsi"
+#include "t6041-ane.dtsi"
+#include "t6041-isp.dtsi"
+#include "t6041-mtp.dtsi"
+#include "t6041-wireless.dtsi"
+#include "t6041-sd.dtsi"
+#include "t6041-aop.dtsi"
+#include "t6041-audio.dtsi"
+#include "t6041-display.dtsi"
+#include "t6041-hdmi.dtsi"
+#include "t6040-pmu.dtsi"
+#include "t6041-usb4.dtsi"
+#include "t6041-usb4-right.dtsi"
+#include "t6041-usb.dtsi"
+#include "t6041-usb-left.dtsi"
+#include "t6041-usb4-atc1.dtsi"
+#include "t6040-usbc-dp-dcpext1.dtsi"
+#include "hwmon-common.dtsi"
+#include "hwmon-laptop.dtsi"
+
+/ {
+	compatible = "apple,j616s", "apple,t6040", "apple,arm-platform";
+	model = "Apple MacBook Pro (16-inch, M4 Pro, 2024)";
+	chassis-type = "laptop";
+	chosen { stdout-path = "serial0:115200n8"; };
+	memory@800000000 { device_type = "memory"; reg = <8 0 0 0>; };
+
+	led-controller {
+		compatible = "pwm-leds";
+		led-0 {
+			pwms = <&fpwm0 0 40000>;
+			label = "kbd_backlight";
+			function = LED_FUNCTION_KBD_BACKLIGHT;
+			color = <LED_COLOR_ID_WHITE>;
+			max-brightness = <255>;
+			default-state = "keep";
+		};
+	};
+};
+
+&fpwm0 {
+	status = "okay";
+};
+
+&isp {
+	/* T6040 has 4 AMCC DSID-clear apertures (0x220..0x226), not T6041's 8. */
+	compatible = "apple,t6040-isp";
+};
+
+&aop_audio {
+	apple,chassis-name = "J616";
+	apple,machine-kind = "MacBook Pro";
+	apple,headphone-codec = <&jack_codec>;
+	dmas = <&aop_admac 1>, <&speaker_admac 0>, <&speaker_admac 1>, <&speaker_admac 4>;
+	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx";
+};
+
+/* Adopt MTP session if U-Boot leaves it running; falls back to cold boot. */
+&mtp {
+	apple,live-handoff-capable;
+};
+
+&mtp_multitouch {
+	firmware-name = "apple/tpmtfw-j616s.bin";
+	/* J616s ADT function-afe-reset is SMC gp1c (T6041 J614c/J616c use gp19). */
+	reset-gpios = <&smc_gpio_low 0x1c GPIO_ACTIVE_LOW>;
+};
+
+&display {
+	iommus = <&disp0_dart 0>, <&dispext0_dart 0>, <&dispext1_dart 0>;
+};
+
+&dcp {
+	panel {
+		/* 3456 x 2234 at 254 ppi: 345.6 x 223.4 mm. */
+		width-mm = <346>;
+		height-mm = <223>;
+		/* The default mode excludes the 74-pixel notch area. */
+		adj-height-mm = <216>;
+	};
+};
+
+&smc_hwmon {
+	/* Monitor the firmware-controlled fans without exposing overrides. */
+	fan-F0Ac {
+		apple,key-id = "F0Ac";
+		label = "Fan 1";
+	};
+
+	fan-F1Ac {
+		apple,key-id = "F1Ac";
+		label = "Fan 2";
+	};
+};
+
+&pmgr0 {
+	ps_i2c2: power-controller@160 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x160 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "i2c2";
+		power-domains = <&ps_sio>;
+	};
+};
+
+&pinctrl_ap {
+	i2c2_pins: i2c2-pins {
+		pinmux = <APPLE_PINMUX(60, 1)>, <APPLE_PINMUX(61, 1)>;
+	};
+};
+
+&{/soc} {
+	pinctrl_nub: pinctrl@5081e4000 {
+		compatible = "apple,t6041-pinctrl", "apple,t8103-pinctrl";
+		reg = <5 0x081e4000 0 0x4000>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pinctrl_nub 0 0 61>;
+		apple,npins = <61>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 819 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 820 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 821 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 822 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 823 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 824 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 825 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	i2c2: i2c@429018000 {
+		compatible = "apple,t6041-i2c", "apple,t8103-i2c";
+		reg = <4 0x29018000 0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1577 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkref>;
+		clock-frequency = <100000>;
+		power-domains = <&ps_i2c2>;
+		resets = <&ps_i2c2>;
+		pinctrl-0 = <&i2c2_pins>;
+		pinctrl-names = "default";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		jack_codec: codec@4b {
+			compatible = "cirrus,cs42l84";
+			reg = <0x4b>;
+			reset-gpios = <&pinctrl_nub 58 GPIO_ACTIVE_HIGH>;
+			interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+			#sound-dai-cells = <0>;
+			sound-name-prefix = "Jack";
+		};
+	};
+};
