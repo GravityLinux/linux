@@ -1587,6 +1587,8 @@ static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 
 	gl9755_hw_setting(slot);
 	gli_pcie_enable_msi(slot);
+	pci_enable_link_state(slot->chip->pdev, PCIE_LINK_STATE_L1);
+	host->mmc->caps |= MMC_CAP_CD_WAKE;
 	slot->host->mmc->caps2 |= MMC_CAP2_NO_SDIO;
 	sdhci_enable_v4_mode(host);
 	gl9755_vendor_init(host);
@@ -1867,6 +1869,27 @@ static void gl9763e_hw_setting(struct sdhci_pci_slot *slot)
 }
 
 #ifdef CONFIG_PM
+static int gl9755_runtime_suspend(struct sdhci_pci_chip *chip)
+{
+	struct sdhci_pci_slot *slot = chip->slots[0];
+
+	sdhci_runtime_suspend_host(slot->host);
+	sdhci_enable_irq_wakeups(slot->host);
+
+	return 0;
+}
+
+static int gl9755_runtime_resume(struct sdhci_pci_chip *chip)
+{
+	struct sdhci_pci_slot *slot = chip->slots[0];
+
+	if (slot->host->irq_wake_enabled)
+		sdhci_disable_irq_wakeups(slot->host);
+	sdhci_runtime_resume_host(slot->host, 0);
+
+	return 0;
+}
+
 static int gl9763e_runtime_suspend(struct sdhci_pci_chip *chip)
 {
 	struct sdhci_pci_slot *slot = chip->slots[0];
@@ -2053,6 +2076,11 @@ const struct sdhci_pci_fixes sdhci_gl9755 = {
 	.ops            = &sdhci_gl9755_ops,
 #ifdef CONFIG_PM_SLEEP
 	.resume         = sdhci_pci_gli_resume,
+#endif
+#ifdef CONFIG_PM
+	.runtime_suspend = gl9755_runtime_suspend,
+	.runtime_resume  = gl9755_runtime_resume,
+	.allow_runtime_pm = true,
 #endif
 };
 
