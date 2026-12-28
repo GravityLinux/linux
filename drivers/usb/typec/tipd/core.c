@@ -2093,12 +2093,47 @@ int tipd_resume(struct tps6598x *tps)
 			return ret;
 	}
 
+	if (tps->data->switch_power_state) {
+		ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+		if (ret)
+			dev_warn(tps->dev, "resume: failed to switch to S0: %d\n", ret);
+	}
+
 	if (tps->wakeup) {
 		disable_irq_wake(tps->irq);
 		enable_irq(tps->irq);
 	} else if (tps->reset) {
 		gpiod_set_value_cansleep(tps->reset, 0);
 		msleep(TPS_SETUP_MS);
+	}
+
+	/*
+	 * Re-sync port status after sleep in case a cable, hub, or DisplayPort
+	 * monitor was plugged or unplugged while the SoC was powered off.
+	 */
+	if (tps->data->connect) {
+		u64 event = 0;
+		u32 status = 0;
+
+		mutex_lock(&tps->lock);
+		if (!tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event) && event)
+			tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
+		if (tps6598x_read_status(tps, &status)) {
+			u32 old_status = tps->status;
+			u16 old_pwr = tps->pwr_status;
+			u32 old_data = tps->data_status;
+
+			if (tps->data->read_power_status)
+				tps->data->read_power_status(tps);
+			if (tps->data->read_data_status)
+				tps->data->read_data_status(tps);
+			if (event || status != old_status ||
+			    tps->pwr_status != old_pwr ||
+			    tps->data_status != old_data ||
+			    !!tps->partner != !!(status & TPS_STATUS_PLUG_PRESENT))
+				tps->data->connect(tps, status);
+		}
+		mutex_unlock(&tps->lock);
 	}
 
 	if (!tps->irq)

@@ -198,6 +198,7 @@ struct dwc3_apple {
 	bool irq_wake_enabled;
 
 	enum dwc3_apple_state state;
+	enum dwc3_apple_state s2r_saved_state;
 };
 
 #define to_dwc3_apple(d) container_of((d), struct dwc3_apple, dwc)
@@ -999,6 +1000,13 @@ static int dwc3_apple_suspend(struct device *dev)
 		}
 	}
 
+	if (pm_suspend_target_state == PM_SUSPEND_MEM &&
+	    (appledwc->state == DWC3_APPLE_HOST ||
+	     appledwc->state == DWC3_APPLE_DEVICE)) {
+		appledwc->s2r_saved_state = appledwc->state;
+		return dwc3_apple_exit(appledwc);
+	}
+
 	return 0;
 }
 
@@ -1012,6 +1020,19 @@ static int dwc3_apple_resume(struct device *dev)
 	if (appledwc->irq_wake_enabled) {
 		disable_irq_wake(appledwc->irq);
 		appledwc->irq_wake_enabled = false;
+	}
+
+	if (appledwc->s2r_saved_state == DWC3_APPLE_HOST ||
+	    appledwc->s2r_saved_state == DWC3_APPLE_DEVICE) {
+		enum dwc3_apple_state target = appledwc->s2r_saved_state;
+		int ret;
+
+		appledwc->s2r_saved_state = DWC3_APPLE_NO_CABLE;
+		ret = dwc3_apple_init(appledwc, target);
+		if (ret)
+			dev_err(dev, "s2r: failed to reinitialize DWC3 state %d: %d\n",
+				target, ret);
+		return ret;
 	}
 
 	return 0;

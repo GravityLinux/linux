@@ -487,6 +487,16 @@ bool dcp_is_unhealthy(struct platform_device *pdev)
 	       dcp_retirement_failed(dcp);
 }
 
+bool dcp_is_disconnected_external(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	if (!dcp || dcp->main_display)
+		return false;
+
+	return dcp->connector && !dcp->connector->connected;
+}
+
 int dcp_get_connector_type(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -2975,6 +2985,23 @@ static int dcp_platform_suspend(struct device *dev)
 	    dcp->rtk && !dcp->crashed) {
 		u32 status, control;
 
+		if (dcp->hdmi_hpd_irq) {
+			disable_irq(dcp->hdmi_hpd_irq);
+			if (dcp->avep)
+				av_service_unplug(dcp);
+			disconnected_hpd_event(dcp->connector);
+			dcp_dptx_disconnect(dcp, 0);
+			dcp->s2r_hdmi_disabled = true;
+		} else if (dcp_typec_managed(dcp) && dcp->dptxport[0].connected) {
+			/*
+			 * Release active Type-C DisplayPort links before ATC
+			 * PHY power is lost in deep sleep. PM_POST_SUSPEND
+			 * re-runs fixed_dp_work()/floating_dp_work() to train
+			 * a clean link once the PHY and DCP have resumed.
+			 */
+			dcp_dptx_disconnect_oob(to_platform_device(dev), 0);
+		}
+
 		if (dcp_fw_is_26_6(dcp)) {
 			ret = iomfb_panel_prepare_idle(dcp);
 			if (ret)
@@ -3087,6 +3114,24 @@ static int dcp_platform_resume(struct device *dev)
 			flush_workqueue(afk->wq);
 		}
 		dev_info(dev, "s2r: DCP resumed cleanly\n");
+		if (dcp->s2r_hdmi_disabled) {
+			dcp->s2r_hdmi_disabled = false;
+			enable_irq(dcp->hdmi_hpd_irq);
+			if (dcp->avep)
+				av_service_connect(dcp);
+			if (dcp->hdmi_hpd) {
+				bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+
+				dcp_lifecycle_lock();
+				if (connected) {
+					dcp_dptx_connect(dcp, 0);
+				} else {
+					dcp_retirement_unplug_locked(dcp);
+					dcp_typec_kick_waiters_locked();
+				}
+				dcp_lifecycle_unlock();
+			}
+		}
 		return 0;
 	}
 

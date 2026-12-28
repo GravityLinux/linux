@@ -822,6 +822,8 @@ struct apple_atcphy {
 
 	const struct atcphy_hw *hw;
 	enum atcphy_mode mode;
+	enum atcphy_mode suspended_mode;
+	bool s2r_suspended;
 	int dp_link_rate;
 	bool swap_lanes;
 	bool pipehandler_up;
@@ -2659,7 +2661,13 @@ static int atcphy_power_off(struct apple_atcphy *atcphy)
 	u32 reg;
 	int ret;
 
-	atcphy_dp_disable_aux(atcphy);
+	/*
+	 * AUX registers live inside the APB-gated PHY core (< 0x20000). Do not
+	 * touch them if the PHY is already in APB reset (e.g. after deep sleep
+	 * or an earlier power-off), which stalls the fabric.
+	 */
+	if (readl(atcphy->regs.core + ATCPHY_POWER_CTRL) & ATCPHY_POWER_APB_RESET_N)
+		atcphy_dp_disable_aux(atcphy);
 
 	/* Enable all reset lines */
 	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
@@ -3449,6 +3457,11 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
 			 atcphy->mode, target_mode, atcphy->swap_lanes,
 			 atcphy->usb3_host_ready, atcphy->pipehandler_up);
 
+	if (atcphy->s2r_suspended) {
+		atcphy->suspended_mode = target_mode;
+		return 0;
+	}
+
 	if (atcphy->mode == target_mode)
 		return 0;
 
@@ -3833,6 +3846,7 @@ MODULE_DEVICE_TABLE(of, atcphy_match);
 static int atcphy_suspend(struct device *dev)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+	int ret = 0;
 
 	guard(mutex)(&atcphy->lock);
 
@@ -3853,12 +3867,113 @@ static int atcphy_suspend(struct device *dev)
 					device_set_awake_path(atcphy->cio4_pd_list->pd_devs[i]);
 			}
 		}
+		return 0;
 	}
 
-	return 0;
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
+
+	/*
+	 * Deep suspend cuts ATC power completely. Save the active operating
+	 * mode and cleanly quiesce the PHY now so atcphy_resume() can rebuild
+	 * the baseline, tunables, DP AUX, lane mux, and USB2 state from cold.
+	 */
+	atcphy->suspended_mode = atcphy->mode;
+	atcphy->s2r_suspended = true;
+
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T6040) {
+		if (atcphy->cio4_powered &&
+		    (atcphy->mode == APPLE_ATCPHY_MODE_DP ||
+		     atcphy->mode == APPLE_ATCPHY_MODE_USB3_DP)) {
+			core_set32(atcphy, 0x7000, BIT(0));
+			atcphy->dp_link_rate = -1;
+		}
+		if (atcphy->fixed_dp)
+			ret = t6040_cio4_power_off(atcphy);
+		else
+			ret = t6040_cio4_disable(atcphy);
+		if (atcphy->regs.usb2phy) {
+			atcphy_usb2_power_off(atcphy);
+			_atcphy_dwc3_reset_assert(atcphy);
+		}
+		atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+		atcphy->pipehandler_up = false;
+		atcphy->usb3_host_ready = false;
+		return ret;
+	}
+
+	if (atcphy->pipehandler_up) {
+		atcphy_configure_pipehandler_dummy(atcphy, true);
+		atcphy->pipehandler_up = false;
+	}
+	atcphy->usb3_host_ready = false;
+
+	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
+		ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
+	atcphy_usb2_power_off(atcphy);
+	_atcphy_dwc3_reset_assert(atcphy);
+
+	return ret;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(atcphy_pm_ops, atcphy_suspend, NULL);
+static int atcphy_resume(struct device *dev)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+	enum atcphy_mode mode;
+	int ret = 0;
+
+	guard(mutex)(&atcphy->lock);
+
+	if (!atcphy->s2r_suspended)
+		return 0;
+
+	atcphy->s2r_suspended = false;
+	mode = atcphy->suspended_mode;
+	atcphy->suspended_mode = APPLE_ATCPHY_MODE_OFF;
+
+	atcphy->usb2_up = false;
+	atcphy->pipehandler_up = false;
+	atcphy->usb3_host_ready = false;
+	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T6040) {
+		atcphy->dp_link_rate = -1;
+		if (atcphy->regs.usb2phy) {
+			_atcphy_dwc3_reset_assert(atcphy);
+			atcphy_usb2_power_off(atcphy);
+			atcphy_setup_pipehandler(atcphy);
+		}
+		switch (mode) {
+		case APPLE_ATCPHY_MODE_DP:
+		case APPLE_ATCPHY_MODE_USB3_DP:
+			return t6040_dp_enable(atcphy);
+		case APPLE_ATCPHY_MODE_USB3:
+			return t6040_cio4_usb3_enable(atcphy);
+		case APPLE_ATCPHY_MODE_USB4:
+		case APPLE_ATCPHY_MODE_TBT:
+			return t6040_cio4_enable(atcphy);
+		default:
+			return 0;
+		}
+	}
+
+	atcphy->dp_link_rate = ATCPHY_DP_LINK_RATE_IDLE;
+	_atcphy_dwc3_reset_assert(atcphy);
+	atcphy_usb2_power_off(atcphy);
+	atcphy_power_off(atcphy);
+	atcphy_setup_pipehandler(atcphy);
+
+	if (mode != APPLE_ATCPHY_MODE_OFF) {
+		ret = atcphy_configure(atcphy, mode);
+		if (ret)
+			dev_err(dev, "s2r: failed to restore ATC PHY mode %u: %d\n",
+				mode, ret);
+	}
+
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(atcphy_pm_ops, atcphy_suspend, atcphy_resume);
 
 static struct platform_driver atcphy_driver = {
 	.driver = {
