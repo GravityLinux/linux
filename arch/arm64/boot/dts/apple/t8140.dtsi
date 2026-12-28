@@ -588,8 +588,24 @@
 						bits = <3 1>;
 					};
 
+					rtc_ctrl: rtc-ctrl@f800 {
+						reg = <0xf800 0x1>;
+					};
+
 					pm_setting: pm-setting@f801 {
 						reg = <0xf801 0x1>;
+					};
+
+					rtc_counter: rtc-counter@f802 {
+						reg = <0xf802 0x6>;
+					};
+
+					rtc_alarm: rtc-alarm@f808 {
+						reg = <0xf808 0x7>;
+					};
+
+					rtc_offset: rtc-offset@f900 {
+						reg = <0xf900 0x6>;
 					};
 				};
 			};
@@ -758,6 +774,12 @@
 
 			smc_hwmon: hwmon {
 				compatible = "apple,smc-hwmon";
+			};
+
+			smc_rtc: rtc {
+				compatible = "apple,smc-rtc";
+				nvmem-cells = <&rtc_offset>, <&rtc_ctrl>, <&rtc_counter>, <&rtc_alarm>;
+				nvmem-cell-names = "rtc_offset", "rtc_ctrl", "rtc_counter", "rtc_alarm";
 			};
 		};
 
