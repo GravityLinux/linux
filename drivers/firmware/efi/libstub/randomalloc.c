@@ -9,6 +9,36 @@
 
 #include "efistub.h"
 
+#ifdef CONFIG_EFI_PARAMS_FROM_FDT
+#include <linux/libfdt.h>
+
+static bool efi_has_restricted_exec_pool(void)
+{
+	const void *fdt = get_efi_config_table(DEVICE_TREE_GUID);
+	int rsv, node;
+
+	if (!fdt || fdt_check_header(fdt))
+		return false;
+
+	rsv = fdt_path_offset(fdt, "/reserved-memory");
+	if (rsv < 0)
+		return false;
+
+	fdt_for_each_subnode(node, fdt, rsv) {
+		if (fdt_node_check_compatible(fdt, node,
+					      "restricted-exec-pool") == 0)
+			return true;
+	}
+
+	return false;
+}
+#else
+static bool efi_has_restricted_exec_pool(void)
+{
+	return false;
+}
+#endif
+
 /*
  * Return the number of slots covered by this entry, i.e., the number of
  * addresses it covers that are suitably aligned and supply enough room
@@ -67,6 +97,9 @@ efi_status_t efi_random_alloc(unsigned long size,
 	unsigned long total_mirrored_slots = 0;
 	efi_status_t status;
 	int map_offset;
+
+	if (memory_type == EFI_LOADER_CODE && efi_has_restricted_exec_pool())
+		return EFI_OUT_OF_RESOURCES;
 
 	status = efi_get_memory_map(&map, false);
 	if (status != EFI_SUCCESS)

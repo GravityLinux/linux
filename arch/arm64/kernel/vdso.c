@@ -12,6 +12,7 @@
 #include <linux/elf.h>
 #include <linux/err.h>
 #include <linux/errno.h>
+#include <linux/execmem.h>
 #include <linux/gfp.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
@@ -85,11 +86,39 @@ static int __init __vdso_init(enum vdso_abi abi)
 	if (vdso_pagelist == NULL)
 		return -ENOMEM;
 
-	/* Grab the vDSO code pages. */
-	pfn = sym_to_pfn(vdso_info[abi].vdso_code_start);
+	/*
+	 * Grab the vDSO code pages. When a restricted-exec-pool is active,
+	 * the kernel image resides in EL2-only executable memory that EL0
+	 * cannot execute, so copy the vDSO pages into normal RAM.
+	 */
+	if (execmem_pool_active()) {
+		for (i = 0; i < vdso_info[abi].vdso_pages; i++) {
+			struct page *page = alloc_page(GFP_KERNEL);
+			void *dst;
 
-	for (i = 0; i < vdso_info[abi].vdso_pages; i++)
-		vdso_pagelist[i] = pfn_to_page(pfn + i);
+			if (!page) {
+				while (i--)
+					__free_page(vdso_pagelist[i]);
+				kfree(vdso_pagelist);
+				return -ENOMEM;
+			}
+
+			dst = page_address(page);
+			memcpy(dst, vdso_info[abi].vdso_code_start + i * PAGE_SIZE,
+			       PAGE_SIZE);
+			caches_clean_inval_pou((unsigned long)dst,
+					       (unsigned long)dst + PAGE_SIZE);
+			flush_dcache_page(page);
+			vdso_pagelist[i] = page;
+		}
+		pr_info("vdso: copied %lu %s page(s) out of restricted-exec region\n",
+			vdso_info[abi].vdso_pages, vdso_info[abi].name);
+	} else {
+		pfn = sym_to_pfn(vdso_info[abi].vdso_code_start);
+
+		for (i = 0; i < vdso_info[abi].vdso_pages; i++)
+			vdso_pagelist[i] = pfn_to_page(pfn + i);
+	}
 
 	vdso_info[abi].cm->pages = vdso_pagelist;
 

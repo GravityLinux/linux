@@ -85,6 +85,11 @@ efi_zboot_entry(efi_handle_t handle, efi_system_table_t *systab)
 
 		status = efi_random_alloc(alloc_size, min_kimg_align, &image_base,
 					  seed, EFI_LOADER_CODE, 0, EFI_ALLOC_LIMIT);
+		if (status != EFI_SUCCESS)
+			status = efi_allocate_pages_aligned(alloc_size, &image_base,
+							    EFI_ALLOC_LIMIT,
+							    min_kimg_align,
+							    EFI_LOADER_CODE);
 		if (status != EFI_SUCCESS) {
 			efi_err("Failed to allocate memory\n");
 			return status;

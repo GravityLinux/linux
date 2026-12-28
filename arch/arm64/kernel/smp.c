@@ -18,6 +18,7 @@
 #include <linux/cache.h>
 #include <linux/profile.h>
 #include <linux/errno.h>
+#include <linux/execmem.h>
 #include <linux/mm.h>
 #include <linux/err.h>
 #include <linux/cpu.h>
@@ -56,6 +57,8 @@
 #include <asm/virt.h>
 
 #include <trace/events/ipi.h>
+
+bool __section(".mmuoff.data.read") arm64_vhe_direct_boot;
 
 /*
  * as from 2.5, kernels no longer have an init_tasks structure
@@ -782,6 +785,13 @@ void __init smp_prepare_cpus(unsigned int max_cpus)
 	int err;
 	unsigned int cpu;
 	unsigned int this_cpu;
+
+	if (execmem_pool_active() && is_kernel_in_hyp_mode()) {
+		arm64_vhe_direct_boot = true;
+		dcache_clean_inval_poc((unsigned long)&arm64_vhe_direct_boot,
+				       (unsigned long)&arm64_vhe_direct_boot +
+					       sizeof(arm64_vhe_direct_boot));
+	}
 
 	init_cpu_topology();
 

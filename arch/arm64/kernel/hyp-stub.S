@@ -251,10 +251,18 @@ SYM_FUNC_START(finalise_el2)
 	// and still be at EL1
 	mrs	x0, CurrentEL
 	cmp	x0, #CurrentEL_EL1
-	b.ne	1f
+	b.ne	2f
 
 	mov	x0, #HVC_FINALISE_EL2
 	hvc	#0
 1:
+	ret
+2:
+	cmp	x0, #CurrentEL_EL2
+	b.ne	1b
+
+	finalise_el2_state
+	msr	cpacr_el1, xzr
+	isb
 	ret
 SYM_FUNC_END(finalise_el2)

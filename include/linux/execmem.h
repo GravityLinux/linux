@@ -204,4 +204,18 @@ void execmem_init(void);
 static inline void execmem_init(void) {}
 #endif
 
+#ifdef CONFIG_EXECMEM
+bool execmem_pool_active(void);
+int execmem_pool_add_range(phys_addr_t base, size_t size);
+void execmem_pool_free_pages(struct page **pages, unsigned int nr_pages);
+#else
+static inline bool execmem_pool_active(void) { return false; }
+static inline int execmem_pool_add_range(phys_addr_t base, size_t size)
+{
+	return 0;
+}
+static inline void execmem_pool_free_pages(struct page **pages,
+					   unsigned int nr_pages) {}
+#endif
+
 #endif /* _LINUX_EXECMEM_ALLOC_H */

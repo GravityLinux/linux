@@ -394,8 +394,19 @@ void free_initmem(void)
 	WARN_ON(!IS_ALIGNED((unsigned long)lm_init_begin, PAGE_SIZE));
 	WARN_ON(!IS_ALIGNED((unsigned long)lm_init_end, PAGE_SIZE));
 
-	free_reserved_area(lm_init_begin, lm_init_end,
-			   POISON_FREE_INITMEM, "unused kernel");
+	if (execmem_pool_active()) {
+		size_t init_size = (unsigned long)lm_init_end -
+				   (unsigned long)lm_init_begin;
+
+		if (POISON_FREE_INITMEM >= 0)
+			memset(lm_init_begin, POISON_FREE_INITMEM, init_size);
+		execmem_pool_add_range(__pa_symbol(__init_begin), init_size);
+		pr_info("Freeing unused kernel memory: %zuK (returned to restricted-exec-pool)\n",
+			init_size >> 10);
+	} else {
+		free_reserved_area(lm_init_begin, lm_init_end,
+				   POISON_FREE_INITMEM, "unused kernel");
+	}
 	/*
 	 * Unmap the __init region but leave the VM area in place. This
 	 * prevents the region from being reused for kernel modules, which
