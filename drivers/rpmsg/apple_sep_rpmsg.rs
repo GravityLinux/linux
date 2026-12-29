@@ -20,7 +20,6 @@ use core::{
         AtomicU8, //
     },
 };
-#[cfg(CONFIG_PM_SLEEP)]
 use core::sync::atomic::Ordering;
 
 use kernel::{
@@ -86,7 +85,6 @@ const SEP_EP_MAX: usize = 256;
 const SEP_DISC_NAME: u8 = 0x00;
 const SEP_DISC_CAPS: u8 = 0x01;
 
-#[cfg(CONFIG_PM_SLEEP)]
 const SEP_CNTL_NOP: u8 = 0x01;
 const SEP_CNTL_REPLY: u8 = 0x01;
 const SEP_CNTL_SET_OOL_IN_ADDR: u8 = 0x02;
@@ -672,6 +670,28 @@ impl SepState {
         }
 
         self.register_eptdev(ep_id, name_bytes, name_len);
+
+        // macOS does not send SEP_CNTL_NOP during discovery; it avoids this
+        // stall because built-in clients (xars, sbio, scrd, skdl, sks) attach
+        // and lazily provision OOL buffers via cntl within a few ms of each
+        // DISC announcement, resetting SEP's idle timer. On Linux, OOL buffers
+        // are also provisioned lazily on open() and only apple-xarmd (xarm)
+        // attaches at boot, leaving ~125+ ms of AP->SEP silence after
+        // READ_ROOT where newer SEP firmware (e.g. T8140) can autonomously
+        // hardware-nap without sending SEP_CNTL_NAP_REQ, stalling scrd/sks
+        // discovery until the next A2I doorbell (and deadlocking SEP_CNTL_SLEEP
+        // if system suspend freezes apple-xarmd first). Send a harmless
+        // fire-and-forget NOP (tag=0) once SEP is active to keep it awake
+        // through post-boot endpoint discovery without eagerly allocating OOL
+        // DMA buffers for unused endpoints.
+        let active = self.cntl_wait.lock().active_seq > 0;
+        let suspending = self.suspending.load(Ordering::Acquire);
+        if active && !suspending {
+            let _ = self.send_raw(
+                sep_make_msg(SEP_EP_CNTL, 0, SEP_CNTL_NOP, 0, 0),
+                false,
+            );
+        }
     }
 
     fn handle_cntl(&self, msg0: u64) {
