@@ -2373,12 +2373,12 @@ static __maybe_unused int apple_dart_pm_prepare(struct device *dev)
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
 	/*
-	 * DARTs without a Linux power-domain (e.g. sep_dart, whose power domain
-	 * is autonomously power-gated by SEP firmware during consumer suspend)
-	 * may already be power-gated by the time suspend_noirq runs. Snapshot
-	 * their TCR/TTBR early in prepare while the hardware is guaranteed on.
+	 * Consumer firmware (e.g. SEP, DCP, DCPEXT) can autonomously power-gate
+	 * a DART's hardware during consumer suspend before suspend_noirq runs,
+	 * even when the DART has a Linux power-domain. Snapshot TCR/TTBR early
+	 * in prepare while the hardware is guaranteed powered on.
 	 */
-	if (!dev->pm_domain && !pm_runtime_status_suspended(dev)) {
+	if (!pm_runtime_status_suspended(dev)) {
 		apple_dart_save_state(dart);
 		dart->state_saved = true;
 	}
