@@ -2463,29 +2463,46 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	dart->state_saved = false;
 
 	/*
-	 * If a locked DART remained locked across suspend (e.g. AON or s2idle),
-	 * we cannot rewrite TCR/TTBR; only re-enable T8110 streams if cleared.
+	 * If a locked DART remained locked across suspend (runtime PM, s2idle,
+	 * retained AON, or TZ-locked across S2R), only re-enable streams and
+	 * invalidate TLBs for bound streams whose ENABLE_STREAMS bit was lost.
+	 * Never touch or flush a live stream that stayed enabled (e.g. cold-boot
+	 * runtime PM during display attach while DCP is scanning out).
 	 * If S2R power-cut reset & unlocked it, restore the saved TCR/TTBR!
 	 */
 	if (dart->locked && apple_dart_is_locked(dart)) {
 		if (dart->hw->type == DART_T8110) {
-			u32 err = readl(dart->regs + dart->hw->error);
+			struct apple_dart_stream_map map = { .dart = dart };
 			unsigned int i;
 
-			writel(err, dart->regs + dart->hw->error);
+			bitmap_zero(map.sidmap, DART_MAX_STREAMS);
+			for (sid = 0; sid < dart->num_streams; sid++) {
+				u32 en;
+
+				if (!dart->sid2group[sid])
+					continue;
+				en = readl(dart->regs + dart->hw->enable_streams +
+					   4 * (sid / 32));
+				if (!(en & BIT(sid % 32)))
+					set_bit(sid, map.sidmap);
+			}
+			if (bitmap_empty(map.sidmap, dart->num_streams))
+				return 0;
+
+			if (dart->sid_exceptions) {
+				for (i = 0; i < BITS_TO_U32(dart->num_streams); i++)
+					writel(readl(dart->regs + 0x4000 + 4 * i),
+					       dart->regs + 0x4000 + 4 * i);
+				writel(U32_MAX, dart->regs + 0x164);
+			} else {
+				u32 err = readl(dart->regs + dart->hw->error);
+
+				writel(err, dart->regs + dart->hw->error);
+			}
 			writel(0, dart->regs + DART_T8110_ERROR_MASK);
 			for (i = 0; i < BITS_TO_U32(dart->num_streams); i++)
 				writel(U32_MAX, dart->regs + dart->hw->enable_streams + 4 * i);
-			{
-				struct apple_dart_stream_map map = { .dart = dart };
-
-				bitmap_zero(map.sidmap, DART_MAX_STREAMS);
-				for (sid = 0; sid < dart->num_streams; sid++)
-					if (dart->sid2group[sid])
-						set_bit(sid, map.sidmap);
-				if (!bitmap_empty(map.sidmap, dart->num_streams))
-					dart->hw->invalidate_tlb(&map);
-			}
+			dart->hw->invalidate_tlb(&map);
 		}
 		return 0;
 	}
