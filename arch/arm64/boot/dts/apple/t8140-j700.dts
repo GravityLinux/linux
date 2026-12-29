@@ -17,6 +17,7 @@
 #include "t8140-avd.dtsi"
 #include "t8140-ave.dtsi"
 #include "t8140-ane.dtsi"
+#include "t8140-sep.dtsi"
 #include "hwmon-common.dtsi"
 #include "hwmon-laptop.dtsi"
 
@@ -300,4 +301,16 @@
 
 &pmp_report_dispext {
 	apple,boot-on;
+};
+
+&sep_dart {
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
 };
