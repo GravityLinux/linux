@@ -221,11 +221,15 @@ static int mt_boot(struct mt_bt *bt)
 		ret = -EINVAL;
 		goto release;
 	}
-	bt->arena = dmam_alloc_coherent(&bt->pdev->dev, MT_ARENA_SIZE, &bt->dma, GFP_KERNEL);
 	if (!bt->arena) {
-		ret = -ENOMEM;
-		goto release;
+		bt->arena = dmam_alloc_coherent(&bt->pdev->dev, MT_ARENA_SIZE, &bt->dma, GFP_KERNEL);
+		if (!bt->arena) {
+			ret = -ENOMEM;
+			goto release;
+		}
 	}
+	bt->used = 0;
+	memset(bt->q, 0, sizeof(bt->q));
 	memset(bt->arena, 0, MT_ARENA_SIZE);
 	bt->ctx = mt_alloc(bt, sizeof(*bt->ctx), &ctx_dma);
 	bt->heads = mt_alloc(bt, MT_RING_COUNT * 2, &heads_dma);
@@ -540,14 +544,6 @@ static int mt_suspend(struct device *dev)
 	struct mt_bt *bt = pci_get_drvdata(pdev);
 	int ret;
 
-	/*
-	 * Only suspend-to-idle with retained firmware/rings is supported;
-	 * deeper sleep states lose MT793B state and would need full re-boot
-	 * coordinated with the sibling MT7932 Wi-Fi function.
-	 */
-	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
-		return -EOPNOTSUPP;
-
 	ret = hci_suspend_dev(bt->hdev);
 	if (ret)
 		return ret;
@@ -556,15 +552,17 @@ static int mt_suspend(struct device *dev)
 	WRITE_ONCE(bt->suspended, true);
 	cancel_delayed_work_sync(&bt->poll);
 
-	/*
-	 * Keep Function 1 in D0 and its parent PCIe domain powered across
-	 * s2idle so Converged IPC rings and firmware survive resume without
-	 * touching the shared radio power/reset GPIOs.
-	 */
-	bt->s2idle_had_no_d3 = !!(pdev->dev_flags & PCI_DEV_FLAGS_NO_D3);
-	pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
-	bt->s2idle_retained = true;
-	device_set_wakeup_path(dev);
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		/*
+		 * Keep Function 1 in D0 and its parent PCIe domain powered across
+		 * s2idle so Converged IPC rings and firmware survive resume without
+		 * touching the shared radio power/reset GPIOs.
+		 */
+		bt->s2idle_had_no_d3 = !!(pdev->dev_flags & PCI_DEV_FLAGS_NO_D3);
+		pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
+		bt->s2idle_retained = true;
+		device_set_wakeup_path(dev);
+	}
 
 	return 0;
 }
@@ -573,11 +571,35 @@ static int mt_resume(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct mt_bt *bt = pci_get_drvdata(pdev);
+	bool was_s2idle = bt->s2idle_retained;
+	int ret;
 
-	if (bt->s2idle_retained) {
+	if (was_s2idle) {
 		if (!bt->s2idle_had_no_d3)
 			pdev->dev_flags &= ~PCI_DEV_FLAGS_NO_D3;
 		bt->s2idle_retained = false;
+	} else {
+		u32 boot = readl(bt->bar + MT_REG_BOOT_STATUS);
+		u32 rti = readl(bt->bar + MT_REG_RTI_STATUS);
+		u32 w0 = readl(bt->bar + 0xfe3b4);
+		u32 w1 = readl(bt->bar + 0xfe3b8);
+
+		dev_dbg(dev, "resume: boot=%x runtime=%x fe3b4=%x fe3b8=%x\n",
+			boot, rti, w0, w1);
+		pci_disable_link_state(pdev, PCIE_LINK_STATE_ASPM_ALL);
+		pci_set_master(pdev);
+
+		if (boot == 0 && rti == 0) {
+			ret = mt_boot(bt);
+			if (ret)
+				return ret;
+		} else {
+			/* Re-apply BAR window setup in case PERST# cleared it. */
+			if (w0 != 0x7000188a)
+				writel(0x7000188a, bt->bar + 0xfe3b4);
+			if (w1 != 0x188d1807)
+				writel(0x188d1807, bt->bar + 0xfe3b8);
+		}
 	}
 
 	WRITE_ONCE(bt->suspended, false);
