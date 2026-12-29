@@ -150,6 +150,8 @@ struct apple_dcp {
 	bool crashed;
 	/* DCP cleanly idled and stopped for PM_SUSPEND_MEM */
 	bool s2r_suspended;
+	/* T8140 primary DCP idled via neo_diag_idle_one() in dcp_platform_suspend() */
+	bool s2r_diag_idled;
 	/* Fixed HDMI HPD IRQ disabled for PM_SUSPEND_MEM */
 	bool s2r_hdmi_disabled;
 

@@ -956,6 +956,10 @@ int dcp_retirement_runtime_suspend(struct device *dev)
 
 	int ret;
 
+	/* Allow T8140 retained-idle path (neo_diag_idle_one) to runtime-suspend. */
+	if (!dcp->retirement && dcp->diag_idle_done)
+		return 0;
+
 	/* A retiring or retired engine has no use for its FE domain. */
 	if (!dcp->retirement || (dcp->retirement->state != DCP_IDLE_RETIRING &&
 	    dcp->retirement->state != DCP_IDLE_RETIRED))

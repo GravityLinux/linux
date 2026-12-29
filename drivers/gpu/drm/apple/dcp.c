@@ -1660,7 +1660,8 @@ static int neo_diag_idle_secondary(void)
 	if (!other || dcp_has_panel(other) || !other->connector ||
 	    other->connector->connected)
 		ret = -EBUSY;
-	else if (other->retirement || other->diag_idle_complete)
+	else if (other->retirement || other->diag_idle_complete ||
+		 other->cpu_pm_dev)
 		ret = 0;
 	else
 		ret = neo_diag_idle_one(other);
@@ -2524,16 +2525,19 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 	if (ret)
 		return ret;
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140 && !dcp->retirement) {
-		pm_runtime_get_noresume(dev);
-		ret = pm_runtime_set_active(dev);
-		if (ret) {
-			pm_runtime_put_noidle(dev);
-			return ret;
-		}
-		ret = devm_pm_runtime_enable(dev);
-		if (ret) {
-			pm_runtime_put_noidle(dev);
-			return ret;
+		if (!pm_runtime_enabled(dev)) {
+			pm_suspend_ignore_children(dev, true);
+			pm_runtime_get_noresume(dev);
+			ret = pm_runtime_set_active(dev);
+			if (ret) {
+				pm_runtime_put_noidle(dev);
+				return ret;
+			}
+			ret = devm_pm_runtime_enable(dev);
+			if (ret) {
+				pm_runtime_put_noidle(dev);
+				return ret;
+			}
 		}
 		if (dcp_has_panel(dcp)) {
 			ret = neo_diag_pmgr_order_init(dcp);
@@ -2960,6 +2964,24 @@ static int dcp_platform_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (of_device_is_compatible(dev->of_node, "apple,t8140-dcp") &&
+	    !pm_runtime_enabled(dev)) {
+		int ret;
+
+		pm_suspend_ignore_children(dev, true);
+		pm_runtime_get_noresume(dev);
+		ret = pm_runtime_set_active(dev);
+		if (ret) {
+			pm_runtime_put_noidle(dev);
+			return ret;
+		}
+		ret = devm_pm_runtime_enable(dev);
+		if (ret) {
+			pm_runtime_put_noidle(dev);
+			return ret;
+		}
+	}
+
 	return component_add(&pdev->dev, &dcp_comp_ops);
 }
 
@@ -2981,9 +3003,24 @@ static int dcp_platform_suspend(struct device *dev)
 	if (ret)
 		return ret < 0 ? ret : 0;
 
+	if (dcp->diag_idle_done)
+		return 0;
+
 	if (pm_suspend_target_state == PM_SUSPEND_MEM &&
 	    dcp->rtk && !dcp->crashed) {
 		u32 status, control;
+
+		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140 &&
+		    dcp_has_panel(dcp)) {
+			ret = neo_diag_idle_one(dcp);
+			if (ret) {
+				dev_err(dev, "s2r: T8140 primary DCP idle failed: %d\n",
+					ret);
+				return ret;
+			}
+			dcp->s2r_diag_idled = true;
+			return 0;
+		}
 
 		if (dcp->hdmi_hpd_irq) {
 			disable_irq(dcp->hdmi_hpd_irq);
@@ -3082,6 +3119,20 @@ static int dcp_platform_resume(struct device *dev)
 
 	if (ret)
 		return ret < 0 ? ret : 0;
+
+	if (dcp->s2r_diag_idled) {
+		dcp->s2r_diag_idled = false;
+		ret = neo_diag_resume_one(dcp);
+		if (ret) {
+			dev_err(dev, "s2r: T8140 primary DCP resume failed: %d\n",
+				ret);
+			return ret;
+		}
+		return 0;
+	}
+
+	if (dcp->diag_idle_done)
+		return 0;
 
 	if (dcp->s2r_suspended) {
 		u32 control;
