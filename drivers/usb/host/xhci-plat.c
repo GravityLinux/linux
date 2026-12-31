@@ -356,6 +356,13 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 			goto put_usb3_hcd;
 	}
 
+	if ((xhci->quirks & XHCI_KEEP_RUNNING_S2IDLE) &&
+	    pdev->dev.parent && device_may_wakeup(pdev->dev.parent)) {
+		device_wakeup_enable(&hcd->self.root_hub->dev);
+		if (xhci->shared_hcd)
+			device_wakeup_enable(&xhci->shared_hcd->self.root_hub->dev);
+	}
+
 	device_enable_async_suspend(&pdev->dev);
 	pm_runtime_put_noidle(&pdev->dev);
 
