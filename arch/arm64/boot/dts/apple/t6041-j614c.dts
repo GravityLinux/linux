@@ -174,3 +174,9 @@
 		};
 	};
 };
+
+&aop {
+	aop_als: als {
+		compatible = "apple,t6041-aop-als", "apple,aop-als";
+	};
+};

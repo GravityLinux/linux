@@ -149,3 +149,9 @@
 	dmas = <&aop_admac 1>, <&speaker_admac 0>, <&speaker_admac 1>, <&speaker_admac 4>;
 	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx";
 };
+
+&aop {
+	aop_als: als {
+		compatible = "apple,t6041-aop-als", "apple,aop-als";
+	};
+};
