@@ -733,6 +733,18 @@ pub(crate) const SCHEDULED_PROFILE_G16: ScheduledProfile = ScheduledProfile {
     merge_work_record_on_wrap_reuse: true,
 };
 
+pub(crate) const SCHEDULED_PROFILE_G16S: ScheduledProfile = ScheduledProfile {
+    native_mesh: Some(NativeMeshSpec {
+        // 2 geometry clusters x 256 KiB per cluster = 512 KiB object payload aperture.
+        payload_size: 0x8_0000,
+        payload_align: 0x2_0000,
+        flist_resource_class: 0,
+        flist_page_scale: 0,
+        use_compact_va: false,
+    }),
+    ..SCHEDULED_PROFILE_G16
+};
+
 pub(crate) const SCHEDULED_PROFILE_G16C: ScheduledProfile = ScheduledProfile {
     native_mesh: Some(NativeMeshSpec {
         // 4 geometry clusters x 256 KiB per cluster = 1 MiB object payload aperture.
@@ -1019,7 +1031,7 @@ pub(crate) const CHIP_T6040_G16S: ChipConfig = ChipConfig {
     operand_pool: OPERAND_SPEC_G16,
     tvb: TVB_SPEC_G16,
     scratch: SCRATCH_SPEC_G16S,
-    scheduled: Some(&SCHEDULED_PROFILE_G16),
+    scheduled: Some(&SCHEDULED_PROFILE_G16S),
     microseq: None,
     boot_profile: &BOOT_PROFILE_G16S,
     alternate_variants: &[],
