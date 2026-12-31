@@ -31,6 +31,8 @@
 #include "t6041-usb-left.dtsi"
 #include "t6041-usb4-atc1.dtsi"
 #include "t6040-usbc-dp-dcpext1.dtsi"
+#include "t6041-sep.dtsi"
+#include "t6041-mesa.dtsi"
 #include "hwmon-common.dtsi"
 #include "hwmon-laptop.dtsi"
 
@@ -169,4 +171,28 @@
 			sound-name-prefix = "Jack";
 		};
 	};
+};
+
+&sep_dart {
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
+};
+
+&vdd_mesa {
+	status = "okay";
+};
+
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	status = "okay";
 };

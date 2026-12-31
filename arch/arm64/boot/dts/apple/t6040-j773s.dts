@@ -18,6 +18,7 @@
 #include "t6041-ane.dtsi"
 #include "t6041-wireless.dtsi"
 #include "t6041-aop.dtsi"
+#include "t6041-sep.dtsi"
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/spmi/spmi.h>
 
@@ -804,4 +805,16 @@
 
 &dwc3_2 {
 	wakeup-source;
+};
+
+&sep_dart {
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
 };
