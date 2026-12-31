@@ -70,6 +70,7 @@ use crate::{
         MmioApertureSpec,
         MmioKind,
         MmioUatMapping,
+        NativeMeshSpec,
         OperandBankFormat,
         OperandPoolSpec,
         OperandStageSpec,
@@ -732,6 +733,18 @@ pub(crate) const SCHEDULED_PROFILE_G16: ScheduledProfile = ScheduledProfile {
     merge_work_record_on_wrap_reuse: true,
 };
 
+pub(crate) const SCHEDULED_PROFILE_G16C: ScheduledProfile = ScheduledProfile {
+    native_mesh: Some(NativeMeshSpec {
+        // 4 geometry clusters x 256 KiB per cluster = 1 MiB object payload aperture.
+        payload_size: 0x10_0000,
+        payload_align: 0x2_0000,
+        flist_resource_class: 0,
+        flist_page_scale: 0,
+        use_compact_va: false,
+    }),
+    ..SCHEDULED_PROFILE_G16
+};
+
 pub(crate) const OPERAND_SPEC_G16: OperandPoolSpec = OperandPoolSpec::BankedFList {
     bank_format: OperandBankFormat::G16PolicyTable,
     reserved_boot_banks: 1,
@@ -1043,7 +1056,7 @@ pub(crate) const CHIP_T6041_G16C: ChipConfig = ChipConfig {
     operand_pool: OPERAND_SPEC_G16,
     tvb: TVB_SPEC_G16,
     scratch: SCRATCH_SPEC_G16,
-    scheduled: Some(&SCHEDULED_PROFILE_G16),
+    scheduled: Some(&SCHEDULED_PROFILE_G16C),
     microseq: None,
     boot_profile: &BOOT_PROFILE_G16C,
     alternate_variants: &[],
@@ -1240,8 +1253,18 @@ fn build_tiling_program_g16(p: &TilingProgramParams) -> Result<TilingProgram, Wi
         (0x1c898, 0x1),
     ];
     let mut regs = [(0u32, 0u64); MAX_TILING_PROGRAM_REGS];
-    regs[..list.len()].copy_from_slice(&list);
-    Ok(TilingProgram::from_parts(regs, list.len(), [(0, 0); 9], 0))
+    let mut n = 0usize;
+    for &(reg, val) in list.iter() {
+        if reg == 0x1c830 {
+            if let Some(mesh_va) = p.mesh_payload_va {
+                regs[n] = (0x1ca48, (2u64 << 56) | mesh_va);
+                n += 1;
+            }
+        }
+        regs[n] = (reg, val);
+        n += 1;
+    }
+    Ok(TilingProgram::from_parts(regs, n, [(0, 0); 9], 0))
 }
 
 fn build_fragment_programs_g16(p: &FragmentProgramParams) -> FragmentPrograms {
