@@ -23,6 +23,8 @@
 #include "t6041-usb-left.dtsi"
 #include "t6041-usb4-atc1.dtsi"
 #include "t6041-usbc-dp-ports.dtsi"
+#include "t6041-sep.dtsi"
+#include "t6041-mesa.dtsi"
 #include "hwmon-common.dtsi"
 #include "hwmon-laptop.dtsi"
 
@@ -154,4 +156,28 @@
 	aop_als: als {
 		compatible = "apple,t6041-aop-als", "apple,aop-als";
 	};
+};
+
+&sep_dart {
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
+};
+
+&vdd_mesa {
+	status = "okay";
+};
+
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	status = "okay";
 };

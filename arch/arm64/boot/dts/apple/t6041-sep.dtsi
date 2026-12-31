@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T6041 "M4 Max" SoC: Secure Enclave Processor (SEP), mailbox, and DART.
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+/ {
+	aliases {
+		sep = &sep;
+	};
+};
+
+&{/soc} {
+	sep_dart: iommu@404c80000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <0x4 0x04c80000 0x0 0x20000>;
+		#iommu-cells = <5>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 676 IRQ_TYPE_LEVEL_HIGH>;
+		status = "disabled";
+	};
+
+	sep_mbox: mailbox@406608000 {
+		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x4 0x06608000 0x0 0x4000>;
+		#mbox-cells = <0>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 666 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 667 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 668 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 669 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		status = "disabled";
+	};
+
+	sep: sep@406600000 {
+		compatible = "apple,t6041-sep", "apple,sep";
+		reg = <0x4 0x06600000 0x0 0x1000>;
+		iommus = <&sep_dart 0 0x100 0x00004000 0x0 0x3ff00000>;
+		mboxes = <&sep_mbox>;
+		mbox-names = "mbox";
+		status = "disabled";
+	};
+};

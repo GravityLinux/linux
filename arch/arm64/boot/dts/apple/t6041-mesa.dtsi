@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Apple T6041 "M4 Max" SoC: Touch ID (Mesa) biometric sensor on SPI2.
+ *
+ * Copyright The Gravity Linux Contributors
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+
+/ {
+	vdd_mesa: regulator-mesa {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd-mesa";
+		gpio = <&pinctrl_nub 53 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <15000>;
+		regulator-boot-on;
+		regulator-always-on;
+		status = "disabled";
+	};
+};
+
+&pmgr0 {
+	ps_spi_p: power-controller@198 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x198 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "spi_p";
+		power-domains = <&ps_sio>;
+	};
+
+	ps_spi2: power-controller@1c8 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x1c8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "spi2";
+		power-domains = <&ps_spi_p>;
+	};
+};
+
+&{/soc} {
+	spi2: spi@429108000 {
+		compatible = "apple,t6041-spi", "apple,t8103-spi";
+		reg = <0x4 0x29108000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1569 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkref>;
+		power-domains = <&ps_spi2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		mesa: biosensor@0 {
+			compatible = "apple,t6041-mesa", "apple,mesa";
+			reg = <0>;
+			spi-max-frequency = <8000000>;
+			spi-cpha;
+			vdd-supply = <&vdd_mesa>;
+			interrupt-parent = <&pinctrl_ap>;
+			interrupts = <116 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+	};
+};
