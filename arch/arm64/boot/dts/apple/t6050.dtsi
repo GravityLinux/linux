@@ -325,6 +325,13 @@
 		clock-output-names = "clkref";
 	};
 
+	clk_usb_susp: clock-usb-susp {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000>;
+		clock-output-names = "usb_susp";
+	};
+
 	clk_dispext0: clock-dispext0 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -482,6 +489,8 @@
 			interrupts = <AIC_IRQ 1419 IRQ_TYPE_LEVEL_HIGH>;
 			iommus = <&dwc3_0_dart_0 0>, <&dwc3_0_dart_1 1>;
 			power-domains = <&ps_atc0_usb>;
+			clocks = <&clk_usb_susp>;
+			clock-names = "suspend";
 			resets = <&atcphy0>;
 			phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
 			phy-names = "usb2-phy", "usb3-phy";
@@ -560,6 +569,8 @@
 			interrupt-names = "host", "peripheral";
 			iommus = <&dwc3_1_dart_0 0>, <&dwc3_1_dart_1 1>;
 			power-domains = <&ps_atc1_usb>;
+			clocks = <&clk_usb_susp>;
+			clock-names = "suspend";
 			resets = <&atcphy1>;
 			phys = <&atcphy1 PHY_TYPE_USB2>, <&atcphy1 PHY_TYPE_USB3>;
 			phy-names = "usb2-phy", "usb3-phy";
@@ -638,6 +649,8 @@
 			interrupt-names = "host", "peripheral";
 			iommus = <&dwc3_2_dart_0 0>, <&dwc3_2_dart_1 1>;
 			power-domains = <&ps_atc2_usb>;
+			clocks = <&clk_usb_susp>;
+			clock-names = "suspend";
 			resets = <&atcphy2>;
 			phys = <&atcphy2 PHY_TYPE_USB2>, <&atcphy2 PHY_TYPE_USB3>;
 			phy-names = "usb2-phy", "usb3-phy";
@@ -712,6 +725,8 @@
 			interrupts = <AIC_IRQ 1515 IRQ_TYPE_LEVEL_HIGH>;
 			iommus = <&dwc3_3_dart_0 0>, <&dwc3_3_dart_1 1>;
 			power-domains = <&ps_atc3_usb>;
+			clocks = <&clk_usb_susp>;
+			clock-names = "suspend";
 			resets = <&atcphy3>;
 			phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
 			phy-names = "usb2-phy", "usb3-phy";

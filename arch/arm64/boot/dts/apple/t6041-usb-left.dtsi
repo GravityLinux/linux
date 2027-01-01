@@ -67,6 +67,8 @@
 		interrupts = <AIC_IRQ 1619 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&dwc3_0_dart_0 0>, <&dwc3_0_dart_1 1>;
 		power-domains = <&ps_atc0_usb>;
+		clocks = <&clk_usb_susp>;
+		clock-names = "suspend";
 		resets = <&atcphy0>;
 		phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
@@ -270,6 +272,8 @@
 		interrupt-names = "host", "peripheral";
 		iommus = <&dwc3_1_dart_0 0>, <&dwc3_1_dart_1 1>;
 		power-domains = <&ps_atc1_usb>;
+		clocks = <&clk_usb_susp>;
+		clock-names = "suspend";
 		resets = <&atcphy1>;
 		phys = <&atcphy1 PHY_TYPE_USB2>, <&atcphy1 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";

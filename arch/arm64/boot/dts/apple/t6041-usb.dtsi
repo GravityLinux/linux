@@ -70,6 +70,8 @@
 		interrupt-names = "host", "peripheral";
 		iommus = <&dwc3_2_dart_0 0>, <&dwc3_2_dart_1 1>;
 		power-domains = <&ps_atc2_usb>;
+		clocks = <&clk_usb_susp>;
+		clock-names = "suspend";
 		resets = <&atcphy2>;
 		phys = <&atcphy2 PHY_TYPE_USB2>, <&atcphy2 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";

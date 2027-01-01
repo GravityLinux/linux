@@ -357,6 +357,8 @@
 		interrupts = <AIC_IRQ 1715 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&dwc3_3_dart_0 0>, <&dwc3_3_dart_1 1>;
 		power-domains = <&ps_atc3_usb>;
+		clocks = <&clk_usb_susp>;
+		clock-names = "suspend";
 		resets = <&atcphy3>;
 		phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
 		phy-names = "usb2-phy", "usb3-phy";
