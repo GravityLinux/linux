@@ -63,6 +63,12 @@ properties:
       - const: host
       - const: peripheral
 
+  clocks:
+    maxItems: 1
+
+  clock-names:
+    const: suspend
+
   wakeup-source: true
 
   "#address-cells":

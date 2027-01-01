@@ -9,6 +9,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -116,7 +117,6 @@ struct dwc3_apple_hw {
 	size_t num_host_writes;
 	const struct dwc3_apple_reg_write *cfg_writes;
 	size_t num_cfg_writes;
-	u32 pwrdnscale;
 	bool has_t6040_host_regs;
 };
 
@@ -352,9 +352,21 @@ static int dwc3_apple_core_init(struct dwc3_apple *appledwc)
 			dev_err(appledwc->dev, "Failed to probe DWC3 Core, err=%d\n", ret);
 		break;
 	case DWC3_APPLE_NO_CABLE:
+		/*
+		 * dwc3_core_exit() disables dwc->susp_clk via dwc3_clk_disable(),
+		 * while dwc3_core_init() does not re-enable it. Balance the clock
+		 * enable count on subsequent cable connections.
+		 */
+		ret = clk_prepare_enable(appledwc->dwc.susp_clk);
+		if (ret) {
+			dev_err(appledwc->dev, "Failed to enable suspend clock, err=%d\n", ret);
+			break;
+		}
 		ret = dwc3_core_init(&appledwc->dwc);
-		if (ret)
+		if (ret) {
+			clk_disable_unprepare(appledwc->dwc.susp_clk);
 			dev_err(appledwc->dev, "Failed to initialize DWC3 Core, err=%d\n", ret);
+		}
 		break;
 	default:
 		/* Unreachable unless there's a bug in this driver */
@@ -366,34 +378,10 @@ static int dwc3_apple_core_init(struct dwc3_apple *appledwc)
 	return ret;
 }
 
-/*
- * TODO: Replace this static GCTL.PWRDNSCALE fallback with a real DT suspend
- * clock provider (clocks / clock-names = "suspend") once the exact suspend_clk
- * source and frequency are empirically verified, so generic dwc3_core_init()
- * calculates PWRDNSCALE automatically.
- */
-static void dwc3_apple_setup_suspend_scale(struct dwc3_apple *appledwc)
-{
-	void __iomem *gctl;
-	u32 reg;
-
-	if (!appledwc->hw->pwrdnscale || appledwc->dwc.susp_clk)
-		return;
-
-	/* The core mapping starts at the global registers, not the xHCI area. */
-	gctl = appledwc->dwc.regs + DWC3_GCTL - DWC3_GLOBALS_REGS_START;
-	reg = readl(gctl);
-	reg &= ~DWC3_GCTL_PWRDNSCALE_MASK;
-	reg |= FIELD_PREP(DWC3_GCTL_PWRDNSCALE_MASK, appledwc->hw->pwrdnscale);
-	writel(reg, gctl);
-}
-
 static void dwc3_apple_setup_soc(struct dwc3_apple *appledwc,
 				 enum dwc3_apple_state state)
 {
 	const struct dwc3_apple_hw *hw = appledwc->hw;
-
-	dwc3_apple_setup_suspend_scale(appledwc);
 
 	dwc3_apple_apply_writes(appledwc->dwc.regs,
 				hw->host_writes, hw->num_host_writes);
@@ -889,6 +877,11 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(appledwc->apple_regs),
 				     "Failed to map Apple-specific MMIO\n");
 
+	appledwc->dwc.susp_clk = devm_clk_get_optional(dev, "suspend");
+	if (IS_ERR(appledwc->dwc.susp_clk))
+		return dev_err_probe(dev, PTR_ERR(appledwc->dwc.susp_clk),
+				     "Failed to get suspend clock\n");
+
 	ret = platform_get_irq_optional(pdev, 0);
 	if (ret == -EPROBE_DEFER)
 		return ret;
@@ -965,6 +958,8 @@ static void dwc3_apple_remove(struct platform_device *pdev)
 	dwc3_apple_exit(appledwc);
 	if (appledwc->state != DWC3_APPLE_PROBE_PENDING) {
 		pm_runtime_forbid(&pdev->dev);
+		/* dwc3_apple_exit() already disabled susp_clk via dwc3_core_exit(). */
+		appledwc->dwc.susp_clk = NULL;
 		dwc3_core_remove(&appledwc->dwc);
 	} else {
 		pm_runtime_disable(&pdev->dev);
@@ -1038,15 +1033,11 @@ static const struct dwc3_apple_hw dwc3_apple_t8140_hw = {
 	.num_host_writes = ARRAY_SIZE(dwc3_apple_t8132_host_writes),
 	.cfg_writes = dwc3_apple_t8140_cfg_writes,
 	.num_cfg_writes = ARRAY_SIZE(dwc3_apple_t8140_cfg_writes),
-	/* TODO: replace with DT suspend clock once clock source/rate is verified */
-	.pwrdnscale = 13,
 };
 
 static const struct dwc3_apple_hw dwc3_apple_t6040_hw = {
 	.host_writes = dwc3_apple_t8132_host_writes,
 	.num_host_writes = ARRAY_SIZE(dwc3_apple_t8132_host_writes),
-	/* TODO: replace with DT suspend clock once clock source/rate is verified */
-	.pwrdnscale = 13,
 	.has_t6040_host_regs = true,
 };
 
