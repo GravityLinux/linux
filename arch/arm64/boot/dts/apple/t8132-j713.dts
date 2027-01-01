@@ -12,6 +12,8 @@
 #include "t8132.dtsi"
 #include "t8132-jxxx.dtsi"
 #include "t8132-j71x.dtsi"
+#include "t8132-sep.dtsi"
+#include "t8132-mesa.dtsi"
 
 / {
 	compatible = "apple,j713", "apple,t8132", "apple,arm-platform";
@@ -199,4 +201,28 @@
 };
 &ps_disp_sys {
 	/delete-property/ apple,always-on;
+};
+
+&sep_dart {
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
+};
+
+&vdd_mesa {
+	status = "okay";
+};
+
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	status = "okay";
 };
