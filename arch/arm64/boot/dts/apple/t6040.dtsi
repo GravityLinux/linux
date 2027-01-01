@@ -317,6 +317,13 @@
 		clock-frequency = <24000000>;
 	};
 
+	clk_usb_susp: clock-usb-susp {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000>;
+		clock-output-names = "usb_susp";
+	};
+
 	soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;

@@ -160,6 +160,13 @@
 		clock-output-names = "clkref";
 	};
 
+	clk_usb_susp: clock-usb-susp {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <200000>;
+		clock-output-names = "usb_susp";
+	};
+
 	gpu_opp: opp-table-gpu {
 		compatible = "operating-points-v2";
 	};
@@ -774,6 +781,8 @@
 			role-switch-default-mode = "host";
 			iommus = <&dwc3_0_dart_0 0>, <&dwc3_0_dart_1 1>;
 			power-domains = <&ps_atc0_usb>;
+			clocks = <&clk_usb_susp>;
+			clock-names = "suspend";
 			resets = <&atcphy0>;
 			phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
 			phy-names = "usb2-phy", "usb3-phy";
