@@ -100,9 +100,10 @@
 	status = "okay";
 };
 
-/* MTP keyboard and Force Touch trackpad */
+/* MTP keyboard and Force Touch trackpad; adopt the live session from U-Boot. */
 &mtp {
 	status = "okay";
+	apple,live-handoff-capable;
 };
 
 &mtp_mbox {
