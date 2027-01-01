@@ -598,7 +598,7 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 
 	reinit_completion(&dcp->dptxport[port].linkcfg_completion);
 	dcp->dptxport[port].atcphy = dcp->phy;
-	if (dcp->fixed_dp || dcp->floating_port) {
+	if (managed) {
 		union phy_configure_opts limits = {};
 
 		ret = phy_validate(dcp->phy, PHY_MODE_DP, 0, &limits);
