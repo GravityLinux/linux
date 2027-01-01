@@ -26,7 +26,7 @@ MODULE_PARM_DESC(dptx_bypass_phy, "Acknowledge DPTX PHY callbacks without MMIO")
 
 static unsigned int neo_max_link_rate = LINK_RATE_HBR2;
 module_param(neo_max_link_rate, uint, 0644);
-MODULE_PARM_DESC(neo_max_link_rate, "Neo rate-qualification limit (0x0a or 0x14)");
+MODULE_PARM_DESC(neo_max_link_rate, "Neo rate-qualification limit (0x06, 0x0a, or 0x14)");
 
 struct dcpdptx_connection_cmd {
 	__le32 unk;
@@ -272,7 +272,9 @@ static int dptxport_call_get_max_link_rate(struct apple_epic_service *service,
 
 	reply->retcode = cpu_to_le32(0);
 	if (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_26_6_T8140) {
-		if (neo_max_link_rate != LINK_RATE_HBR && neo_max_link_rate != LINK_RATE_HBR2)
+		if (neo_max_link_rate != LINK_RATE_RBR &&
+		    neo_max_link_rate != LINK_RATE_HBR &&
+		    neo_max_link_rate != LINK_RATE_HBR2)
 			return -EINVAL;
 		reply->link_rate = cpu_to_le32(neo_max_link_rate);
 	} else {
@@ -352,7 +354,7 @@ static int dptxport_call_set_active_lane_count(struct apple_epic_service *servic
 			"count:%llu phy: %d\n", lane_count, dptx->lane_count);
 
 	/* A two-lane DP assignment cannot accept a cached four-lane request. */
-	if (dcp->fixed_dp && lane_count > dptx->lane_count) {
+	if (dcp_typec_managed(dcp) && lane_count > dptx->lane_count) {
 		retcode = 1;
 		lane_count = 0;
 		goto reply;
