@@ -3236,6 +3236,15 @@ static const struct atcphy_hw atcphy_hw_t8122 = {
 	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
 };
 
+static const struct atcphy_hw atcphy_hw_t8132 = {
+	.dp = &atcphy_dp_ops_t8122,
+	.gen = ATCPHY_GENERATION_T8122,
+	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
+	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
+	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
+	.dummy_phy_en = true,
+};
+
 static const u32 atcphy_t8140_dp_drive_default[16] = {
 	0x0003f024, 0x00237008, 0x003b1004, 0x004ad000,
 	0x0003f018, 0x00237004, 0x003b1000, 0x0003f000,
@@ -3308,6 +3317,7 @@ static const struct of_device_id atcphy_match[] = {
 	{ .compatible = "apple,t8103-atcphy", .data = &atcphy_hw_t8103 },
 	{ .compatible = "apple,t8122-atcphy", .data = &atcphy_hw_t8122 },
 	{ .compatible = "apple,t8130-atcphy", .data = &atcphy_hw_t8130 },
+	{ .compatible = "apple,t8132-atcphy", .data = &atcphy_hw_t8132 },
 	{ .compatible = "apple,t8140-atcphy", .data = &atcphy_hw_t8140 },
 	{ .compatible = "apple,t8142-atcphy", .data = &atcphy_hw_t8142 },
 	{},
