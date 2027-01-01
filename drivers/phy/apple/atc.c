@@ -1889,7 +1889,9 @@ static int atcphy_dp_set_rate_t8122(struct apple_atcphy *atcphy, enum atcphy_dp_
 
 	guard(mutex)(&atcphy->lock);
 	if (atcphy->hw->has_dp_clk_power &&
-	    lr != ATCPHY_DP_LINK_RATE_HBR && lr != ATCPHY_DP_LINK_RATE_HBR2)
+	    lr != ATCPHY_DP_LINK_RATE_RBR &&
+	    lr != ATCPHY_DP_LINK_RATE_HBR &&
+	    lr != ATCPHY_DP_LINK_RATE_HBR2)
 		return -EOPNOTSUPP;
 	if (!atcphy_modes[atcphy->mode].enable_dp_aux)
 		return -ENOLINK;
