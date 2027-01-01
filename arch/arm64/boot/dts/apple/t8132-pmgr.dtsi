@@ -1076,6 +1076,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "atc0_usb_aon";
+		apple,always-on; /* Needs to stay on for dwc3 to work */
 	};
 
 	ps_atc1_usb_aon: power-controller@b8 {
@@ -1084,6 +1085,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "atc1_usb_aon";
+		apple,always-on; /* Needs to stay on for dwc3 to work */
 	};
 
 	ps_atc0_usb: power-controller@c0 {
@@ -1110,6 +1112,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "atc2_usb_aon";
+		apple,always-on; /* Needs to stay on for dwc3 to work */
 	};
 
 	ps_atc3_usb_aon: power-controller@d8 {
@@ -1118,6 +1121,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "atc3_usb_aon";
+		apple,always-on; /* Needs to stay on for dwc3 to work */
 	};
 
 	ps_atc2_usb: power-controller@e0 {
