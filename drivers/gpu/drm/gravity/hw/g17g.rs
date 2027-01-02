@@ -550,7 +550,7 @@ pub(crate) const SCHEDULED_PROFILE_G17G: ScheduledProfile = ScheduledProfile {
     render_timeout_word: 0xffff,
     render_fr_primary_trim: 2,
     render_work_record_ready: false,
-    render_uses_global_ordinal: true,
+    render_uses_global_ordinal: false,
     render_scheduler_hint: 0,
     render_ta_ts_end_separate: true,
     render_fw_user_timestamps: true,
