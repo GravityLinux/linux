@@ -346,7 +346,23 @@ static int isp_ch_load_module_tuning(struct apple_isp *isp, u32 ch)
 	}
 
 	memcpy(isp->data_surf->virt, fw->data, fw->size);
+	if (isp->hw->setfile_factory_lsc) {
+		err = isp_setfile_prepare_lsc(isp, ch, isp->data_surf->virt,
+					      fw->size);
+		if (err) {
+			/* The firmware would refuse the template file as it is. */
+			dev_warn(isp->dev,
+				 "not loading tuning '%s': cannot build its lens shading from factory data (%d), camera runs uncalibrated\n",
+				 filename, err);
+			err = 0;
+			goto release;
+		}
+	}
+
 	err = isp_cmd_ch_set_file_load(isp, ch, isp->data_surf->iova, fw->size);
+	if (!err)
+		dev_info(isp->dev, "loaded calibration setfile '%s' (%zu bytes)\n",
+			 filename, fw->size);
 
 release:
 	release_firmware(fw);
@@ -373,9 +389,11 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	int err;
 
 	if (fmt->id == ISP_IMX958_FACTORY) {
-		err = isp_cmd_ch_check_factory_lsc(isp, ch);
-		if (err)
-			return err;
+		if (!isp->hw->setfile_factory_lsc) {
+			err = isp_cmd_ch_check_factory_lsc(isp, ch);
+			if (err)
+				return err;
+		}
 		return isp_ch_load_module_tuning(isp, ch);
 	}
 	if (!setfile->path)
