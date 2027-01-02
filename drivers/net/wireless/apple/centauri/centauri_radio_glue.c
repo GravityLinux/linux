@@ -82,6 +82,7 @@ struct centauri_radio {
 	struct work_struct connect_work;
 	struct delayed_work connect_timeout;
 	bool connecting;
+	bool connect_roaming;
 	bool associated;
 	bool connected_ht;
 	u8 connected_bssid[ETH_ALEN];
@@ -539,10 +540,13 @@ void centauri_radio_connect_done(void *owner, const u8 *bssid, u16 status)
 {
 	struct centauri_radio *radio = owner;
 	struct cfg80211_bss *bss;
+	bool roaming;
 
 	if (!radio || !radio->connecting)
 		return;
+	roaming = radio->connect_roaming;
 	radio->connecting = false;
+	radio->connect_roaming = false;
 	spin_lock_bh(&radio->data_lock);
 	WRITE_ONCE(radio->associated, status == 0);
 	if (!status) {
@@ -573,8 +577,17 @@ void centauri_radio_connect_done(void *owner, const u8 *bssid, u16 status)
 	/* Queue setup may submit basic admin requests, so defer it until the
 	 * current Rust management callback has returned and released state_lock.
 	 */
-	if (!status)
+	if (!status) {
 		queue_work(system_dfl_wq, &radio->link_work);
+	} else if (roaming) {
+		/* Roaming tore down the prior firmware association while
+		 * cfg80211 stayed connected; a failed connect_result alone does
+		 * not clear wdev->connected, so follow with a disconnect event.
+		 */
+		centauri_linux_disconnected(radio->netdev, WLAN_REASON_DEAUTH_LEAVING, true);
+		netif_tx_disable(radio->netdev);
+		skb_queue_purge(&radio->tx_queue);
+	}
 	dev_info(&radio->pdev->dev, "cfg80211 connection outcome: %u\n", status);
 }
 
@@ -588,6 +601,7 @@ void centauri_radio_link_lost(void *owner)
 
 	if (!radio || !radio->associated)
 		return;
+	radio->connect_roaming = false;
 	spin_lock_bh(&radio->data_lock);
 	WRITE_ONCE(radio->associated, false);
 	spin_unlock_bh(&radio->data_lock);
@@ -598,17 +612,21 @@ void centauri_radio_link_lost(void *owner)
 
 static void centauri_connection_cancel(struct centauri_radio *radio, u16 reason)
 {
+	bool was_roaming = false;
+
 	if (radio->state)
 		centauri_wifi_connect_detach(radio->state);
 	if (radio->connecting) {
 		struct cfg80211_bss *bss = radio->connect_bss;
 
+		was_roaming = radio->connect_roaming;
 		radio->connecting = false;
+		radio->connect_roaming = false;
 		radio->connect_bss = NULL;
 		centauri_linux_connect_result(radio->netdev, radio->wiphy, NULL,
 					      bss, NULL, 0, WLAN_STATUS_UNSPECIFIED_FAILURE);
 	}
-	if (radio->associated) {
+	if (radio->associated || was_roaming) {
 		spin_lock_bh(&radio->data_lock);
 		WRITE_ONCE(radio->associated, false);
 		spin_unlock_bh(&radio->data_lock);
@@ -643,12 +661,48 @@ static void centauri_connect_work(struct work_struct *work)
 {
 	struct centauri_radio *radio =
 		container_of(work, struct centauri_radio, connect_work);
+	bool teardown_failed = false;
 	int error = 0;
 
 	mutex_lock(&radio->state_lock);
 	if (radio->shutting_down || !radio->connecting ||
 	    !READ_ONCE(radio->service_running))
 		goto release;
+	if (radio->associated) {
+		bool restart_napi = radio->napi_enabled;
+
+		if (restart_napi) {
+			WRITE_ONCE(radio->napi_enabled, false);
+			napi_disable(&radio->napi);
+		}
+		centauri_wifi_connect_detach(radio->state);
+		spin_lock_bh(&radio->data_lock);
+		WRITE_ONCE(radio->associated, false);
+		spin_unlock_bh(&radio->data_lock);
+		netif_tx_disable(radio->netdev);
+		skb_queue_purge(&radio->tx_queue);
+		error = centauri_wifi_interface_stop(radio->state);
+		if (!error) {
+			centauri_radio_drain_tx(radio);
+			error = centauri_wifi_interface_start(radio->state,
+							      radio->netdev->dev_addr);
+		}
+		if (restart_napi && !error) {
+			napi_enable(&radio->napi);
+			WRITE_ONCE(radio->napi_enabled, true);
+			napi_schedule(&radio->napi);
+		}
+		if (error) {
+			teardown_failed = true;
+			if (error == -EPROTO) {
+				WRITE_ONCE(radio->service_running, false);
+				pci_clear_master(radio->pdev);
+			}
+			dev_warn(&radio->pdev->dev, "roam teardown failed: %d\n", error);
+			centauri_radio_connect_done(radio, radio->connect_params->bssid, 1);
+			goto release;
+		}
+	}
 	error = centauri_wifi_connect_start(radio->state, radio, radio->connect_params);
 	if (error) {
 		if (error == -EPROTO) {
@@ -666,7 +720,7 @@ release:
 	kfree_sensitive(radio->connect_params);
 	radio->connect_params = NULL;
 	mutex_unlock(&radio->state_lock);
-	if (error == -EIO || error == -ETIMEDOUT || error == -EPROTO)
+	if (teardown_failed || error == -EIO || error == -ETIMEDOUT || error == -EPROTO)
 		centauri_reset_request(radio->pdev);
 }
 
@@ -697,6 +751,7 @@ static int centauri_cfg_connect(struct wiphy *wiphy, struct net_device *netdev,
 	const u8 *bssid = sme->bssid ?: sme->bssid_hint;
 	const u8 *rsn;
 	bool has_sae = false, has_psk = false, sae = false;
+	bool roaming = sme->prev_bssid != NULL;
 	int error = 0;
 
 	if (!sme->ssid_len || sme->ssid_len > 32 ||
@@ -805,7 +860,7 @@ static int centauri_cfg_connect(struct wiphy *wiphy, struct net_device *netdev,
 	memcpy(input->rsn, rsn + 2, rsn[1]);
 	input->rsn_bytes = rsn[1];
 	mutex_lock(&radio->state_lock);
-	if (radio->connecting || radio->associated || radio->connect_params ||
+	if (radio->connecting || (radio->associated && !roaming) || radio->connect_params ||
 	    radio->scan_request) {
 		mutex_unlock(&radio->state_lock);
 		kfree_sensitive(input);
@@ -819,13 +874,14 @@ static int centauri_cfg_connect(struct wiphy *wiphy, struct net_device *netdev,
 		error = -ENODEV;
 	} else if (radio->regulatory_failed) {
 		error = -EACCES;
-	} else if (radio->connecting || radio->associated ||
+	} else if (radio->connecting || (radio->associated && !roaming) ||
 		   radio->connect_params || radio->scan_request) {
 		error = -EBUSY;
 	} else {
 		radio->connect_params = input;
 		radio->connect_bss = bss;
 		radio->connecting = true;
+		radio->connect_roaming = radio->associated;
 		memcpy(radio->association_ie, rsn, 2 + rsn[1]);
 		radio->association_ie_bytes = 2 + rsn[1];
 		if (input->h2e_only) {
