@@ -485,6 +485,21 @@ fn cb_create_default_fb_t8140(eng: &mut IomfbEngine, tag: u16, raw_in: &[u8], ra
     }
 }
 
+const K_IO_RETURN_UNSUPPORTED: u32 = 0xe000_02c7;
+
+fn cb_request_disp_clock(
+    eng: &mut IomfbEngine,
+    tag: u16,
+    _in: &[u8],
+    out: &mut [u8],
+) -> Result<CallbackAction> {
+    trace_cb(eng, tag, b"dcpep_cb_request_disp_clock\0");
+    if out.len() >= 4 {
+        Le32::new(K_IO_RETURN_UNSUPPORTED).write_to_slice(&mut out[..4])?;
+    }
+    Ok(CallbackAction::AckNow)
+}
+
 fn cb_create_backlight_service(eng: &mut IomfbEngine, tag: u16, _in: &[u8], out: &mut [u8]) -> Result<CallbackAction> {
     trace_cb(eng, tag, b"dcpep_cb_create_backlight_service\0");
     if let Some(b) = out.first_mut() {
@@ -1219,7 +1234,11 @@ static CB_M5_V27_3: &[CallbackEntry<IomfbEngine>] = &[
     const_cb_true(1, "IOMFB_AP::did_power_on_signal"),
     const_cb_nop(2, "IOMFB_AP::will_power_off_signal"),
     raw_cb(3, "IOMFB_AP::rt_bandwidth_t8142", cb_rt_bandwidth_m5),
+    const_cb_nop(4, "IOMFB_AP::mcc_replay_report"),
+    const_cb_nop(5, "IOMFB_AP::mcc_bics_report"),
     raw_cb(6, "IOMFB_AP::set_frame_sync_props", cb_set_frame_sync_v26),
+    raw_cb(7, "IOMFB_AP::request_disp_clock", cb_request_disp_clock),
+    const_cb_nop(8, "IOMFB_AP::power_trace_enable"),
     raw_cb(100, "IOMFB_AP::match_pmu_service", cb_match_pmu_service),
     const_cb_zero(101, "IOMFB_AP::get_display_default_stride"),
     const_cb_nop(102, "IOMFB_AP::set_number_property"),
@@ -1227,10 +1246,10 @@ static CB_M5_V27_3: &[CallbackEntry<IomfbEngine>] = &[
     const_cb_nop(106, "IOMFB_AP::remove_property"),
     const_cb_true(107, "IOMFB_AP::create_provider_service"),
     const_cb_true(108, "IOMFB_AP::create_product_service"),
-    const_cb_false(109, "IOMFB_AP::unk_109"),
+    const_cb_false(109, "IOMFB_AP::create_pmu_service"),
     const_cb_true(110, "IOMFB_AP::create_iomfb_service"),
-    const_cb_false(111, "IOMFB_AP::unk_111"),
-    raw_cb(112, "IOMFB_AP::create_backlight_service", cb_create_backlight_service),
+    raw_cb(111, "IOMFB_AP::create_backlight_service", cb_create_backlight_service),
+    const_cb_false(112, "IOMFB_AP::create_nvram_service"),
     raw_cb(113, "IOMFB_AP::passthrough_stats_dict", cb_passthrough_dict_v26),
     raw_cb(114, "IOMFB_AP::get_tiling_state", cb_get_tiling_state),
     const_cb_nop(116, "IOMFB_AP::unk_116"),
