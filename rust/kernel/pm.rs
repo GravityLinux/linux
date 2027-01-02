@@ -146,6 +146,18 @@ impl<'bound> DomainAttachments<'bound> {
         }
     }
 
+    /// Keep one attached domain out of `genpd`'s system-sleep `noirq`
+    /// power-off/on sweep (for domains whose power state is sequenced by the
+    /// consumer driver rather than blindly toggled by `genpd_resume_noirq()`).
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub fn set_awake_path_named(&self, name: &CStr) -> Result {
+        let index = self.named_index(name)?;
+        let &dev = self.devices.get(index).ok_or(EINVAL)?;
+        // SAFETY: This attachment holds a live virtual `struct device`.
+        unsafe { (*dev).power.set_wakeup_path(true) };
+        Ok(())
+    }
+
     /// Returns whether the active system sleep target is suspend-to-idle.
     #[cfg(CONFIG_PM_SLEEP)]
     pub fn is_s2idle() -> bool {
