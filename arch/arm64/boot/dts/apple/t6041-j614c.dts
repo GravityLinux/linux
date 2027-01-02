@@ -69,8 +69,8 @@
 	apple,chassis-name = "J614";
 	apple,machine-kind = "MacBook Pro";
 	apple,headphone-codec = <&jack_codec>;
-	dmas = <&aop_admac 1>, <&speaker_admac 0>, <&speaker_admac 1>, <&speaker_admac 4>;
-	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx";
+	dmas = <&aop_admac 1>, <&speaker_admac 0>, <&speaker_admac 1>, <&speaker_admac 4>, <&speaker_admac 5>;
+	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx", "headphone-rx";
 };
 
 /* Adopt MTP session if U-Boot leaves it running; falls back to cold boot. */

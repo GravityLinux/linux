@@ -109,8 +109,8 @@
 	#sound-dai-cells = <0>;
 	apple,speaker-channels = <6>;
 	apple,headphone-codec = <&jack_codec>;
-	dmas = <&aop_admac 1>, <&admac 0>, <&admac 1>, <&admac 4>;
-	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx";
+	dmas = <&aop_admac 1>, <&admac 0>, <&admac 1>, <&admac 4>, <&admac 5>;
+	dma-names = "dma", "speaker-tx", "speaker-rx", "headphone-tx", "headphone-rx";
 };
 
 &i2c3 {

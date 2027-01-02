@@ -1406,8 +1406,8 @@
 	apple,no-mic;
 	apple,speaker-channels = <1>;
 	apple,headphone-codec = <&jack_codec>;
-	dmas = <&speaker_admac 0>, <&speaker_admac 4>;
-	dma-names = "speaker-tx", "headphone-tx";
+	dmas = <&speaker_admac 0>, <&speaker_admac 4>, <&speaker_admac 5>;
+	dma-names = "speaker-tx", "headphone-tx", "headphone-rx";
 };
 
 &dwc3_0 {

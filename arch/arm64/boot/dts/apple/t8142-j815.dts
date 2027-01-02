@@ -173,7 +173,10 @@
 
 /* J815 has 6 speakers (ADT admac-base-ns tx=6, rx=12). */
 &aop_audio {
+	apple,chassis-name = "J815";
+	apple,machine-kind = "MacBook Air";
 	apple,speaker-channels = <6>;
+	apple,headphone-codec = <&jack_codec>;
 };
 
 /* Headphone jack codec on i2c1 (ADT /arm-io/i2c1/audio-codec-output) */

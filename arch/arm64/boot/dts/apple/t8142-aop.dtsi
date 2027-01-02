@@ -84,8 +84,8 @@
 			compatible = "apple,t8142-aop-audio";
 			#sound-dai-cells = <0>;
 			#power-domain-cells = <1>;
-			dmas = <&speaker_admac 0>;
-			dma-names = "speaker-tx";
+			dmas = <&speaker_admac 0>, <&speaker_admac 4>, <&speaker_admac 5>;
+			dma-names = "speaker-tx", "headphone-tx", "headphone-rx";
 			apple,speaker-channels = <4>;
 			reg = <0x3 0x93200000 0x0 0x34000>,
 			      <0x3 0xd3200000 0x0 0x34000>;
