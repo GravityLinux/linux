@@ -583,8 +583,15 @@ static int cs42l84_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
 		if (ret < 0)
 			return ret;
 	}
+	/*
+	 * ASP_CTL resets with I2S_MODE (BIT(0)) set; leaving it set alongside
+	 * TDM_MODE silences ASP SDOUT TX (headset capture). Clear BIT(0) when
+	 * entering TDM mode while preserving legacy I2S setups that never call
+	 * set_tdm_slot().
+	 */
 	ret = snd_soc_component_update_bits(component, CS42L84_ASP_CTL,
-		CS42L84_ASP_CTL_TDM_MODE, CS42L84_ASP_CTL_TDM_MODE);
+		CS42L84_ASP_CTL_TDM_MODE | CS42L84_ASP_CTL_I2S_MODE,
+		CS42L84_ASP_CTL_TDM_MODE);
 	return ret < 0 ? ret : 0;
 }
 
