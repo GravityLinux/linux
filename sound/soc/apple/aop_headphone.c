@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-/* CS42L84 playback over the AOP-managed cout serializer and host ADMAC. */
+/* CS42L84 playback (cout) and headset mic capture (cin) over AOP + host ADMAC. */
 #include <linux/dmaengine.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -23,12 +23,13 @@ struct aop_headphone {
 	struct snd_soc_dai_link link;
 	struct snd_soc_dai_link_component cpu, codec, platform;
 	struct snd_soc_jack jack;
-	struct snd_soc_jack_pin jack_pin;
-	struct snd_dmaengine_dai_dma_data dma;
+	struct snd_soc_jack_pin jack_pins[2];
+	struct snd_dmaengine_dai_dma_data dma_tx, dma_rx;
 	struct device *audio_dev;
 	struct snd_soc_dai *codec_dai;
 	const void *context;
-	bool powered, clock_running;
+	bool powered_tx, clock_tx;
+	bool powered_rx, clock_rx;
 };
 
 static struct aop_headphone *headphone_data(struct snd_soc_dai *dai)
@@ -36,20 +37,25 @@ static struct aop_headphone *headphone_data(struct snd_soc_dai *dai)
 	return dev_get_drvdata(dai->dev);
 }
 
-static int headphone_power_off(struct aop_headphone *hp)
+static int headphone_power_off(struct aop_headphone *hp, bool is_capture)
 {
+	u32 dev_id = is_capture ? APPLE_AOP_DEV_CIN : APPLE_AOP_DEV_COUT;
+	u32 dir_mask = is_capture ? 1 : 2;
+	int stream = is_capture ? SNDRV_PCM_STREAM_CAPTURE : SNDRV_PCM_STREAM_PLAYBACK;
+	bool *powered = is_capture ? &hp->powered_rx : &hp->powered_tx;
+	bool *clock_running = is_capture ? &hp->clock_rx : &hp->clock_tx;
 	int ret = 0, idle;
 
-	if (!hp->powered)
+	if (!*powered)
 		return 0;
 	/* Disconnect the codec PLL while its input clock is still running. */
-	snd_soc_dai_digital_mute(hp->codec_dai, 1, SNDRV_PCM_STREAM_PLAYBACK);
-	if (hp->clock_running)
-		ret = apple_aop_audio_power(hp->context, APPLE_AOP_DEV_COUT,
-					    APPLE_AOP_PWR_PW0, 2);
-	idle = apple_aop_audio_power(hp->context, APPLE_AOP_DEV_COUT, APPLE_AOP_PWR_IDLE, 0);
-	hp->powered = false;
-	hp->clock_running = false;
+	snd_soc_dai_digital_mute(hp->codec_dai, 1, stream);
+	if (*clock_running)
+		ret = apple_aop_audio_power(hp->context, dev_id,
+					    APPLE_AOP_PWR_PW0, dir_mask);
+	idle = apple_aop_audio_power(hp->context, dev_id, APPLE_AOP_PWR_IDLE, 0);
+	*powered = false;
+	*clock_running = false;
 	return ret ? ret : idle;
 }
 
@@ -57,14 +63,18 @@ static int headphone_prepare(struct snd_pcm_substream *stream,
 			     struct snd_soc_dai *dai)
 {
 	struct aop_headphone *hp = headphone_data(dai);
+	bool is_capture = stream->stream == SNDRV_PCM_STREAM_CAPTURE;
+	u32 dev_id = is_capture ? APPLE_AOP_DEV_CIN : APPLE_AOP_DEV_COUT;
+	u32 dir_mask = is_capture ? 1 : 2;
+	bool *clock_running = is_capture ? &hp->clock_rx : &hp->clock_tx;
 	int ret;
 
-	if (hp->clock_running)
+	if (*clock_running)
 		return 0;
-	/* Native J616c cout playback requests mode 2; spkr uses mode 3. */
-	ret = apple_aop_audio_power(hp->context, APPLE_AOP_DEV_COUT, APPLE_AOP_PWR_PWRD, 2);
+	/* cout playback uses TX direction mask 2; cin capture uses RX mask 1. */
+	ret = apple_aop_audio_power(hp->context, dev_id, APPLE_AOP_PWR_PWRD, dir_mask);
 	if (!ret)
-		hp->clock_running = true;
+		*clock_running = true;
 	return ret;
 }
 
@@ -78,9 +88,11 @@ static int headphone_dai_probe(struct snd_soc_dai *dai)
 {
 	struct aop_headphone *hp = headphone_data(dai);
 
-	hp->dma.addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
-	hp->dma.maxburst = 4;
-	snd_soc_dai_init_dma_data(dai, &hp->dma, NULL);
+	hp->dma_tx.addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+	hp->dma_tx.maxburst = 4;
+	hp->dma_rx.addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+	hp->dma_rx.maxburst = 4;
+	snd_soc_dai_init_dma_data(dai, &hp->dma_tx, &hp->dma_rx);
 	return 0;
 }
 
@@ -100,6 +112,13 @@ static struct snd_soc_dai_driver headphone_dai = {
 		.rates = SNDRV_PCM_RATE_48000,
 		.formats = SNDRV_PCM_FMTBIT_S32_LE,
 	},
+	.capture = {
+		.stream_name = "AOP Headphone RX",
+		.channels_min = 1,
+		.channels_max = 1,
+		.rates = SNDRV_PCM_RATE_48000,
+		.formats = SNDRV_PCM_FMTBIT_S32_LE,
+	},
 };
 
 /* Like the protected speaker path, acquire the channel only after AOP has
@@ -110,12 +129,17 @@ static int headphone_open(struct snd_soc_component *component,
 			  struct snd_pcm_substream *stream)
 {
 	struct aop_headphone *hp = dev_get_drvdata(component->dev);
+	bool is_capture = stream->stream == SNDRV_PCM_STREAM_CAPTURE;
+	u32 dev_id = is_capture ? APPLE_AOP_DEV_CIN : APPLE_AOP_DEV_COUT;
+	const char *dma_name = is_capture ? "headphone-rx" : "headphone-tx";
+	struct snd_dmaengine_dai_dma_data *dma_data = is_capture ? &hp->dma_rx : &hp->dma_tx;
 	struct snd_pcm_hardware hw = {
 		.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
 		.formats = SNDRV_PCM_FMTBIT_S32_LE,
 		.rates = SNDRV_PCM_RATE_48000,
 		.rate_min = 48000, .rate_max = 48000,
-		.channels_min = 2, .channels_max = 2,
+		.channels_min = is_capture ? 1 : 2,
+		.channels_max = is_capture ? 1 : 2,
 		.buffer_bytes_max = 65536,
 		.period_bytes_min = 512, .period_bytes_max = 16384,
 		.periods_min = 2, .periods_max = 32,
@@ -123,14 +147,19 @@ static int headphone_open(struct snd_soc_component *component,
 	struct dma_chan *chan;
 	int ret;
 
-	ret = apple_aop_audio_power(hp->context, APPLE_AOP_DEV_COUT, APPLE_AOP_PWR_PW0, 0);
+	ret = apple_aop_audio_power(hp->context, dev_id, APPLE_AOP_PWR_PW0, 0);
 	if (ret)
 		return ret;
-	hp->powered = true;
-	ret = apple_aop_headphone_configure(hp->context);
+	if (is_capture) {
+		hp->powered_rx = true;
+		ret = apple_aop_headphone_capture_configure(hp->context);
+	} else {
+		hp->powered_tx = true;
+		ret = apple_aop_headphone_configure(hp->context);
+	}
 	if (ret)
 		goto poweroff;
-	chan = dma_request_chan(hp->audio_dev, "headphone-tx");
+	chan = dma_request_chan(hp->audio_dev, dma_name);
 	if (IS_ERR(chan)) {
 		ret = PTR_ERR(chan);
 		goto poweroff;
@@ -140,7 +169,7 @@ static int headphone_open(struct snd_soc_component *component,
 					  chan->device->dev, 0, 0) : 0;
 	if (ret < 0)
 		goto release;
-	ret = snd_dmaengine_pcm_refine_runtime_hwparams(stream, &hp->dma, &hw, chan);
+	ret = snd_dmaengine_pcm_refine_runtime_hwparams(stream, dma_data, &hw, chan);
 	if (ret < 0)
 		goto release;
 	hw.formats = SNDRV_PCM_FMTBIT_S32_LE;
@@ -156,7 +185,7 @@ static int headphone_open(struct snd_soc_component *component,
 release:
 	dma_release_channel(chan);
 poweroff:
-	headphone_power_off(hp);
+	headphone_power_off(hp, is_capture);
 	return ret;
 }
 
@@ -164,14 +193,16 @@ static int headphone_close(struct snd_soc_component *component,
 			   struct snd_pcm_substream *stream)
 {
 	struct aop_headphone *hp = dev_get_drvdata(component->dev);
+	bool is_capture = stream->stream == SNDRV_PCM_STREAM_CAPTURE;
 	struct dma_chan *chan = snd_dmaengine_pcm_get_chan(stream);
 
 	/* DMA teardown still needs the interface clock. Power off last. */
-	snd_soc_dai_digital_mute(hp->codec_dai, 1, SNDRV_PCM_STREAM_PLAYBACK);
+	snd_soc_dai_digital_mute(hp->codec_dai, 1,
+				 is_capture ? SNDRV_PCM_STREAM_CAPTURE : SNDRV_PCM_STREAM_PLAYBACK);
 	dmaengine_terminate_sync(chan);
 	snd_dmaengine_pcm_close(stream);
 	dma_release_channel(chan);
-	return headphone_power_off(hp);
+	return headphone_power_off(hp, is_capture);
 }
 
 static int headphone_params(struct snd_soc_component *component,
@@ -183,7 +214,10 @@ static int headphone_params(struct snd_soc_component *component,
 
 	if (ret)
 		return ret;
-	config.dst_port_window_size = 1;
+	if (stream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		config.src_port_window_size = 1;
+	else
+		config.dst_port_window_size = 1;
 	return dmaengine_slave_config(snd_dmaengine_pcm_get_chan(stream), &config);
 }
 
@@ -208,20 +242,39 @@ static snd_pcm_uframes_t headphone_pointer(struct snd_soc_component *component,
 
 static int headphone_copy(struct snd_soc_component *component,
 			  struct snd_pcm_substream *stream, int channel,
-			  unsigned long offset, struct iov_iter *src,
+			  unsigned long offset, struct iov_iter *iter,
 			  unsigned long bytes)
 {
 	__le32 *samples;
 	unsigned int i;
 
-	if (channel || offset % 8 || bytes % 8 ||
+	if (channel || offset % 4 || bytes % 4 ||
 	    offset > stream->runtime->dma_bytes ||
 	    bytes > stream->runtime->dma_bytes - offset)
+		return -EINVAL;
+	if (stream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+		const __le32 *raw = (const __le32 *)(stream->runtime->dma_area + offset);
+
+		dma_rmb();
+		samples = kmalloc(bytes, GFP_KERNEL);
+		if (!samples)
+			return -ENOMEM;
+		/* Shift AOP's low-24-bit capture words up to MSB-aligned ALSA S32. */
+		for (i = 0; i < bytes / 4; i++)
+			samples[i] = cpu_to_le32(le32_to_cpu(raw[i]) << 8);
+		if (copy_to_iter(samples, bytes, iter) != bytes) {
+			kfree(samples);
+			return -EFAULT;
+		}
+		kfree(samples);
+		return 0;
+	}
+	if (offset % 8 || bytes % 8)
 		return -EINVAL;
 	samples = kmalloc(bytes, GFP_KERNEL);
 	if (!samples)
 		return -ENOMEM;
-	if (copy_from_iter(samples, bytes, src) != bytes) {
+	if (copy_from_iter(samples, bytes, iter) != bytes) {
 		kfree(samples);
 		return -EFAULT;
 	}
@@ -267,12 +320,15 @@ static int headphone_link_init(struct snd_soc_pcm_runtime *rtd)
 	ret = snd_soc_dai_set_tdm_slot(codec, 0, 3, 2, 32);
 	if (ret)
 		return ret;
-	hp->jack_pin = (struct snd_soc_jack_pin) {
+	hp->jack_pins[0] = (struct snd_soc_jack_pin) {
 		.pin = "Headphone", .mask = SND_JACK_HEADPHONE,
 	};
+	hp->jack_pins[1] = (struct snd_soc_jack_pin) {
+		.pin = "Headset Mic", .mask = SND_JACK_MICROPHONE,
+	};
 	ret = snd_soc_card_jack_new_pins(rtd->card, "Headphone Jack",
-				       SND_JACK_HEADPHONE, &hp->jack,
-				       &hp->jack_pin, 1);
+				       SND_JACK_HEADSET, &hp->jack,
+				       hp->jack_pins, ARRAY_SIZE(hp->jack_pins));
 	if (ret)
 		return ret;
 	return snd_soc_component_set_jack(codec->component, &hp->jack, NULL);
@@ -285,9 +341,11 @@ static void headphone_link_exit(struct snd_soc_pcm_runtime *rtd)
 
 static const struct snd_soc_dapm_widget headphone_widgets[] = {
 	SND_SOC_DAPM_HP("Headphone", NULL),
+	SND_SOC_DAPM_MIC("Headset Mic", NULL),
 };
 static const struct snd_soc_dapm_route headphone_routes[] = {
 	{ "Headphone", NULL, "Jack HP" },
+	{ "Jack HS", NULL, "Headset Mic" },
 };
 
 static void headphone_put_node(void *node)
@@ -328,7 +386,7 @@ static int headphone_child_probe(struct platform_device *pdev)
 		.cpus = &hp->cpu, .num_cpus = 1,
 		.codecs = &hp->codec, .num_codecs = 1,
 		.platforms = &hp->platform, .num_platforms = 1,
-		.playback_only = 1, .nonatomic = 1,
+		.nonatomic = 1,
 		.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_IB_IF |
 			   SND_SOC_DAIFMT_CBC_CFC,
 		.init = headphone_link_init, .exit = headphone_link_exit,

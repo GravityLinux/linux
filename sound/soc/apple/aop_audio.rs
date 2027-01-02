@@ -765,6 +765,9 @@ impl SndSocAopData {
                 return Ok(());
             }
             self.audio_attach_device(from_fourcc(b"cout"))?;
+            if let Err(e) = self.audio_attach_device(from_fourcc(b"cin ")) {
+                dev_warn!(self.dev, "AOP attach(cin ) failed ({:?}); headset capture disabled\n", e);
+            }
             let context = self.clone().into_foreign();
             // SAFETY: C consumes this Arc on every return path.
             let ret = unsafe { apple_aop_headphone_new(self.dev.as_raw().cast(), context) };
@@ -904,6 +907,24 @@ unsafe extern "C" fn apple_aop_headphone_configure(context: *const core::ffi::c_
         return ENODEV.to_errno();
     };
     match data.audio_property_raw(from_fourcc(b"cout"), 701, template) {
+        Ok(0) => 0,
+        Ok(AOP_RET_UNSUPPORTED) => EOPNOTSUPP.to_errno(),
+        Ok(AOP_RET_NOT_FOUND) => ENOENT.to_errno(),
+        Ok(_) => EIO.to_errno(),
+        Err(e) => e.to_errno(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn apple_aop_headphone_capture_configure(
+    context: *const core::ffi::c_void,
+) -> i32 {
+    // SAFETY: context remains owned by the C child card throughout this call.
+    let data = unsafe { Arc::<SndSocAopData>::borrow(context.cast_mut()) };
+    if data.hwdata.headphone_config.is_none() {
+        return ENODEV.to_errno();
+    }
+    match data.audio_property_raw(from_fourcc(b"cin "), 701, &HEADPHONE_CAPTURE_CFG_T6041) {
         Ok(0) => 0,
         Ok(AOP_RET_UNSUPPORTED) => EOPNOTSUPP.to_errno(),
         Ok(AOP_RET_NOT_FOUND) => ENOENT.to_errno(),
@@ -1198,6 +1219,20 @@ const HEADPHONE_CFG_T6041: [u8; 109] = [
     0x00,
 ];
 
+// Mirror of HEADPHONE_CFG_T6041 for cin (headset mic): TX="null", RX="ms02" mask=0x01.
+const HEADPHONE_CAPTURE_CFG_T6041: [u8; 109] = [
+    0x20, 0x53, 0x69, 0x63, 0x32, 0x6b, 0x63, 0x6d, 0x6f, 0x63, 0x6e, 0x61,
+    0x00, 0xe0, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x67, 0x6b, 0x63,
+    0x32, 0x6b, 0x63, 0x6d, 0x01, 0x04, 0x00, 0x00, 0x00, 0x32, 0x6e, 0x79,
+    0x73, 0x32, 0x67, 0x6b, 0x63, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x3f,
+    0x00, 0x00, 0x00, 0x6c, 0x6c, 0x75, 0x6e, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x30, 0x73, 0x6d,
+    0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x20, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+];
+
 const HW_CFG_T6041: SndSocAopHwConfig = SndSocAopHwConfig {
     lpai_channel_map: Some([7, 7, 7]),
     dai_flags: DAI_F_PROP701,
@@ -1225,7 +1260,7 @@ const HW_CFG_T8142: SndSocAopHwConfig = SndSocAopHwConfig {
     skip_pdm_decim: true,
     lpai_optional: true,
     dai_flags: DAI_F_PROP700_MUTE | DAI_F_RAW_MIC_RX,
-    headphone_config: None,
+    headphone_config: Some(&HEADPHONE_CFG_T6041),
 };
 
 kernel::of_device_table!(

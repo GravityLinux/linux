@@ -17,6 +17,7 @@ struct apple_speaker_safety;
 #define APPLE_AOP_DEV_HPAI		0x68706169U /* "hpai" */
 #define APPLE_AOP_DEV_SPKR		0x73706b72U /* "spkr" */
 #define APPLE_AOP_DEV_COUT		0x636f7574U /* "cout" */
+#define APPLE_AOP_DEV_CIN		0x63696e20U /* "cin " */
 
 #define APPLE_AOP_PWR_PW0		0x70773020U /* "pw0 " */
 #define APPLE_AOP_PWR_PWRD		0x70777264U /* "pwrd" */
@@ -34,6 +35,7 @@ void apple_aop_audio_context_put(const void *context);
 int apple_aop_audio_power(const void *context, u32 dev_id, u32 state, u32 active);
 int apple_aop_audio_configure_prop701(const void *context, u32 channels, bool enable_rx);
 int apple_aop_headphone_configure(const void *context);
+int apple_aop_headphone_capture_configure(const void *context);
 int apple_aop_audio_set_mute_prop700(const void *context, bool muted);
 bool apple_aop_audio_is_healthy(const void *context);
 
