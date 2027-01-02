@@ -338,24 +338,7 @@ impl<'bound> Firmware<'bound> {
             next_tag: 1,
             clock_hz: 0,
         };
-        for name in [c"cpu", c"task", c"memory"] {
-            fw.power.activate_named(name)?;
-        }
-        for &offset in access {
-            fw.io()?.try_write64(3, offset)?;
-            fw.local_configured += 1;
-        }
-        fw.power.activate_named(c"system")?;
-        set_pwgate(fw.pwgate_regs, true);
-        if fw.pwgate_regs.is_some() {
-            for &offset in access {
-                fw.io()?.try_write64(3, offset)?;
-            }
-        }
-        fw.io()?.try_write32(0, CPU_CONTROL)?;
-        if fw.pwgate_regs.is_some() {
-            let _ = fw.reset[0].reset();
-        }
+        fw.power_on_domains()?;
 
         let irq_io = fw.io.clone();
         let handler = try_pin_init!(IpcInterrupt {
@@ -369,6 +352,42 @@ impl<'bound> Firmware<'bound> {
         fw.irq = Some(KBox::pin_init(registration, GFP_KERNEL)?);
         fw.bootstrap()?;
         Ok(fw)
+    }
+
+    fn power_on_domains(&mut self) -> Result {
+        for name in [c"cpu", c"task", c"memory"] {
+            self.power.activate_named(name)?;
+        }
+        for &offset in self.access {
+            self.io()?.try_write64(3, offset)?;
+            self.local_configured += 1;
+        }
+        self.power.activate_named(c"system")?;
+        set_pwgate(self.pwgate_regs, true);
+        if self.pwgate_regs.is_some() {
+            for &offset in self.access {
+                self.io()?.try_write64(3, offset)?;
+            }
+        }
+        self.io()?.try_write32(0, CPU_CONTROL)?;
+        if self.pwgate_regs.is_some() {
+            let _ = self.reset[0].reset();
+        }
+        Ok(())
+    }
+
+    fn power_off_domains(&mut self) {
+        let _ = self.power.deactivate_named(c"system");
+        if let Ok(io) = self.io() {
+            set_pwgate(self.pwgate_regs, false);
+            for &offset in &self.access[..self.local_configured] {
+                let _ = io.try_write64(2, offset);
+            }
+        }
+        self.local_configured = 0;
+        for name in [c"memory", c"task", c"cpu"] {
+            let _ = self.power.deactivate_named(name);
+        }
     }
 
     fn io(&self) -> Result<&IoMem<'_>> {
@@ -912,7 +931,14 @@ impl<'bound> Firmware<'bound> {
         program: Program,
         bindings: &[impl Tensor],
     ) -> Result<Option<u64>> {
-        if self.disabled || !self.running {
+        if self.disabled {
+            return Err(ENODEV);
+        }
+        #[cfg(CONFIG_PM)]
+        if !self.running {
+            self.power_on()?;
+        }
+        if !self.running {
             return Err(ENODEV);
         }
         let result = self.dispatch(program, bindings);
@@ -1052,11 +1078,60 @@ impl<'bound> Firmware<'bound> {
         Ok(())
     }
 
-    #[cfg(CONFIG_PM_SLEEP)]
-    pub(crate) fn retain_for_s2idle(&self) {
-        if self.running {
-            self.power.set_awake_path();
+    #[cfg(CONFIG_PM)]
+    pub(crate) fn power_off(&mut self) -> Result {
+        if !self.running {
+            return Ok(());
         }
+        if !self.disabled {
+            let _ = self.terminate_resident();
+        }
+        self.reset_hardware()?;
+        // SAFETY: Reset quiesced DMA, including to the firmware data segment.
+        unsafe { self.data.restore() };
+        self.shared.clear();
+        self.next_iova = DYNAMIC_IOVA;
+        self.channels.fill(Channel::default());
+        self.active = None;
+        self.retired = None;
+        self.resident = None;
+        // SAFETY: Reset quiesced DMA to the entire boot arena.
+        unsafe { self.boot.as_ptr().write_bytes(0, self.boot.size() / 8) };
+        dma_mb(Write);
+        self.power_off_domains();
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM)]
+    pub(crate) fn power_on(&mut self) -> Result {
+        if self.running {
+            return Ok(());
+        }
+        if self.disabled {
+            return Err(ENODEV);
+        }
+        if let Err(err) = self.power_on_domains() {
+            self.power_off_domains();
+            return Err(err);
+        }
+        // Allow PMGR/PMP rails to settle after cold or S2R power-up.
+        fsleep(Delta::from_millis(5));
+        if let Err(err) = self.bootstrap() {
+            dev_err!(self.dev, "ANE runtime resume bootstrap failed: {:?}\n", err);
+            let _ = self.reset_hardware();
+            self.disabled = true;
+            self.power_off_domains();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Prevent `genpd_resume_noirq()` from blindly re-enabling the PMP report
+    /// domain (`pmp-ane`) while ANE rails and local-access registers are off,
+    /// which would cause PMP firmware to fault reading ANE telemetry MMIO.
+    #[cfg(CONFIG_PM_SLEEP)]
+    pub(crate) fn skip_system_domain_noirq(&self) {
+        let _ = self.power.set_awake_path_named(c"system");
     }
 }
 
@@ -1080,13 +1155,6 @@ impl Drop for Firmware<'_> {
             }
         }
         drop(self.irq.take());
-        let _ = self.power.deactivate_named(c"system");
-        if let Ok(io) = self.io() {
-            set_pwgate(self.pwgate_regs, false);
-        for &offset in &self.access[..self.local_configured] {
-                let _ = io.try_write64(2, offset);
-            }
-        }
-        // The physical domains stay active until the power owner drops.
+        self.power_off_domains();
     }
 }

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright 2026 The Gravity Linux Contributors
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use kernel::{
-    device::{Core, DeviceContext},
+    bindings,
+    device::{Bound, Core, Device, DeviceContext},
     dma::{Device as _, DmaMask},
     drm::{self, ioctl, sched::Scheduler},
+    error::to_result,
     new_mutex, of, platform,
     pm::DomainAttachments as Domains,
     prelude::*,
@@ -12,6 +15,47 @@ use kernel::{
 };
 
 use crate::{file::File, firmware::Firmware, gem::AneObject, job::Job};
+
+#[cfg(CONFIG_PM)]
+const RPM_AUTOSUSPEND_DELAY_MS: i32 = 500;
+
+/// RAII runtime-PM reference for the ANE platform device.
+///
+/// While held, the ANE firmware, its PMGR/PMP power domains, and its upstream
+/// DART IOMMUs remain active; on drop the idle timer is re-armed.
+pub(crate) struct RuntimePmGuard<'a> {
+    #[cfg(CONFIG_PM)]
+    dev: &'a Device<Bound>,
+    #[cfg(not(CONFIG_PM))]
+    _dev: &'a Device<Bound>,
+}
+
+impl<'a> RuntimePmGuard<'a> {
+    pub(crate) fn get(dev: &'a Device<Bound>) -> Result<Self> {
+        #[cfg(CONFIG_PM)]
+        {
+            // SAFETY: `dev` is bound with runtime PM enabled whenever firmware is present.
+            to_result(unsafe { bindings::pm_runtime_resume_and_get(dev.as_raw()) })?;
+            Ok(Self { dev })
+        }
+        #[cfg(not(CONFIG_PM))]
+        Ok(Self { _dev: dev })
+    }
+}
+
+impl Drop for RuntimePmGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(CONFIG_PM)]
+        {
+            let raw = self.dev.as_raw();
+            // SAFETY: Matches the reference acquired in `RuntimePmGuard::get`.
+            unsafe {
+                bindings::pm_runtime_mark_last_busy(raw);
+                let _ = bindings::pm_runtime_put_autosuspend(raw);
+            }
+        }
+    }
+}
 
 pub(crate) struct AneDrmDriver;
 pub(crate) struct AnePlatformDriver;
@@ -99,14 +143,19 @@ const T6050: Hardware = Hardware {
 };
 
 pub(crate) struct RegistrationData<'bound> {
+    pub(crate) dev: &'bound Device<Bound>,
     pub(crate) hardware: &'static Hardware,
     pub(crate) firmware: Option<Arc<Mutex<Firmware<'bound>>>>,
     pub(crate) scheduler: Option<Scheduler<Job>>,
 }
 
 pub(crate) struct Ane<'bound> {
-    #[cfg(CONFIG_PM_SLEEP)]
+    #[cfg(CONFIG_PM)]
     firmware: Option<Arc<Mutex<Firmware<'bound>>>>,
+    #[cfg(CONFIG_PM_SLEEP)]
+    prepared_off: AtomicBool,
+    #[cfg(CONFIG_PM_SLEEP)]
+    defer_power_on: AtomicBool,
     _drm: ARef<AneDevice>,
     _registration: drm::Registration<'bound, AneDrmDriver>,
 }
@@ -130,6 +179,8 @@ impl platform::Driver for AnePlatformDriver {
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
     #[cfg(CONFIG_PM_SLEEP)]
     const HAS_PM: bool = true;
+    #[cfg(CONFIG_PM)]
+    const HAS_RUNTIME_PM: bool = true;
 
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
@@ -164,7 +215,7 @@ impl platform::Driver for AnePlatformDriver {
         } else {
             (None, None)
         };
-        #[cfg(CONFIG_PM_SLEEP)]
+        #[cfg(CONFIG_PM)]
         let pm_firmware = firmware.clone();
         let drm = drm::UnregisteredDevice::<AneDrmDriver>::new(pdev, Ok(()))?;
         // SAFETY: The registration is owned by the bus driver data and dropped
@@ -174,6 +225,7 @@ impl platform::Driver for AnePlatformDriver {
                 pdev.as_ref(),
                 drm,
                 Ok::<_, Error>(RegistrationData {
+                    dev: pdev.as_ref(),
                     hardware,
                     firmware,
                     scheduler,
@@ -181,29 +233,143 @@ impl platform::Driver for AnePlatformDriver {
                 0,
             )?
         };
+        #[cfg(CONFIG_PM)]
+        if pm_firmware.is_some() {
+            let raw = pdev.as_ref().as_raw();
+            // SAFETY: `Firmware::start` left the hardware active; `get_noresume`
+            // pairs with `put_autosuspend` so the autosuspend timer fires only
+            // after `probe_callback` finishes storing `drvdata`.
+            unsafe {
+                bindings::pm_runtime_get_noresume(raw);
+                let _ = bindings::pm_runtime_set_active(raw);
+                bindings::pm_runtime_set_autosuspend_delay(raw, RPM_AUTOSUSPEND_DELAY_MS);
+                bindings::pm_runtime_use_autosuspend(raw);
+                bindings::pm_runtime_enable(raw);
+                bindings::pm_runtime_mark_last_busy(raw);
+                let _ = bindings::pm_runtime_put_autosuspend(raw);
+            }
+        }
         dev_info!(
             pdev.as_ref(),
             "ANE {:#x}: accelerator registered\n",
             hardware.chip_id
         );
         Ok(Ane {
-            #[cfg(CONFIG_PM_SLEEP)]
+            #[cfg(CONFIG_PM)]
             firmware: pm_firmware,
+            #[cfg(CONFIG_PM_SLEEP)]
+            prepared_off: AtomicBool::new(false),
+            #[cfg(CONFIG_PM_SLEEP)]
+            defer_power_on: AtomicBool::new(false),
             _drm: registration.device().into(),
             _registration: registration,
         })
     }
 
-    #[cfg(CONFIG_PM_SLEEP)]
-    fn suspend<'bound>(
+    fn unbind<'bound>(pdev: &'bound platform::Device<Core<'_>>, this: Pin<&Self::Data<'bound>>) {
+        #[cfg(CONFIG_PM)]
+        if this.firmware.is_some() {
+            let raw = pdev.as_ref().as_raw();
+            // SAFETY: Disable runtime PM while `drvdata` is still valid so no
+            // runtime PM callbacks can run while `Ane` is being dropped.
+            unsafe {
+                bindings::pm_runtime_dont_use_autosuspend(raw);
+                bindings::pm_runtime_disable(raw);
+            }
+        }
+    }
+
+    #[cfg(CONFIG_PM)]
+    fn runtime_suspend<'bound>(
         _pdev: &'bound platform::Device<Core<'_>>,
         this: Pin<&Self::Data<'bound>>,
     ) -> Result {
         if let Some(ref fw) = this.firmware {
-            if !Domains::is_s2idle() {
-                return Err(EOPNOTSUPP);
+            fw.lock().power_off()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM)]
+    fn runtime_resume<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        #[cfg(CONFIG_PM_SLEEP)]
+        if this.defer_power_on.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(ref fw) = this.firmware {
+            fw.lock().power_on()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn prepare<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        if let Some(ref fw) = this.firmware {
+            let raw = pdev.as_ref().as_raw();
+            // Synchronously suspend if idle (e.g. still inside the autosuspend
+            // window) before genpd_prepare() raises prepared_count on pmp-ane.
+            // If userspace pinned power/control=on, __pm_runtime_suspend returns
+            // -EAGAIN; still power off firmware domains now so pmp-ane drops
+            // before pmp-report suspends (suspend() then drops DART supplier links).
+            // SAFETY: Device is bound with runtime PM enabled.
+            let ret = unsafe { bindings::__pm_runtime_suspend(raw, 0) };
+            if ret != 0 {
+                fw.lock().power_off()?;
+                this.prepared_off.store(true, Ordering::Release);
             }
-            fw.lock().retain_for_s2idle();
+        }
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn complete<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) {
+        if this.prepared_off.swap(false, Ordering::AcqRel) {
+            if let Some(ref fw) = this.firmware {
+                let _ = fw.lock().power_on();
+            }
+        }
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn suspend<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        this.prepared_off.store(false, Ordering::Release);
+        if let Some(ref fw) = this.firmware {
+            // SAFETY: Device is bound with runtime PM enabled.
+            to_result(unsafe {
+                bindings::pm_runtime_force_suspend(pdev.as_ref().as_raw())
+            })?;
+            fw.lock().skip_system_domain_noirq();
+        }
+        Ok(())
+    }
+
+    #[cfg(CONFIG_PM_SLEEP)]
+    fn resume<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        if this.firmware.is_some() {
+            // Defer hardware/PMP power-on for `power/control=on` devices until
+            // the next job submits so `dpm_resume()` never races PMP cold-boot.
+            this.defer_power_on.store(true, Ordering::Release);
+            // SAFETY: Pairs with `pm_runtime_force_suspend` in `suspend`.
+            let ret = to_result(unsafe {
+                bindings::pm_runtime_force_resume(pdev.as_ref().as_raw())
+            });
+            this.defer_power_on.store(false, Ordering::Release);
+            return ret;
         }
         Ok(())
     }

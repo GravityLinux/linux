@@ -11,7 +11,12 @@ use kernel::{
     uapi,
 };
 
-use crate::{driver::AneDevice, firmware::Tensor, gem::AneObject, program::Program};
+use crate::{
+    driver::{AneDevice, RuntimePmGuard},
+    firmware::Tensor,
+    gem::AneObject,
+    program::Program,
+};
 
 pub(crate) struct BufferRange {
     pub(crate) map: VMapOwned<AneObject>,
@@ -79,7 +84,9 @@ impl Job {
         let registered =
             unsafe { self.dev.registration_guard_assuming_registered() }.ok_or(ENODEV)?;
         registered.registration_data_with(|data| {
-            let mut fw = data.firmware.as_ref().ok_or(ENODEV)?.lock();
+            let firmware = data.firmware.as_ref().ok_or(ENODEV)?;
+            let _pm = RuntimePmGuard::get(data.dev)?;
+            let mut fw = firmware.lock();
             fw.execute(self.program, &self.bindings)
         })
     }
