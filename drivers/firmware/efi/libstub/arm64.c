@@ -57,21 +57,26 @@ static bool system_needs_vamap(void)
 
 efi_status_t check_platform_features(void)
 {
+	static const u8 pa_bits[] = { 32, 36, 40, 42, 44, 48, 52, 56 };
+	u64 mmfr0 = read_cpuid(ID_AA64MMFR0_EL1);
+	unsigned int parange = mmfr0 & 0xf;
+	unsigned int pa = parange < ARRAY_SIZE(pa_bits) ? pa_bits[parange] : 56;
 	u64 tg;
 
 	/*
-	 * If we have 48 bits of VA space for TTBR0 mappings, we can map the
-	 * UEFI runtime regions 1:1 and so calling SetVirtualAddressMap() is
-	 * unnecessary.
+	 * If the CPU's physical address range fits inside the TTBR0 VA space
+	 * (e.g. 48-bit VA, or 47-bit VA on 16K kernels with <= 44-bit PA), we
+	 * can map the UEFI runtime regions 1:1 and so calling
+	 * SetVirtualAddressMap() is unnecessary.
 	 */
-	if (VA_BITS_MIN >= 48 && !system_needs_vamap())
+	if ((VA_BITS_MIN >= 48 || VA_BITS_MIN >= pa) && !system_needs_vamap())
 		efi_novamap = true;
 
 	/* UEFI mandates support for 4 KB granularity, no need to check */
 	if (IS_ENABLED(CONFIG_ARM64_4K_PAGES))
 		return EFI_SUCCESS;
 
-	tg = (read_cpuid(ID_AA64MMFR0_EL1) >> ID_AA64MMFR0_EL1_TGRAN_SHIFT) & 0xf;
+	tg = (mmfr0 >> ID_AA64MMFR0_EL1_TGRAN_SHIFT) & 0xf;
 	if (tg < ID_AA64MMFR0_EL1_TGRAN_SUPPORTED_MIN || tg > ID_AA64MMFR0_EL1_TGRAN_SUPPORTED_MAX) {
 		if (IS_ENABLED(CONFIG_ARM64_64K_PAGES))
 			efi_err("This 64 KB granular kernel is not supported by your CPU\n");
