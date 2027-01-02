@@ -798,6 +798,7 @@ static const struct apple_isp_hw apple_isp_hw_t8142 = {
 	.halt_cores = true,
 	/* Runtime firmware requires AuxSclProc; the old BES path is absent. */
 	.scl1 = true,
+	.setfile_factory_lsc = true,
 };
 
 /*
