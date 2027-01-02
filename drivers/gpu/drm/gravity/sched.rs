@@ -2734,8 +2734,8 @@ impl<'drm> GravityExecShared<'drm> {
     /// Drain all pending firmware RX reports once per wakeup pass and dispatch
     /// `TvbGrowth` / `TvbOutOfMemory` notifications to the matching active VM.
     fn drain_and_dispatch_rx(
+        &self,
         fw: &mut FirmwareSession,
-        sgx_io: &SgxIoMem<'_>,
         active: &mut [ActiveJob<'drm>],
     ) -> Result<bool> {
         let mut pending: [Option<RxReport>; 64] = [None; 64];
@@ -2785,7 +2785,7 @@ impl<'drm> GravityExecShared<'drm> {
             .chip()
             .microseq_profile()
             .is_some_and(|p| p.uses_sgx_mmio_cursors)
-            .then_some(sgx_io);
+            .then_some(&*self.sgx);
 
         for report in pending[..count].iter().flatten() {
             match report {
@@ -2868,6 +2868,16 @@ impl<'drm> GravityExecShared<'drm> {
                     event_grid,
                     ..
                 } => {
+                    let dev = self.pdev.as_ref();
+                    let (fault_info, fault_addr) = self
+                        .chip
+                        .fault_reg_layout
+                        .read_uat_fault(&self.sgx)
+                        .unwrap_or((0, 0));
+                    let fault_va = fault_addr << 6;
+                    let fault_unit = ((fault_info >> 9) & 0xff) as u8;
+                    let fault_slot = ((fault_info >> 17) & 0x3f) as u32;
+                    let fault_reason = ((fault_info >> 1) & 0x7) as u8;
                     for job in active.iter() {
                         if *asid != 0 && u32::from(job.asid) != *asid {
                             continue;
@@ -2880,13 +2890,20 @@ impl<'drm> GravityExecShared<'drm> {
                             .iter()
                             .any(|cf| u32::from(cf.event_grid) == *event_grid)
                         {
-                            pr_err!(
-                                "gravity: firmware timeout on active job={} vm={} asid={} grid={}\n",
+                            dev_err!(
+                                dev,
+                                "gravity: firmware timeout on active job={} vm={} asid={} grid={} uat_fault={:#x} va={:#x} unit={:#x} slot={} reason={}\n",
                                 job.job_id,
                                 job.queue.vm().id(),
                                 job.asid,
                                 event_grid,
+                                fault_info,
+                                fault_va,
+                                fault_unit,
+                                fault_slot,
+                                fault_reason,
                             );
+                            Self::log_job_flights(dev, fw, job, "FW_TIMEOUT");
                         }
                     }
                 }
@@ -3002,7 +3019,7 @@ impl<'drm> GravityExecShared<'drm> {
                     let _ = job_errors.push_within_capacity((job.job_id, EIO));
                 }
             } else {
-                match Self::drain_and_dispatch_rx(&mut fw, &self.sgx, &mut st.active) {
+                match self.drain_and_dispatch_rx(&mut fw, &mut st.active) {
                     Err(e) => {
                         for job in st.active.iter() {
                             let _ = job_errors.push_within_capacity((job.job_id, e));
@@ -3794,6 +3811,9 @@ impl<'drm> GravityExecShared<'drm> {
         };
 
         let dev = self.pdev.as_ref();
+        // Evaluate the error-log rate limit once per timeout batch so every
+        // active job in the same timeout event is logged (not just the first).
+        let mut log_timeout: Option<bool> = None;
         while let Some((job, _)) = timed_out_jobs.pop() {
             if !job.has_active_flights() {
                 // Never kicked to hardware: finish cleanly instead of pinning
@@ -3801,7 +3821,7 @@ impl<'drm> GravityExecShared<'drm> {
                 self.finish_job(job, Err(ETIMEDOUT), true);
                 continue;
             }
-            if self.allow_err_log() {
+            if *log_timeout.get_or_insert_with(|| self.allow_err_log()) {
                 let q_inner = job.queue.lock_inner();
                 let fw = self.firmware.lock();
                 dev_err!(
@@ -3817,88 +3837,7 @@ impl<'drm> GravityExecShared<'drm> {
                     job.asid,
                 );
                 self.log_submit_failure(dev, &job.queue, &q_inner, &fw, job.asid, ETIMEDOUT);
-                for fl in job.compute_flights.iter() {
-                    let work_id = fw.read_fw_u32(fl.scheduler_va + 0x08).unwrap_or(0);
-                    let phase = fw.read_fw_u32(fl.scheduler_va + 0x0c).unwrap_or(0);
-                    let active = fw.read_fw_u32(fl.scheduler_va + 0x24).unwrap_or(0);
-                    let job_list = fw.read_fw_u64(fl.scheduler_va + 0xa0).unwrap_or(0);
-                    let node = fw.read_fw_u64(fl.scheduler_va + 0xa8).unwrap_or(0);
-                    let jl0 = if job_list != 0 {
-                        fw.read_fw_u64(job_list).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let jl8 = if job_list != 0 {
-                        fw.read_fw_u64(job_list + 8).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let ts_start = fw.read_fw_u64(fl.ts_start_va).unwrap_or(0);
-                    let ts_end = fw.read_fw_u64(fl.ts_end_va).unwrap_or(0);
-                    let drv_stamp = fw.read_fw_u32(fl.driver_stamp_va).unwrap_or(0);
-                    let ch = fw.work_tx_cursors(fl.channel_idx).ok();
-                    let (cr, cd, cp) = ch.map_or((0, 0, 0), |c| (c.read, c.done, c.producer));
-                    dev_err!(
-                        dev,
-                        "gravity: TIMEOUT compute slot={} grid={} ord={} drv={:#x}/{:#x} target_in={} target_out={} ch=[{},{},{}] phase={} act={} node={:#x} jl=[{:#x},{:#x}] ts=[{:#x},{:#x}] c={} q={}\n",
-                        fl.slot_idx,
-                        fl.event_grid,
-                        work_id,
-                        drv_stamp,
-                        fl.target_stamp,
-                        fl.inner_target_head,
-                        fl.outer_target_total,
-                        cr,
-                        cd,
-                        cp,
-                        phase,
-                        active,
-                        node,
-                        jl0,
-                        jl8,
-                        ts_start,
-                        ts_end,
-                        fl.completed,
-                        fl.quiescent,
-                    );
-                }
-                for fl in job.render_flights.iter() {
-                    let ta_drv = fw.read_fw_u32(fl.ta_driver_stamp_va).unwrap_or(0);
-                    let fr_drv = fw.read_fw_u32(fl.fr_driver_stamp_va).unwrap_or(0);
-                    let ta_st = fw.read_fw_u64(fl.ta_status_fw_va).unwrap_or(0);
-                    let fr_st = fw.read_fw_u64(fl.fr_status_fw_va).unwrap_or(0);
-                    let ta_ts0 = fw.read_fw_u64(fl.ta_ts_start_va).unwrap_or(0);
-                    let fr_ts0 = fw.read_fw_u64(fl.fr_ts_start_va).unwrap_or(0);
-                    let fr_ts1 = fw.read_fw_u64(fl.fr_ts_end_va).unwrap_or(0);
-                    let ta_ch = fw.work_tx_cursors(fl.ta_channel_idx).ok();
-                    let fr_ch = fw.work_tx_cursors(fl.fr_channel_idx).ok();
-                    let (tar, tad, tap) = ta_ch.map_or((0, 0, 0), |c| (c.read, c.done, c.producer));
-                    let (frr, frd, frp) = fr_ch.map_or((0, 0, 0), |c| (c.read, c.done, c.producer));
-                    dev_err!(
-                        dev,
-                        "gravity: TIMEOUT render slot={} gord={} grids=[{},{}] drv=[{:#x},{:#x}]/{:#x} st=[{:#x},{:#x}] in=[{},{}] out=[{},{}] tach=[{},{},{}] frch=[{},{},{}] ts=[{:#x},{:#x},{:#x}] c={} q={} oom={}
-",
-                        fl.slot_idx,
-                        fl.global_ordinal,
-                        fl.event_grid_ta,
-                        fl.event_grid_fr,
-                        ta_drv,
-                        fr_drv,
-                        fl.target_stamp,
-                        ta_st,
-                        fr_st,
-                        fl.ta_inner_target_head,
-                        fl.fr_inner_target_head,
-                        fl.ta_outer_target_total,
-                        fl.fr_outer_target_total,
-                        tar, tad, tap,
-                        frr, frd, frp,
-                        ta_ts0, fr_ts0, fr_ts1,
-                        fl.completed,
-                        fl.quiescent,
-                        fl.oom_reported,
-                    );
-                }
+                Self::log_job_flights(dev, &fw, &job, "TIMEOUT");
             }
             job.queue.complete_job(job.jq_seqno, Err(ETIMEDOUT));
             // Move live DMA pins, ASID ownership, VmWorkGuard, and runtime PM
@@ -3928,6 +3867,103 @@ impl<'drm> GravityExecShared<'drm> {
             if to_quarantine.capacity() > st.quarantine_scratch.capacity() {
                 st.quarantine_scratch = to_quarantine;
             }
+        }
+    }
+
+    fn log_job_flights(
+        dev: &Device<Bound>,
+        fw: &FirmwareSession,
+        job: &ActiveJob<'_>,
+        tag: &str,
+    ) {
+        for fl in job.compute_flights.iter() {
+            let work_id = fw.read_fw_u32(fl.scheduler_va + 0x08).unwrap_or(0);
+            let phase = fw.read_fw_u32(fl.scheduler_va + 0x0c).unwrap_or(0);
+            let active = fw.read_fw_u32(fl.scheduler_va + 0x24).unwrap_or(0);
+            let job_list = fw.read_fw_u64(fl.scheduler_va + 0xa0).unwrap_or(0);
+            let node = fw.read_fw_u64(fl.scheduler_va + 0xa8).unwrap_or(0);
+            let jl0 = if job_list != 0 {
+                fw.read_fw_u64(job_list).unwrap_or(0)
+            } else {
+                0
+            };
+            let jl8 = if job_list != 0 {
+                fw.read_fw_u64(job_list + 8).unwrap_or(0)
+            } else {
+                0
+            };
+            let ts_start = fw.read_fw_u64(fl.ts_start_va).unwrap_or(0);
+            let ts_end = fw.read_fw_u64(fl.ts_end_va).unwrap_or(0);
+            let drv_stamp = fw.read_fw_u32(fl.driver_stamp_va).unwrap_or(0);
+            let ch = fw.work_tx_cursors(fl.channel_idx).ok();
+            let (cr, cd, cp) = ch.map_or((0, 0, 0), |c| (c.read, c.done, c.producer));
+            dev_err!(
+                dev,
+                "gravity: {} compute slot={} grid={} ord={} drv={:#x}/{:#x} target_in={} target_out={} ch=[{},{},{}] phase={} act={} node={:#x} jl=[{:#x},{:#x}] ts=[{:#x},{:#x}] c={} q={}\n",
+                tag,
+                fl.slot_idx,
+                fl.event_grid,
+                work_id,
+                drv_stamp,
+                fl.target_stamp,
+                fl.inner_target_head,
+                fl.outer_target_total,
+                cr,
+                cd,
+                cp,
+                phase,
+                active,
+                node,
+                jl0,
+                jl8,
+                ts_start,
+                ts_end,
+                fl.completed,
+                fl.quiescent,
+            );
+        }
+        for fl in job.render_flights.iter() {
+            let ta_drv = fw.read_fw_u32(fl.ta_driver_stamp_va).unwrap_or(0);
+            let fr_drv = fw.read_fw_u32(fl.fr_driver_stamp_va).unwrap_or(0);
+            let ta_st = fw.read_fw_u64(fl.ta_status_fw_va).unwrap_or(0);
+            let fr_st = fw.read_fw_u64(fl.fr_status_fw_va).unwrap_or(0);
+            let ta_ts0 = fw.read_fw_u64(fl.ta_ts_start_va).unwrap_or(0);
+            let fr_ts0 = fw.read_fw_u64(fl.fr_ts_start_va).unwrap_or(0);
+            let fr_ts1 = fw.read_fw_u64(fl.fr_ts_end_va).unwrap_or(0);
+            let ta_ch = fw.work_tx_cursors(fl.ta_channel_idx).ok();
+            let fr_ch = fw.work_tx_cursors(fl.fr_channel_idx).ok();
+            let (tar, tad, tap) = ta_ch.map_or((0, 0, 0), |c| (c.read, c.done, c.producer));
+            let (frr, frd, frp) = fr_ch.map_or((0, 0, 0), |c| (c.read, c.done, c.producer));
+            dev_err!(
+                dev,
+                "gravity: {} render slot={} gord={} grids=[{},{}] drv=[{:#x},{:#x}]/{:#x} st=[{:#x},{:#x}] in=[{},{}] out=[{},{}] tach=[{},{},{}] frch=[{},{},{}] ts=[{:#x},{:#x},{:#x}] c={} q={} oom={}\n",
+                tag,
+                fl.slot_idx,
+                fl.global_ordinal,
+                fl.event_grid_ta,
+                fl.event_grid_fr,
+                ta_drv,
+                fr_drv,
+                fl.target_stamp,
+                ta_st,
+                fr_st,
+                fl.ta_inner_target_head,
+                fl.fr_inner_target_head,
+                fl.ta_outer_target_total,
+                fl.fr_outer_target_total,
+                tar,
+                tad,
+                tap,
+                frr,
+                frd,
+                frp,
+                ta_ts0,
+                fr_ts0,
+                fr_ts1,
+                fl.completed,
+                fl.quiescent,
+                fl.oom_reported,
+            );
         }
     }
 
